@@ -392,24 +392,34 @@ path as a fault. The first-boot setup's own retry (`restart: { max:
 builtins whose input rules stop the line (`user-add`'s lengths are
 caught by the Users app's `try`; others not audited one by one).
 
-**The world's scripts: right-to-left text (2026-12-15).** The user
-wants moss to display the world's languages. Landed: the Unicode
-Bidirectional Algorithm as a library, `lib/bidi.zig` (Landed: "The
-bidirectional algorithm, as a library"), every case of both UCD 18.0.0
-conformance files agreeing; the OpenType shaper joined to the run entry
-point (Landed: "The world's scripts: the shaper joined"), whose Arabic
-and Hebrew shapers wait only for ordered runs. Open, in order: (1)
-**integration** into the web engine's inline layout (a paragraph string
-with `unicode-bidi`/`direction` mapped to controls, shaping split at
-level boundaries, a line's runs placed in display order) and into the
-line editor (visual Left/Right, a caret bias, selection pieces), with
-mirroring at draw time — DESIGN, "Bidirectional text: the algorithm as
-a library", says where each call goes, and "World scripts", "For the
-right-to-left stage", what the joined entry point already carries; (2)
-`script.met` gains `.bidi` (Plex Sans Hebrew and Arabic are bundled);
-(3) a caret's stops are clusters already (`textrun.Stops`): an rtl
-run's want the bias. The entry point a shaped, ordered run goes through
-is `lib/textrun.zig` (DESIGN, "World scripts").
+**The world's scripts: right to left, the residuals (2026-12-15).**
+Hebrew, Yiddish and the Arabic-script languages display and edit in the
+web engine and the toolkit (Landed: "The world's scripts: right to
+left"). Open: (1) **mirroring the UI for right-to-left locales** —
+window controls, menus, toolbars, list columns, the Files grid and
+every `lib/ui` layout read left to right whatever the session's
+language; it would take a session direction (from the locale service,
+beside the font settings), `lib/ui/layout.zig`'s rows placed from the
+right under it, icons that point (back, forward, disclosure) mirrored,
+the frame's traffic lights and the top bar's order swapped, text
+fields and labels aligned to the start side, and a drill over a
+right-to-left session; (2) **typing these scripts**: an input-method and
+keyboard-layout arc of its own (`Command.insert` is one printable ASCII
+byte; only paste brings Hebrew or Arabic into a field); (3) the
+Terminal, `lineedit` and `medit` stay byte and cell based (no bidi
+there; the Terminal draws non-ASCII as blank cells); (4) a wrapped
+toolkit paragraph resolves each line as its own paragraph (its
+direction its own first strong character, not the paragraph's); (5)
+Nastaliq for Urdu, Punjabi Shahmukhi, Saraiki and Kashmiri by `lang`
+(Noto Nastaliq Urdu, 250 KB, 2.5 em lines: not bundled; Plex Sans
+Arabic covers their alphabets in Naskh style); (6) block-level right to
+left not done: wrapped flex lines of a column container, a BFC root
+beside floats, the static position of an absolute box with `left` and
+`right` auto, horizontal scrolling (the engine has none: content past
+either edge is clipped, leftward for rtl as rightward for ltr); (7)
+dictionary line breaking, vertical text, and faces for the unbundled
+right-to-left and Brahmic scripts (Thaana, Syriac, N'Ko, Tibetan,
+Syloti Nagri — the portal's last 28 boxes).
 
 **Files, after the basics (2026-12-11).** Files makes, renames and
 deletes (with a counted confirmation), sorts by column and has the
@@ -2303,25 +2313,19 @@ not fix, each verified by reading:
   Shan), Thai and Lao with their marks placed, Latin/Greek/Cyrillic
   combining marks by the faces' anchors — with clusters for the caret,
   selection, find, truncation and line breaks. Left, in order:
-  1. **Right-to-left: bidi and Arabic/Hebrew (next).** `lib/bidi.zig`
-     into inline layout and the line editor (DESIGN, "Bidirectional
-     text", "For the integrators"; and "World scripts", "For the
-     right-to-left stage", which says what joining the shaper taught:
-     `textrun.Run.direction` is plumbed but every caller passes `.ltr`;
-     `Stops` are logical and left to right, an rtl run's stops fall;
-     `FaceFonts.runs` and fontsvc pass `face_key` per face and the
-     cache keys direction already; the shaper's Arabic/Hebrew shapers
-     are compared with hb-shape and need only `.bidi` in `script.met`
-     once runs come ordered; word items cut at spaces suit Arabic,
-     whose joining never crosses a space). Then `script.met` gains
-     `.bidi`: Hebrew, Arabic, Persian, Urdu (Nastaliq by `lang` once
-     the face is bundled), Pashto, Sindhi, Kurdish, Uyghur.
+  ✅ Right to left (2026-12-15): Hebrew, Yiddish, Arabic, Persian,
+  Urdu, Pashto, Sindhi, Kurdish, Uyghur and the rest of the user's
+  Arabic-script languages, in the web engine and the toolkit, with
+  editing. Left:
+  1. **Mirroring the UI for right-to-left locales** (Open, above: what
+     it would take). Strings read correctly; widgets stay where they are.
   2. **The Terminal's cells** as graphemes with a width (it is a byte
      model: non-ASCII prints as blank cells), `lineedit.zig` (moves by
      byte) and `medit`'s columns (`uwidth.cellWidth`).
-  3. **Input methods** (a separate arc): typing a script needs a
-     keyboard layout or an IME; today only ASCII reaches a field
-     (`Command.insert` is one printable byte); pasting works.
+  3. **Input methods and keyboard layouts** (a separate arc): typing
+     a script needs a keyboard layout or an IME; today only ASCII
+     reaches a field (`Command.insert` is one printable byte); pasting
+     works, and a pasted Hebrew or Arabic line edits correctly.
   4. Residuals: dictionary line breaking for Thai, Lao, Khmer, Myanmar
      (today any cluster boundary: UAX #14 class SA without a
      dictionary; Chrome breaks at words); Latin kerning and ligatures
@@ -2332,7 +2336,9 @@ not fix, each verified by reading:
      1.2 em here and the font's own metrics in Chrome (1.4 px a line
      on every line, not a scripts matter); a password field's dots are
      one per byte; vertical text; Hangul conjoining jamo; Nastaliq by
-     `lang` (Noto Nastaliq Urdu not bundled); faces for Tibetan,
+     `lang` (Noto Nastaliq Urdu not bundled: decided 2026-12-15, Open
+     above); a toolkit paragraph's wrapped lines each their own bidi
+     paragraph; the rtl block-level gaps (Open above); faces for Tibetan,
      Thaana, Syriac, N'Ko, Syloti Nagri (the portal's remaining
      boxes), the USE long tail (Balinese, Javanese, Tai Tham…: boxes,
      `script.shaped`) and colour emoji; one machine-wide copy of each
@@ -6733,6 +6739,34 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The world's scripts: right to left (2026-12-15).** Hebrew and
+  Yiddish, Arabic, Egyptian and Moroccan Arabic, Persian, Gilaki,
+  Mazanderani, Urdu, Punjabi Shahmukhi, Saraiki, Sindhi, Kashmiri,
+  Pashto, Sorani Kurdish, South Azerbaijani and Uyghur display in web
+  pages and in the toolkit, joined and in order, and edit in fields with
+  a caret and selection that move on screen. `lib/bidi.zig` sits in the
+  web engine's inline layout (a paragraph string with the controls
+  `unicode-bidi`/`direction` stand for; words cut at level changes and
+  measured in their direction; each line reordered, inline boxes split
+  into pieces with their edges where CSS puts them), in its fields
+  (`paint.fieldVisual`) and in fontsvc (a string is one bidi paragraph,
+  laid out in display order; `FontGlyph.level`/`flags` in its old
+  padding, the direction in `layout`'s role bits). `textrun.Visual` is
+  the shared caret/selection model (edges, bias, visual moves, logical
+  selection as rectangles). CSS/HTML: `direction`, `unicode-bidi`,
+  `dir` (`auto` by HTML's first-strong rule), `bdi`, `bdo`, start/end
+  alignment, logical properties flipped by the element's direction in
+  the cascade, `float: inline-start`; block level: margins, tables,
+  flex, grid and multicol from the right. Against Chrome (`webref
+  --same-fonts`, 14 lines in eight languages): every line's word order
+  the same, words within 5 px. The portal's boxes: 32 → 28, all in
+  scripts with no bundled face. No face added: Plex Sans Arabic covers
+  every main alphabet of the 15 Arabic-script languages (CLDR
+  exemplars). Gate rows: `webpage` (the scripts fixture draws Hebrew and
+  Arabic, no box; their faces read for the pages), `fontscale` (fontsvc's
+  run in display order, Arabic joined). DESIGN, "World scripts", "Right
+  to left".
 
 - ✅ **The world's scripts: the shaper joined (2026-12-15).** Hindi,
   Marathi, Nepali, Sanskrit, Bengali, Assamese, Punjabi, Gujarati, Odia,

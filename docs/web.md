@@ -530,11 +530,14 @@ counters other than `list-item` read 0: `counter-reset` and
 `counter-increment` are not kept); the
 hit test takes the deepest box under the pointer, not the topmost
 painted one, and knows `visibility` and overflow clips but not
-`pointer-events`; outlines draw solid whatever their style; the
-scripts that need shaping or bidi (Arabic,
-Hebrew, the Indic scripts) show as boxes, and emoji too (Han, kana and
-Hangul come from the fallback face; no face holds Arabic script, so
-Wikipedia's portal shows فارسی as boxes); bold is synthesized and there is
+`pointer-events`; outlines draw solid whatever their style; right-to-left text
+(Hebrew, Arabic, Persian, Urdu and the rest) reads in order, joined,
+with `dir`, `bdi`, `bdo`, `direction` and `unicode-bidi`, start/end
+alignment and logical properties, but the page cannot be scrolled
+sideways (overflow past either edge is clipped) and typing those
+scripts needs an input method moss does not have yet (paste works);
+the scripts with no bundled face (Thaana, Syriac, N'Ko, Tibetan,
+Syloti Nagri) and emoji show as boxes; bold is synthesized and there is
 no italic; no cache, no cookie jar, and one parked connection per
 page rather than a pool (the session's `webfetch` unit of the plan); no content coding in the page;
 no stop button; a select cycles its options rather than opening a

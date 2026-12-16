@@ -15435,9 +15435,10 @@ text in one long enough to see the cut.
 moss could not show right-to-left text: Hebrew came out backwards and
 Arabic in the wrong order. The first piece of the world-scripts arc is
 `lib/bidi.zig`, the Unicode Bidirectional Algorithm (UAX #9) at the
-version of the system's UCD, **18.0.0**, as a pure library: nothing in
-`lib/ui`, `lib/web`, the font service or an application calls it yet
-(integration is the next step, below).
+version of the system's UCD, **18.0.0**, as a pure library. (Joined
+the same day: the web engine's inline layout and fields, the font
+service and the toolkit's editors call it — "World scripts", "Right to
+left".)
 
 **What it implements.** P2–P3 with the base direction given or found
 (`Direction.ltr | rtl | auto`: HTML's `dir`, CSS `direction`); X1–X10
@@ -19249,7 +19250,8 @@ and the script shapers"); the run-based entry point described here is
 `lib/shape.zig` or `shape.shape`/`shape.simple`/`shape.Segmenter`, read
 `lib/textrun.zig`. The two are joined now ("The shaper joined", below:
 one glyph type, one script naming, the shaper behind `textrun.shape`,
-clusters for every caller); `lib/bidi.zig` is the next stage.
+clusters for every caller), and `lib/bidi.zig` is joined too ("Right
+to left", below).
 
 Wikipedia's portal on the board (2026-12-15) showed rows of empty
 rectangles: of its 317 distinct characters the system faces lacked,
@@ -19786,6 +19788,266 @@ carries, and what it will need:
   cluster could vanish from the client's view of the text: every glyph
   is in the run now, zero-size where it has no ink.
 
+### Right to left (as built, 2026-12-15)
+
+Hebrew and Yiddish, and the Arabic-script languages (Arabic, Egyptian
+and Moroccan Arabic, Persian, Gilaki, Mazanderani, Urdu, Punjabi
+Shahmukhi, Saraiki, Sindhi, Kashmiri, Pashto, Sorani Kurdish, South
+Azerbaijani, Uyghur) now display in web pages and in the toolkit —
+joined by the Arabic shaper, in reading order, digits and Latin inside
+them and them inside Latin the right way round — and edit in fields
+with a caret and selection that move on screen. `script.met` has
+`.bidi`. The user's words for why: "I would like this to be an
+accessible operating system."
+
+**Where each `lib/bidi.zig` call sits.**
+
+| Caller | Call | Scratch |
+|---|---|---|
+| web inline layout (`layout.bidiItems`) | `resolve` per bidi paragraph of a block | the layout's scratch stack (2 MB, already there, released per inline layout) |
+| web line placement (`placeBidiLine`) | L1 and L2 over the line's items (its own loop: units are items, not bytes) | the scratch stack |
+| web list markers (`visualText`) | `resolve` + `Paragraph.line` | the scratch stack |
+| web fields (`paint.fieldVisual`) | `resolve` + `Paragraph.line` over the value (≤ 1 KB) | 64 KB on the stack of a noinline call, taken only when the value needs it |
+| fontsvc (`layBidi`) | `resolve` + `Paragraph.line` per string (≤ 2 KB) | a 160 KB block mapped the first time such a string comes (`fontsvc: bidi up`) |
+| the cascade (`style.dirAttribute`) | `firstStrong` for `dir=auto` and `bdi` | none |
+| a toolkit field (`paint.fieldBidi`) | `needsResolution` (the decision only; fontsvc resolves) | none |
+
+A Latin-only process pays nothing at run time: every caller tests
+`needsResolution` first (one scan of the bytes) and takes its old path
+when it is false; nothing is in BSS. Code size is the cost (table
+below).
+
+**The paragraph text.** Per block container, `needsBidi` decides with
+one scan: the block reads right to left, an inline box with
+`unicode-bidi` other than `normal` reads right to left, or some text
+has a right-to-left character or an explicit control. If none, nothing
+below runs. Otherwise `collectItems` leaves words unmeasured, and
+`bidiItems` builds one UTF-8 string in item order: each text and space
+item's bytes; U+FFFC for an in-flow atomic inline and an inside marker;
+for an inline box, at its open and close, the controls CSS Writing
+Modes 3 §2.4.2 maps its `unicode-bidi` and `direction` to (`embed` →
+LRE/RLE…PDF, `isolate` → LRI/RLI…PDI, `bidi-override` → LRO/RLO…PDF,
+`isolate-override` → LRI LRO…PDF PDI, `plaintext` → FSI…PDI); a forced
+break (`<br>`, a preserved newline) is a paragraph separator, after
+which the block's own override and the controls of the boxes still
+open are emitted again (X8 ended them). Each paragraph is resolved with
+the block's direction as its base (`auto` under `plaintext`). Floats
+and absolutes take no character and the level before them. Each word
+is then cut where its level changes — the pieces `glued`, so no break
+opportunity appears between them — and measured in its direction
+(`Font.rtl`), so an Arabic word is shaped once, right to left; a
+left-to-right piece of a script written without spaces is cut into
+clusters as `wordItems` does.
+
+**Reordering and box splitting.** Lines break in logical order as
+before. `placeBidiLine` then sets the line's trailing spaces to the
+paragraph level (L1) and reverses the line's content items by level
+(L2). Inline boxes are not items to reorder: each content item knows
+the boxes around it (its chain, outermost first), and walking the line
+in display order a box opens where it first appears and closes where
+its run of items ends — a box reordering splits becomes one span per
+piece. Its left edge (margin, border, padding) goes on its leftmost
+piece and its right edge on its rightmost, each only on the line where
+that edge is the box's own: for a left-to-right box the start edge
+where it opens and the end edge where it closes; for a right-to-left
+one the other way round (its start is its right; CSS 2.1 §9.10). An
+inline box with no content on the line stands as an empty item where
+it opens. Fragments stay in logical order with their x set by the walk
+and their `level` (paint draws an odd one right to left): a page
+selection by fragment index is then a logical range drawn as several
+rectangles, and its copied text is in reading order. A line with no
+odd level takes the old placement exactly.
+
+**Alignment and the rest of the line.** `text-align: start|end` (and
+`justify`'s last line) follow the paragraph's direction; the indent is
+on its start side; a line too long for its box overflows at its end —
+leftwards in a right-to-left paragraph (CSS Text 3 §7.1). An outside
+list marker of a right-to-left item sits at the right of its first line,
+its text reordered as a right-to-left label (`"1. "` reads `" .1"`), a
+bullet drawn near its left.
+
+**Mirroring.** The shaper mirrors a bracket in a right-to-left run
+itself, as HarfBuzz does (its `rtlm`-less fallback: the face's glyph for
+`Bidi_Mirroring_Glyph`), and `textrun.simple` now does the same for an
+unshaped run; so every caller hands over the text's own characters and
+the run's direction, never mirrored characters. (`bidi.displayCodepoint`
+is used where a string is reordered by hand: list markers.)
+
+**CSS and HTML.** `direction` (inherited) and `unicode-bidi` are
+properties. HTML's `dir`: `ltr`/`rtl` set `direction` beneath any the
+sheets declare; `dir=auto`, and a `bdi` without a valid `dir`, take the
+first strong character of the element's text (passing over descendants
+with their own `dir`, `bdi`, `script`, `style`, `textarea`; a field's
+value). The UA sheet has HTML's `bdi, [dir] { unicode-bidi: isolate }`,
+`bdo { unicode-bidi: isolate-override }`, `textarea[dir=auto],
+pre[dir=auto] { unicode-bidi: plaintext }`, and the list indents as
+`padding-inline-start`, `dd`'s as `margin-inline-start`. Logical
+properties were mapped to physical ones at parse time and still are,
+but each declaration from an inline-direction logical name is marked
+`flip`, held aside while the element's rules are matched, and placed
+once its direction is known — mirrored on a right-to-left element —
+competing with the physical declaration on that side by rank (the later
+of `margin-right` and `margin-inline-start` wins). `float` and `clear`
+take `inline-start`/`inline-end`, made physical by the containing
+block's direction in the cascade.
+
+**Block level** (by the containing block's direction): an
+over-constrained block gives its left margin (CSS 2.1 §10.3.3), an empty
+one too; a table's first column is at its right; a flex row's main start
+is the right and a column's cross start too; a grid's first column is at
+the right, each item mirrored in its area; a multicol container's first
+column is at the right. Not done: a wrapped column flex container's
+lines still stack left to right; a BFC root beside floats is narrowed
+but not moved; the static position of an absolute box with `left` and
+`right` auto is the left one. Scrollable overflow: the engine has no
+horizontal scrolling at all, so content past the left edge of a
+right-to-left page is clipped as content past the right edge of a
+left-to-right one is — no negative scroll origin exists to reach it.
+
+**x ↔ text.** `textrun.Visual` is the one caret and selection model:
+a line's clusters in display order (`Cell`: bytes, x extent,
+direction), display edges 0..n, a caret an offset and a bias
+(`bidi.Caret`). `caretAt(edge)` and `edgeOf(caret)` are inverses, so
+`move` visits every edge once across a direction boundary; `hit(x)` is
+the nearest edge's caret; `selection(a, b)` the logical range's cells,
+touching ones merged into one rectangle each; `nextPiece` the stretches
+to draw as one string. It is built either from bidi runs and each run's
+stops (`Visual.build`: the web) or from a glyph run already in display
+order (`Visual.fromRun`: fontsvc's). `Fonts.stops` of an rtl font run
+in logical order with x falling (`appendStopsRtl`; the test faces
+mirror theirs). Users: the web field painter and the page's field
+editor (caret, click, drag, scroll — a right-to-left field scrolls the
+other way), find highlights in an rtl fragment (the span between its two
+stops), the toolkit field and its click. The editor (`lib/ui/text.zig`)
+has `Visuals` (the displayed line, from whoever draws it) and a `bias`:
+on a line that is not all left to right, Left/Right step a display edge,
+Shift extends by it, an arrow with a selection goes to its edge on that
+side, word motion follows the paragraph's direction (in a right-to-left
+one the word to the left is the next), Home/End stay logical, Backspace
+keeps the one-code-point rule, typing leaves the caret `prev`.
+
+**The toolkit and fontsvc.** fontsvc lays a string with a right-to-left
+character (or one the client marks) out as one bidi paragraph, its
+level runs in display order, each cut into face segments shaped in its
+direction. Protocol (`shared/lib.zig`): `FontGlyph` keeps its 20 bytes,
+its padding now `level` and `flags` (bit 0: the paragraph reads right
+to left); `FontReq.layout`'s role carries the direction in bits 8–9
+(`layoutRole`: auto, ltr, rtl). An older client sends 0 (auto) and
+reads every glyph as left to right: for a left-to-right string exactly
+what it got before, and since every client draws the run as it comes,
+every label, button, menu, list cell and wrapped line in the tree reads
+right with no change of its own. The frame's `Typeface.visual` builds
+cells from the run; its stops for a mixed line are the widths of its
+logical prefixes (`Visual.logicalStops`), which is what truncation and
+wrapping cut. A truncated label is drawn as prefix + "…" in one string,
+so the algorithm puts the ellipsis at the paragraph's end: the left of
+an Arabic file name. A toolkit field with right-to-left letters is
+drawn as its displayed line, aligned by its own direction, the
+selection a band per stretch with the text drawn again inside each in
+the selection's ink. The UI is not mirrored for right-to-left locales
+(ROADMAP: what that would take); a string's direction is its own first
+strong character. Not done: a wrapped paragraph's lines are resolved
+each on its own (a line starting with a Latin word inside an Arabic
+paragraph reads left to right); the Terminal, `lineedit` and `medit`
+stay byte and cell based.
+
+**Faces.** None added. Measured against CLDR's exemplar characters
+(main sets; hand-made lists for arz, ary, glk, skr, azb, which CLDR
+lacks): IBM Plex Sans Arabic covers every main alphabet of the fifteen
+Arabic-script languages in full (ar 45/45, fa 43/43, ur 38/38, pnb
+44/44, sd 52/52, ks 46/46, ps 60/60, ckb 33/33, ug 34/34, …); its gaps
+are U+06A2 (Maghrebi feh, in Arabic's auxiliary set), 56 Arabic
+Extended-A letters and Qur'anic marks none of these languages writes,
+and a few punctuation marks (U+2011, Kashmiri's primes) the Latin face
+has. Noto Sans Arabic and Noto Naskh Arabic map identical sets in every
+Arabic block and would fill only those; a fallback face would also set
+such a letter in a segment of its own, unjoined to its word's other
+letters, so 235 KB would buy one auxiliary letter drawn badly. Plex
+Sans Hebrew covers Hebrew 27/27 and Yiddish 34/34 (its gaps: meteg,
+upper dot, cantillation). Nastaliq (Urdu, Punjabi Shahmukhi, Saraiki,
+Kashmiri): not bundled. Noto Nastaliq Urdu is 250 KB, its line is 2.5
+em (Plex Sans Arabic's 1.5): a paragraph in it would set every line 50%
+taller than Chrome's default Naskh-style face on this machine, and
+choosing a face by `lang` before the content language reaches the
+segmenter as a face preference is another change; Plex Sans Arabic
+reads correctly for all four languages in the Naskh style most sites
+fall back to. ROADMAP keeps it open.
+
+**Against Chrome** (`tools/webref --same-fonts`, `boot/web/rtl.html`,
+900×1000, every word in a span; the order of a line's spans by x is its
+display order):
+
+| Line | words | order as Chrome's | max \|dx\| px | line width moss / Chrome |
+|---|---|---|---|---|
+| Hebrew | 6 | yes | 4.9 | 238.1 / 243.0 |
+| Yiddish | 6 | yes | 2.1 | 217.9 / 217.0 |
+| Arabic | 5 | yes | 3.1 | 196.9 / 200.0 |
+| Persian (Persian digits, brackets) | 5 | yes | 1.7 | 193.6 / 195.0 |
+| Urdu | 7 | yes | 1.8 | 228.7 / 230.0 |
+| Pashto | 5 | yes | 1.7 | 155.8 / 156.0 |
+| Sindhi | 7 | yes | 1.0 | 269.0 / 268.0 |
+| Sorani Kurdish | 4 | yes | 1.1 | 162.0 / 161.0 |
+| Latin with Hebrew (ltr) | 4 | yes | 0.7 | 121.9 / 121.0 |
+| Latin with Arabic (ltr) | 7 | yes | 0.8 | 310.0 / 311.0 |
+| Hebrew, currency, percent | 6 | yes | 1.4 | 282.7 / 283.0 |
+| Arabic with a URL | 3 | yes | 3.1 | 376.8 / 374.0 |
+| Arabic brackets, digits, time | 5 | yes | 1.2 | 175.9 / 176.0 |
+| Hebrew, Latin, version numbers | 6 | yes | 0.9 | 254.2 / 255.0 |
+
+Every line's order is Chrome's. Words sit within 5 px (the Hebrew
+line's 4.9 is Plex Sans Hebrew's widths accumulating over six words);
+line widths agree within 5 px. The split inline box (`<b>` of "עולם
+abc" in Hebrew; `<i>` of "דהו xyz" in English) has its pieces where
+Chrome has them (the bold one 5 px wider: synthesized bold). The rtl
+list, table, flex row and columns agree to 2 px in x; y differs as on
+every page (`line-height: normal` is 1.2 em here, the face's own in
+Chrome, and Chrome's Arabic lines are taller). Picture:
+`zig-out/webref/www.moss.test_8080_rtl.html-900x1000-samefonts/side.png`.
+
+The portal (the cache, the language list opened): characters without a
+glyph 32 → 28 — Tibetan 11, Syriac 5, Thaana 5, Syloti Nagri 4, N'Ko 3,
+every one a script with no bundled face (Thaana was 9: its vowel signs
+counted with their letters while the script was boxes).
+
+**Cost.** Relayout and paint (`webshot`, `WEBSHOT_RELAYOUT=10`, 1280
+px, the median of 7 runs interleaved with the build before this stage,
+e9373af): the all-Latin `long.html` 7.92 → 7.81 ms, en.wikipedia
+Main_Page 8.86 → 8.84 ms — noise: such a page pays one byte scan a
+paragraph (`needsBidi`) and a scan of its items for a level. The
+right-to-left fixture (the page above): relayout and paint 0.99 ms
+drawing boxes before, 1.04 ms drawn now; its first layout 0 → 1–2 ms
+(reading the faces, shaping each Arabic word once, right to left) and
+its first paint 2.7 → 9.5 ms (rasterizing real glyphs where every
+letter was one box glyph).
+
+**Image sizes** (aarch64, the check build, against e9373af): the page
+domain +78 KB text, +11 KB rodata, +32 bytes BSS; fontsvc +32 KB text,
++10.5 KB rodata, +8 bytes BSS (and its 160 KB bidi block when the
+first right-to-left string comes); `mshrun`, a script host that draws
+no text of its own, +22 KB text and +6 KB rodata — it links the `gui`
+runtime, whose fields now decide with `bidi.needsResolution` and carry
+`textrun.Visual` (the rodata is the fast path's tables and the
+mirroring pairs). Nothing is in BSS for it; a Latin-only process maps
+nothing more at run time.
+
+*Lessons.*
+- An inline box's open and close are not characters to reorder. Given
+  a level, they either split a run they sit inside (an `<a>` around one
+  Hebrew word in a Hebrew phrase broke the phrase's reversal in three)
+  or travel to the wrong end. Placing boxes from their content's display
+  order — a box is wherever its items are — gives the split pieces and
+  their edges with no special case.
+- A word's pieces at two levels are two items with no break opportunity
+  between them; the dash rule (`endsWithBreakAfter`) would have invented
+  one at the end of "אב-" in "אב-5".
+- Measuring a word before its level is known shaped every Arabic word
+  twice (once left to right, cached under that key, never drawn).
+  Deciding bidi before the items are made (one scan) and measuring
+  afterwards shapes it once.
+- The test faces drew every run left to right, so a right-to-left
+  field's text looked shifted by a cell in the first pixel test: the
+  fixed faces now draw an rtl run from the right, as a real face does.
+
 ### The run-based entry point (settled 2026-12-15; stage 1's types)
 
 (The types as joined are in "The shaper joined" above: the glyph is the
@@ -19883,7 +20145,7 @@ shaped run (both directions) before stage 2 makes them wrong:
   breadcrumb width; the web engine's word widths and text drawing;
   min/max-content measure.
 
-### Stage 2: bidi and Arabic (designed, not built)
+### Stage 2: bidi and Arabic (designed; built as "Right to left" above)
 
 - **UAX #9 in `lib/bidi.zig`** (landed standalone, 2026-12-15): the
   paragraph's embedding levels from the explicit isolates, embeddings
