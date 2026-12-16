@@ -1175,11 +1175,36 @@ fn collapsedTop(l: *Layout, id: BoxId, cb_w: f64) Error!Margin {
         if (l.get(c).isOutOfFlow()) continue;
         if (l.get(c).style.clear != .none) break; // clearance separates
         const inner_w = @max(0, cb_w - (margins[1] orelse 0) - (margins[3] orelse 0) - horizontalExtras(b));
+        if (collapsesThrough(l, c)) {
+            // Its top and bottom margins adjoin each other and this
+            // top, and so do the next child's.
+            const through = throughMargins(l, c, inner_w);
+            m.add(through.pos);
+            m.add(through.neg);
+            continue;
+        }
         const cm = try collapsedTop(l, c, inner_w);
         m.add(cm.pos);
         m.add(cm.neg);
-        if (collapsesThrough(l, c)) continue;
         break;
+    }
+    return m;
+}
+
+/// Every margin of a box that collapses through, and of the in-flow
+/// boxes in it (all of them collapse through too): one set of adjoining
+/// margins (CSS 2.1 §8.3.1).
+fn throughMargins(l: *Layout, id: BoxId, cb_w: f64) Margin {
+    const b = l.box(id);
+    var m: Margin = .{};
+    const e = resolveEdges(b, cb_w);
+    m.add(e[0] orelse 0);
+    m.add(e[2] orelse 0);
+    for (b.children.items) |c| {
+        if (l.get(c).isOutOfFlow()) continue;
+        const sub = throughMargins(l, c, cb_w);
+        m.add(sub.pos);
+        m.add(sub.neg);
     }
     return m;
 }
@@ -1232,8 +1257,12 @@ fn layoutBlockChildren(l: *Layout, id: BoxId, bfc: *Bfc) Error!FlowEnd {
             }
         }
         if (first_collapsed) {
-            // Already above us: the child starts at the content top.
-            first_collapsed = false;
+            // Already above us: the child starts at the content top. So
+            // does the next one when this one collapses through: its
+            // margin joined the same collapsed top (an empty span before
+            // the Main Page's first paragraph had the paragraph's margin
+            // counted twice, 8 px low beside its float, 2026-12-15).
+            if (!collapsesThrough(l, c)) first_collapsed = false;
         } else {
             pending.add(top.pos);
             pending.add(top.neg);
@@ -1243,6 +1272,11 @@ fn layoutBlockChildren(l: *Layout, id: BoxId, bfc: *Bfc) Error!FlowEnd {
             // `.empty` holds a child with a -6em bottom) — join the same
             // pending margin; it takes no room.
             try positionEmptyBlock(l, c, bfc, cb_x, cursor + pending.value(), cb_w);
+            // Still among the first: its bottom margin is in the
+            // collapsed top above this box too (`collapsedTop`). A
+            // site notice's 24 px came back below it, under Vector's
+            // empty notice (2026-12-15).
+            if (first_collapsed) continue;
             const bottom = try collapsedBottom(l, c);
             pending.add(bottom.pos);
             pending.add(bottom.neg);
@@ -6088,4 +6122,41 @@ test "layout: an absolute box with auto insets sits at its static position" {
     try std.testing.expectEqual(@as(f64, 2), fe.y);
     // An inset on the axis wins over the static position.
     try std.testing.expectEqual(@as(f64, 3), boxOf(l, l.doc, "#lt").x);
+}
+
+// ------------------------------------------- lines beside a float
+
+// The Main Page's featured article: a float, an empty span, then the
+// paragraph. The span's anonymous block collapses through, and the
+// paragraph's top margin — already above the parent with the collapsed
+// top — was added again: the text sat 8 px low against its float and
+// went back to full width a line early.
+test "layout: a first child's margin collapses through an empty block before it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0;font-size:16px;line-height:20px'><div style='height:10px'></div>" ++
+        "<div id=t><div id=f style='float:left;width:10px;height:30px;margin-top:8px'></div><span>\n</span><p id=p style='margin:8px 0'>aa</p></div>", 400);
+    const t = boxOf(l, l.doc, "#t");
+    const p = boxOf(l, l.doc, "#p");
+    // The p's margin is outside the parent, collapsed with its top.
+    try std.testing.expectEqual(@as(f64, 18), t.y);
+    try std.testing.expectEqual(t.y, p.y);
+    try std.testing.expectEqual(t.y + 8, boxOf(l, l.doc, "#f").y);
+    try std.testing.expectEqual(@as(f64, 20), t.h);
+}
+
+// Vector's page container at 1000 px: an empty site notice (`margin:
+// 24px 0`) first, then the columns. Its two margins and the container's
+// top are one collapsed margin above the container; the bottom one came
+// back below it, and everything after sat 24 px low.
+test "layout: an empty first child's bottom margin is in the collapsed top" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0'><div style='padding-top:1px'><div id=c><div><div id=n style='margin:24px 0'></div></div><div id=s style='height:10px'></div></div></div>", 400);
+    const c = boxOf(l, l.doc, "#c");
+    try std.testing.expectEqual(@as(f64, 25), c.y);
+    try std.testing.expectEqual(c.y, boxOf(l, l.doc, "#s").y);
+    try std.testing.expectEqual(@as(f64, 10), c.h);
 }
