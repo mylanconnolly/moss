@@ -296,7 +296,17 @@ pub const Box = struct {
 
 /// An absolutely positioned box and its containing block, laid out
 /// after the flow and painted around it.
-pub const Absolute = struct { box: BoxId, cb: BoxId };
+pub const Absolute = struct { box: BoxId, cb: BoxId, static: StaticPos = .{} };
+
+/// Where an absolutely positioned box would have been in the flow — its
+/// static position (CSS 2.1 §10.3.7, §10.6.4), which `left`/`right`
+/// both `auto` (and `top`/`bottom`) put it at. Recorded by the layout
+/// that skipped it, relative to the content box of the box whose flow
+/// it was in (`anchor`), which is final by the time absolutes are laid
+/// out: an offset, plus a share (`fx`, `fy`: 0, ½, 1) of the room the
+/// box leaves in that content box, which is how a flex container
+/// aligns it (Flexbox §4.1: as its sole item).
+pub const StaticPos = struct { anchor: ?BoxId = null, dx: f64 = 0, dy: f64 = 0, fx: f64 = 0, fy: f64 = 0 };
 
 pub const Layout = struct {
     /// Preferred and content-only widths by box, measured once a layout.
@@ -1193,7 +1203,8 @@ fn layoutBlockChildren(l: *Layout, id: BoxId, bfc: *Bfc) Error!FlowEnd {
     for (children) |c| {
         const cb = l.box(c);
         if (cb.isPositioned()) {
-            try addAbsolute(l, c);
+            // Where the next block would start: after what is collapsed so far.
+            try addAbsoluteAt(l, c, .{ .anchor = id, .dy = cursor + pending.value() - b.contentY() });
             continue;
         }
         if (cb.isFloat()) {
@@ -1273,7 +1284,7 @@ fn positionEmptyBlock(l: *Layout, id: BoxId, bfc: *Bfc, cb_x: f64, y: f64, cb_w:
         const cb = l.get(c);
         // An empty block still places what floats out of it.
         if (cb.isPositioned()) {
-            try addAbsolute(l, c);
+            try addAbsoluteAt(l, c, .{ .anchor = id });
         } else if (cb.isFloat()) {
             try placeFloat(l, c, bfc, b.x, b.w, y);
         } else try positionEmptyBlock(l, c, bfc, b.x, y, b.w);
@@ -1585,6 +1596,9 @@ fn layoutAbsolute(l: *Layout, id: BoxId, cb: BoxId) Error!void {
     const right = resolveLA(st.inset[1], cb_w);
     const top = resolveLA(st.inset[0], cb_h);
     const bottom = resolveLA(st.inset[2], cb_h);
+    const sp: StaticPos = for (l.absolutes.items) |ab| {
+        if (ab.box == id) break ab.static;
+    } else .{};
     var inner: Bfc = .{ .root = id };
     const extras = horizontalExtras(b);
     var content_w: f64 = undefined;
@@ -1603,8 +1617,23 @@ fn layoutAbsolute(l: *Layout, id: BoxId, cb: BoxId) Error!void {
     b.w = constrainWidth(b, content_w, cb_w) + extras;
     b.x = if (left) |x| cb_x + x + b.margin[3] else if (right) |r| cb_x + cb_w - r - b.margin[1] - b.w else cb_x + b.margin[3];
     b.y = if (top) |t| cb_y + t + b.margin[0] else if (bottom != null) cb_y else cb_y + b.margin[0];
+    // Both insets auto on an axis: the static position (when the flow
+    // recorded one).
+    if (sp.anchor) |an| if (left == null and right == null) {
+        const ab = l.get(an);
+        const outer = b.w + b.margin[1] + b.margin[3];
+        b.x = ab.contentX() + sp.dx + sp.fx * (ab.contentW() - outer) + b.margin[3];
+    };
+    if (sp.anchor != null and top == null and bottom == null and sp.fy == 0) b.y = l.get(sp.anchor.?).contentY() + sp.dy + b.margin[0];
     try layoutBlockContents(l, id, &inner, cb_w);
     if (top == null and bottom != null) try moveBox(l, id, 0, cb_y + cb_h - bottom.? - b.margin[2] - l.get(id).h - l.get(id).y);
+    if (sp.anchor) |an| if (top == null and bottom == null and sp.fy != 0) {
+        // A share of the room left: known once the box has its height.
+        const ab = l.get(an);
+        const nb = l.get(id);
+        const outer = nb.h + nb.margin[0] + nb.margin[2];
+        try moveBox(l, id, 0, ab.contentY() + sp.dy + sp.fy * (ab.contentH() - outer) + nb.margin[0] - nb.y);
+    };
 }
 
 // ------------------------------------------------- multi-column layout
@@ -2288,7 +2317,7 @@ fn placeGridItems(l: *Layout, id: BoxId, cols: *const Axis, rows: *const Axis) E
     for (l.get(id).children.items) |c| {
         const cb = l.get(c);
         if (cb.isPositioned()) {
-            try addAbsolute(l, c);
+            try addAbsoluteAt(l, c, .{ .anchor = id });
             continue;
         }
         const gp = cb.style.grid_place;
@@ -3383,6 +3412,10 @@ fn collectInto(l: *Layout, id: BoxId, fonts: Fonts, items: *std.ArrayList(Item),
         const cb = l.box(c);
         if (cb.isPositioned()) {
             try addAbsolute(l, c);
+            // Its static position is the line's pen where it stood: an
+            // item of no width marks it (not when measuring, where it
+            // would count as a break between words).
+            if (!measure) try items.append(sa(l), .{ .kind = .atomic, .box = c, .w = 0, .h = 0 });
             continue;
         }
         if (cb.isFloat()) {
@@ -3826,6 +3859,12 @@ noinline fn layoutInlineContent(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
             if (it.kind == .atomic and l.get(it.box).isFloat()) {
                 // A float already placed (this line was re-run) stays.
                 if (!l.get(it.box).laid_out) try float_here.append(sa(l), it.box);
+                consumed += 1;
+                continue;
+            }
+            if (it.kind == .atomic and l.get(it.box).isPositioned()) {
+                const pen = if (pending.items.len > 0) pending.items[pending.items.len - 1].x + pending.items[pending.items.len - 1].item.w else x;
+                try addAbsoluteAt(l, it.box, .{ .anchor = id, .dx = pen - cx, .dy = y - b.contentY() });
                 consumed += 1;
                 continue;
             }
@@ -4308,7 +4347,7 @@ fn layoutFlexContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
     for (container.children.items) |c| {
         const cb = l.box(c);
         if (cb.isPositioned()) {
-            try addAbsolute(l, c);
+            try addAbsoluteAt(l, c, flexStatic(id, st, cb.style, row, reverse_main));
             continue;
         }
         const margins = resolveEdges(cb, cb_w);
@@ -4668,6 +4707,38 @@ fn addAbsolute(l: *Layout, id: BoxId) Error!void {
     if (l.get(id).style.position == .fixed) l.has_fixed = true;
     for (l.absolutes.items) |ab| if (ab.box == id) return;
     try l.absolutes.append(l.a, .{ .box = id, .cb = containingBlockFor(l, id) });
+}
+
+/// `addAbsolute`, with where the box would have been in the flow (the
+/// latest layout of its container says).
+fn addAbsoluteAt(l: *Layout, id: BoxId, sp: StaticPos) Error!void {
+    try addAbsolute(l, id);
+    for (l.absolutes.items) |*ab| if (ab.box == id) {
+        ab.static = sp;
+    };
+}
+
+/// A flex container's absolutely positioned child sits where it would
+/// as the container's only item (Flexbox §4.1): `justify-content` and
+/// its `align-self` (else the container's `align-items`) place it in
+/// the content box — a share of the room, since its size comes later.
+fn flexStatic(container: BoxId, st: *const Computed, child: *const Computed, row: bool, reverse: bool) StaticPos {
+    var main: f64 = switch (st.justify_content) {
+        .flex_end, .end => 1,
+        .center, .space_around, .space_evenly => 0.5,
+        else => 0,
+    };
+    if (reverse and main != 0.5) main = 1 - main;
+    const cross: f64 = if (child.align_self != .auto) switch (child.align_self) {
+        .center => 0.5,
+        .flex_end, .end, .self_end => 1,
+        else => 0,
+    } else switch (st.align_items) {
+        .center => 0.5,
+        .flex_end, .end, .self_end => 1,
+        else => 0,
+    };
+    return .{ .anchor = container, .fx = if (row) main else cross, .fy = if (row) cross else main };
 }
 
 /// Forget a subtree's layout records — floats, fragments, lines,
@@ -5980,4 +6051,41 @@ test "layout: a percentage height against a definite ancestor chain" {
     try std.testing.expectEqual(@as(f64, 10), boxOf(l, l.doc, "#d").h);
     // Against an auto height: auto.
     try std.testing.expect(boxOf(l, l.doc, "#f").h < 30);
+}
+
+// ------------------------------------------- the static position
+
+// Vector's visually hidden "Save" label (`position: absolute`, no
+// insets) inside a centring inline-flex button landed at its containing
+// block's corner, 1,229 px left of Chrome's: the engine had no static
+// position at all.
+test "layout: an absolute box with auto insets sits at its static position" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0;font-size:16px;line-height:20px'><div style='position:relative;padding:10px'>" ++
+        "<p style='margin:0 0 6px;height:30px'></p><div id=blk style='position:absolute;width:5px;height:5px'></div>" ++
+        "<div style='padding-left:7px'>aaaa<span id=inl style='position:absolute;width:5px;height:5px'></span>bb</div>" ++
+        "<a style='display:inline-flex;width:32px;height:32px;align-items:center;justify-content:center'><span>i</span><span id=fl style='position:absolute;width:1px;height:1px'></span></a>" ++
+        "<div style='display:flex;justify-content:flex-end;width:100px;height:20px'><i id=fe style='position:absolute;width:10px;height:4px;top:2px'></i></div>" ++
+        "<div id=lt style='position:absolute;left:3px;width:2px;height:2px'></div></div>", 400);
+    // Block flow: after the p and its bottom margin, at the content edge.
+    try std.testing.expectEqual(@as(f64, 10), boxOf(l, l.doc, "#blk").x);
+    try std.testing.expectEqual(@as(f64, 46), boxOf(l, l.doc, "#blk").y);
+    // Inline flow: where the pen stood, after "aaaa" (4 cells of 8).
+    const inl = boxOf(l, l.doc, "#inl");
+    try std.testing.expectEqual(@as(f64, 10 + 7 + 32), inl.x);
+    try std.testing.expectEqual(@as(f64, 46), inl.y);
+    // A flex container centres it as its only item would be.
+    const fl = boxOf(l, l.doc, "#fl");
+    const btn = l.get(fl.parent.?);
+    try std.testing.expectEqual(btn.contentX() + 15.5, fl.x);
+    try std.testing.expectEqual(btn.contentY() + 15.5, fl.y);
+    // justify-content: flex-end puts it at the end; `top` (against the
+    // padding box) still rules y.
+    const fe = boxOf(l, l.doc, "#fe");
+    try std.testing.expectEqual(@as(f64, 10 + 90), fe.x);
+    try std.testing.expectEqual(@as(f64, 2), fe.y);
+    // An inset on the axis wins over the static position.
+    try std.testing.expectEqual(@as(f64, 3), boxOf(l, l.doc, "#lt").x);
 }
