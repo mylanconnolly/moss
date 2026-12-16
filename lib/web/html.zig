@@ -1934,6 +1934,7 @@ fn inList(name: []const u8, list: []const []const u8) bool {
 pub fn parse(a: std.mem.Allocator, input: []const u8, opts: Options) Error!*Document {
     const doc = try a.create(Document);
     doc.* = try Document.init(a);
+    doc.scripting = opts.scripting;
     var p: Parser = .{ .a = a, .doc = doc, .tok = try tokenizer.Tokenizer.init(a, input), .scripting = opts.scripting };
     try p.run();
     try mirrorSelectedContent(doc);

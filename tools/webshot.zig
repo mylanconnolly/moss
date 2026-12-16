@@ -1365,8 +1365,12 @@ fn writeGeom(doc: *const dom.Document, styles: *const web.style.Styles, l: *cons
                     for (dn, 0..) |ch, i| dbuf[i] = if (ch == '_') '-' else ch;
                     try out.print(gpa, ",\"display\":\"{s}\",\"position\":\"{s}\",\"fs\":{d:.2}", .{ dbuf[0..dn.len], @tagName(st.position), st.font_size });
                     // The transform as a matrix without its origin (what
-                    // Chrome's computed `transform` says), when not none.
-                    if (st.has_transform) {
+                    // Chrome's computed `transform` says), when not none —
+                    // and only for an element with a box: Chrome resolves
+                    // an unrendered element's transform to `none` (the
+                    // portal's hidden banner, `display: none` above it,
+                    // read as scale(.5) and a 180° turn here, 2026-12-15).
+                    if (st.has_transform and first_box[n] != none) {
                         const bw = if (have) r[2] else 0;
                         const bh = if (have) r[3] else 0;
                         var m: [6]f64 = .{ 1, 0, 0, 1, geomLP(st.translate[0], bw), geomLP(st.translate[1], bh) };

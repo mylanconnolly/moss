@@ -73,6 +73,9 @@ pub const Document = struct {
     /// Slots a `sweep` reclaimed, for `add` to use again.
     free_ids: std.ArrayList(NodeId) = .empty,
     quirks: QuirksMode = .no_quirks,
+    /// Parsed with scripting enabled: `noscript` content is raw text,
+    /// and the element is not rendered (HTML §15.3.1).
+    scripting: bool = false,
     /// The interaction state a host keeps on the document for the
     /// selectors `:hover`, `:active` and `:focus`: the deepest element
     /// under the pointer, the one pressed, the one focused.

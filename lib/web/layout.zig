@@ -1042,7 +1042,7 @@ fn placeFloat(l: *Layout, id: BoxId, bfc: *const Bfc, cb_x: f64, cb_w: f64, y_st
     b.margin = .{ margins[0] orelse 0, margins[1] orelse 0, margins[2] orelse 0, margins[3] orelse 0 };
     var inner: Bfc = .{ .root = id };
     const avail = cb_w - b.margin[1] - b.margin[3] - horizontalExtras(b);
-    const width = if (resolveLA(b.style.width, cb_w)) |w| (if (b.style.box_sizing == .border_box) w - horizontalExtras(b) else w) else blk: {
+    const width = if (resolveLA(b.style.width, cb_w)) |w| (if (b.style.box_sizing == .border_box) w - horizontalExtras(b) else w) else if (try intrinsicWidth(l, id, avail)) |w| w else blk: {
         // Shrink-to-fit: the preferred widths are border-box ones (a
         // float with borders was as wide again as them, 2026-10-07).
         const pref = try preferredWidths(l, id);
@@ -1470,6 +1470,9 @@ fn layoutBlockAt(l: *Layout, id: BoxId, bfc: *Bfc, cb_x: f64, y: f64, cb_w: f64)
         break :blk @max(min_c, @min(tw.max - extras, avail));
     } else null;
     var fixed_w: ?f64 = replaced_w orelse (if (resolveLA(st.width, cb_w)) |w| constrainWidth(b, if (st.box_sizing == .border_box) w - extras else w, cb_w) else null);
+    if (fixed_w == null) if (try intrinsicWidth(l, id, cb_w - (ml orelse 0) - (mr orelse 0) - extras)) |w| {
+        fixed_w = constrainWidth(b, w, cb_w);
+    };
     if (fixed_w == null) {
         // `width: auto` that min-width or max-width changes is solved
         // again as that width (CSS 2.1 §10.4), so auto margins share
@@ -1616,6 +1619,25 @@ fn layoutBlockContents(l: *Layout, id: BoxId, bfc: *Bfc, cb_w: f64) Error!void {
     try translateBox(l, id);
 }
 
+/// `width: min-content | max-content | fit-content`: the content width
+/// from the box's preferred widths (`avail` its room, for fit-content);
+/// null for any other width. Vector's dropdowns are `width:
+/// max-content`, absolutely positioned in a narrow button: read as
+/// `auto`, shrink-to-fit gave the button's room, 64 px short
+/// (2026-12-15).
+fn intrinsicWidth(l: *Layout, id: BoxId, avail: f64) Error!?f64 {
+    const b = l.get(id);
+    if (b.style.width_fit == .none) return null;
+    const pref = try preferredWidths(l, id);
+    const extras = horizontalExtras(b);
+    return switch (b.style.width_fit) {
+        .none => unreachable,
+        .min_content => pref.min - extras,
+        .max_content => pref.max - extras,
+        .fit_content => @min(@max(pref.min - extras, avail), pref.max - extras),
+    };
+}
+
 /// CSS 2.1 §10.6.7: an `auto` height of a block formatting context root
 /// reaches the bottom margin edge of every float in it. The box is one
 /// exactly when its contents are laid out in a context of their own
@@ -1681,6 +1703,8 @@ fn layoutAbsolute(l: *Layout, id: BoxId, cb: BoxId) Error!void {
         content_w = replacedSize(l, id, cb_w)[0];
     } else if (resolveLA(st.width, cb_w)) |w| {
         content_w = if (st.box_sizing == .border_box) w - extras else w;
+    } else if (try intrinsicWidth(l, id, cb_w - (left orelse 0) - (right orelse 0) - b.margin[1] - b.margin[3] - extras)) |w| {
+        content_w = w;
     } else if (left != null and right != null) {
         content_w = cb_w - left.? - right.? - b.margin[1] - b.margin[3] - extras;
     } else {
@@ -3670,7 +3694,7 @@ fn layoutAtomic(l: *Layout, id: BoxId) Error!AtomicSize {
     // Measuring, a percentage width is `auto` (CSS Sizing's cyclic
     // percentages).
     const pct_width = b.style.width == .percent or b.style.width == .calc;
-    const width = if (if (measuring > 0 and pct_width) null else resolveLA(b.style.width, cb_w)) |w| (if (b.style.box_sizing == .border_box) w - extras else w) else blk: {
+    const width = if (if (measuring > 0 and pct_width) null else resolveLA(b.style.width, cb_w)) |w| (if (b.style.box_sizing == .border_box) w - extras else w) else if (try intrinsicWidth(l, id, cb_w - b.margin[1] - b.margin[3] - extras)) |w| w else blk: {
         // Shrink-to-fit: the preferred widths are border-box ones.
         const pref = try preferredWidths(l, id);
         const avail = cb_w - b.margin[1] - b.margin[3] - extras;
@@ -6275,4 +6299,24 @@ test "layout: a line may break after a dash inside a word" {
     try std.testing.expectEqual(@as(f64, 20), boxOf(l, l.doc, "#lead").h);
     // The min-content width breaks there too: "bbbb" is the widest piece.
     try std.testing.expectEqual(@as(f64, 32), boxOf(l, l.doc, "#f").w);
+}
+
+// ------------------------------------------- intrinsic width keywords
+
+// Vector's dropdown menus are `width: max-content` boxes absolutely
+// positioned in a narrow button; the keyword was invalid here, the
+// width auto, and shrink-to-fit gave the button's room: 64 px short.
+test "layout: width: min-content, max-content and fit-content" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0;font-size:16px;line-height:20px'>" ++
+        "<div style='position:relative;width:20px'><div id=m style='position:absolute;width:max-content;padding:0 4px'>aaaa bbbb</div></div>" ++
+        "<div id=n style='width:min-content'>aaaa bbbb</div><div id=f style='width:fit-content'>aa</div>" ++
+        "<span id=i style='display:inline-block;width:max-content'>aa bb</span><div id=x style='width:max-content;max-width:40px'>aaaa bbbb</div>", 400);
+    try std.testing.expectEqual(@as(f64, 72 + 8), boxOf(l, l.doc, "#m").w);
+    try std.testing.expectEqual(@as(f64, 32), boxOf(l, l.doc, "#n").w);
+    try std.testing.expectEqual(@as(f64, 16), boxOf(l, l.doc, "#f").w);
+    try std.testing.expectEqual(@as(f64, 40), boxOf(l, l.doc, "#i").w);
+    try std.testing.expectEqual(@as(f64, 40), boxOf(l, l.doc, "#x").w);
 }

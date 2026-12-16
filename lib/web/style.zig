@@ -243,12 +243,17 @@ pub const FontFamily = []const []const u8;
 
 /// Every element's computed style. Inherited properties are marked in
 /// `inherited`; the rest take their initial value unless declared.
+/// `width: min-content | max-content | fit-content` (CSS Sizing 3 §3.2):
+/// the box's own intrinsic widths; `width` is `auto` alongside.
+pub const WidthFit = enum { none, min_content, max_content, fit_content };
+
 pub const Computed = struct {
     display: Display = .@"inline",
     position: Position = .static,
     float: Float = .none,
     clear: Clear = .none,
     width: LengthAuto = .auto,
+    width_fit: WidthFit = .none,
     height: LengthAuto = .auto,
     min_width: LengthPercent = .{ .px = 0 },
     min_height: LengthPercent = .{ .px = 0 },
@@ -3428,6 +3433,10 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
         };
         try computeOne(a, &tmp, parent, &winners, env);
         tmp.customs = customs;
+        // HTML §15.3.1: with scripting on, `noscript` is not rendered
+        // (its content was raw text to the parser). Wikipedia's Main
+        // Page drew its tracking pixel's markup as two lines of text.
+        if (doc.scripting and doc.isHtml(id, "noscript")) tmp.display = .none;
         if (winners[@intFromEnum(Prop.background_image)]) |c| if (tmp.background_image == .url) {
             tmp.background_base = c.base;
         };
@@ -4013,7 +4022,10 @@ pub fn copyProp(out: *Computed, from: *const Computed, p: Prop) void {
         .position => out.position = from.position,
         .float => out.float = from.float,
         .clear => out.clear = from.clear,
-        .width => out.width = from.width,
+        .width => {
+            out.width = from.width;
+            out.width_fit = from.width_fit;
+        },
         .height => out.height = from.height,
         .min_width => out.min_width = from.min_width,
         .min_height => out.min_height = from.min_height,
@@ -4678,7 +4690,15 @@ fn applyValues(out: *Computed, p: Prop, vals_in: []const css.Value, parent: *con
         .position => out.position = keyword(Position, v) orelse return error.Invalid,
         .float => out.float = keyword(Float, v) orelse return error.Invalid,
         .clear => out.clear = keyword(Clear, v) orelse return error.Invalid,
-        .width => out.width = lengthAuto(v, font_size, env) orelse return error.Invalid,
+        .width => {
+            out.width_fit = .none;
+            if (keyword(WidthFit, v)) |kw| if (kw != .none) {
+                out.width = .auto;
+                out.width_fit = kw;
+                return true;
+            };
+            out.width = lengthAuto(v, font_size, env) orelse return error.Invalid;
+        },
         .height => out.height = lengthAuto(v, font_size, env) orelse return error.Invalid,
         .min_width, .min_height => {
             const lp: LengthPercent = if (ident(v) != null and std.ascii.eqlIgnoreCase(ident(v).?, "auto")) .{ .px = 0 } else lengthPercent(v, font_size, env) orelse return error.Invalid;
@@ -5671,4 +5691,19 @@ test "style: ::before and ::after cascade apart from their element" {
     // A pseudo-element counts as a type.
     try std.testing.expectEqual(@as(u32, 2), selectors.specificity((try selectors.Selector.parse(a, "p::before")).list[0]));
     try std.testing.expectEqual(@as(u32, (1 << 10) + 1), selectors.specificity((try selectors.Selector.parse(a, ".a:after")).list[0]));
+}
+
+// The Main Page's tracking pixel sits in a `noscript`; with scripts on
+// its markup is raw text, and moss drew it as two lines of text.
+test "style: noscript is not rendered when the document was parsed with scripting" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: Env = .{ .width = 1000, .height = 800, .dark = false };
+    for ([_]bool{ true, false }) |on| {
+        const doc = try html.parse(a, "<!DOCTYPE html><body><noscript><img src=x></noscript>", .{ .scripting = on });
+        const styles = try compute(a, doc, try collectDocumentSheets(a, doc, env), env);
+        const ns = (selectors.Selector.parse(a, "noscript") catch unreachable).queryFirst(doc, dom.document_id).?;
+        try std.testing.expectEqual(if (on) Display.none else Display.@"inline", styles.get(ns).display);
+    }
 }
