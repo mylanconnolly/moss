@@ -2526,6 +2526,19 @@ fn fieldSync(id: dom.NodeId) void {
     // The caret steps the clusters the field's font draws (a password's
     // dots are each their own).
     if (kind != .password) field.clusters = .{ .ctx = @ptrCast(&field_node), .stops = fieldClusterStops };
+    // Left and Right move on screen across right-to-left text.
+    if (kind != .password) field.visual = .{ .ctx = @ptrCast(&field_node), .line = fieldVisualLine };
+}
+
+/// The focused field's text as a bidi line (`paint.fieldVisual`).
+fn fieldVisualLine(_: *anyopaque, text: []const u8, out: []mosslib.textrun.Cell) mosslib.textrun.Visual {
+    const l = page.layout orelse return .{ .cells = out[0..0] };
+    const id = field_node orelse return .{ .cells = out[0..0] };
+    const bid = boxOfNode(l, id) orelse return .{ .cells = out[0..0] };
+    const st = l.get(bid).style;
+    const dir = web.paint.fieldDirection(st);
+    if (!web.paint.fieldNeedsBidi(text, dir)) return .{ .cells = out[0..0], .len = text.len };
+    return web.paint.fieldVisual(l.fonts, web.layout.fontOf(st), text, dir, out);
 }
 
 /// The focused field's editor's cluster steps: its font's stops.
@@ -2623,26 +2636,53 @@ fn fieldPress(id: dom.NodeId, x: u64) void {
     click_ms = now;
     const pos = fieldPosAt(id, x);
     switch (click_count) {
-        1 => field.move(pos, false),
-        2 => field.selectWordAt(pos),
+        1 => field.moveCaret(pos, false),
+        2 => field.selectWordAt(pos.offset),
         else => field.selectLine(),
     }
     field_drag = click_count == 1;
     fieldChanged(id);
 }
 
-/// Where in the field's value a viewport x falls: the code-point
-/// boundary nearest to it, measured with the field's font.
-fn fieldPosAt(id: dom.NodeId, x: u64) usize {
-    const l = page.layout orelse return field.len;
-    const bid = boxOfNode(l, id) orelse return field.len;
+/// Where in the field's value a viewport x falls: the caret nearest to
+/// it, measured with the field's font — on a bidi line, the display edge
+/// nearest and the caret drawn there (its bias says which side of a
+/// direction boundary).
+fn fieldPosAt(id: dom.NodeId, x: u64) mosslib.textrun.Caret {
+    const end: mosslib.textrun.Caret = .{ .offset = field.len, .bias = .prev };
+    const l = page.layout orelse return end;
+    const bid = boxOfNode(l, id) orelse return end;
     const b = l.get(bid);
     const fnt = web.layout.fontOf(b.style);
     const cx = b.x + b.border[3] + b.padding[3];
+    const cw = b.w - b.border[1] - b.border[3] - b.padding[1] - b.padding[3];
+    const shown = fieldShown();
+    const dir = web.paint.fieldDirection(b.style);
+    if (fieldKind(id) != .password and web.paint.fieldNeedsBidi(shown, dir)) return fieldBidiHit(l, fnt, shown, dir, cx, cw, @floatFromInt(x));
     const target = @as(f64, @floatFromInt(x)) - cx + field_shift;
     // The nearest cluster stop of the value as painted.
     var st: [web.paint.field_stops]mosslib.textrun.Stop = undefined;
-    return fieldStops(l, fnt, &st).hit(@floatCast(target));
+    return .{ .offset = fieldStops(l, fnt, &st).hit(@floatCast(target)) };
+}
+
+noinline fn fieldBidiHit(l: *const web.layout.Layout, fnt: web.layout.Font, shown: []const u8, dir: mosslib.bidi.Direction, cx: f64, cw: f64, x: f64) mosslib.textrun.Caret {
+    var cells: [web.paint.field_stops]mosslib.textrun.Cell = undefined;
+    const v = web.paint.fieldVisual(l.fonts, fnt, shown, dir, &cells);
+    const origin = web.paint.fieldOrigin(v, cx, cw) - field_shift;
+    return v.hit(@floatCast(x - origin));
+}
+
+/// The caret's x from the field's content box left, on a bidi line, and
+/// the shift that keeps it inside (a right-to-left line scrolls the
+/// other way: its shift is never above 0).
+noinline fn fieldBidiCaret(l: *const web.layout.Layout, fnt: web.layout.Font, shown: []const u8, dir: mosslib.bidi.Direction, cx: f64, cw: f64) void {
+    var cells: [web.paint.field_stops]mosslib.textrun.Cell = undefined;
+    const v = web.paint.fieldVisual(l.fonts, fnt, shown, dir, &cells);
+    const bar: f64 = 2;
+    const at = web.paint.fieldOrigin(v, cx, cw) - field_shift + v.x(.{ .offset = field.cursor, .bias = field.bias });
+    if (at > cx + cw - bar) field_shift += at - (cx + cw - bar);
+    if (at < cx) field_shift -= cx - at;
+    field_shift = if (v.rtl) @min(0, field_shift) else @max(0, field_shift);
 }
 
 /// The painter's view of the editor, for the focused field — with its
@@ -2654,14 +2694,20 @@ fn caretOpts() ?web.paint.Caret {
         const b = l.get(bid);
         const fnt = web.layout.fontOf(b.style);
         const cw = b.w - b.border[1] - b.border[3] - b.padding[1] - b.padding[3];
-        var st: [web.paint.field_stops]mosslib.textrun.Stop = undefined;
-        const at: f64 = fieldStops(l, fnt, &st).x(field.cursor);
-        const bar: f64 = 2;
-        if (at - field_shift > cw - bar) field_shift = at - (cw - bar);
-        if (at - field_shift < 0) field_shift = at;
-        field_shift = @max(0, field_shift);
+        const shown = fieldShown();
+        const dir = web.paint.fieldDirection(b.style);
+        if (fieldKind(id) != .password and web.paint.fieldNeedsBidi(shown, dir)) {
+            fieldBidiCaret(l, fnt, shown, dir, b.x + b.border[3] + b.padding[3], cw);
+        } else {
+            var st: [web.paint.field_stops]mosslib.textrun.Stop = undefined;
+            const at: f64 = fieldStops(l, fnt, &st).x(field.cursor);
+            const bar: f64 = 2;
+            if (at - field_shift > cw - bar) field_shift = at - (cw - bar);
+            if (at - field_shift < 0) field_shift = at;
+            field_shift = @max(0, field_shift);
+        }
     };
-    return .{ .node = id, .lo = field.low(), .hi = field.high(), .cursor = field.cursor, .shift = field_shift, .shown = caret_on };
+    return .{ .node = id, .lo = field.low(), .hi = field.high(), .cursor = field.cursor, .bias = field.bias, .shift = field_shift, .shown = caret_on };
 }
 
 /// Paint the field's box in place: into the frame the window shows,
@@ -3000,7 +3046,7 @@ fn pointer(kind: wire.PointerKind, x: u64, y: u64) void {
         .move => {
             if (field_drag) {
                 if (focusedField()) |id| {
-                    const pos = fieldPosAt(id, x);
+                    const pos = fieldPosAt(id, x).offset;
                     if (pos != field.cursor) {
                         field.move(pos, true);
                         fieldChanged(id);
@@ -3116,7 +3162,10 @@ fn collectMatches() void {
         var stops: ?mosslib.textrun.Stops = null;
         while (std.ascii.indexOfIgnoreCasePos(f.text, start, needle)) |at| {
             if (page.n_matches == max_highlights) return;
-            const fnt = web.layout.fontOf(l.get(f.box).style);
+            var fnt = web.layout.fontOf(l.get(f.box).style);
+            // A right-to-left fragment's stops fall: the match is the span
+            // between its two edges, whichever is left.
+            fnt.rtl = f.level & 1 == 1;
             // The match's edges are the fragment's cluster stops, snapped
             // out to whole clusters (a match ending inside a syllable
             // highlights the syllable).
@@ -3125,8 +3174,8 @@ fn collectMatches() void {
                 break :blk stops.?;
             };
             const hi_at = if (s.isStop(at + needle.len)) at + needle.len else s.next(at + needle.len);
-            const x0 = f.x + s.x(at);
-            const w = s.x(hi_at) - s.x(at);
+            const x0 = f.x + @min(s.x(at), s.x(hi_at));
+            const w = @abs(s.x(hi_at) - s.x(at));
             page.matches[page.n_matches] = .{ .x = x0, .y = f.y, .w = w, .h = f.h, .color = 0xffe066 };
             page.n_matches += 1;
             start = at + needle.len;

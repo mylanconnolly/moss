@@ -50,6 +50,17 @@ pub const Clusters = struct {
     stops: *const fn (ctx: *anyopaque, text: []const u8, out: []textrun.Stop) []const textrun.Stop,
 };
 
+/// The field's text as displayed — its clusters left to right, bidi
+/// resolved (`textrun.Visual`) — from whoever draws it: the web engine's
+/// fields (`paint.fieldVisual`), the toolkit's (`Typeface.visual`). With
+/// it an editor's Left and Right move on screen, not in memory, across
+/// right-to-left text; without it (or for text all left to right) the
+/// arrows step clusters in logical order.
+pub const Visuals = struct {
+    ctx: *anyopaque,
+    line: *const fn (ctx: *anyopaque, text: []const u8, out: []textrun.Cell) textrun.Visual,
+};
+
 /// The chrome's fields: a name, a search, a passphrase.
 pub const Editor = EditorOf(64);
 
@@ -92,6 +103,13 @@ pub fn EditorSized(comptime capacity_: usize, comptime depth: usize) type {
         /// caret (a vowel sign typed by mistake goes, the consonant
         /// stays: Blink's and most platforms' rule). Null: code points.
         clusters: ?Clusters = null,
+        /// The displayed line, for visual movement (`Visuals`).
+        visual: ?Visuals = null,
+        /// Which side of a direction boundary the caret is on: where one
+        /// offset is drawn in two places, the character it belongs to
+        /// (`next`: the one after it; `prev`: the one before — where
+        /// typing leaves it).
+        bias: textrun.Bias = .prev,
 
         undo_items: [depth]Snapshot = undefined,
         redo_items: [depth]Snapshot = undefined,
@@ -232,6 +250,34 @@ pub fn EditorSized(comptime capacity_: usize, comptime depth: usize) type {
             self.typing = false;
             self.cursor = @min(pos, self.len);
             if (!select) self.anchor = self.cursor;
+            self.bias = .prev;
+        }
+        /// Move to a caret with its bias (a click on a direction
+        /// boundary, a visual step).
+        pub fn moveCaret(self: *Self, c: textrun.Caret, select: bool) void {
+            self.move(c.offset, select);
+            self.bias = c.bias;
+        }
+        const max_cells = @min(capacity, 1024) + 1;
+        /// The displayed line, when it is not all left to right (else
+        /// null: the logical rules hold, and cost nothing more).
+        fn shown(self: *const Self, cells: *[max_cells]textrun.Cell) ?textrun.Visual {
+            const vs = self.visual orelse return null;
+            const v = vs.line(vs.ctx, self.buf[0..self.len], cells);
+            return if (v.mixed()) v else null;
+        }
+        /// Left or Right on screen: one display edge (Shift: the selection
+        /// grows by it); with a selection and no Shift, to its edge on
+        /// that side.
+        fn visualStep(self: *Self, v: textrun.Visual, side: textrun.Side, select: bool) void {
+            if (!select and self.low() != self.high()) {
+                const xa = v.x(.{ .offset = self.low(), .bias = .next });
+                const xb = v.x(.{ .offset = self.high(), .bias = .prev });
+                const want_lo = if (side == .left) xa <= xb else xa > xb;
+                self.moveCaret(if (want_lo) .{ .offset = self.low(), .bias = .next } else .{ .offset = self.high(), .bias = .prev }, false);
+                return;
+            }
+            self.moveCaret(v.move(.{ .offset = self.cursor, .bias = self.bias }, side), select);
         }
         /// A word character: letters, digits, underscore, and anything
         /// beyond ASCII; a double-click selects the run around `pos` of
@@ -307,6 +353,26 @@ pub fn EditorSized(comptime capacity_: usize, comptime depth: usize) type {
             self.typing = false;
             defer self.changed(before, group, was_typing);
             const selected = self.low() != self.high();
+            // The arrows on a line that is not all left to right move on
+            // screen; word motion goes by the paragraph's direction (in a
+            // right-to-left one, the word to the left is the next).
+            switch (cmd) {
+                .left, .right, .select_left, .select_right, .word_left, .word_right, .select_word_left, .select_word_right => {
+                    var cells: [max_cells]textrun.Cell = undefined;
+                    if (self.shown(&cells)) |v| switch (cmd) {
+                        .left => return self.visualStep(v, .left, false),
+                        .right => return self.visualStep(v, .right, false),
+                        .select_left => return self.visualStep(v, .left, true),
+                        .select_right => return self.visualStep(v, .right, true),
+                        .word_left => if (v.rtl) return self.move(self.word(false), false),
+                        .word_right => if (v.rtl) return self.move(self.word(true), false),
+                        .select_word_left => if (v.rtl) return self.move(self.word(false), true),
+                        .select_word_right => if (v.rtl) return self.move(self.word(true), true),
+                        else => {},
+                    };
+                },
+                else => {},
+            }
             switch (cmd) {
                 .insert => |ch| if (ch >= 32 and ch < 127) self.insert(&.{ch}),
                 .home => self.move(0, false),
@@ -513,4 +579,96 @@ test "a caret steps clusters; Backspace takes a code point, Delete a cluster" {
     p.seed("कि");
     p.apply(.left);
     try std.testing.expectEqual(@as(usize, 3), p.cursor);
+}
+
+/// A display line for tests: bidi resolved, every code point 10 px.
+const TestVisual = struct {
+    const bidi = @import("../bidi.zig");
+    var dummy: u8 = 0;
+    fn stopsOf(_: void, t: []const u8, rtl: bool, buf: []textrun.Stop) []const textrun.Stop {
+        var n: usize = 0;
+        var at: usize = 0;
+        var k: f32 = 0;
+        var count: f32 = 0;
+        var i: usize = 0;
+        while (i < t.len) : (i += std.unicode.utf8ByteSequenceLength(t[i]) catch 1) count += 1;
+        while (true) {
+            buf[n] = .{ .at = @intCast(at), .x = if (rtl) (count - k) * 10 else k * 10 };
+            n += 1;
+            if (at >= t.len) break;
+            at += std.unicode.utf8ByteSequenceLength(t[at]) catch 1;
+            k += 1;
+        }
+        return buf[0..n];
+    }
+    fn line(_: *anyopaque, text: []const u8, out: []textrun.Cell) textrun.Visual {
+        var mem: [16 << 10]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&mem);
+        const a = fba.allocator();
+        const levels = a.alloc(bidi.Level, text.len) catch unreachable;
+        const para = bidi.resolve(a, text, .auto, levels) catch unreachable;
+        const lv = a.alloc(bidi.Level, text.len) catch unreachable;
+        const runs = a.alloc(bidi.Run, @max(1, text.len)) catch unreachable;
+        const l = para.line(0, text.len, lv, runs);
+        var stops: [256]textrun.Stop = undefined;
+        return textrun.Visual.build(text, l.runs, para.base & 1 == 1, {}, stopsOf, &stops, out);
+    }
+    const visuals: Visuals = .{ .ctx = @ptrCast(&dummy), .line = line };
+};
+
+test "arrows move on screen across right-to-left text, every edge once" {
+    // "abc אבג" reads on screen a b c ␠ ג ב א: seven cells, eight edges.
+    var e: Editor = .{ .visual = TestVisual.visuals };
+    e.seed("abc אבג");
+    var cells: [64]textrun.Cell = undefined;
+    const v = TestVisual.line(undefined, e.buf[0..e.len], &cells);
+    // From the left edge to the right one, each edge once, x rising by
+    // 10 a step.
+    e.moveCaret(v.caretAt(0), false);
+    var last_x: f32 = -1;
+    var steps: usize = 0;
+    while (true) : (steps += 1) {
+        const x = v.x(.{ .offset = e.cursor, .bias = e.bias });
+        try std.testing.expect(x > last_x);
+        last_x = x;
+        const before = e.cursor;
+        const before_bias = e.bias;
+        e.apply(.right);
+        if (e.cursor == before and e.bias == before_bias) break;
+    }
+    try std.testing.expectEqual(@as(usize, 7), steps);
+    try std.testing.expectEqual(@as(f32, 70), last_x);
+    // The rightmost edge is the start of אבג (offset 4).
+    try std.testing.expectEqual(@as(usize, 4), e.cursor);
+    // Left goes back over the Hebrew letter by letter: after א (6) at 60.
+    e.apply(.left);
+    try std.testing.expectEqual(@as(usize, 6), e.cursor);
+    try std.testing.expectEqual(@as(f32, 60), v.x(.{ .offset = e.cursor, .bias = e.bias }));
+    // Shift-Left from the right edge selects א (bytes 4..6): one rectangle.
+    e.moveCaret(v.caretAt(7), false);
+    e.apply(.select_left);
+    var rects: [4][2]f32 = undefined;
+    const sel = v.selection(e.low(), e.high(), &rects);
+    try std.testing.expectEqual(@as(usize, 1), sel.len);
+    try std.testing.expectEqual(@as(f32, 60), sel[0][0]);
+    // A selection across the boundary ("c אב", bytes 2..8) is two
+    // rectangles: "c " at the left, אב at the right.
+    const two = v.selection(2, 8, &rects);
+    try std.testing.expectEqual(@as(usize, 2), two.len);
+    // Click → caret → click: every edge's x hits back to its caret.
+    for (0..v.cells.len + 1) |edge| {
+        const c = v.caretAt(edge);
+        try std.testing.expectEqual(edge, v.edgeOf(c));
+        const h = v.hit(v.edgeX(edge));
+        try std.testing.expectEqual(c.offset, h.offset);
+    }
+    // Backspace keeps the one-code-point rule.
+    e.seed("abc אבג");
+    e.apply(.backspace);
+    try std.testing.expectEqualStrings("abc אב", e.buf[0..e.len]);
+    // In a right-to-left line the word to the left is the next one.
+    e.seed("אבג דהו");
+    e.apply(.home);
+    e.apply(.word_left);
+    try std.testing.expectEqual(@as(usize, 7), e.cursor);
 }

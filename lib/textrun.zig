@@ -707,6 +707,32 @@ pub const Visual = struct {
         return out[0..n];
     }
 
+    /// A stretch of the line drawn as one string: bytes `[start, end)`
+    /// in one direction, its left edge at `x`.
+    pub const Piece = struct { start: usize, end: usize, x: f32, rtl: bool };
+
+    /// The next piece from display cell `i.*` (advanced past it): the
+    /// cells that read on in one direction (a right-to-left piece's
+    /// logical ranges fall from the left). Draw each with its direction.
+    pub fn nextPiece(v: Visual, i: *usize) ?Piece {
+        if (i.* >= v.cells.len) return null;
+        const c0 = v.cells[i.*];
+        var p: Piece = .{ .start = c0.start, .end = c0.end, .x = c0.x0, .rtl = c0.rtl };
+        i.* += 1;
+        while (i.* < v.cells.len) : (i.* += 1) {
+            const c = v.cells[i.*];
+            if (c.rtl != p.rtl) break;
+            if (p.rtl) {
+                if (c.end != p.start) break;
+                p.start = c.start;
+            } else {
+                if (c.start != p.end) break;
+                p.end = c.end;
+            }
+        }
+        return p;
+    }
+
     /// The cells of a line from its visual runs (`bidi.Line.runs`: byte
     /// ranges of `text`, left to right) and each run's stops
     /// (`stopsOf(ctx, run text, rtl, buf)`: logical order, x from the

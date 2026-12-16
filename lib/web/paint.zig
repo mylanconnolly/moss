@@ -14,10 +14,63 @@ const style = @import("style.zig");
 const color = @import("color.zig");
 const cull = @import("cull.zig");
 const textrun = @import("../textrun.zig");
+const bidi = @import("../bidi.zig");
 
 /// A field's value is shaped for its caret and selection up to this
 /// many bytes (`fieldCut`); past it the caret is drawn at the end.
 pub const field_stops = 1025;
+
+/// A field's base direction: its `direction`, or its content's first
+/// strong character under `unicode-bidi: plaintext` (a textarea or a pre
+/// with `dir=auto`; HTML resolves an input's `dir=auto` in the cascade).
+pub fn fieldDirection(st: *const style.Computed) bidi.Direction {
+    if (st.unicode_bidi == .plaintext) return .auto;
+    return if (st.direction == .rtl) .rtl else .ltr;
+}
+
+/// Whether a field's value is set as a bidi line: it reads right to
+/// left, or holds right-to-left text (else the plain path, unchanged).
+pub fn fieldNeedsBidi(value: []const u8, dir: bidi.Direction) bool {
+    if (dir == .rtl) return true;
+    return bidi.needsResolution(value[0..fieldCut(value)]);
+}
+
+/// Where a field's text starts at the left: a right-to-left paragraph
+/// sits at the content box's right.
+pub fn fieldOrigin(v: textrun.Visual, cx: f64, cw: f64) f64 {
+    return if (v.rtl) cx + cw - v.width else cx;
+}
+
+/// A field's value (up to `fieldCut`) as a bidi line: resolved with
+/// `dir` as its base, each level run's stops in its direction, the
+/// clusters in display order into `out`. The resolve's scratch is on
+/// this call's stack (a field's value is at most 1 KB: ~30 KB, and the
+/// run list), taken only for a value that needs it; a value too big for
+/// it is one left-to-right run.
+pub noinline fn fieldVisual(fonts: layout.Fonts, font: layout.Font, value: []const u8, dir: bidi.Direction, out: []textrun.Cell) textrun.Visual {
+    const text = value[0..fieldCut(value)];
+    var scratch: [64 << 10]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&scratch);
+    const a = fba.allocator();
+    var stop_buf: [field_stops]textrun.Stop = undefined;
+    const Ctx = struct {
+        fonts: layout.Fonts,
+        font: layout.Font,
+        fn stopsOf(c: @This(), t: []const u8, rtl: bool, buf: []textrun.Stop) []const textrun.Stop {
+            var f = c.font;
+            f.rtl = rtl;
+            return c.fonts.stops(f, t, buf).list;
+        }
+    };
+    const ctx: Ctx = .{ .fonts = fonts, .font = font };
+    const one = [_]bidi.Run{.{ .start = 0, .end = text.len, .level = 0 }};
+    const levels = a.alloc(bidi.Level, text.len) catch return textrun.Visual.build(text, &one, false, ctx, Ctx.stopsOf, &stop_buf, out);
+    const para = bidi.resolve(a, text, dir, levels) catch return textrun.Visual.build(text, &one, false, ctx, Ctx.stopsOf, &stop_buf, out);
+    const lv = a.alloc(bidi.Level, text.len) catch return textrun.Visual.build(text, &one, false, ctx, Ctx.stopsOf, &stop_buf, out);
+    const runs = a.alloc(bidi.Run, @max(1, text.len)) catch return textrun.Visual.build(text, &one, false, ctx, Ctx.stopsOf, &stop_buf, out);
+    const line = para.line(0, text.len, lv, runs);
+    return textrun.Visual.build(text, line.runs, para.base & 1 == 1, ctx, Ctx.stopsOf, &stop_buf, out);
+}
 
 /// Where a field's value is cut for its stops: at most `field_stops - 1`
 /// bytes, at a code point.
@@ -48,6 +101,8 @@ pub const Caret = struct {
     lo: usize,
     hi: usize,
     cursor: usize,
+    /// Which side of a direction boundary the caret is drawn on.
+    bias: textrun.Bias = .prev,
     shift: f64 = 0,
     shown: bool = true,
     /// The selection's ground (the text over it stays its own colour).
@@ -1495,6 +1550,11 @@ const Painter = struct {
         const inner_h = m.ascent + m.descent;
         const baseline = if (kind == .textarea) cy + m.ascent else cy + (ch - inner_h) / 2 + m.ascent;
         const tx = if (kind == .button) cx + @max(0, (cw - p.l.fonts.advance(font, value)) / 2) else cx - (if (caret) |c| c.shift else 0);
+        // Right-to-left or mixed text: the value as a bidi line.
+        if (kind != .select and kind != .button) {
+            const fdir = fieldDirection(st);
+            if (fieldNeedsBidi(value, fdir)) return q.controlBidi(st, font, m, value, fdir, caret, cx, cw, baseline, inner_h, node, kind);
+        }
         // Caret and selection x from the value's cluster stops (its
         // shaping as drawn), not prefixes shaped alone.
         var stop_buf: [field_stops]textrun.Stop = undefined;
@@ -1514,6 +1574,42 @@ const Painter = struct {
         // 16 px, wider as the font grows (a zoomed page keeps its look).
         if (caret) |c| if (c.shown) {
             const at = tx + stops.x(@min(c.cursor, value.len));
+            q.fill(at, baseline - m.ascent, @max(1, @round(st.font_size / 14)), inner_h, st.color.word());
+        };
+    }
+
+    /// A field whose value needs the bidi algorithm (or reads right to
+    /// left): set as one bidi line (`fieldVisual`), aligned by its
+    /// paragraph's direction, each piece drawn in its own; the selection
+    /// one rectangle per stretch, the caret where its bias puts it.
+    noinline fn controlBidi(q: *const Painter, st: *const style.Computed, font: layout.Font, m: layout.FontMetrics, value: []const u8, fdir: bidi.Direction, caret: ?Caret, cx: f64, cw: f64, baseline: f64, inner_h: f64, node: NodeId, kind: Control) void {
+        var cells: [field_stops]textrun.Cell = undefined;
+        // An empty field shows its placeholder, greyed, set the same way.
+        if (value.len == 0) if (q.l.doc.getAttr(node, "placeholder")) |ph| {
+            _ = kind;
+            const pv = fieldVisual(q.l.fonts, font, ph, fdir, &cells);
+            const px0 = fieldOrigin(pv, cx, cw);
+            var j: usize = 0;
+            while (pv.nextPiece(&j)) |pc| {
+                var f = font;
+                f.rtl = pc.rtl;
+                q.l.fonts.draw(&q.canvas, f, px0 + pc.x - q.dx, baseline - q.scroll, ph[pc.start..pc.end], 0x757575);
+            }
+        };
+        const v = fieldVisual(q.l.fonts, font, value, fdir, &cells);
+        const tx = fieldOrigin(v, cx, cw) - (if (caret) |c| c.shift else 0);
+        if (caret) |c| {
+            var rects: [64][2]f32 = undefined;
+            for (v.selection(@min(c.lo, c.hi), @max(c.lo, c.hi), &rects)) |r| q.fill(tx + r[0], baseline - m.ascent, r[1] - r[0], inner_h, c.color);
+        }
+        var i: usize = 0;
+        while (v.nextPiece(&i)) |pc| {
+            var f = font;
+            f.rtl = pc.rtl;
+            q.l.fonts.draw(&q.canvas, f, tx + pc.x - q.dx, baseline - q.scroll, value[pc.start..pc.end], st.color.word());
+        }
+        if (caret) |c| if (c.shown) {
+            const at = tx + v.x(.{ .offset = @min(c.cursor, value.len), .bias = c.bias });
             q.fill(at, baseline - m.ascent, @max(1, @round(st.font_size / 14)), inner_h, st.color.word());
         };
     }
@@ -2099,4 +2195,40 @@ test "paint: a line of many inline boxes survives the fragment list growing" {
     }
     try src.appendSlice(a, "</p></body>");
     _ = try renderForTest(a, src.items, 4096, 64);
+}
+
+test "paint: a right-to-left field sets its text at the right, the caret where its bias says" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const w: usize = 200;
+    const h: usize = 30;
+    const src = "<body style='margin:0'><input dir=rtl value='אבג abc' style='width:150px;border:0;padding:0;margin:0;font-size:16px'>";
+    const got = try paintSource(a, src, w, h);
+    // Cells are 8 px: 7 of them, 56 px, flush with the box's right (150).
+    var lo: usize = w;
+    var hi: usize = 0;
+    for (0..h) |y| for (0..w) |x| if (got.px[y * w + x] & 0xffffff != 0xffffff) {
+        lo = @min(lo, x);
+        hi = @max(hi, x);
+    };
+    try std.testing.expect(lo >= 94 and lo <= 96);
+    try std.testing.expect(hi >= 147 and hi < 150);
+    // The visual line: "abc" (level 2) at the left of the Hebrew.
+    var cells: [32]textrun.Cell = undefined;
+    const v = fieldVisual(got.l.fonts, .{ .size = 16 }, "אבג abc", .rtl, &cells);
+    try std.testing.expect(v.rtl);
+    try std.testing.expectEqual(@as(f32, 56), v.width);
+    // The caret at the start (offset 0) is at the right; after "abc"
+    // (the end) it is between the space and "abc"... at the left edge of
+    // the line's logical end: abc's right edge.
+    try std.testing.expectEqual(@as(f32, 56), v.x(.{ .offset = 0, .bias = .next }));
+    try std.testing.expectEqual(@as(f32, 24), v.x(.{ .offset = 10, .bias = .prev }));
+    // A selection of the space and "ab": two rectangles (the space by the
+    // Hebrew, "ab" at the left).
+    var rects: [4][2]f32 = undefined;
+    const sel = v.selection(6, 9, &rects);
+    try std.testing.expectEqual(@as(usize, 2), sel.len);
+    try std.testing.expectEqual(@as(f32, 0), sel[0][0]);
+    try std.testing.expectEqual(@as(f32, 16), sel[0][1]);
 }

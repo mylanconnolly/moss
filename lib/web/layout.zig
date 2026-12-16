@@ -139,7 +139,13 @@ pub const Fonts = struct {
                 return @floatCast(m.fonts.advance(m.font, prefix));
             }
         };
-        return .{ .list = textrun.codePointStops(text, M{ .fonts = f, .font = font }, M.w, out) };
+        const list = textrun.codePointStops(text, M{ .fonts = f, .font = font }, M.w, out);
+        // Right to left: each code point's stop is its right edge.
+        if (font.rtl and list.len > 0) {
+            const total = list[list.len - 1].x;
+            for (list) |*st| st.x = total - st.x;
+        }
+        return .{ .list = list };
     }
     pub fn extent(f: Fonts, font: Font, text: []const u8) FontMetrics {
         if (f.vtable.extent) |e| return e(f.ctx, font, text);
@@ -198,7 +204,8 @@ pub const FixedFonts = struct {
             const cp = std.unicode.utf8Decode(text[i..@min(i + n, text.len)]) catch 0;
             i += n;
             if (cp == ' ' or cp == 0xa0) continue; // a space, breaking or not, is blank
-            const px = x + col * cw;
+            // Right to left: the first code point in the rightmost cell.
+            const px = if (font.rtl) x + (adv(undefined, font, text) / cw - 1 - col) * cw else x + col * cw;
             if (isAhem(font)) {
                 // Exact squares, no inset: the glyph is the box.
                 const y0: f64 = if (cp == 'p') baseline else top;
