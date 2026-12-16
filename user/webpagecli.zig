@@ -19,6 +19,7 @@ const tlscmds = @import("tlscmds.zig");
 const loader = @import("loader.zig");
 const webhost = @import("webhost.zig");
 const wire = shared.web;
+const mosslib = @import("mosslib");
 
 comptime {
     asm (usys.imageHeaderStack("webpagecli", 128));
@@ -657,6 +658,17 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
         const ink = countColour(e, 0x2244aa);
         webhost.logf(glog, "webpagecli: scripts: {d} ink pixels", .{ink});
         demand(ink > 400, "the scripts' lines were not painted", 191);
+        // Tibetan, Syriac, Thaana, Syloti Nagri and N'Ko in their faces
+        // (2026-12-16), and the Urdu line, by its lang, in Nastaliq: each
+        // face the host read for the page.
+        const Face = mosslib.script.Face;
+        for ([_]Face{ .tibetan, .syriac, .thaana, .syloti_nagri, .nko, .nastaliq }) |f| {
+            if (host.face_shm[@intFromEnum(f)] == 0) {
+                webhost.logf(glog, "webpagecli: scripts: no {s} face was read", .{@tagName(f)});
+                fail("a script face the scripts page needs was not read", 193);
+            }
+        }
+        webhost.logf(glog, "webpagecli: scripts: Tibetan, Syriac, Thaana, Syloti Nagri, N'Ko and Nastaliq faces read for the page", .{});
         host.destroy(e);
     }
 

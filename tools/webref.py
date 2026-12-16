@@ -215,14 +215,25 @@ def fontconfig(out):
         if not os.path.exists(dst):
             shutil.copy(os.path.join(ROOT, "assets/fonts", f), dst)
     conf = os.path.join(out, "fonts.conf")
+    # A fallback lookup (a pattern with a language and no family) finds
+    # Arabic in Plex Sans Arabic (Naskh), as moss's does, and for the
+    # languages moss sets in Nastaliq (lib/script.zig `nastaliqLang`) in
+    # Noto Nastaliq Urdu first. Without these, fontconfig ranked Nastaliq
+    # first for every Arabic-script language (2026-12-16).
     fams = lambda first: "".join("<family>%s</family>" % f for f in (first, "Droid Sans Fallback"))
+    nastaliq = "".join(
+        '<match target="pattern"><test name="lang" compare="contains"><string>%s</string></test>'
+        '<edit name="family" mode="append_last"><string>Noto Nastaliq Urdu</string></edit></match>\n' % l
+        for l in ("ur", "pnb", "skr", "ks"))
     with open(conf, "w") as fp:
         fp.write('<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\n<fontconfig>\n'
                  "<dir>%s</dir>\n<cachedir>%s</cachedir>\n" % (fd, os.path.join(out, "fc-cache")) +
                  "".join("<alias><family>%s</family><prefer>%s</prefer></alias>\n" % (g, fams(f)) for g, f in (
                      ("sans-serif", "IBM Plex Sans"), ("serif", "IBM Plex Sans"), ("system-ui", "IBM Plex Sans"),
                      ("monospace", "IBM Plex Mono"))) +
-                 '<match target="pattern"><edit name="family" mode="append_last"><string>IBM Plex Sans</string></edit></match>\n'
+                 '<match target="pattern"><edit name="family" mode="append_last"><string>IBM Plex Sans</string></edit></match>\n' +
+                 nastaliq +
+                 '<match target="pattern"><edit name="family" mode="append_last"><string>IBM Plex Sans Arabic</string></edit></match>\n'
                  "</fontconfig>\n")
     return conf
 

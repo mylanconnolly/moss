@@ -211,6 +211,52 @@ fn checkRtl(bx: u16, by: u16) void {
     };
     if (same == wn) fail("fontpush: an Arabic word is drawn in isolated forms");
     _ = usys.log(glog, "fontpush: Hebrew and Arabic laid out right to left, in display order, Arabic joined");
+    checkWorld(bx, by);
+}
+
+/// The scripts of 2026-12-16: a Tibetan stack and a Syloti Nagri
+/// conjunct are each one glyph of one cluster (the face's ligature),
+/// Thaana's fili sits on its letter in one cluster right to left, and a
+/// Syriac and an N'Ko word join.
+fn checkWorld(bx: u16, by: u16) void {
+    const Case = struct { text: []const u8, glyphs: usize, rtl: bool };
+    const cases = [_]Case{
+        .{ .text = "\u{f66}\u{f92}\u{fb2}\u{f74}", .glyphs = 1, .rtl = false }, // སྒྲུ
+        .{ .text = "\u{a807}\u{a806}\u{a814}", .glyphs = 1, .rtl = false }, // ꠇ꠆ꠔ
+        .{ .text = "\u{78b}\u{7a8}", .glyphs = 2, .rtl = true }, // ދި
+    };
+    for (cases) |c| {
+        const run = layoutRun(c.text);
+        if (run.len != c.glyphs) fail("fontpush: a Tibetan, Syloti Nagri or Thaana syllable has the wrong number of glyphs");
+        for (run) |g| {
+            if (g.cluster != 0) fail("fontpush: a syllable's glyphs are not one cluster");
+            if (g.atlas_x == bx and g.atlas_y == by and g.w != 0) fail("fontpush: a Tibetan, Syloti Nagri or Thaana letter is a box");
+            if ((g.flags & shared.glyph_flag_rtl != 0) != c.rtl) fail("fontpush: a syllable's direction is wrong");
+        }
+    }
+    joins("\u{721}\u{720}\u{71f}\u{710}", &.{ "\u{721}", "\u{720}", "\u{71f}", "\u{710}" }, "fontpush: a Syriac word is drawn in isolated forms");
+    joins("\u{7d2}\u{7de}\u{7cf}", &.{ "\u{7d2}", "\u{7de}", "\u{7cf}" }, "fontpush: an N'Ko word is drawn in isolated forms");
+    _ = usys.log(glog, "fontpush: Tibetan and Syloti Nagri stacks one glyph, Thaana right to left, Syriac and N'Ko joined");
+}
+
+/// That `word` is not drawn as its letters laid out apart (some glyph of
+/// the word is none of theirs: a joined form).
+fn joins(word: []const u8, letters: []const []const u8, comptime why: []const u8) void {
+    var mine: [16]u32 = undefined;
+    const run = layoutRun(word);
+    if (run.len == 0 or run[0].flags & shared.glyph_flag_rtl == 0) fail(why);
+    const n = @min(run.len, mine.len);
+    for (run[0..n], 0..) |g, i| mine[i] = @as(u32, g.atlas_x) << 16 | g.atlas_y;
+    var apart: [8]u32 = undefined;
+    for (letters, 0..) |t, i| {
+        const g = layoutRun(t)[0];
+        apart[i] = @as(u32, g.atlas_x) << 16 | g.atlas_y;
+    }
+    var same: usize = 0;
+    for (mine[0..n]) |k| for (apart[0..letters.len]) |a| {
+        if (k == a) same += 1;
+    };
+    if (same == n) fail(why);
 }
 
 export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) callconv(.c) noreturn {

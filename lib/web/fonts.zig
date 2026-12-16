@@ -218,16 +218,19 @@ pub const FaceFonts = struct {
         unreachable; // fonts() hands out this vtable only with a face
     }
 
-    /// The face for one code point in a run of `run` script: the chosen
-    /// face's, else the script's own face, else the first system face
-    /// that has it, else the chosen face (its box). The letters of a
-    /// script not drawn yet stay in the chosen face: `shape` makes them
-    /// boxes, and no face is attached for them.
-    fn pickFace(self: *FaceFonts, want: u8, cp: u21, run: script.Script) u8 {
+    /// The face for one code point in a run of `run` script, in a text of
+    /// language `lang`: the chosen face's, else the face the language
+    /// prefers for the script (Nastaliq for Urdu: `script.faceForLang`),
+    /// else the script's own face, else the code point's own script's,
+    /// else the first system face that has it, else the chosen face (its
+    /// box). The letters of a script not drawn yet stay in the chosen
+    /// face: `shape` makes them boxes, and no face is attached for them.
+    fn pickFace(self: *FaceFonts, want: u8, cp: u21, run: script.Script, lang: []const u8) u8 {
         if (!script.renders(run)) return want;
         if (cp < 0x80 or self.faceAt(want).glyphIndex(cp) != 0) return want;
         const own = script.of(cp);
-        for ([_]script.Script{ run, own }) |sc| if (script.faceFor(sc)) |f| {
+        const cands = [_]?script.Face{ script.faceForLang(run, lang), script.faceFor(run), script.faceFor(own) };
+        for (cands) |c| if (c) |f| {
             // Han and kana: the packed fallback face, a system one.
             if (f == .han) continue;
             if (self.scriptFace(f)) |idx| if (self.faceAt(idx).glyphIndex(cp) != 0) return idx;
@@ -239,9 +242,9 @@ pub const FaceFonts = struct {
         return want;
     }
 
-    const Pick = struct { self: *FaceFonts, want: u8 };
+    const Pick = struct { self: *FaceFonts, want: u8, lang: []const u8 = "" };
     fn segPick(p: Pick, cp: u21, run: script.Script) u8 {
-        return p.self.pickFace(p.want, cp, run);
+        return p.self.pickFace(p.want, cp, run, p.lang);
     }
     fn segHas(p: Pick, idx: u8, cp: u21) bool {
         // ASCII is always the asked-for face's (`pickFace`).
@@ -264,7 +267,7 @@ pub const FaceFonts = struct {
     /// `each` always sees glyphs in visual order from the left.
     fn runsDir(self: *FaceFonts, want: u8, lang: []const u8, rtl: bool, text: []const u8, ctx: anytype, comptime each: fn (@TypeOf(ctx), u8, *const font.Font, []const shape.Glyph, usize) bool) void {
         if (rtl) {
-            var segs = Segments.init(.{ .self = self, .want = want }, text);
+            var segs = Segments.init(.{ .self = self, .want = want, .lang = lang }, text);
             segs.max_len = max_seg;
             _ = self.rtlSegments(&segs, lang, ctx, each);
             return;
@@ -285,7 +288,7 @@ pub const FaceFonts = struct {
             }
             return;
         }
-        var segs = Segments.init(.{ .self = self, .want = want }, text);
+        var segs = Segments.init(.{ .self = self, .want = want, .lang = lang }, text);
         segs.max_len = max_seg;
         while (segs.next()) |seg| {
             const face = self.faceAt(seg.face);
@@ -409,7 +412,7 @@ pub const FaceFonts = struct {
         var m = met(ctx, f);
         if (isAscii(text)) return m;
         const want = self.chosen(f);
-        var segs = Segments.init(.{ .self = self, .want = want }, text);
+        var segs = Segments.init(.{ .self = self, .want = want, .lang = f.lang }, text);
         segs.max_len = max_seg;
         while (segs.next()) |seg| {
             if (seg.face == want) continue;
@@ -671,7 +674,7 @@ test "fonts: Korean, Armenian, Georgian, Amharic, Tifinagh and Ol Chiki set in t
             at += script.decode(c.text, at).len;
             first = script.decode(c.text, at).cp;
         }
-        const idx = ff.pickFace(0, first, script.of(first));
+        const idx = ff.pickFace(0, first, script.of(first), "");
         try std.testing.expectEqual(FaceFonts.script_base + @intFromEnum(c.face), idx);
         try std.testing.expect(ff.faceAt(idx).glyphIndex(first) != 0);
         // And it inks.
@@ -738,12 +741,101 @@ test "fonts: Hebrew and Arabic in their faces, right to left; what no face has i
     var ids: Ids = .{};
     ff.runsDir(0, "", true, "(", &ids, Ids.each);
     try std.testing.expectEqual(ff.faceAt(0).glyphIndex(')'), ids.id);
-    // Thaana has no bundled face: boxes, counted.
-    _ = fs.advance(f, "ދިވެހި");
+    // Balinese has no bundled face: boxes, counted.
+    _ = fs.advance(.{ .size = 16 }, "ᬓᬔᬕ");
     var buf: [96]u8 = undefined;
-    try std.testing.expectEqualStrings("thaana 3", ff.missing.scripts(&buf));
+    try std.testing.expectEqualStrings("balinese 3", ff.missing.scripts(&buf));
     ff.forgetWebFaces();
     try std.testing.expectEqual(@as(u32, 0), ff.missing.distinct);
+}
+
+test "fonts: Tibetan, Syriac, Thaana, Syloti Nagri and N'Ko in their own faces, shaped" {
+    const heap = try std.testing.allocator.alloc(u8, 2 << 20);
+    defer std.testing.allocator.free(heap);
+    const ff = try testFaces(heap);
+    defer std.testing.allocator.destroy(ff);
+    const fs = ff.fonts();
+    // The portal's names.
+    const cases = [_]struct { text: []const u8, face: script.Face, rtl: bool }{
+        .{ .text = "བོད་ཡིག", .face = .tibetan, .rtl = false },
+        .{ .text = "རྫོང་ཁ", .face = .tibetan, .rtl = false },
+        .{ .text = "ܐܬܘܪܝܐ", .face = .syriac, .rtl = true },
+        .{ .text = "ދިވެހިބަސް", .face = .thaana, .rtl = true },
+        .{ .text = "ꠍꠤꠟꠐꠤ", .face = .syloti_nagri, .rtl = false },
+        .{ .text = "ߒߞߏ", .face = .nko, .rtl = true },
+    };
+    const Probe = struct {
+        face: u8 = 0,
+        n: usize = 0,
+        fn each(p: *@This(), idx: u8, _: *const font.Font, glyphs: []const shape.Glyph, _: usize) bool {
+            p.face = idx;
+            p.n += glyphs.len;
+            return true;
+        }
+    };
+    for (cases) |c| {
+        const f: layout.Font = .{ .size = 20, .rtl = c.rtl };
+        const w = fs.advance(f, c.text);
+        try std.testing.expect(w > 20);
+        try std.testing.expectEqual(@as(u32, 0), ff.missing.distinct);
+        var probe: Probe = .{};
+        ff.runsDir(0, "", c.rtl, c.text, &probe, Probe.each);
+        try std.testing.expectEqual(FaceFonts.script_base + @intFromEnum(c.face), probe.face);
+    }
+    // Syriac joins: Alaph after a joining letter is its final form, not
+    // the isolated one the cmap gives.
+    const syr = ff.faceAt(FaceFonts.script_base + @intFromEnum(script.Face.syriac));
+    const Last = struct {
+        id: u16 = 0,
+        fn each(p: *@This(), _: u8, _: *const font.Font, glyphs: []const shape.Glyph, _: usize) bool {
+            p.id = glyphs[0].glyph_id; // visually leftmost: the logical end
+            return true;
+        }
+    };
+    var last: Last = .{};
+    ff.runsDir(0, "", true, "ܡܠܟܐ", &last, Last.each);
+    try std.testing.expect(last.id != 0 and last.id != syr.glyphIndex(0x0710));
+}
+
+test "fonts: Arabic-script runs of Urdu, Shahmukhi, Saraiki and Kashmiri are Nastaliq; Arabic is Naskh" {
+    const heap = try std.testing.allocator.alloc(u8, 2 << 20);
+    defer std.testing.allocator.free(heap);
+    const ff = try testFaces(heap);
+    defer std.testing.allocator.destroy(ff);
+    const Faces = struct {
+        seen: [8]u8 = undefined,
+        n: usize = 0,
+        fn each(p: *@This(), idx: u8, _: *const font.Font, _: []const shape.Glyph, _: usize) bool {
+            if (p.n < p.seen.len) p.seen[p.n] = idx;
+            p.n += 1;
+            return true;
+        }
+        fn has(p: *const @This(), idx: u8) bool {
+            for (p.seen[0..@min(p.n, p.seen.len)]) |s| if (s == idx) return true;
+            return false;
+        }
+    };
+    const nastaliq = FaceFonts.script_base + @intFromEnum(script.Face.nastaliq);
+    const naskh = FaceFonts.script_base + @intFromEnum(script.Face.arabic);
+    for ([_][]const u8{ "ur", "ur-PK", "pnb", "skr", "ks", "pa-Arab" }) |lang| {
+        var p: Faces = .{};
+        ff.runsDir(0, lang, true, "اردو زبان", &p, Faces.each);
+        try std.testing.expect(p.has(nastaliq) and !p.has(naskh));
+    }
+    for ([_][]const u8{ "", "ar", "fa", "pa" }) |lang| {
+        var p: Faces = .{};
+        ff.runsDir(0, lang, true, "اردو زبان", &p, Faces.each);
+        try std.testing.expect(p.has(naskh) and !p.has(nastaliq));
+    }
+    // Latin in an Urdu text stays in the system face.
+    var p: Faces = .{};
+    ff.runsDir(0, "ur", false, "Wikipedia", &p, Faces.each);
+    try std.testing.expect(p.has(0) and !p.has(nastaliq));
+    try std.testing.expectEqual(@as(u32, 0), ff.missing.distinct);
+    // Nastaliq's line: taller than Naskh's (2.5 em against 1.5).
+    const ur = ff.fonts().extent(.{ .size = 20, .rtl = true, .lang = "ur" }, "اردو");
+    const ar = ff.fonts().extent(.{ .size = 20, .rtl = true, .lang = "ar" }, "اردو");
+    try std.testing.expect(ur.ascent + ur.descent > ar.ascent + ar.descent + 15);
 }
 
 test "fonts: a taller fallback face grows a line of line-height normal, not a fixed one" {
@@ -884,4 +976,39 @@ test "fonts: Thai, Lao, Khmer and Myanmar wrap between clusters; Hindi between w
         for (words) |w| whole_word = whole_word or std.mem.eql(u8, w, fr.text);
         try std.testing.expect(whole_word);
     }
+}
+
+test "fonts: Tibetan wraps after its tsheg and shad, never before a shad" {
+    const heap = try std.testing.allocator.alloc(u8, 2 << 20);
+    defer std.testing.allocator.free(heap);
+    const ff = try testFaces(heap);
+    defer std.testing.allocator.destroy(ff);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // One "word" to the space-cutter: syllables joined by tsheg, a shad
+    // after a tsheg at the end.
+    const t = "བོད་ཀྱི་སྐད་ཡིག་ནི་བོད་ཡུལ་དང་ཉེ་འཁོར་གྱི་ས་ཁུལ་ཏུ་བེད་སྤྱོད་བྱེད་ཀ་།";
+    const src = try std.fmt.allocPrint(a, "<body style='margin:0'><p style='margin:0;width:150px;font-size:16px'>{s}</p>", .{t});
+    const l = try layOutWith(a, ff, src, 400);
+    var lines: usize = 0;
+    for (0..l.boxes.len) |bi| {
+        const b = l.boxes.get(bi);
+        for (b.lines.items) |ln| {
+            lines += 1;
+            try std.testing.expect(ln.w <= 150.5);
+        }
+    }
+    try std.testing.expect(lines >= 3);
+    // Every fragment is whole syllables, ending with a tsheg or the
+    // text's end; no line starts with the shad.
+    var prev_y: f64 = -1;
+    for (0..l.fragments.len) |fi| {
+        const fr = l.fragments.get(fi);
+        if (fr.kind != .text or fr.text.len == 0) continue;
+        try std.testing.expect(std.mem.endsWith(u8, fr.text, "་") or std.mem.endsWith(u8, t, fr.text));
+        if (fr.y != prev_y) try std.testing.expect(!std.mem.startsWith(u8, fr.text, "།"));
+        prev_y = fr.y;
+    }
+    try std.testing.expectEqual(@as(u32, 0), ff.missing.distinct);
 }

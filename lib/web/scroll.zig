@@ -309,6 +309,16 @@ pub const Pins = struct {
         return false;
     }
 
+    /// How far a line's glyphs stand past its line box: what a
+    /// line-height under the face's own height leaves out — but Nastaliq
+    /// cascades below its own metrics, by up to its glyph reach whatever
+    /// the line's height (`layout.glyphReach`).
+    fn lineInkReach(st: anytype, h: f64) f64 {
+        const reach = layout.glyphReach(st);
+        if (reach > st.font_size + 2) return reach;
+        return @max(0, (st.font_size * 1.25 - h) / 2) + 2;
+    }
+
     /// Whether a box paints anything of its own (not its children's)
     /// inside the zone.
     fn paintsAt(l: *const Layout, id: BoxId, z: cull.Ink) bool {
@@ -317,7 +327,7 @@ pub const Pins = struct {
         for (b.lines.items) |ln| {
             // A glyph stands past a line box only by what a line-height
             // under the face's own height leaves out.
-            const s = @max(0, (st.font_size * 1.25 - ln.h) / 2) + 2;
+            const s = lineInkReach(st, ln.h);
             if ((cull.Ink{ .x0 = ln.x, .y0 = ln.y - s, .x1 = ln.x + ln.w, .y1 = ln.y + ln.h + s }).meets(z.x0, z.y0, z.x1, z.y1)) return true;
         }
         if (b.kind == .inline_box) return false; // its spans are its block's lines
@@ -346,7 +356,7 @@ pub const Pins = struct {
         for (b.lines.items) |ln| {
             // A glyph stands past a line box only by what a line-height
             // under the face's own height leaves out.
-            const s = @max(0, (st.font_size * 1.25 - ln.h) / 2) + 2;
+            const s = lineInkReach(st, ln.h);
             if ((cull.Ink{ .x0 = ln.x, .y0 = ln.y - s, .x1 = ln.x + ln.w, .y1 = ln.y + ln.h + s }).meets(z.x0, z.y0, z.x1, z.y1)) return false;
         }
         const r: cull.Ink = .{ .x0 = b.x, .y0 = b.y, .x1 = b.x + b.w, .y1 = b.y + b.h };
@@ -1163,7 +1173,27 @@ const shaped_lines =
     \\<p dir="rtl" style="font-size:26px;line-height:9px;margin:0">مَرْحَبًا بِالعالَم (abc) שָׁלוֹם 123</p>
     \\<p dir="rtl" style="margin:0;width:120px">אבג <b style="border:2px solid #c00">דהו abc</b> الثالث ويكيبيديا الموسوعة</p>
     \\<p style="margin:0">left אבג <i style="background:#ccf">דהו xyz</i> end</p>
+    \\<p lang="ur" dir="rtl" style="font-size:40px;line-height:10px;margin:0">تحقیقات ﷺ مستحکم</p>
+    \\<p lang="ur" dir="rtl" style="font-size:22px;margin:0;width:150px">کیا آپ ٹھیک ہیں؟ یہ نستعلیق ہے</p>
+    \\<p lang="bo" style="font-size:24px;line-height:9px;margin:0">བསྒྲུབས་རྒྱ་ཧཱུྃ ܐܬܘܪܝܐ ދިވެހި</p>
 ;
+
+test "scroll: a Nastaliq line changing colour repaints all its ink, as a whole paint would" {
+    // Nastaliq's words cascade a font size and more below their line
+    // box; a damage repaint around the line alone would leave the old
+    // colour on the tails.
+    const fonts = @import("fonts.zig");
+    const heap = try std.testing.allocator.alloc(u8, 4 << 20);
+    defer std.testing.allocator.free(heap);
+    const ff = try fonts.testFaces(heap);
+    defer std.testing.allocator.destroy(ff);
+    test_fonts = ff.fonts();
+    defer test_fonts = null;
+    const a = "<!DOCTYPE html><style>body{margin:0;background:#fff} p{margin:0;font-size:40px;line-height:12px} #u{color:#00f}</style><p>above</p><p lang=ur dir=rtl id=u>تحقیقات ﷺ مستحکم</p><p>below one</p><p>below two</p><p>below three</p>";
+    const b = "<!DOCTYPE html><style>body{margin:0;background:#fff} p{margin:0;font-size:40px;line-height:12px} #u{color:#c00}</style><p>above</p><p lang=ur dir=rtl id=u>تحقیقات ﷺ مستحکم</p><p>below one</p><p>below two</p><p>below three</p>";
+    _ = try framesLikeWhole(&.{ a, b, a }, 0, 300, 160);
+    try std.testing.expectEqual(@as(u32, 0), ff.missing.distinct);
+}
 
 test "cull: shaped glyphs (marks above, below, before their base) are inside the inks" {
     // The mixed page with lines of shaped scripts in their own faces, two

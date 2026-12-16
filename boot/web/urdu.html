@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>moss fixture: Urdu</title>
+<style>
+  /* Nastaliq by language (2026-12-16): Urdu, Punjabi in Shahmukhi,
+     Saraiki and Kashmiri are set in Noto Nastaliq Urdu, picked by the
+     lang attribute; Arabic, and Urdu text with no lang, stay in the
+     Naskh face. Paragraphs with digits (Latin and Urdu), Latin words
+     and punctuation; single lines in spans for their widths; a fixed
+     line height, whose diagonal ink overlaps the next line as it does
+     in every browser. */
+  body { margin: 8px; background: #ffffff; color: #1a1a1a; font: 18px sans-serif; }
+  p { margin: 6px 0; }
+  .col { width: 420px; }
+  .ink { color: #2244aa; }
+  .tight { line-height: 22px; }
+</style>
+</head>
+<body>
+<h1>Urdu</h1>
+<p lang="ur" dir="rtl" class="col ink" id="p1">اردو پاکستان کی قومی زبان ہے اور بھارت کی بائیس سرکاری زبانوں میں سے ایک ہے۔ دنیا بھر میں تقریباً 23 کروڑ لوگ اسے بولتے ہیں، اور یہ Unicode میں 1991ء سے موجود ہے۔</p>
+<p lang="ur" dir="rtl" class="col ink" id="p2">اسلام آباد، کراچی اور لاہور (Lahore) بڑے شہر ہیں؛ کراچی کی آبادی ۱۹۹۸ء میں تقریباً ۹٫۳ ملین تھی۔ کیا آپ نے «ویکیپیڈیا» پڑھا ہے؟</p>
+<p lang="ur" dir="rtl" id="l1"><span class="ink">خوش آمدید، پاکستان</span></p>
+<p lang="pnb" dir="rtl" id="l2"><span class="ink">پنجابی (شاہ مکھی) وچ جی آیاں نوں</span></p>
+<p lang="skr" dir="rtl" id="l3"><span class="ink">سرائیکی ٻولی ݙینہہ</span></p>
+<p lang="ks" dir="rtl" id="l4"><span class="ink">كٲشُر زَبان</span></p>
+<p lang="ar" dir="rtl" id="l5"><span class="ink">اللغة العربية</span></p>
+<p dir="rtl" id="l6"><span class="ink">خوش آمدید، پاکستان</span></p>
+<p lang="en" id="l7">English with <span lang="ur" class="ink">اردو</span> inside</p>
+<p lang="ur" dir="rtl" class="col ink tight" id="p3">یہ پیراگراف ایک مقررہ سطر کی اونچائی رکھتا ہے، اس لیے نستعلیق کی ترچھی لکیریں اگلی سطر تک پہنچ جاتی ہیں جیسے ہر براؤزر میں۔</p>
+</body>
+</html>

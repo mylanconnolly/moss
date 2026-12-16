@@ -947,7 +947,7 @@ test "textrun: simple is one glyph per code point at the font's advance, cluster
 test "textrun: a script whose need is not met is boxes, its spaces spaces" {
     const face = try plexMono();
     var buf: [16]Glyph = undefined;
-    const g = shape(null, &face, 0, .{ .text = "\u{f40} \u{f41}", .script = .tibetan, .direction = .rtl }, &buf);
+    const g = shape(null, &face, 0, .{ .text = "\u{1b13} \u{1b14}", .script = .balinese, .direction = .rtl }, &buf);
     try testing.expectEqual(@as(usize, 3), g.len);
     try testing.expectEqual(@as(u16, 0), g[0].glyph_id);
     try testing.expect(g[1].glyph_id != 0); // the space

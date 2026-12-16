@@ -54,6 +54,7 @@ pub const BoxGeom = struct {
     /// The box's height alone may change what it paints (see `strip`).
     height_paints: bool,
     bottom_reach: f64,
+    /// The glyph reach less its rounding (`layout.glyphReach`).
     font_size: f64,
     ink: cull.Ink,
 };
@@ -249,7 +250,7 @@ fn geomOf(l: *const Layout, id: layout.BoxId, ink: cull.Ink, hashes: *HashCache)
         .paint_hash = hashes.of(st),
         .height_paints = st.background_image != .none or st.mask_image != .none or radius_bottom or st.has_transform or st.clip_path != .none or b.kind == .text,
         .bottom_reach = b.border[2] + st.outlineWidth() + @abs(st.outline_offset),
-        .font_size = st.font_size,
+        .font_size = layout.glyphReach(st) - 2,
         .ink = ink,
     };
 }

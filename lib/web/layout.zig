@@ -32,6 +32,7 @@ const style = @import("style.zig");
 const ui = @import("../ui.zig");
 const bidi = @import("../bidi.zig");
 const textrun = @import("../textrun.zig");
+const script = @import("../script.zig");
 
 pub const Error = error{OutOfMemory};
 pub const Document = dom.Document;
@@ -3614,12 +3615,42 @@ const Item = struct {
 /// hyphen-minus, HY, unless a digit follows, as in "-5"): the portal's
 /// "Emigliàn–Rumagnòl" wrapped at its dash in Chrome and overflowed its
 /// column here, putting the language list one column off (2026-12-15).
-/// `next` is the byte after the dash; a dash that starts the word is
-/// not a break (the caller checks).
-fn breaksAfter(cp: u21, next: u8) bool {
+/// `next` is the code point after the dash; a dash that starts the word
+/// is not a break (the caller checks). Tibetan, written without spaces
+/// between words, breaks after each syllable's tsheg (U+0F0B) and the
+/// other BA marks of its block (UAX #14), and after a shad (class EX);
+/// never before a shad or after the non-breaking tsheg (GL, U+0F0C).
+fn breaksAfter(cp: u21, next: u21) bool {
     return switch (cp) {
         0x2010, 0x2012, 0x2013, 0x2014 => true,
-        '-' => !std.ascii.isDigit(next) and next != '-',
+        '-' => !(next >= '0' and next <= '9') and next != '-',
+        0x0F0B, 0x0F34, 0x0F7F, 0x0F85, 0x0FBE, 0x0FBF, 0x0FD2, 0x0F0D...0x0F11, 0x0F14 => !tibetanNoBreakBefore(next),
+        else => false,
+    };
+}
+
+/// How far a glyph of text in style `st` may stand outside its fragment
+/// (and its line box): a font size, and two pixels of rounding and
+/// emboldening. Nastaliq is the exception: its outlines reach 1.38 em
+/// below the baseline and 1.81 above (its hhea says 0.60 and 1.90; the
+/// cascade of a word runs past both), so text set in it (`lang` of
+/// Urdu, Shahmukhi, Saraiki, Kashmiri) reaches a quarter more. Every
+/// cull, band and damage test that asks where text ink can be asks here.
+pub fn glyphReach(st: anytype) f64 {
+    const k: f64 = if (st.lang.len != 0 and script.nastaliqLang(st.lang)) 1.25 else 1.0;
+    return st.font_size * k + 2;
+}
+
+fn cpAt(text: []const u8, at: usize) u21 {
+    const n = ui.typeface.utf8Len(text[at]);
+    return std.unicode.utf8Decode(text[at..@min(at + n, text.len)]) catch 0xfffd;
+}
+
+/// Tibetan marks a line may not start with: the shads and their kin
+/// (EX), the non-breaking tsheg and the gter tsheg (GL).
+fn tibetanNoBreakBefore(cp: u21) bool {
+    return switch (cp) {
+        0x0F08, 0x0F0C, 0x0F0D...0x0F11, 0x0F12, 0x0F14, 0x0FD9, 0x0FDA => true,
         else => false,
     };
 }
@@ -3974,7 +4005,7 @@ fn textItems(l: *Layout, id: BoxId, fonts: Fonts, items: *std.ArrayList(Item), p
             if (j > i and isCjk(cp)) break;
             j += cl;
             if (isCjk(cp)) break;
-            if (j > i + cl and j < text.len and breaksAfter(cp, text[j])) break;
+            if (j > i + cl and j < text.len and breaksAfter(cp, cpAt(text, j))) break;
         }
         const word = text[i..j];
         if (l.bidi_collect) {

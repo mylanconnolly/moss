@@ -94,7 +94,7 @@ pub fn compute(a: std.mem.Allocator, l: *const Layout) error{OutOfMemory}![]Ink 
         // italic's overhang, a bullet drawn before its marker); an
         // outline is drawn outside the span.
         const st = l.get(f.box).style;
-        const s = st.font_size + 2 + outlineReach(st);
+        const s = layout.glyphReach(st) + outlineReach(st);
         frag[f.box].add(f.x - s, f.y - s, f.x + f.w + s, f.y + f.h + s);
     }
     var i = order.items.len;
@@ -149,7 +149,7 @@ fn own(l: *const Layout, id: BoxId, ink: []const Ink, loose: []const Ink, frags:
             if (f.dead) continue;
             // A glyph can reach past its line box (a tight line-height,
             // an italic's overhang, a bullet drawn before its marker).
-            const fs = if (f.box < l.boxes.len) l.get(f.box).style.font_size else 16;
+            const fs: f64 = if (f.box < l.boxes.len) layout.glyphReach(l.get(f.box).style) - 2 else 16;
             const s = fs + 2 + (if (f.box < l.boxes.len) outlineReach(l.get(f.box).style) else 0);
             kids.add(f.x - s, f.y - s, f.x + f.w + s, f.y + f.h + s);
         }

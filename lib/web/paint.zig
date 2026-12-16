@@ -943,7 +943,7 @@ const Painter = struct {
 
     /// Whether a text fragment's glyphs may meet the clip's rows.
     fn glyphRows(p: *const Painter, f: layout.Fragment) bool {
-        const fs = p.l.get(f.box).style.font_size;
+        const fs = layout.glyphReach(p.l.get(f.box).style) - 2;
         const top = f.y - p.scroll;
         return top - fs < @as(f64, @floatFromInt(p.canvas.clip_y1)) and top + f.h + fs > @as(f64, @floatFromInt(p.canvas.clip_y0));
     }

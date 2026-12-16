@@ -69,17 +69,17 @@ pub fn need(s: Script) Need {
 /// (`shaped`); the right-to-left stage (the same day) met `.bidi`: the
 /// web engine and the font service resolve `lib/bidi.zig` and shape each
 /// level run in its direction. A right-to-left script with no bundled
-/// face (Thaana, Syriac, N'Ko…) still shows boxes: no face has it.
+/// face (Samaritan, Mandaic, Adlam…) still shows boxes: no face has it.
 pub const met: []const Need = &.{ .none, .shaper, .bidi };
 
 /// The `.shaper` scripts that are drawn: each has its shaper model
 /// (Indic, USE, Khmer, Myanmar) compared with HarfBuzz on its bundled
 /// face. The rest of the `.shaper` scripts stay boxes: no face is
-/// bundled for them (Tibetan, Balinese, Javanese, Tai Tham…), and most
+/// bundled for them (Balinese, Javanese, Tai Tham…), and most
 /// want the Universal Shaping Engine's long tail as well.
 pub fn shaped(s: Script) bool {
     return switch (s) {
-        .devanagari, .bengali, .gurmukhi, .gujarati, .oriya, .tamil, .telugu, .kannada, .malayalam, .sinhala, .meetei_mayek, .khmer, .myanmar => true,
+        .devanagari, .bengali, .gurmukhi, .gujarati, .oriya, .tamil, .telugu, .kannada, .malayalam, .sinhala, .meetei_mayek, .khmer, .myanmar, .tibetan, .syloti_nagri => true,
         else => false,
     };
 }
@@ -130,6 +130,12 @@ pub const Face = enum(u8) {
     glagolitic,
     gothic,
     tai_le,
+    tibetan,
+    syriac,
+    thaana,
+    syloti_nagri,
+    nko,
+    nastaliq,
     han,
 
     pub const count = @typeInfo(Face).@"enum".fields.len;
@@ -182,17 +188,54 @@ pub const Face = enum(u8) {
             .glagolitic => "NotoSansGlagolitic-Regular.ttf",
             .gothic => "NotoSansGothic-Regular.ttf",
             .tai_le => "NotoSansTaiLe-Regular.ttf",
+            .tibetan => "NotoSerifTibetan-Regular.ttf",
+            .syriac => "NotoSansSyriac-Regular.ttf",
+            .thaana => "NotoSansThaana-Regular.ttf",
+            .syloti_nagri => "NotoSansSylotiNagri-Regular.ttf",
+            .nko => "NotoSansNKo-Regular.ttf",
+            .nastaliq => "NotoNastaliqUrdu-Regular.ttf",
             .han => unreachable,
         };
     }
 };
 
+/// The languages whose Arabic script is set in Nastaliq: Urdu, Punjabi
+/// in Shahmukhi, Saraiki and Kashmiri (a BCP 47 tag's primary subtag,
+/// any case, with or without region and script subtags: "ur-PK",
+/// "pa-Arab", "ks"). "pa" alone is Gurmukhi's: only "pa-Arab" and
+/// "pnb" are Shahmukhi.
+pub fn nastaliqLang(lang: []const u8) bool {
+    var primary = lang;
+    if (std.mem.indexOfAny(u8, lang, "-_")) |i| primary = lang[0..i];
+    for ([_][]const u8{ "ur", "pnb", "skr", "ks", "urd", "pan", "kas" }) |l| {
+        if (!std.ascii.eqlIgnoreCase(primary, l)) continue;
+        if (std.ascii.eqlIgnoreCase(l, "pan")) break; // as "pa": its script decides
+        return true;
+    }
+    // Punjabi with the Arabic script subtag.
+    if (std.ascii.eqlIgnoreCase(primary, "pa") or std.ascii.eqlIgnoreCase(primary, "pan")) {
+        var it = std.mem.tokenizeAny(u8, lang, "-_");
+        _ = it.next();
+        while (it.next()) |sub| if (std.ascii.eqlIgnoreCase(sub, "Arab")) return true;
+    }
+    return false;
+}
+
+/// The bundled face for a run of `s` in the language `lang` (the
+/// document's, "" for none): Nastaliq for an Arabic-script run of a
+/// `nastaliqLang` language, else the script's own (`faceFor`). Without
+/// a language, Naskh (Plex Sans Arabic): the page gave no hint.
+pub fn faceForLang(s: Script, lang: []const u8) ?Face {
+    if (s == .arabic and lang.len != 0 and nastaliqLang(lang)) return .nastaliq;
+    return faceFor(s);
+}
+
 /// The bundled face for a script, if there is one. Latin, Greek and
 /// Cyrillic name Noto Sans: the system face has the common letters, and
 /// Noto Sans the rest (IPA, Latin Extended Additional, the African and
-/// Vietnamese letters, combining marks). Urdu and Punjabi in Shahmukhi
-/// read best in a Nastaliq face: a `lang` choice for later — every
-/// Arabic-script language takes the Plex Sans Arabic face for now.
+/// Vietnamese letters, combining marks). Arabic is Plex Sans Arabic
+/// (Naskh style) for every language; `faceForLang` picks Nastaliq for
+/// Urdu and its neighbours.
 pub fn faceFor(s: Script) ?Face {
     return switch (s) {
         .latin, .greek, .cyrillic, .common, .inherited => .noto_sans,
@@ -224,6 +267,11 @@ pub fn faceFor(s: Script) ?Face {
         .glagolitic => .glagolitic,
         .gothic => .gothic,
         .tai_le => .tai_le,
+        .tibetan => .tibetan,
+        .syriac => .syriac,
+        .thaana => .thaana,
+        .syloti_nagri => .syloti_nagri,
+        .nko => .nko,
         .han, .hiragana, .katakana, .bopomofo => .han,
         else => null,
     };
@@ -300,11 +348,27 @@ test "script: code points land in their scripts" {
 test "script: the switch draws only the scripts whose needs are met" {
     const t = std.testing;
     for ([_]Script{ .latin, .hangul, .armenian, .georgian, .ethiopic, .tifinagh, .ol_chiki, .thai, .lao, .han, .common, .devanagari, .bengali, .tamil, .khmer, .myanmar, .sinhala, .meetei_mayek, .hebrew, .arabic, .thaana }) |s| try t.expect(renders(s));
-    for ([_]Script{ .tibetan, .balinese }) |s| try t.expect(!renders(s));
+    for ([_]Script{ .tibetan, .syloti_nagri, .syriac, .nko }) |s| try t.expect(renders(s));
+    for ([_]Script{ .balinese, .javanese }) |s| try t.expect(!renders(s));
     try t.expectEqual(Face.hangul, faceFor(.hangul).?);
     try t.expectEqualStrings("scripts/IBMPlexSansKR-Regular.ttf", Face.hangul.path());
     try t.expectEqualStrings("NotoSansTaiLe-Regular.ttf", Face.tai_le.file());
-    try t.expectEqual(@as(?Face, null), faceFor(.tibetan));
+    try t.expectEqual(Face.tibetan, faceFor(.tibetan).?);
+    try t.expectEqual(Face.thaana, faceFor(.thaana).?);
+    try t.expectEqual(@as(?Face, null), faceFor(.balinese));
+}
+
+test "script: Nastaliq for Urdu, Shahmukhi, Saraiki and Kashmiri; Naskh otherwise" {
+    const t = std.testing;
+    for ([_][]const u8{ "ur", "UR", "ur-PK", "ur_IN", "pnb", "skr", "ks", "ks-Arab-IN", "pa-Arab", "pa-Arab-PK", "urd" }) |l| {
+        try t.expectEqual(Face.nastaliq, faceForLang(.arabic, l).?);
+    }
+    for ([_][]const u8{ "", "ar", "fa", "ps", "sd", "ug", "pa", "pa-Guru", "ckb", "u", "urx" }) |l| {
+        try t.expectEqual(Face.arabic, faceForLang(.arabic, l).?);
+    }
+    // Only Arabic-script runs: Urdu's Latin words stay as they were.
+    try t.expectEqual(Face.noto_sans, faceForLang(.latin, "ur").?);
+    try t.expectEqual(Face.devanagari, faceForLang(.devanagari, "ur").?);
 }
 
 test "script: runs of one script, with spaces and marks in the run they sit in" {
