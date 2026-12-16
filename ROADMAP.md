@@ -2286,6 +2286,22 @@ not fix, each verified by reading:
   DNS over TLS may ever ask a plain resolver is policy: a unit or
   setting saying "this forwarder only", refusing rather than falling
   through, is not built.
+- **The world's scripts (asked 2026-12-15: "an accessible operating
+  system"). Landed: the shaper, a library.** `lib/shape.zig` (DESIGN:
+  Shaping): an OpenType Layout engine (GDEF, GSUB 1-8, GPOS 1-9, bounded
+  against hostile fonts) and the shapers — default (Latin, Cyrillic,
+  Greek, ...), Hebrew, Arabic (with Persian, Urdu incl. Nastaliq,
+  Pashto, Sindhi, Kurdish), Indic (Devanagari, Bengali, Gurmukhi,
+  Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam), USE (Sinhala,
+  Meetei Mayek), Thai, Lao, Khmer, Myanmar — held to hb-shape on 47
+  runs, 3633/3653 exact. Open: **integration** — the toolkit's text
+  runs, the web engine and the font service still draw a glyph per code
+  point; once the run itemizing (`lib/bidi.zig` runs × script × face,
+  font fallback) lands they call `shape` per run. Then: vowel-letter
+  constraint circles, fallback mark positioning and `kern` for fonts
+  without GPOS, presentation-form fallback for fonts without GSUB,
+  feature variations, Hangul jamo, vertical text, and hb-shape corpora
+  for the USE long tail (Tibetan, Javanese, Balinese, ...).
 - **An app switcher (asked 2026-12-15, "at some point"; not designed).**
   Today Alt-Tab is the compositor's and walks windows in the order they
   opened, with nothing on screen. Wanted: a visible switcher (the

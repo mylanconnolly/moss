@@ -15733,6 +15733,37 @@ code.
 | default | Latin, Cyrillic, Greek, Armenian, Georgian, CJK, and every script without its own | rvrn; ltra ltrm / rtla rtlm; ccmp locl rlig calt clig liga rclt; curs dist kern mark mkmk abvm blwm |
 | Hebrew | Hebrew | the default's, with the shaping mark order and presentation-form composition when GPOS has no `mark` |
 | Arabic | Arabic, Syriac, N'Ko | joining state machine → isol/fina/medi/init masks, each form its own stage; rlig, calt, then rclt liga clig mset; marks zeroed after GPOS; Arabic Mark Transient Reordering |
+| Indic | Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam | syllables; base/reph found by asking the font; initial reordering; nukt akhn rphf rkrf pref blwf abvf half pstf vatu cjct one stage each; final reordering; init pres abvs blws psts haln; marks keep advances |
+| USE | Sinhala, Meetei Mayek, Tibetan | USE clusters; locl ccmp nukt akhn; rphf → repha; pref → pre-base vowel; rkrf abvf blwf half pstf vatu cjct; repha forward, pre-base vowels back; abvs blws haln pres psts; marks zeroed before GPOS |
+| Khmer | Khmer | syllables; coeng+RO and pre-base vowels to the front; split vowels as េ + themselves; pref blwf abvf pstf cfar in one stage; pres abvs blws psts |
+| Myanmar | Myanmar (Burmese, Shan, Mon, Karen) | syllables; kinzi after the base, medial ra and pre-base vowel before it, stable sort by position; rphf pref blwf pstf a stage each; pres abvs blws psts; marks zeroed before GPOS |
+| Thai | Thai, Lao | default features; SARA AM split, its NIKHAHIT moved back onto the consonant |
+
+**Why the classic Indic shaper, not USE, for the nine Indic scripts.**
+The Universal Shaping Engine was the tempting single model: one cluster
+grammar driven by the Unicode Indic categories. But the fonts in use
+(every `dev2`, `bng2` ... table in the Noto and Plex faces, and the
+Indic fonts in the world generally) are built against the Indic spec's
+reordering — a base consonant found from the end, reph placed per
+script, half forms before the base, pre-base matras moved back up to the
+last half form, a pre-base reordering ra — and USE does none of that, so
+under USE their conjuncts and matras come out wrong. Microsoft ships
+the same split for the same reason. So: one Indic engine with a
+per-script configuration (virama, reph position and mode, pre-base
+below forms) for the nine, the USE model for the scripts the spec gives
+it (Sinhala, Meetei Mayek, Tibetan and the long tail), and Khmer and
+Myanmar with their own specs' small syllable models. All four share the
+syllable evaluator in `indic.zig`: a grammar is evaluated over all paths
+at once as a u64 set of possible ends from a start (syllables are capped
+at 63 code points), the longest match winning, so each script's grammar
+is a few lines of combinators rather than a hand-written state machine.
+
+**Asking the font** (`ot.wouldApply`): whether a feature's lookups would
+substitute exactly a glyph sequence with no context — virama + consonant
+for blwf/vatu (below-base), pstf (post-base), pref (pre-base reordering),
+Ra + virama (+ ZWJ) for rphf. The Indic shaper caches the answer per
+glyph within a run (64 entries) and asks again in the next run: no state
+outlives a call.
 
 **Arabic** (`lib/shape/arabic.zig`). Each character's joining type (R,
 D, L, C, U, T from DerivedJoiningType) drives a single pass in logical
@@ -15778,6 +15809,37 @@ that differ. HarfBuzz 12.3.2 is the oracle; none of its code is used.
 | persian | Noto Sans Arabic, Noto Naskh Arabic (FAR) | 39/39 each |
 | urdu | Noto Sans Arabic, Noto Nastaliq Urdu (URD) | 35/35 each |
 | Kurdish, Pashto, Sindhi, Uyghur, Kashmiri | Noto Naskh Arabic, Noto Sans Arabic | 40/40 each |
+| Devanagari (Hindi, Marathi, Nepali, Sanskrit) | Noto Sans Devanagari, IBM Plex Sans Devanagari, + MAR | 67/67 each; stress 158/160 each |
+| Bengali, Assamese | Noto Sans Bengali | 58/58; stress 160/160 |
+| Gurmukhi | Noto Sans Gurmukhi | 42/42; stress 159/160 |
+| Gujarati | Noto Sans Gujarati | 38/38; stress 160/160 |
+| Oriya | Noto Sans Oriya | 40/40; stress 153/160 |
+| Tamil | Noto Sans Tamil | 35/35; stress 160/160 |
+| Telugu | Noto Sans Telugu | 33/33; stress 157/160 |
+| Kannada | Noto Sans Kannada | 34/34; stress 159/160 |
+| Malayalam | Noto Sans Malayalam | 39/39; stress 160/160 |
+| Sinhala | Noto Sans Sinhala | 31/31; stress 158/160 |
+| Meetei Mayek | Noto Sans Meetei Mayek | 37/37; stress 160/160 |
+| Thai | Noto Sans Thai, IBM Plex Sans Thai | 49/49 each |
+| Lao | Noto Sans Lao | 38/38 |
+| Khmer | Noto Sans Khmer | 48/48; stress 160/160 |
+| Myanmar (Burmese, Shan) | Noto Sans Myanmar | 52/52; stress 158/160 |
+| **all** | 47 runs | **3633/3653** |
+
+The **stress** corpora (`tools/shape-stress.py`, seeded, checked in) are
+160 random syllable sequences per Brahmic and Southeast Asian script —
+conjunct chains, reph, nuktas, split and pre-base vowels, modifiers,
+ZWJ/ZWNJ, some deliberately broken — built from the Indic categories,
+leaving out characters new in Unicode 18 that HarfBuzz 12.3.2 does not
+know. The word lists pass everywhere; the 20 stress lines that differ:
+HarfBuzz puts a dotted circle between an independent vowel and a
+dependent vowel Unicode says not to combine (उ+ु, आ+ै, Sinhala උ+ෟ;
+not implemented here: 6 lines); U+0B55 ORIYA SIGN OVERLINE has no Indic
+category in the Unicode 18 data this build reads but does in
+HarfBuzz's (7 lines, version skew); a Telugu nukta next to a length
+mark (3); Myanmar U+109C AITON A before an anusvara (2); one Gurmukhi
+yakash after ZWJ half forms and one Kannada reph over a below-base form
+with a pre-base vowel.
 
 *Lessons.* (1) Canonical combining order is for comparing strings, not
 for drawing them: the first Hebrew comparison failed on 17 of 41 lines,
@@ -15787,7 +15849,32 @@ indices; byte offsets (`--utf8-clusters`) are what a caller holding
 UTF-8 wants, and what the expected files use. (3) The OpenType spec's
 "lookups in lookup-list order" holds only within a stage; the Arabic
 forms work because each is a stage of its own, so a font's `init`
-lookup cannot run before its `fina` lookup has seen the letter.
+lookup cannot run before its `fina` lookup has seen the letter. (4) The
+word lists all passed on first contact; the generated stress corpora
+found every real Indic bug — a hand-written list tests what its author
+already understood. (5) A ligature is no longer any of its characters:
+a below-base ligature carries its virama's category, and reph went
+before it until category tests in final reordering learned to fail on
+ligated glyphs. (6) Two rules of the layout engine itself came out of
+the scripts, not the spec: a multiple substitution of a glyph inside a
+ligature keeps the ligature's identity, and a later glyph of a multiple
+substitution's sequence is a mark's base when the subtable's base
+coverage names it (Noto Sans Myanmar splits a letter around a stack).
+
+### What is open
+
+Integration (the toolkit's text runs, the web engine, the font service:
+itemizing by `lib/bidi.zig` runs, script and face, then `shape` per run);
+HarfBuzz's vowel-letter constraints (a dotted circle between forbidden
+independent + dependent vowel pairs); fallback mark positioning and the
+legacy `kern` table for fonts without GPOS; Arabic presentation-form
+fallback for fonts without GSUB; Thai PUA fallback for old fonts without
+GSUB; feature variations (`rvrn` substitutes but FeatureVariations
+tables are ignored, as are Device/variation deltas); vertical text;
+Hangul jamo composition (`ljmo vjmo tjmo`); Tibetan, Javanese,
+Balinese and the rest of the USE long tail are routed but not compared
+with hb-shape; CFF-outline (OTTO) fonts work for shaping but CID-keyed
+CFF does not parse in `lib/font.zig`.
 
 ## The web
 
