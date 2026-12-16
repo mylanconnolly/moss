@@ -1038,7 +1038,11 @@ fn isBfcRoot(b: *const Box) bool {
     if (b.kind == .block and hasColumns(b)) return true;
     if (b.isOutOfFlow()) return true;
     if (b.style.overflow_x != .visible or b.style.overflow_y != .visible) return true;
-    return b.style.display == .flow_root or b.style.display == .table or b.style.display == .table_cell or b.style.display == .grid or b.style.display == .inline_grid;
+    // A flex container is an independent formatting context (Flexbox §3):
+    // never empty to collapse through, its floats its items' own (one of
+    // whitespace and floats was laid out as an empty block, its floats
+    // in the context outside it, 2026-12-15).
+    return b.style.display == .flow_root or b.style.display == .table or b.style.display == .table_cell or b.style.display == .grid or b.style.display == .inline_grid or b.style.display == .flex or b.style.display == .inline_flex;
 }
 
 fn topCollapsible(b: *const Box) bool {
@@ -1425,20 +1429,17 @@ fn layoutBlockContents(l: *Layout, id: BoxId, bfc: *Bfc, cb_w: f64) Error!void {
     } else if (isFlexContainer(b)) {
         content_h = try layoutFlexContents(l, id, cb_w);
     } else if (isMulticol(l, b)) {
-        content_h = try layoutMulticol(l, id, bfc);
+        content_h = floatsContained(l, id, bfc, try layoutMulticol(l, id, bfc));
     } else if (hasInlineContent(l, id)) {
         content_h = try layoutInlineContent(l, id, bfc);
+        content_h = floatsContained(l, id, bfc, content_h);
     } else {
         const end = try layoutBlockChildren(l, id, bfc);
         content_h = end.cursor - b.contentY();
         // A bottom that does not collapse keeps the last child's margin
         // inside; a BFC root also reaches past its floats.
         if (!bottomCollapsible(b)) content_h += end.pending.value();
-        if (isBfcRoot(b)) {
-            for (l.floats.items) |f| if (f.bfc == id) {
-                content_h = @max(content_h, f.y + f.h - b.contentY());
-            };
-        }
+        content_h = floatsContained(l, id, bfc, content_h);
         // A list item whose content starts with a block: its outside
         // marker sits on the first line inside it, as a line of its own.
         if (b.marker_text.len > 0 and st.list_style_position == .outside and b.lines.items.len == 0) {
@@ -1488,6 +1489,24 @@ fn layoutBlockContents(l: *Layout, id: BoxId, bfc: *Bfc, cb_w: f64) Error!void {
     // painter's and the hit test's, from the scroll of the moment.
     if (st.position == .sticky) l.has_sticky = true;
     try translateBox(l, id);
+}
+
+/// CSS 2.1 §10.6.7: an `auto` height of a block formatting context root
+/// reaches the bottom margin edge of every float in it. The box is one
+/// exactly when its contents are laid out in a context of their own
+/// (`bfc.root == id`: an inline-block, a float, an absolute, overflow
+/// not visible, flow-root, a table cell, a flex or grid item, a
+/// multicol container) — whether its children are blocks or, with
+/// whitespace between the floats, inline content (Wikipedia's
+/// floated-project nav measured 0 px for 360, 2026-12-15).
+fn floatsContained(l: *const Layout, id: BoxId, bfc: *const Bfc, content_h: f64) f64 {
+    if (bfc.root != id) return content_h;
+    const top = l.get(id).contentY();
+    var h = content_h;
+    for (l.floats.items) |f| if (f.bfc == id) {
+        h = @max(h, f.y + f.h - top);
+    };
+    return h;
 }
 
 fn layoutAbsolute(l: *Layout, id: BoxId, cb: BoxId) Error!void {
@@ -3163,13 +3182,26 @@ fn measureWidths(l: *Layout, id: BoxId, contents_only: bool) Error!Widths {
         min = @max(min, word);
         max = @max(max, line);
         if (st.white_space == .nowrap or st.white_space == .pre) min = max;
+        // Its floats sit on its lines, beside the text.
+        const fw = try floatWidths(l, id);
+        min = @max(min, fw.min);
+        max += fw.max;
     } else {
+        // Floats side by side until a block or a `clear` comes between.
+        var run: f64 = 0;
         for (b.children.items) |c| {
             const cb = l.get(c);
             if (cb.isPositioned()) continue;
             const cw = try preferredWidths(l, c);
             const cm = (resolveLA(cb.style.margin[1], 0) orelse 0) + (resolveLA(cb.style.margin[3], 0) orelse 0);
             min = @max(min, cw.min + cm);
+            if (cb.isFloat()) {
+                if (cb.style.clear != .none) run = 0;
+                run += cw.max + cm;
+                max = @max(max, run);
+                continue;
+            }
+            run = 0;
             max = @max(max, cw.max + cm);
         }
     }
@@ -3180,6 +3212,35 @@ fn measureWidths(l: *Layout, id: BoxId, contents_only: bool) Error!Widths {
     }
     const w: Widths = .{ .min = min + extras, .max = max + extras };
     return if (contents_only) w else clampWidths(b, w);
+}
+
+/// The floats among inline content's children (inline boxes looked
+/// through): the widest one's minimum, and the longest run of them side
+/// by side (a `clear` starts a run again) — a shrink-to-fit box holding
+/// floated items was as narrow as its text alone, 0 px with none, and
+/// stacked them (Wikipedia's footer icons, 2026-12-15).
+fn floatWidths(l: *Layout, id: BoxId) Error!Widths {
+    var out: Widths = .{ .min = 0, .max = 0 };
+    var run: f64 = 0;
+    try floatWidthsIn(l, id, &out, &run);
+    return out;
+}
+
+fn floatWidthsIn(l: *Layout, id: BoxId, out: *Widths, run: *f64) Error!void {
+    for (l.get(id).children.items) |c| {
+        const cb = l.get(c);
+        if (cb.kind == .inline_box) {
+            try floatWidthsIn(l, c, out, run);
+            continue;
+        }
+        if (!cb.isFloat()) continue;
+        const cw = try preferredWidths(l, c);
+        const cm = (resolveLA(cb.style.margin[1], 0) orelse 0) + (resolveLA(cb.style.margin[3], 0) orelse 0);
+        if (cb.style.clear != .none) run.* = 0;
+        run.* += cw.max + cm;
+        out.min = @max(out.min, cw.min + cm);
+        out.max = @max(out.max, run.*);
+    }
 }
 
 /// A box's contributions are its sizes under its own `min-width` and
@@ -5779,3 +5840,40 @@ test "layout: ::before and ::after generate boxes: text, attr(), a clearfix" {
     const first = l.get(p.children.items[0]);
     try std.testing.expect(first.generated and first.node == null);
 }
+
+// ------------------------------------------- floats in a new formatting context
+
+// Wikipedia's portal (`nav.other-projects`, an inline-block of twelve
+// floated projects, 0 px tall for 360) and the Main Page's footer icons
+// (a float holding floats, 0×0 for 423×56): with whitespace between the
+// floats the box has inline content, and only a box of block children
+// reached past its floats.
+test "layout: every formatting-context root grows to hold its floats" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fl = "<div style='float:left;width:30px;height:40px'></div> <div style='float:left;width:30px;height:25px;margin-bottom:5px'></div> ";
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0;font-size:16px;line-height:20px'>" ++
+        "<nav id=ib style='display:inline-block;width:200px'> " ++ fl ++ "</nav>" ++
+        "<div><ul id=fl style='float:right;margin:0;padding:0'> " ++ fl ++ "</ul></div>" ++
+        "<div id=ov style='overflow:hidden'> " ++ fl ++ "</div>" ++
+        "<div id=fr style='display:flow-root'>" ++ fl ++ "</div>" ++
+        "<div style='display:flex'><div id=fi> " ++ fl ++ "</div></div>" ++
+        "<table><tr><td id=td style='padding:0'> " ++ fl ++ "</td></tr></table>" ++
+        "<div style='position:relative'><div id=ab style='position:absolute'> " ++ fl ++ "</div></div>" ++
+        "<div id=mc style='column-count:1'> " ++ fl ++ "</div>" ++
+        "<div id=plain> " ++ fl ++ "</div>", 400);
+    for ([_][]const u8{ "#ib", "#fl", "#ov", "#fr", "#fi", "#td", "#ab", "#mc" }) |sel| {
+        std.testing.expectEqual(@as(f64, 40), boxOf(l, l.doc, sel).h) catch |e| {
+            const bx = boxOf(l, l.doc, sel);
+            std.debug.print("{s}: {d} w {d} y {d}\n", .{ sel, bx.h, bx.w, bx.y });
+            for (bx.children.items) |c| std.debug.print("  {s} {d},{d} {d}x{d}\n", .{ @tagName(l.get(c).kind), l.get(c).x, l.get(c).y, l.get(c).w, l.get(c).h });
+            return e;
+        };
+    }
+    // The float shrinks to its floats' width.
+    try std.testing.expectEqual(@as(f64, 60), boxOf(l, l.doc, "#fl").w);
+    // A block that is no root does not.
+    try std.testing.expectEqual(@as(f64, 0), boxOf(l, l.doc, "#plain").h);
+}
+
