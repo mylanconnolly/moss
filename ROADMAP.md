@@ -410,16 +410,23 @@ Terminal, `lineedit` and `medit` stay byte and cell based (no bidi
 there; the Terminal draws non-ASCII as blank cells); (4) a wrapped
 toolkit paragraph resolves each line as its own paragraph (its
 direction its own first strong character, not the paragraph's); (5)
-Nastaliq for Urdu, Punjabi Shahmukhi, Saraiki and Kashmiri by `lang`
-(Noto Nastaliq Urdu, 250 KB, 2.5 em lines: not bundled; Plex Sans
-Arabic covers their alphabets in Naskh style); (6) block-level right to
+Nastaliq in the toolkit: web pages set Urdu, Punjabi Shahmukhi,
+Saraiki and Kashmiri in Nastaliq by `lang` (2026-12-16), but a toolkit
+string has no language and stays Naskh — the session locale is the
+natural source, and fontsvc does not hear it (a language in the
+`reconfigure` layer, or a cap on `localesvc`); (6) block-level right to
 left not done: wrapped flex lines of a column container, a BFC root
 beside floats, the static position of an absolute box with `left` and
 `right` auto, horizontal scrolling (the engine has none: content past
 either edge is clipped, leftward for rtl as rightward for ltr); (7)
-dictionary line breaking, vertical text, and faces for the unbundled
-right-to-left and Brahmic scripts (Thaana, Syriac, N'Ko, Tibetan,
-Syloti Nagri — the portal's last 28 boxes).
+dictionary line breaking and vertical text (the portal's last 28
+boxes — Thaana, Syriac, N'Ko, Tibetan, Syloti Nagri — are drawn since
+2026-12-16: Landed); (8) a space between two words set in a script's
+face is measured in the asked-for face: Chrome shapes it in the
+script's face, in context, so an Urdu line of 18 spaces is 34 px
+narrower there (Nastaliq's space and its kerning) and the Devanagari
+lines 2-7 px wider; measuring a space item in its neighbours' face
+would close both.
 
 **Files, after the basics (2026-12-11).** Files makes, renames and
 deletes (with a counted confirmation), sorts by column and has the
@@ -2316,7 +2323,9 @@ not fix, each verified by reading:
   ✅ Right to left (2026-12-15): Hebrew, Yiddish, Arabic, Persian,
   Urdu, Pashto, Sindhi, Kurdish, Uyghur and the rest of the user's
   Arabic-script languages, in the web engine and the toolkit, with
-  editing. Left:
+  editing. ✅ The last five scripts and Nastaliq (2026-12-16): Tibetan,
+  Dzongkha, Syriac, Thaana, Syloti Nagri, N'Ko in their faces; Urdu,
+  Shahmukhi, Saraiki, Kashmiri in Nastaliq by `lang` (web pages). Left:
   1. **Mirroring the UI for right-to-left locales** (Open, above: what
      it would take). Strings read correctly; widgets stay where they are.
   2. **The Terminal's cells** as graphemes with a width (it is a byte
@@ -2335,18 +2344,20 @@ not fix, each verified by reading:
      face; ours are the requested face's); `line-height: normal` is
      1.2 em here and the font's own metrics in Chrome (1.4 px a line
      on every line, not a scripts matter); a password field's dots are
-     one per byte; vertical text; Hangul conjoining jamo; Nastaliq by
-     `lang` (Noto Nastaliq Urdu not bundled: decided 2026-12-15, Open
+     one per byte; vertical text; Hangul conjoining jamo; Nastaliq in
+     the toolkit (web pages have it by `lang` since 2026-12-16; Open
      above); a toolkit paragraph's wrapped lines each their own bidi
-     paragraph; the rtl block-level gaps (Open above); faces for Tibetan,
-     Thaana, Syriac, N'Ko, Syloti Nagri (the portal's remaining
-     boxes), the USE long tail (Balinese, Javanese, Tai Tham…: boxes,
-     `script.shaped`) and colour emoji; one machine-wide copy of each
+     paragraph; the rtl block-level gaps (Open above); a space between
+     script-face words measured in the asked-for face (Open above); the
+     USE long tail (Balinese, Javanese, Tai Tham…: boxes,
+     `script.shaped`; the USE model itself follows the specification
+     since 2026-12-16) and colour emoji; one machine-wide copy of each
      face (fontsvc's), which wants a read-only mapping right on shared
      memory; fontsvc's atlas never evicts (1024²); the shaper's own
      residuals (vowel-letter constraint circles, fallback mark
      positioning and `kern` for fonts without GPOS, feature variations,
-     hb-shape corpora for the USE long tail).
+     hb-shape corpora for the USE long tail beyond Tibetan and Syloti
+     Nagri).
 
 - **An app switcher (asked 2026-12-15, "at some point"; not designed).**
   Today Alt-Tab is the compositor's and walks windows in the order they
@@ -6739,6 +6750,29 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The world's scripts: the last five, and Nastaliq by language
+  (2026-12-16).** Tibetan and Dzongkha, Syriac, Thaana (Dhivehi), Syloti
+  Nagri and N'Ko display in web pages and the toolkit in their own Noto
+  faces (bundled with their licences), and Urdu, Punjabi in Shahmukhi,
+  Saraiki and Kashmiri are set in Noto Nastaliq Urdu when a page's
+  `lang` says so (`script.faceForLang`; Arabic and unmarked text stay
+  Naskh). The portal with its language list open draws every character.
+  hb-shape agreement: Tibetan 82/82 and 160/160 stress, Syloti Nagri
+  35/35 and 160/160, Syriac 58/58, Thaana 43/43, N'Ko 32/32, Nastaliq
+  20/20; every earlier run kept. What it took: the Universal Shaping
+  Engine rebuilt to the specification (categories as Microsoft's data
+  gives them, ordered vowel groups, symbol clusters, joiners invisible
+  — the stress corpora found it, the word lists had passed), Syriac's
+  Alaph forms by the specification's joining state machine, the
+  abbreviation mark stretched over its word, Tibetan breaking after the
+  tsheg and shad (UAX #14 BA/EX), and one place that says how far text
+  ink reaches (Nastaliq's outlines go 1.38 em below the baseline; a band
+  left ﷺ's tail cut). Against Chrome with the same faces every new line
+  is within 1.4 px wide and 1.4 px tall (the old `normal` difference);
+  `webref --same-fonts` now picks Arabic fallbacks as moss does. The
+  toolkit stays Naskh (no per-string language; Open). DESIGN, "World
+  scripts", "The last five scripts, and Nastaliq by language".
 
 - ✅ **The world's scripts: right to left (2026-12-15).** Hebrew and
   Yiddish, Arabic, Egyptian and Moroccan Arabic, Persian, Gilaki,

@@ -15733,9 +15733,9 @@ code.
 |---|---|---|
 | default | Latin, Cyrillic, Greek, Armenian, Georgian, CJK, and every script without its own | rvrn; ltra ltrm / rtla rtlm; ccmp locl rlig calt clig liga rclt; curs dist kern mark mkmk abvm blwm |
 | Hebrew | Hebrew | the default's, with the shaping mark order and presentation-form composition when GPOS has no `mark` |
-| Arabic | Arabic, Syriac, N'Ko | joining state machine → isol/fina/medi/init masks, each form its own stage; rlig, calt, then rclt liga clig mset; marks zeroed after GPOS; Arabic Mark Transient Reordering |
+| Arabic | Arabic, Syriac, N'Ko | the specification's joining state machine (Syriac's Alaph and Dalath-Rish groups as columns) → isol/fina/fin2/fin3/medi/med2/init masks, each form its own stage; rlig, calt, then rclt liga clig mset; marks zeroed after GPOS; Arabic Mark Transient Reordering; `stch` pieces stretched over the next word (Syriac's abbreviation mark) |
 | Indic | Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam | syllables; base/reph found by asking the font; initial reordering; nukt akhn rphf rkrf pref blwf abvf half pstf vatu cjct one stage each; final reordering; init pres abvs blws psts haln; marks keep advances |
-| USE | Sinhala, Meetei Mayek, Tibetan | USE clusters; locl ccmp nukt akhn; rphf → repha; pref → pre-base vowel; rkrf abvf blwf half pstf vatu cjct; repha forward, pre-base vowels back; abvs blws haln pres psts; marks zeroed before GPOS |
+| USE | Sinhala, Meetei Mayek, Tibetan, Syloti Nagri | the specification's categories (with Microsoft's additional data where it differs) and cluster grammar, symbol clusters, joiners invisible (2026-12-16: "The last five scripts"); locl ccmp nukt akhn; rphf → repha; pref → pre-base vowel; rkrf abvf blwf half pstf vatu cjct; repha forward, pre-base vowels back; abvs blws haln pres psts; marks zeroed before GPOS |
 | Khmer | Khmer | syllables; coeng+RO and pre-base vowels to the front; split vowels as េ + themselves; pref blwf abvf pstf cfar in one stage; pres abvs blws psts |
 | Myanmar | Myanmar (Burmese, Shan, Mon, Karen) | syllables; kinzi after the base, medial ra and pre-base vowel before it, stable sort by position; rphf pref blwf pstf a stage each; pres abvs blws psts; marks zeroed before GPOS |
 | Thai | Thai, Lao | default features; SARA AM split, its NIKHAHIT moved back onto the consonant |
@@ -15791,11 +15791,11 @@ substitution, and they come out exact.
 `lib/shape/testdata/` holds per-script corpora (common words, the
 language's name as Wikipedia's portal writes it, each script's known
 hard cases, labelled), `runs.txt` (corpus × face × script × direction ×
-language), `fonts.txt` (the face paths, one place: the 18 faces
+language), `fonts.txt` (the face paths, one place: the 24 faces
 bundled byte-identical under `assets/fonts/` are read from there, so
 their runs work on any checkout; on system paths stay the faces not
-bundled — Noto Sans Hebrew, Arabic and Thai, Noto Naskh Arabic, Noto
-Nastaliq Urdu, IBM Plex Sans Devanagari — and IBM Plex Sans, whose
+bundled — Noto Sans Hebrew, Arabic and Thai, Noto Naskh Arabic, IBM
+Plex Sans Devanagari — and IBM Plex Sans, whose
 bundled file is another build; an absent face skips its runs with a
 line saying so) and `expect/`: hb-shape's output
 for every line (`--utf8-clusters`, font units), with the HarfBuzz
@@ -15829,7 +15829,13 @@ that differ. HarfBuzz 12.3.2 is the oracle; none of its code is used.
 | Lao | Noto Sans Lao | 38/38 |
 | Khmer | Noto Sans Khmer | 48/48; stress 160/160 |
 | Myanmar (Burmese, Shan) | Noto Sans Myanmar | 52/52; stress 158/160 |
-| **all** | 47 runs | **3633/3653** |
+| Tibetan | Noto Serif Tibetan | 82/82; stress 160/160 |
+| Syloti Nagri | Noto Sans Syloti Nagri | 35/35; stress 160/160 |
+| Syriac | Noto Sans Syriac | 58/58 |
+| Thaana | Noto Sans Thaana | 43/43 |
+| N'Ko | Noto Sans N'Ko | 32/32 |
+| Shahmukhi, Saraiki, Kashmiri, Urdu sentences | Noto Nastaliq Urdu (URD, KSH), IBM Plex Sans Arabic | 20/20 each |
+| **all** | 57 runs | **4263/4283** |
 
 The **stress** corpora (`tools/shape-stress.py`, seeded, checked in) are
 160 random syllable sequences per Brahmic and Southeast Asian script —
@@ -15876,9 +15882,9 @@ legacy `kern` table for fonts without GPOS; Arabic presentation-form
 fallback for fonts without GSUB; Thai PUA fallback for old fonts without
 GSUB; feature variations (`rvrn` substitutes but FeatureVariations
 tables are ignored, as are Device/variation deltas); vertical text;
-Hangul jamo composition (`ljmo vjmo tjmo`); Tibetan, Javanese,
-Balinese and the rest of the USE long tail are routed but not compared
-with hb-shape; CFF-outline (OTTO) fonts work for shaping but CID-keyed
+Hangul jamo composition (`ljmo vjmo tjmo`); Javanese, Balinese and
+the rest of the USE long tail are routed but not compared with
+hb-shape (Tibetan and Syloti Nagri are, since 2026-12-16); CFF-outline (OTTO) fonts work for shaping but CID-keyed
 CFF does not parse in `lib/font.zig`.
 
 ## The web
@@ -20047,6 +20053,227 @@ nothing more at run time.
 - The test faces drew every run left to right, so a right-to-left
   field's text looked shifted by a cell in the first pixel test: the
   fixed faces now draw an rtl run from the right, as a real face does.
+
+### The last five scripts, and Nastaliq by language (as built, 2026-12-16)
+
+The portal's language list, opened, drew 28 characters as boxes after
+right to left landed: Tibetan (bo, dz), Syriac (arc), Thaana (dv),
+Syloti Nagri (syl) and N'Ko (nqo), every one a script with no bundled
+face. They display now in web pages and the toolkit, and Urdu,
+Punjabi in Shahmukhi, Saraiki and Kashmiri are set in Nastaliq when the
+page says so. The portal, from the cache with the list opened: **no
+character without a glyph** (no `had no glyph` line at all; 317 before
+stage 1, 28 before this; beside Chrome:
+`zig-out/webref/www.wikipedia.org-1900x1000-click-samefonts/side.png`).
+
+**The faces** (SIL OFL 1.1, from the Noto packages, each with its
+name-table licence file; `assets/fonts/README`):
+
+| Script | Face | Size | Why this one |
+|---|---|---|---|
+| Tibetan (bo, dz) | Noto Serif Tibetan 2.103 | 610 KB | there is no Noto Sans Tibetan; a serif face is the conventional one. Its line is 2.8 em (hhea 1.466/1.349) |
+| Syriac (arc) | Noto Sans Syriac 3.000 | 74 KB | Estrangela, the unmarked form and Unicode's reference glyphs; Eastern and Western are regional styles (and Western lacks Estrangela's ss01/ss02) |
+| Thaana (dv) | Noto Sans Thaana 3.001 | 27 KB | the only one; GPOS marks, no GSUB |
+| Syloti Nagri (syl) | Noto Sans Syloti Nagri 2.004 | 17 KB | the only one |
+| N'Ko (nqo) | Noto Sans N'Ko 2.004 | 40 KB | the joined face (the "Unjoined" one draws isolated forms) |
+| Arabic in Nastaliq (ur, pnb, skr, ks) | Noto Nastaliq Urdu 4.000 | 253 KB | the user asked for it; its URD and KSH language systems; 2.5 em line |
+
+**What each needed, as hb-shape showed it** (corpora per script in
+`lib/shape/testdata/corpus/`, with their hard cases; seeded stress
+corpora for Tibetan and Syloti Nagri, `tools/shape-stress.py`):
+
+| Script | Shaper | Exact | What had to change |
+|---|---|---|---|
+| Tibetan | USE | 82/82, stress 160/160 | the USE model (below); tsa-phru before the vowels |
+| Syloti Nagri | USE (was default) | 35/35, stress 160/160 | routed to USE; the USE model |
+| Syriac | Arabic | 58/58 | Alaph's fin2/fin3/med2; the abbreviation mark's stretch |
+| Thaana | default, rtl | 43/43 | nothing: GPOS marks on first contact |
+| N'Ko | Arabic | 32/32 | nothing: the Arabic joining model, tone marks by GPOS |
+| Nastaliq (Shahmukhi, Saraiki, Kashmiri, Urdu sentences) | Arabic | 20/20 URD, 20/20 KSH; Plex Arabic 20/20 | a hamza after digits (a U letter took an `isol` mask) |
+
+- *The Universal Shaping Engine was an approximation.* Categories came
+  from Indic_Syllabic_Category and the side of Indic_Positional_Category,
+  and the vowel signs could come in any order. Tibetan's word list passed
+  on first contact; its stress corpus and Syloti Nagri's found 4 + 26
+  lines wrong. The specification's mapping is in `use.classify` now
+  (general category, joining type, the syllabic and positional
+  categories, each position class per kind of sign), with the few
+  values Microsoft's own USE data (IndicSyllabicCategory-Additional,
+  IndicPositionalCategory-Additional) gives differently, as HarfBuzz
+  12.3.2's table has them: Tibetan's vowel signs are classed so that
+  the order normalization leaves them in is the order the grammar
+  wants (ི is "below", ུ "above": ccc 132 sorts before 130 once
+  renumbered), the a-chung is a consonant modifier, the rnam bcad no
+  cluster's, the head marks bases. The grammar is the specification's
+  (`G`): vowels pre, above, below, post in that order or one virama in
+  their place; a vowel-modifier group led by a halant-or-vowel-modifier
+  (Sinhala's al-lakuna is one); final consonants and final modifiers;
+  virama- and sakot-terminated clusters; numerals; and **symbol
+  clusters**: a character no cluster takes (a space, a digit, a tsheg)
+  carries the marks after it, so a vowel sign after a space gets no
+  dotted circle (HarfBuzz's output for `ཀ ྐ` and Sinhala ` ි`, which the
+  old code circled). Joiners, variation selectors and a ZWNJ before a
+  mark are invisible to the grammar, as HarfBuzz filters them. Sinhala
+  and Meetei Mayek, whose categories also moved (al-lakuna, the
+  pre-base two-part vowels, Meetei's final letters as bases, its apun
+  iyek a vowel sign), kept every line they had.
+- *Normalization*: Tibetan's tsa-phru (U+0F39) sorts before the vowel
+  signs and the padma gdan after them (and Tai Tham's sakot after the
+  tone marks), as HarfBuzz renumbers them.
+- *Syriac joining.* Alaph joins only to the letter before it, and its
+  final form depends on that letter: `fina` after a letter that joins,
+  `fin2` after one that does not, `fin3` after Dalath or Rish, `med2`
+  inside a word. The joining pass is now the OpenType Arabic/Syriac
+  specification's state machine with Syriac's two joining groups as
+  columns (`arabic.machine`); every Arabic run kept its agreement, and
+  one Nastaliq line improved (a letter that never joins takes no `isol`
+  mask).
+- *The Syriac abbreviation mark* (U+070F) is drawn as a line over the
+  abbreviated word: Noto Sans Syriac's `stch` splits it into five
+  pieces, two of them repeating; after positioning, the pieces are laid
+  over the advance of the word after it, the repeating ones copied as
+  often as they fit (`arabic.applyStretch`), every piece with no advance.
+- Thaana and N'Ko needed nothing: Thaana is the default shaper right to
+  left with GPOS marks; N'Ko joins by the Arabic model, its digits are
+  right to left by the bidi tables (class R), its tone marks positioned
+  by GPOS.
+
+**Switched on**: `script.shaped` has Tibetan and Syloti Nagri;
+Syriac, Thaana and N'Ko were `.bidi`, met since right to left; the face
+table has the five faces. `lib/shape`'s agreement table ("Shaping")
+has the new runs; 4,263 of 4,283 runs are exact (the 20 are the old
+stress lines).
+
+**Tibetan line breaking.** Tibetan has no spaces between words: a
+sentence is syllables joined by the tsheg (U+0F0B). UAX #14 gives the
+tsheg and the block's other syllable marks class BA (break after) and
+the shads EX: the web engine's word cutter (the dash rule's
+`breaksAfter`) now cuts after a tsheg, the rnam bcad, the paluta and
+the BA marks, and after a shad, but not before a shad or after the
+non-breaking tsheg (GL, U+0F0C): a sentence wraps at syllables, a shad
+never starts a line (`fonts: Tibetan wraps after its tsheg and shad`).
+The toolkit's `wrapText` falls to the last cluster that fits, as for
+Thai.
+
+**Nastaliq by language.** `script.faceForLang(script, lang)` is
+Nastaliq for an Arabic-script run whose language is Urdu, Punjabi in
+Shahmukhi (`pnb`, or `pa-Arab`; plain `pa` is Gurmukhi's), Saraiki or
+Kashmiri, any case and with subtags (`ur-PK`, `ks-Arab-IN`); the web
+engine's face pick asks it before the script's own face, so a letter
+Nastaliq lacks still falls to Plex Sans Arabic. `Computed.lang` already
+reached the runs; nothing else moved. The shaper gets URD or KSH from
+the same tag. Other Arabic-script languages keep Plex Sans Arabic
+(Naskh), and so does Arabic-script text with no `lang`: a page that
+gives no hint is set in the style most sites fall back to — Naskh
+unless the language says otherwise. Chrome, without a hint, takes its
+fontconfig's fallback for the system locale; with moss's faces alone
+(below) that is Naskh too once the harness says so.
+
+*The toolkit* has no per-string language. The session's locale is the
+natural source (a Urdu session wants Nastaliq labels), but fontsvc does
+not talk to `localesvc`: a session pushes the font layer and the locale
+separately, so wiring it is a protocol change in fontsvc (a language in
+the `reconfigure` layer, or a cap on localesvc), and another change was
+reworking fontsvc's protocol at the time. The toolkit stays on Naskh for
+every Arabic-script string (`fontsvc`'s pick uses `faceFor`); ROADMAP
+keeps it open.
+
+**Line height, and ink outside the line.** Noto Nastaliq Urdu's hhea is
+1.904/0.596 em (2.5 em; Plex Sans Arabic 1.5): a line of
+`line-height: normal` grows by the fallback rule already in place, and
+Chrome's does the same — measured with the same faces (`webref
+--same-fonts`, `boot/web/urdu.html`, 18 px): an Urdu line is 43.6 px
+here and 45.0 in Chrome, Naskh lines 25.6 and 27.0, the same 1.4 px
+every line has (`normal` is 1.2 em here, the face's own in Chrome); a
+three-line paragraph 130.8 / 135.0. A fixed `line-height` does not grow,
+and the cascades overlap the next line in both (22 px lines: 44.0 /
+44.0). But its outlines reach past its own metrics: the face's bounding
+box is −1.382/+1.808 em (ﷺ, U+FDFA, an everyday sign in Urdu text, is
+that deep), while the cull inks, the band repaints' line reach and the
+damage rects allowed a glyph a font size past its fragment. One helper
+now says how far text ink can reach (`layout.glyphReach`): a font size
+and 2 px, a quarter more for text in a Nastaliq language, used by
+`cull`, `paint.glyphRows`, `damage` and the scroll's pin tests. The
+"bands equal whole paints" test has a 40 px Nastaliq line with ﷺ at a
+10 px line height (it fails with the old reach: a band left the sign's
+tail cut), and a Nastaliq line changing colour repaints like a whole
+paint.
+
+**Against Chrome** (`tools/webref --same-fonts`, 18 px, widths of each
+line's span; line height of its paragraph):
+
+| Line | width moss / Chrome (Δ) | line height moss / Chrome (Δ) |
+|---|---|---|
+| Tibetan (`scripts.html`) | 263.6 / 265.0 (−1.4) | 48.6 / 50.0 (−1.4) |
+| Dzongkha | 111.3 / 112.0 (−0.7) | 48.6 / 50.0 (−1.4) |
+| Syriac (with the abbreviation mark) | 259.0 / 259.0 (0.0) | 25.6 / 27.0 (−1.4) |
+| Thaana | 118.2 / 119.0 (−0.8) | 25.6 / 27.0 (−1.4) |
+| Syloti Nagri | 118.5 / 119.0 (−0.5) | 22.6 / 24.0 (−1.4) |
+| N'Ko (with digits) | 165.5 / 165.0 (+0.5) | 22.6 / 24.0 (−1.4) |
+| Urdu, Nastaliq | 201.2 / 195.0 (+6.2) | 43.6 / 45.0 (−1.4) |
+| Urdu line (`urdu.html`) | 125.9 / 124.0 (+1.9) | 43.6 / 45.0 (−1.4) |
+| Shahmukhi | 213.8 / 214.0 (−0.2) | 43.6 / 45.0 (−1.4) |
+| Saraiki | 96.3 / 97.0 (−0.7) | 43.6 / 45.0 (−1.4) |
+| Kashmiri | 60.9 / 60.0 (+0.9) | 43.6 / 45.0 (−1.4) |
+| Arabic (Naskh) | 78.6 / 82.0 (−3.4) | 25.6 / 27.0 (−1.4) |
+| Urdu with no lang (Naskh) | 143.7 / 145.0 (−1.3) | 25.6 / 27.0 (−1.4) |
+| Urdu word in an English line | 26.2 / 26.0 (+0.2) | 43.6 / 45.0 (−1.4) |
+| 3-line Urdu paragraph, 420 px | — | 130.8 / 135.0 (3 lines each) |
+| fixed 22 px line height | — | 44.0 / 44.0 |
+
+Pictures: `zig-out/webref/www.moss.test_8080_scripts.html-900x1000-samefonts/side.png`
+and `…urdu.html-900x1000-samefonts/side.png`. Every word of the Urdu
+paragraphs is within 1 px of Chrome's alone; whole lines are not: Chrome
+sets the space between two Nastaliq words in Nastaliq, shaped in its
+context (about 2.6 px at 18 px against Plex Sans's 4.25), where moss
+measures a space item in the asked-for face, so a line of 18 spaces is
+34 px wider here and the second paragraph wraps in three lines to
+Chrome's two. It is the cause the Devanagari lines' 2–7 px already have
+(ROADMAP residual: a space between two words of a script face measured
+in that face).
+
+*The harness.* With Nastaliq among moss's faces, `webref --same-fonts`
+gave Chrome a fontconfig whose fallback ranked Nastaliq first for every
+Arabic-script language (and for text with no language): Arabic lines
+came out Nastaliq in Chrome. The fontconfig now appends Plex Sans Arabic
+for every fallback lookup and Noto Nastaliq Urdu before it for ur, pnb,
+skr and ks, so Chrome's fallback lands where moss's does; the
+right-to-left fixture's Arabic is Naskh on both sides again, and its
+Urdu line (`lang=ur`) Nastaliq on both.
+
+**Cost.** The faces are 1.02 MB of the boot archive (in memory for the
+machine's life, as every face is). A page pays for a face only when its
+text needs it: the host reads the file once into a shared buffer
+(charged to the shared-buffer account, once per host), and each page
+that uses it maps it — one of its 64 mapping windows plus page-table
+pages: Tibetan 610 KB, Nastaliq 253 KB, Syriac 74 KB, N'Ko 40 KB,
+Thaana 27 KB, Syloti Nagri 17 KB. The portal's list uses all six:
+6 more windows (the stage-1 scripts were 14; right to left added
+Hebrew and Arabic). fontsvc parses a face from the archive in place
+(no copy) the first time a string needs it. Image sizes (aarch64,
+against 539acac): the page domain +12 KB text, +0.2 KB rodata, +2.3 KB
+BSS (six more face slots); fontsvc +9 KB text, +0.7 KB rodata, +2.3 KB
+BSS. The Pi's `kernel8.img` 78,880,784 → 79,958,032 bytes (+1.08 MB:
+the six faces' 1.02 MB and the code).
+
+*Lessons.*
+- A word list passes what its author understood. Tibetan's 82 words
+  agreed with HarfBuzz on the old USE approximation; the seeded stress
+  corpus found the vowel order, the tsa-phru's place and the dotted
+  circles, and Syloti Nagri's found the rest. Generate the stress
+  corpus before believing a word list.
+- HarfBuzz's own source was on the machine all along
+  (`/var/cache/distfiles/harfbuzz-12.3.2.tar.xz`): the specification's
+  categories for Tibetan are not derivable from the Unicode properties
+  (Microsoft's override data moves ི "below" and ུ "above"), and only
+  its generated table says so. Reading the oracle's data beats
+  inferring it from outputs; the code here stays ours.
+- A face's metrics are not its ink: Nastaliq's hhea descent is 0.6 em
+  and its outlines reach 1.38 em. Everything that asks where text ink
+  can be must ask one place.
+- The comparison harness must pick fallbacks as moss does, or it
+  measures fontconfig: adding a face to the shared directory changed
+  Chrome's fallback for every Arabic page.
 
 ### The run-based entry point (settled 2026-12-15; stage 1's types)
 

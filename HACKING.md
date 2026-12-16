@@ -972,8 +972,13 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   (fonts), transforms, elements boxed in one engine only, and the
   requests refused as uncached; `side.png` is moss | Chrome | the
   pixels that differ, the top causes boxed and numbered.
-  `--same-fonts` gives Chrome a fontconfig of moss's three faces only,
-  which halves the font noise. `--compare-only` redoes the report
+  `--same-fonts` gives Chrome a fontconfig of moss's faces only (the
+  system faces and every script face of `assets/fonts/`, its fallbacks
+  ranked as moss picks them: Arabic in Plex Sans Arabic, Nastaliq first
+  for ur/pnb/skr/ks), which halves the font noise. A fixture page under
+  `boot/web/` is compared by seeding the webshot cache with it under its
+  `http://www.moss.test:8080/` URL (FNV-1a of the URL names the `.body`
+  and `.meta`, as `webshot`'s `fetch` writes them). `--compare-only` redoes the report
   from the last run. It cannot see paint (colour, `filter`, glyph
   coverage), hover, scrolling, or an animation mid-flight; a missing
   subresource is refused on both sides, never fetched — render the page
