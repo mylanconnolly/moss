@@ -3329,7 +3329,7 @@ fn measureWidths(l: *Layout, id: BoxId, contents_only: bool) Error!Widths {
                     word += it.min_w orelse it.w;
                     if (it.kind == .atomic or it.kind == .text) {
                         min = @max(min, word);
-                        if (it.kind == .atomic) word = 0;
+                        if (it.kind == .atomic or (it.kind == .text and !it.no_break and endsWithBreakAfter(it.text))) word = 0;
                     }
                 },
                 .space => {
@@ -3454,6 +3454,30 @@ const Item = struct {
 };
 
 /// Whether a break may occur between two ideographs (each is a word).
+/// A break opportunity after a dash inside a word (UAX #14: after a
+/// hyphen or en dash, class BA, and an em dash, B2; after a
+/// hyphen-minus, HY, unless a digit follows, as in "-5"): the portal's
+/// "Emigliàn–Rumagnòl" wrapped at its dash in Chrome and overflowed its
+/// column here, putting the language list one column off (2026-12-15).
+/// `next` is the byte after the dash; a dash that starts the word is
+/// not a break (the caller checks).
+fn breaksAfter(cp: u21, next: u8) bool {
+    return switch (cp) {
+        0x2010, 0x2012, 0x2013, 0x2014 => true,
+        '-' => !std.ascii.isDigit(next) and next != '-',
+        else => false,
+    };
+}
+
+fn endsWithBreakAfter(text: []const u8) bool {
+    if (text.len < 2) return false;
+    var i: usize = text.len - 1;
+    while (i > 0 and (text[i] & 0xc0) == 0x80) i -= 1;
+    if (i == 0) return false;
+    const cp = std.unicode.utf8Decode(text[i..]) catch return false;
+    return breaksAfter(cp, 'a');
+}
+
 fn isCjk(cp: u21) bool {
     return (cp >= 0x2e80 and cp <= 0x9fff) or (cp >= 0xac00 and cp <= 0xd7af) or (cp >= 0xf900 and cp <= 0xfaff) or (cp >= 0xff00 and cp <= 0xffef) or (cp >= 0x3000 and cp <= 0x30ff) or (cp >= 0x20000 and cp <= 0x2ffff);
 }
@@ -3582,6 +3606,7 @@ fn textItems(l: *Layout, id: BoxId, fonts: Fonts, items: *std.ArrayList(Item), p
             if (j > i and isCjk(cp)) break;
             j += cl;
             if (isCjk(cp)) break;
+            if (j > i + cl and j < text.len and breaksAfter(cp, text[j])) break;
         }
         const word = text[i..j];
         try items.append(sa(l), .{ .kind = .text, .box = id, .text = word, .w = fonts.advance(font, word), .h = m.ascent + m.descent, .baseline = m.ascent, .no_break = no_break });
@@ -3994,7 +4019,7 @@ noinline fn layoutInlineContent(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
             try pending.append(sa(l), .{ .item = it, .x = x, .item_index_after = consumed + 1 });
             x += it.w;
             if (it.kind == .space and !it.no_break) last_break = pending.items.len - 1;
-            if (it.kind == .text and !it.no_break and endsWithCjk(it.text)) last_break = pending.items.len - 1;
+            if (it.kind == .text and !it.no_break and (endsWithCjk(it.text) or endsWithBreakAfter(it.text))) last_break = pending.items.len - 1;
             if (it.kind == .atomic and atomicWraps(l, it.box)) last_break = pending.items.len - 1;
             if (it.kind == .inline_open) try line_open.append(sa(l), it.box);
             if (it.kind == .inline_close) {
@@ -6227,4 +6252,27 @@ test "layout: an inline broken by blocks still covers them" {
     for (0..l.boxes.len) |i| if (l.boxes.get(i).node == boxOf(l, l.doc, "#n").node) {
         try std.testing.expect(hoistedRect(l, @intCast(i)) == null);
     };
+}
+
+// ------------------------------------------- column balancing
+
+// The portal's language list was balanced exactly as Chrome balances it
+// wherever the items were as tall; it went one column off because
+// "Emigliàn–Rumagnòl" wrapped at its en dash in Chrome (an item two
+// lines tall) and overflowed its column here (one line).
+test "layout: a line may break after a dash inside a word" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0;font-size:16px;line-height:20px'>" ++
+        "<div id=en style='width:80px'>aaaa\u{2013}bbbbbb</div><div id=hy style='width:80px'>aaaa-bbbbbb</div>" ++
+        "<div id=num style='width:40px'>aa-55555</div><div id=lead style='width:40px'>-aaaaaa</div>" ++
+        "<div style='width:0'><span id=f style='float:left'>aaa-bbbb</span></div>", 400);
+    try std.testing.expectEqual(@as(f64, 40), boxOf(l, l.doc, "#en").h);
+    try std.testing.expectEqual(@as(f64, 40), boxOf(l, l.doc, "#hy").h);
+    // Not before a digit, not after a leading dash.
+    try std.testing.expectEqual(@as(f64, 20), boxOf(l, l.doc, "#num").h);
+    try std.testing.expectEqual(@as(f64, 20), boxOf(l, l.doc, "#lead").h);
+    // The min-content width breaks there too: "bbbb" is the widest piece.
+    try std.testing.expectEqual(@as(f64, 32), boxOf(l, l.doc, "#f").w);
 }
