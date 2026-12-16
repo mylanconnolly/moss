@@ -63,7 +63,31 @@ pub fn validatePath(path: []const u8) Error!void {
 
 pub fn validateText(data: []const u8) Error!void {
     if (data.len > max_bytes) return error.TooLarge;
-    if (std.mem.indexOfScalar(u8, data, 0) != null or !std.unicode.utf8ValidateSlice(data)) return error.NotText;
+    if (!mostlyUtf8(data)) return error.NotText;
+}
+
+/// Text is UTF-8 with no NUL, allowing a few bytes that are not UTF-8 —
+/// at most one in sixteen: an old file's Latin-1 letters, a stray byte
+/// from a tool. The Editor keeps such a byte as it is, shows it as
+/// U+FFFD, and saves it back unchanged (2026-12-16; before, one such
+/// byte refused the file). A picture, an archive or a program has NULs
+/// or far more than that, and is still not text.
+pub fn mostlyUtf8(data: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, data, 0) != null) return false;
+    var bad: usize = 0;
+    var i: usize = 0;
+    while (i < data.len) {
+        if (data[i] < 0x80) {
+            i += 1;
+            continue;
+        }
+        const n = std.unicode.utf8ByteSequenceLength(data[i]) catch 0;
+        if (n == 0 or i + n > data.len or !std.unicode.utf8ValidateSlice(data[i .. i + n])) {
+            bad += 1;
+            i += 1;
+        } else i += n;
+    }
+    return bad * 16 <= data.len;
 }
 
 /// Whether the start of a file (`head`, which may end inside a
@@ -83,7 +107,7 @@ pub fn headIsText(head: []const u8) bool {
         const need: usize = if (lead & 0xe0 == 0xc0) 2 else if (lead & 0xf0 == 0xe0) 3 else if (lead & 0xf8 == 0xf0) 4 else 0;
         if (need > back + 1) end -= 1 else end = head.len;
     } else end = head.len;
-    return std.unicode.utf8ValidateSlice(head[0..end]);
+    return mostlyUtf8(head[0..end]);
 }
 
 /// What a staged part is: text, checked as a document is, or bytes,
@@ -326,6 +350,9 @@ test "editor file paths stay relative and text stays valid" {
     try std.testing.expectError(error.NotText, validateText("\xc0\x80"));
     try std.testing.expectError(error.NotText, validateText("\xf0\x9f"));
     try std.testing.expectError(error.TooLarge, validateText(&([_]u8{'a'} ** (max_bytes + 1))));
+    // A Latin-1 file: a few bytes that are not UTF-8 are still text.
+    try validateText("Caf\xe9 au lait, cr\xe8me br\xfbl\xe9e: the menu of an old file, written before UTF-8 was the rule here.\n");
+    try std.testing.expectError(error.NotText, validateText("\xe9\xe8\xfb\xe9 short"));
 }
 
 test "the head of a file says whether it could be text" {

@@ -19,6 +19,7 @@ pub const fabcert = @import("fabcert.zig");
 /// The Unicode Bidirectional Algorithm (UAX #9): levels, visual runs,
 /// caret and selection maps for right-to-left text.
 pub const bidi = @import("bidi.zig");
+pub const grapheme = @import("grapheme.zig");
 pub const font = @import("font.zig");
 pub const script = @import("script.zig");
 /// Text shaping: OpenType layout and the script shapers.

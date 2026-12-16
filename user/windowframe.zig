@@ -17,6 +17,7 @@ const std = @import("std");
 const shared = @import("shared");
 const ui = @import("mosslib").ui;
 const textrun = @import("mosslib").textrun;
+const grapheme = @import("mosslib").grapheme;
 const usys = @import("usys.zig");
 const font = shared.font8x16;
 
@@ -323,12 +324,36 @@ fn drawGlyph(cx: usize, cy: usize, ch: u8, fg: u32, bg: u32) void {
 
 /// Draw a string at (x, y) with a foreground and background colour, one
 /// 16x32 glyph cell per character, clipped to the window (bitmap fallback).
+/// The bitmap face has ASCII only: a cluster beyond it is a `?` in as
+/// many cells as the cluster is wide (lib/grapheme.zig), so a string
+/// measures (`strW`) and draws in the same cells, one per character
+/// rather than one per byte.
 fn drawTextBitmap(x: usize, y: usize, s: []const u8, fg: u32, bg: u32) void {
-    for (s, 0..) |ch, i| {
-        const cx = x + i * gw;
-        if (cx + gw > win_w or y + gh > win_h) break;
-        drawGlyph(cx, y, ch, fg, bg);
+    var i: usize = 0;
+    var col: usize = 0;
+    while (i < s.len) {
+        const c = grapheme.next(s, i);
+        const ascii = c.len == 1 and s[i] < 0x80;
+        const cells: usize = if (ascii) 1 else c.width;
+        for (0..cells) |k| {
+            const cx = x + (col + k) * gw;
+            if (cx + gw > win_w or y + gh > win_h) return;
+            drawGlyph(cx, y, if (ascii) s[i] else if (k == 0) '?' else ' ', fg, bg);
+        }
+        col += cells;
+        i += c.len;
     }
+}
+
+fn bitmapW(s: []const u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = grapheme.next(s, i);
+        n += if (c.len == 1 and s[i] < 0x80) 1 else c.width;
+        i += c.len;
+    }
+    return n * gw;
 }
 
 // ------------------------------------------------ system font (fontsvc)
@@ -505,7 +530,7 @@ fn blitRun(x0: usize, by: usize, count: usize, fg: u32) void {
 /// The pixel width of `s` in `role`.
 pub fn strW(role: u64, s: []const u8) usize {
     if (font_ok) return fontLayout(role, s).w;
-    return s.len * gw;
+    return bitmapW(s);
 }
 
 /// The line height of `role` (row-to-row advance).
@@ -523,6 +548,34 @@ pub fn drawStr(x: usize, y_top: usize, role: u64, s: []const u8, fg: u32, bg: u3
     } else {
         drawTextBitmap(x, y_top, s, fg, bg);
     }
+}
+
+/// Draw one cluster (or a short run) of `s` in `role` fitted to a box `w`
+/// pixels wide at (x, y_top): a grid's cell or cells. Laid out at the
+/// role's size, centred when it is narrower; laid out again smaller (in
+/// proportion, never under half size) when it is wider, so a glyph from
+/// a fallback face (a Korean syllable in two mono cells, a Devanagari
+/// conjunct in one) never spills into the next cell. Left to right: a
+/// grid keeps its text in logical order.
+pub fn drawStrFit(x: usize, y_top: usize, w: usize, role: u64, s: []const u8, fg: u32, bg: u32) void {
+    if (!font_ok) return drawTextBitmap(x, y_top, s, fg, bg);
+    const lrole = shared.layoutRole(role, .ltr);
+    const size = role_px[role];
+    var l = fontLayoutPx(lrole, size, s);
+    if (l.w > w and w > 0 and size > 0) l = fontLayoutPx(lrole, @max(size / 2, size * w / l.w), s);
+    blitRun(x + (w -| l.w) / 2, y_top + role_asc[role], l.count, fg);
+}
+
+fn fontLayoutPx(role: u64, size: u64, s: []const u8) struct { w: usize, count: usize } {
+    const len = @min(s.len, font_buf_len);
+    @memcpy(font_buf[0..len], s[0..len]);
+    return switch (usys.callTyped(shared.FontReq, shared.FontResp, font_chan, .{ .layout = .{ .role = role, .px = size, .len = len } }, 0)) {
+        .ok => |rep| switch (rep) {
+            .laid => |l| .{ .w = shared.unpackHi(l.pen), .count = @intCast(l.count) },
+            else => .{ .w = 0, .count = 0 },
+        },
+        .err => .{ .w = 0, .count = 0 },
+    };
 }
 
 /// Draw `s` in `role`, truncated with an ellipsis to fit `maxw` pixels.

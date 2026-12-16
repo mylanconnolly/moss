@@ -169,6 +169,23 @@ fn drawRun(x: usize, y: usize, text: []const u8, selected: bool, width: usize, i
     if (selected) wf.fillRect(x, y, width, line_h, bg) else noteInk(ink);
     wf.drawStr(x, y, mono, text, if (selected) wf.pal.primary_ink else ink, bg);
 }
+/// One cluster in its cells (`cellStep`'s width), fitted there by the
+/// frame (`drawStrFit`). A malformed byte the file holds is shown as
+/// U+FFFD and a control as its Control Pictures sign; both stay in the
+/// text as they were, and are saved so.
+fn drawCluster(x: usize, y: usize, text: []const u8, selected: bool, width: usize, ink: u32) void {
+    const bg = if (selected) wf.pal.primary else wf.pal.bg;
+    if (selected) wf.fillRect(x, y, width, line_h, bg);
+    var sign: [4]u8 = undefined;
+    const d = ml.grapheme.decode(text, 0);
+    const glyph: []const u8 = if (d.cp == 0xfffd and d.len == 1)
+        "\u{fffd}"
+    else if (text.len == 1 and text[0] < 0x20)
+        sign[0 .. std.unicode.utf8Encode(0x2400 + @as(u21, text[0]), &sign) catch 0]
+    else
+        text;
+    wf.drawStrFit(x, y, width, mono, glyph, if (selected) wf.pal.primary_ink else ink, bg);
+}
 fn drawLine(index: usize, y: usize) void {
     const s = active.ed.buffer.lineSlice(index);
     var b: [4096]u8 = undefined;
@@ -198,6 +215,22 @@ fn drawLine(index: usize, y: usize) void {
             const yes = if (selection) |r| !core.Pos.lessThan(.{ .line = index, .col = i }, r.start) and core.Pos.lessThan(.{ .line = index, .col = i }, r.end) else false;
             const class: ml.syntax.Class = if (span) |sp| (if (sp.start <= i) sp.class else .plain) else .plain;
             const want = ml.syntax.ink(&wf.pal, class);
+            // A cluster beyond ASCII is drawn alone, fitted to its own
+            // cells: its glyph may come from a fallback face whose advance
+            // is not the mono cell's, and the caret, the selection and
+            // the next character are placed by cells.
+            if (end - i > 1 or s[i] >= 0x80 or (s[i] < 0x20 and s[i] != '\t')) {
+                if (started) {
+                    drawRun(area.x + gutter + (run_start - active.left) * cell, y, b[0..n], selected, (col - run_start) * cell, ink);
+                    n = 0;
+                    started = false;
+                }
+                if (!yes) noteInk(want);
+                drawCluster(area.x + gutter + (col - active.left) * cell, y, s[i..end], yes, (nc - col) * cell, want);
+                col = nc;
+                i = end;
+                continue;
+            }
             if (started and (yes != selected or (!yes and want != ink))) {
                 drawRun(area.x + gutter + (run_start - active.left) * cell, y, b[0..n], selected, (col - run_start) * cell, ink);
                 n = 0;

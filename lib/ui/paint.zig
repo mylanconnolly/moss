@@ -150,16 +150,20 @@ pub fn fieldRoom(w: usize) usize {
 /// advanced here and remembered), the selection as an inverted run, and
 /// a caret bar when focused.
 pub fn field(b: Brush, r: Rect, ed: anytype, style: FieldStyle) void {
+    if (style.secret) return secretField(b, r, ed, style);
+    fieldText(b, r, ed, style);
+}
+
+fn fieldText(b: Brush, r: Rect, ed: anytype, style: FieldStyle) void {
     const p = b.pal;
     const focused = style.focused and !style.disabled;
     const bg = if (style.disabled) p.surface else p.field_bg;
     const ink = if (style.disabled) p.text_muted else p.text;
     b.canvas.panel(r.x, r.y, r.w, r.h, control.radius, bg, if (focused) p.focus else p.border, if (focused) p.focus_w else p.border_w);
     const room = fieldRoom(r.w);
-    var dots: [@TypeOf(ed.*).capacity]u8 = @splat('*');
-    const shown: []const u8 = if (style.secret) dots[0..ed.len] else ed.buf[0..ed.len];
+    const shown: []const u8 = ed.buf[0..ed.len];
     // Right-to-left letters in it: the text as a bidi line.
-    if (!style.secret) {
+    {
         var cells: [field_window + 1]textrun.Cell = undefined;
         if (fieldBidi(b, room, shown, .{ .offset = ed.cursor, .bias = ed.bias }, &cells)) |fb| return fieldBidiPaint(b, r, ed, fb, focused, ink, bg);
     }
@@ -199,6 +203,52 @@ pub fn field(b: Brush, r: Rect, ed: anytype, style: FieldStyle) void {
         b.face.draw(b.canvas, sx + sw, y, .ui, shown[hi..last], p.text, p.field_bg);
     } else b.face.draw(b.canvas, x, y, .ui, shown[ed.first..last], ink, bg);
     if (focused) b.canvas.fillRect(x + xAt(stops, ed.first, ed.cursor), y, 2, b.line(), p.focus);
+}
+
+/// A password field: a `*` for each character of the text (each code
+/// point — what GTK, Chrome and Android show — not each byte, which
+/// told a reader how many bytes a non-ASCII password has), with the
+/// caret, the selection and the scroll mapped onto them. Never the text.
+fn secretField(b: Brush, r: Rect, ed: anytype, style: FieldStyle) void {
+    const Masked = struct {
+        pub const capacity = @TypeOf(ed.*).capacity;
+        buf: [capacity]u8 = @splat('*'),
+        len: usize = 0,
+        cursor: usize = 0,
+        anchor: usize = 0,
+        first: usize = 0,
+        bias: textrun.Bias = .next,
+        pub fn low(m: *const @This()) usize {
+            return @min(m.cursor, m.anchor);
+        }
+        pub fn high(m: *const @This()) usize {
+            return @max(m.cursor, m.anchor);
+        }
+    };
+    const pw = ed.buf[0..ed.len];
+    var m: Masked = .{
+        .len = codePoints(pw[0..]),
+        .cursor = codePoints(pw[0..@min(ed.cursor, pw.len)]),
+        .anchor = codePoints(pw[0..@min(ed.anchor, pw.len)]),
+        .first = codePoints(pw[0..@min(ed.first, pw.len)]),
+    };
+    // Straight to the text's painter: `field` again would instantiate
+    // a masked field of the masked field, without end.
+    fieldText(b, r, &m, style);
+    // The scroll is remembered in the text's own offsets.
+    var i: usize = 0;
+    var k: usize = 0;
+    while (i < pw.len and k < m.first) : (i += 1) {
+        if (pw[i] & 0xc0 != 0x80) k += 1;
+    }
+    while (i < pw.len and pw[i] & 0xc0 == 0x80) i += 1;
+    ed.first = i;
+}
+
+fn codePoints(s: []const u8) usize {
+    var n: usize = 0;
+    for (s) |c| n += @intFromBool(c & 0xc0 != 0x80);
+    return n;
 }
 
 /// A field whose text holds right-to-left letters, as displayed: its
@@ -1198,6 +1248,15 @@ test "a field paints its text, its selection inverted, and a caret only when foc
     ed.seed("*******");
     field(b, r, &ed, .{});
     try std.testing.expectEqual(dots_ink, countColor(&bench.canvas, r, b.pal.text));
+    // One dot a character, not a byte: "pässwörd" is eight dots.
+    bench.canvas.fillAll(0x010101);
+    ed.seed("p\xc3\xa4ssw\xc3\xb6rd");
+    field(b, r, &ed, .{ .secret = true });
+    const eight = countColor(&bench.canvas, r, b.pal.text);
+    bench.canvas.fillAll(0x010101);
+    ed.seed("********");
+    field(b, r, &ed, .{});
+    try std.testing.expectEqual(eight, countColor(&bench.canvas, r, b.pal.text));
 }
 
 test "a disabled field keeps its text, muted, on the plain surface, and never shows focus" {

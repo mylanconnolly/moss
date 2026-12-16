@@ -358,6 +358,131 @@ fn genBidi(gpa: std.mem.Allocator, dir: []const u8, out_path: []const u8) !u8 {
     return 0;
 }
 
+/// The Grapheme_Cluster_Break values in the order lib/grapheme.zig's
+/// `Gcb` declares them.
+const gcb_names = [_][]const u8{ "Other", "CR", "LF", "Control", "Extend", "ZWJ", "Regional_Indicator", "Prepend", "SpacingMark", "L", "V", "T", "LV", "LVT" };
+
+/// `ucdgen grapheme [dir] [out]`: the text-segmentation and cell-width
+/// tables lib/grapheme.zig reads (extended grapheme clusters, UAX #29;
+/// East Asian Width, UAX #11, with emoji presentation), from a UCD
+/// directory — by default the system's /usr/share/unicode-data, whose
+/// auxiliary/GraphemeBreakTest.txt the library's conformance test reads.
+/// Reads auxiliary/GraphemeBreakProperty.txt, emoji/emoji-data.txt
+/// (Extended_Pictographic, Emoji_Presentation), DerivedCoreProperties.txt
+/// (InCB, Default_Ignorable_Code_Point) and EastAsianWidth.txt, and
+/// writes Zig source: every maximal run of one property set as
+/// `start << 11 | props` (props: bits 0-3 the break property, bit 4
+/// Extended_Pictographic, bits 5-6 InCB — 1 Linker, 2 Consonant, 3
+/// Extend — bits 7-8 the code point's cells, 0, 1 or 2).
+fn genGrapheme(gpa: std.mem.Allocator, dir: []const u8, out_path: []const u8) !u8 {
+    var g = Gen{ .gpa = gpa, .dir = dir };
+    const n_cp = 0x110000;
+    const gcb = try gpa.alloc(u4, n_cp);
+    @memset(gcb, 0);
+    const pict = try gpa.alloc(bool, n_cp);
+    @memset(pict, false);
+    const pres = try gpa.alloc(bool, n_cp);
+    @memset(pres, false);
+    const incb = try gpa.alloc(u2, n_cp);
+    @memset(incb, 0);
+    const wide = try gpa.alloc(bool, n_cp);
+    @memset(wide, false);
+    const ignorable = try gpa.alloc(bool, n_cp);
+    @memset(ignorable, false);
+    var version: []const u8 = "?";
+    // "range ; value [; value]" lines, @missing lines applied first.
+    const Walk = struct {
+        fn each(gen: *Gen, sub: []const u8, ver: ?*[]const u8, ctx: anytype, comptime f: fn (@TypeOf(ctx), Range, []const u8, []const u8) anyerror!void) !void {
+            const text = try gen.read(sub);
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |raw| {
+                const line = std.mem.trim(u8, raw, " \t\r");
+                if (ver) |v| if (std.mem.startsWith(u8, line, "# GraphemeBreakProperty-")) {
+                    v.* = line["# GraphemeBreakProperty-".len .. line.len - ".txt".len];
+                };
+                const missing = "# @missing:";
+                const body = if (std.mem.startsWith(u8, line, missing)) line[missing.len..] else if (std.mem.indexOfScalar(u8, line, '#')) |i| line[0..i] else line;
+                var it = std.mem.splitScalar(u8, body, ';');
+                const r = Gen.parseRange(it.next() orelse continue) orelse continue;
+                const a = std.mem.trim(u8, it.next() orelse continue, " \t\r");
+                const b2 = std.mem.trim(u8, it.next() orelse "", " \t\r");
+                try f(ctx, r, a, b2);
+            }
+        }
+    };
+    const Ctx = struct { gcb: []u4, pict: []bool, pres: []bool, incb: []u2, wide: []bool, ign: []bool };
+    const c = Ctx{ .gcb = gcb, .pict = pict, .pres = pres, .incb = incb, .wide = wide, .ign = ignorable };
+    try Walk.each(&g, "auxiliary/GraphemeBreakProperty.txt", &version, c, struct {
+        fn f(x: Ctx, r: Range, v: []const u8, _: []const u8) !void {
+            for (gcb_names, 0..) |nm, i| if (std.mem.eql(u8, nm, v)) {
+                @memset(x.gcb[r.lo .. r.hi + 1], @intCast(i));
+                return;
+            };
+            return error.UnknownGcb;
+        }
+    }.f);
+    try Walk.each(&g, "emoji/emoji-data.txt", null, c, struct {
+        fn f(x: Ctx, r: Range, v: []const u8, _: []const u8) !void {
+            if (std.mem.eql(u8, v, "Extended_Pictographic")) @memset(x.pict[r.lo .. r.hi + 1], true);
+            if (std.mem.eql(u8, v, "Emoji_Presentation")) @memset(x.pres[r.lo .. r.hi + 1], true);
+        }
+    }.f);
+    try Walk.each(&g, "DerivedCoreProperties.txt", null, c, struct {
+        fn f(x: Ctx, r: Range, v: []const u8, val: []const u8) !void {
+            if (std.mem.eql(u8, v, "Default_Ignorable_Code_Point")) @memset(x.ign[r.lo .. r.hi + 1], true);
+            if (!std.mem.eql(u8, v, "InCB")) return;
+            const k: u2 = if (std.mem.eql(u8, val, "Linker")) 1 else if (std.mem.eql(u8, val, "Consonant")) 2 else if (std.mem.eql(u8, val, "Extend")) 3 else 0;
+            @memset(x.incb[r.lo .. r.hi + 1], k);
+        }
+    }.f);
+    try Walk.each(&g, "EastAsianWidth.txt", null, c, struct {
+        fn f(x: Ctx, r: Range, v: []const u8, _: []const u8) !void {
+            @memset(x.wide[r.lo .. r.hi + 1], std.mem.eql(u8, v, "W") or std.mem.eql(u8, v, "F"));
+        }
+    }.f);
+    var out: std.ArrayList(u8) = .empty;
+    const w = struct {
+        fn print(o: *std.ArrayList(u8), a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
+            const s = try std.fmt.allocPrint(a, fmt, args);
+            try o.appendSlice(a, s);
+        }
+    }.print;
+    try w(&out, gpa,
+        \\//! Generated by `zig build ucdgen -- grapheme` (tools/ucdgen.zig) from
+        \\//! the Unicode {s} character database in {s}. Do not edit.
+        \\//! lib/grapheme.zig reads these; the break-property indices are its
+        \\//! `Gcb` order.
+        \\
+        \\pub const unicode_version = "{s}";
+        \\
+        \\/// Every maximal run of one property set, sorted: `start << 11 |
+        \\/// props`, props bits 0-3 Grapheme_Cluster_Break, bit 4
+        \\/// Extended_Pictographic, bits 5-6 InCB (1 Linker, 2 Consonant,
+        \\/// 3 Extend), bits 7-8 the code point's cells (0, 1 or 2). A run
+        \\/// lasts until the next entry's start.
+        \\pub const runs = [_]u32{{
+    , .{ version, dir, version });
+    var nruns: usize = 0;
+    var prev: u32 = 0xffff_ffff;
+    var cp: u32 = 0;
+    while (cp < n_cp) : (cp += 1) {
+        const b = gcb[cp];
+        // Cells: wide (East Asian Wide/Fullwidth, or emoji presentation)
+        // 2; what joins a cluster or is never drawn 0; the rest 1.
+        const cells: u32 = if (wide[cp] or pres[cp]) 2 else if (b == 3 or b == 1 or b == 2 or b == 4 or b == 5 or b == 10 or b == 11 or ignorable[cp]) 0 else 1;
+        const props: u32 = @as(u32, b) | (@as(u32, @intFromBool(pict[cp])) << 4) | (@as(u32, incb[cp]) << 5) | (cells << 7);
+        if (props == prev) continue;
+        prev = props;
+        if (nruns % 8 == 0) try w(&out, gpa, "\n   ", .{});
+        try w(&out, gpa, " 0x{x:0>8},", .{(cp << 11) | props});
+        nruns += 1;
+    }
+    try w(&out, gpa, "\n}};\n", .{});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = out.items });
+    std.debug.print("ucdgen grapheme: Unicode {s}: {d} runs, {d} bytes of table → {s}\n", .{ version, nruns, nruns * 4, out_path });
+    return 0;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     io = init.io;
     const gpa = init.gpa;
@@ -368,6 +493,10 @@ pub fn main(init: std.process.Init) !u8 {
         const bdir = args.next() orelse "/usr/share/unicode-data";
         // A one-shot run: the arena is freed wholesale at exit.
         return genBidi(init.arena.allocator(), bdir, args.next() orelse "lib/bidi_tables.zig");
+    }
+    if (first != null and std.mem.eql(u8, first.?, "grapheme")) {
+        const gdir = args.next() orelse "/usr/share/unicode-data";
+        return genGrapheme(init.arena.allocator(), gdir, args.next() orelse "lib/grapheme_tables.zig");
     }
     if (first != null and std.mem.eql(u8, first.?, "shape")) {
         const sdir = args.next() orelse "/usr/share/unicode-data";

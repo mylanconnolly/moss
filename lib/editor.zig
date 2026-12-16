@@ -10,6 +10,7 @@ pub const Range = buffer_mod.Range;
 pub const Eol = buffer_mod.Eol;
 pub const Change = buffer_mod.Change;
 pub const uwidth = @import("medit/uwidth.zig");
+const grapheme = @import("grapheme.zig");
 pub const max_bytes = 256 * 1024;
 pub const max_lines = 8192;
 pub const history_bytes = 2 * 1024 * 1024;
@@ -297,9 +298,15 @@ pub const Editor = struct {
         while (it.next()) |_| n += @intFromBool(it.eol != .none);
         return n;
     }
+    /// Load a document. What it holds is kept byte for byte, a byte that
+    /// is not UTF-8 included (a Latin-1 letter in an old file): it is one
+    /// U+FFFD cell on screen and the same byte when saved. What is typed
+    /// or pasted in is UTF-8 (`splice` refuses anything else). Whether a
+    /// file is text at all is the document broker's call
+    /// (`user/editorfile.zig`); a NUL is refused here too.
     pub fn load(self: *Editor, text: []const u8) !void {
         if (text.len > max_bytes) return error.FileTooLarge;
-        try validate(text);
+        if (std.mem.indexOfScalar(u8, text, 0) != null) return error.BinaryFile;
         if (breaks(text) >= max_lines) return error.TooManyLines;
         try self.buffer.loadBytes(text);
         self.clearHistory(&self.undo_history);
@@ -365,15 +372,19 @@ pub const Editor = struct {
         self.setCursor(.{ .line = 0, .col = 0 }, false);
         self.setCursor(self.buffer.endPos(), true);
     }
-    /// One code point's step across a monospace line: the byte after it
-    /// and the display column after it. Tabs use four-cell stops, wide
-    /// and combining characters take their cell width. The one place that
-    /// arithmetic lives; the renderer walks cells with it too.
+    /// One cluster's step across a monospace line: the byte after it and
+    /// the display column after it. A tab goes to the next four-cell
+    /// stop; anything else is an extended grapheme cluster as wide as
+    /// the Terminal draws it (`lib/grapheme.zig`: 1 or 2 cells — a base
+    /// and its marks is one, a wide character or an emoji two); a
+    /// control the line holds takes one cell, to be seen and selected; a
+    /// malformed byte is one U+FFFD cell. The one place that arithmetic
+    /// lives; the renderer walks cells with it too.
     pub fn cellStep(line: []const u8, i: usize, col: usize) struct { next: usize, col: usize } {
-        const n = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
-        const next = @min(line.len, i + n);
-        const cp = std.unicode.utf8Decode(line[i..next]) catch 0xfffd;
-        return .{ .next = next, .col = if (cp == '\t') col + tab_stop - col % tab_stop else col + uwidth.cellWidth(cp) };
+        if (line[i] == '\t') return .{ .next = i + 1, .col = col + tab_stop - col % tab_stop };
+        if (line[i] >= 0x20 and line[i] < 0x7f and (i + 1 == line.len or line[i + 1] < 0x80)) return .{ .next = i + 1, .col = col + 1 };
+        const c = grapheme.next(line, i);
+        return .{ .next = i + c.len, .col = col + @max(c.width, 1) };
     }
     /// Monospace display column of byte offset `end`.
     pub fn visualCol(line: []const u8, end: usize) usize {
@@ -1129,6 +1140,17 @@ test "unicode movement, typing group and wrapped smart-case search" {
     try testing.expectEqual(@as(usize, 0), e.cursor.line);
     try testing.expectError(error.InvalidUtf8, e.insert("\xff"));
     try testing.expectEqualStrings("aé a", e.buffer.lineSlice(0));
+    // A malformed byte in a loaded file is kept and moved over whole.
+    try e.load("a\xe9b");
+    e.move(.document_end, false);
+    e.move(.left, false);
+    try testing.expectEqual(@as(usize, 2), e.cursor.col);
+    e.move(.left, false);
+    try testing.expectEqual(@as(usize, 1), e.cursor.col);
+    try testing.expectEqual(@as(usize, 2), Editor.visualCol("a\xe9b", 2));
+    const all = try e.buffer.rangeTextAlloc(testing.allocator, .{ .start = .{ .line = 0, .col = 0 }, .end = e.buffer.endPos() });
+    defer testing.allocator.free(all);
+    try testing.expectEqualStrings("a\xe9b", all);
     // A match straddling the caret is found in both directions when the
     // search wraps: the only "aa" starts before column 2 and ends after it.
     try e.load("xaay");
@@ -1260,6 +1282,25 @@ test "vertical cursor keeps display column across tabs wide characters and combi
     try testing.expectEqual(@as(usize, 5), Editor.visualCol(e.buffer.lineSlice(4), e.cursor.col));
     try testing.expectEqual(@as(usize, 0), Editor.byteCol("\tx", 2));
     try testing.expectEqual(@as(usize, 3), Editor.byteCol("e\u{301}x", 1));
+}
+test "columns are the Terminal's: a cluster's cells, the same table" {
+    // One width model with the Terminal and the prompt (lib/grapheme.zig).
+    const line = "a\u{d55c}e\u{301}\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{1f1f0}\u{1f1f7}\u{915}\u{94d}\u{937}\u{2764}\u{fe0f}|";
+    // a 1, 한 2, é 1, family 2, flag 2, क्ष 1, ❤️ 2, | 1.
+    try testing.expectEqual(@as(usize, 12), Editor.visualCol(line, line.len));
+    try testing.expectEqual(grapheme.width(line), Editor.visualCol(line, line.len));
+    // A column inside a wide cluster lands before it; a move steps it whole.
+    try testing.expectEqual(@as(usize, 1), Editor.byteCol(line, 2));
+    var e = try Editor.init(testing.allocator);
+    defer e.deinit();
+    try e.load(line);
+    e.move(.document_end, false);
+    var cols: [9]usize = undefined;
+    for (&cols) |*c| {
+        c.* = Editor.visualCol(line, e.cursor.col);
+        e.move(.left, false);
+    }
+    try testing.expectEqualSlices(usize, &.{ 12, 11, 9, 8, 6, 4, 3, 1, 0 }, &cols);
 }
 test "double click selects a word, triple a line, and a drag extends by the same unit" {
     const a = testing.allocator;

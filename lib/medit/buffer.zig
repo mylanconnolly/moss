@@ -6,7 +6,7 @@
 //! byte. Edits are line splices whose cost is the lines they touch, not
 //! the document. Undo is not here: `../editor.zig` records the splices.
 const std = @import("std");
-const uwidth = @import("uwidth.zig");
+const grapheme = @import("../grapheme.zig");
 
 pub const Pos = struct {
     line: usize,
@@ -441,30 +441,16 @@ pub const Buffer = struct {
         return out.toOwnedSlice(gpa);
     }
 
-    // --- codepoint / word navigation ---
-
-    /// Codepoint starting at byte `col` of `l` (replacement char on error).
-    fn cpAt(l: []const u8, col: usize) u21 {
-        const len = std.unicode.utf8ByteSequenceLength(l[col]) catch return 0xFFFD;
-        const end = @min(col + len, l.len);
-        return std.unicode.utf8Decode(l[col..end]) catch 0xFFFD;
-    }
+    // --- cluster / word navigation ---
 
     pub fn prevPos(self: *const Buffer, p: Pos) Pos {
         if (p.col == 0) {
             if (p.line == 0) return p;
             return .{ .line = p.line - 1, .col = self.lineSlice(p.line - 1).len };
         }
-        const l = self.lineSlice(p.line);
-        var col = p.col - 1;
-        while (col > 0 and (l[col] & 0xC0) == 0x80) col -= 1;
-        // Keep stepping over zero-width marks so the cursor moves by
-        // grapheme-ish clusters (base char + combining marks / VS / ZWJ).
-        while (col > 0 and uwidth.isZeroWidth(cpAt(l, col))) {
-            col -= 1;
-            while (col > 0 and (l[col] & 0xC0) == 0x80) col -= 1;
-        }
-        return .{ .line = p.line, .col = col };
+        // A whole extended grapheme cluster (UAX #29): a base and its
+        // marks, a Hangul syllable's jamo, an emoji sequence, a flag.
+        return .{ .line = p.line, .col = grapheme.prevStart(self.lineSlice(p.line), p.col) };
     }
 
     pub fn nextPos(self: *const Buffer, p: Pos) Pos {
@@ -473,15 +459,7 @@ pub const Buffer = struct {
             if (p.line + 1 >= self.lineCount()) return p;
             return .{ .line = p.line + 1, .col = 0 };
         }
-        var col = p.col;
-        const len = std.unicode.utf8ByteSequenceLength(l[col]) catch 1;
-        col = @min(col + len, l.len);
-        // Absorb trailing zero-width marks into this step.
-        while (col < l.len and uwidth.isZeroWidth(cpAt(l, col))) {
-            const n = std.unicode.utf8ByteSequenceLength(l[col]) catch 1;
-            col = @min(col + n, l.len);
-        }
-        return .{ .line = p.line, .col = col };
+        return .{ .line = p.line, .col = p.col + grapheme.next(l, p.col).len };
     }
 
     pub const CharClass = enum { space, word, symbol };
