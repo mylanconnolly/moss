@@ -1239,22 +1239,28 @@ test "a field paints its text, its selection inverted, and a caret only when foc
     ed.seed("0123456789012345678901234567890123456789");
     field(b, r, &ed, .{ .focused = true });
     try std.testing.expect(ed.first > 0);
-    // A secret field paints dots, never the text.
+    // A secret field paints dots, never the text. (`seed` keeps the
+    // scroll: put it back to the start, or both sides paint nothing.)
     bench.canvas.fillAll(0x010101);
     ed.seed("hunter2");
+    ed.first = 0;
     field(b, r, &ed, .{ .secret = true });
     const dots_ink = countColor(&bench.canvas, r, b.pal.text);
+    try std.testing.expect(dots_ink > 0);
     bench.canvas.fillAll(0x010101);
     ed.seed("*******");
+    ed.first = 0;
     field(b, r, &ed, .{});
     try std.testing.expectEqual(dots_ink, countColor(&bench.canvas, r, b.pal.text));
     // One dot a character, not a byte: "pässwörd" is eight dots.
     bench.canvas.fillAll(0x010101);
     ed.seed("p\xc3\xa4ssw\xc3\xb6rd");
+    ed.first = 0;
     field(b, r, &ed, .{ .secret = true });
     const eight = countColor(&bench.canvas, r, b.pal.text);
     bench.canvas.fillAll(0x010101);
     ed.seed("********");
+    ed.first = 0;
     field(b, r, &ed, .{});
     try std.testing.expectEqual(eight, countColor(&bench.canvas, r, b.pal.text));
 }
