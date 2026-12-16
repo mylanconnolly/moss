@@ -1883,7 +1883,7 @@ pub fn build(b: *std.Build) void {
         const uexe = b.addExecutable(.{ .name = "ucdgen", .root_module = umod });
         const urun = b.addRunArtifact(uexe);
         if (b.args) |args| urun.addArgs(args);
-        b.step("ucdgen", "Regenerate lib/js/unicode.bin from tools/testdata/ucd (`-- bidi`: lib/bidi_tables.zig)").dependOn(&urun.step);
+        b.step("ucdgen", "Regenerate lib/js/unicode.bin from tools/testdata/ucd (`-- bidi`: lib/bidi_tables.zig; `-- grapheme`: lib/grapheme_tables.zig)").dependOn(&urun.step);
     }
 
     // shapediff: the shaper against hb-shape's expected runs, printing
@@ -1951,7 +1951,17 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("user/lineedit.zig"),
         .target = host_target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "mosslib", .module = lib_test_mod }},
     }) });
+    // The Terminal's text model (cells, clusters, the pool, wrapping).
+    const term_test_mod = b.createModule(.{
+        .root_source_file = b.path("user/term.zig"),
+        .target = host_target,
+        .optimize = optimize,
+    });
+    term_test_mod.addImport("shared", shared_test_mod);
+    term_test_mod.addImport("mosslib", lib_test_mod);
+    const term_tests = b.addTest(.{ .root_module = term_test_mod });
     const medit_test_mod = b.createModule(.{
         .root_source_file = b.path("user/medit.zig"),
         .target = host_target,
@@ -1977,6 +1987,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = check_filter_test_mod })).step);
     test_step.dependOn(&b.addRunArtifact(guieval_tests).step);
     test_step.dependOn(&b.addRunArtifact(medit_tests).step);
+    test_step.dependOn(&b.addRunArtifact(term_tests).step);
     test_step.dependOn(&b.addRunArtifact(editorfile_tests).step);
     test_step.dependOn(&b.addRunArtifact(lineedit_tests).step);
     test_step.dependOn(&b.addRunArtifact(shared_tests).step);

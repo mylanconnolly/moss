@@ -20,14 +20,17 @@
 //! launched from the desktop dock.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const shared = @import("shared");
 const usys = @import("usys.zig");
 const boot = @import("boot.zig");
 const wf = @import("windowframe.zig");
+const grapheme = @import("mosslib").grapheme;
+const script = @import("mosslib").script;
 const font = shared.font8x16;
 
 comptime {
-    asm (usys.imageHeader("term"));
+    if (!builtin.is_test) asm (usys.imageHeader("term"));
 }
 
 pub const panic = std.debug.FullPanic(uPanic);
@@ -74,11 +77,23 @@ var windowed = false; // mode 2: commit through the frame, not the raw surface
 
 // ------------------------------------------------------------ text model
 //
-// Logical lines are stored in a fixed ring; `total` counts every line ever
-// committed (monotonic), and the ring holds the last min(total, scrollback)
-// of them. The active line is the one being built — a shell's line editor
-// rewrites it in place (CR + overwrite + erase-to-EOL), so it is mutable
-// until a '\n' commits it.
+// A logical line is a row of CELLS, one a column. A cell holds a whole
+// extended grapheme cluster (UAX #29, `lib/grapheme.zig`) — a letter and
+// its accents, a Hangul syllable, an emoji sequence, a conjunct — or is
+// the right half of a wide one (East Asian Wide and Fullwidth, emoji:
+// two columns). The output stream is decoded from UTF-8 as it arrives
+// (a character may be split across writes; a byte that is not UTF-8 is
+// one U+FFFD) and segmented as it arrives: a code point that does not
+// begin a cluster joins the cell the last one went into, while the
+// cursor is still just after it (as xterm puts a combining character on
+// the cell before the cursor).
+//
+// Committed lines are kept in a pool of cells, each line where the last
+// ended, oldest overwritten first; `total` counts every line ever
+// committed (monotonic), and the pool holds the last of them that fit
+// (at most `scrollback`). The active line is the one being built — a
+// shell's line editor rewrites it in place (CR + overwrite +
+// erase-to-EOL), so it is mutable until a '\n' commits it.
 //
 // A program may also draw under the line it is on and come back to it
 // (the shell's history search lists its matches there): `CSI n A` takes
@@ -86,24 +101,39 @@ var windowed = false; // mode 2: commit through the frame, not the raw surface
 // passes stops being the active line and waits in `below`, in order,
 // still shown. Going down again ('\n', `CSI n B`) puts them back;
 // `CSI J` forgets the ones below the cursor. So the active line is
-// always the cursor's, the ring is always what is above it, and a
+// always the cursor's, the pool is always what is above it, and a
 // terminal that is only ever written downward never has a row in
 // `below` at all. It answers `CSI 6n` (where is the cursor) so that
 // such a program knows it can, and how wide the window is.
 
-const scrollback = 1000; // logical lines kept
-const line_cap = 640; // bytes per logical line (msh's 512 edit line + a prompt, or a soft break)
+/// A cell: a code point below 0x110000 (a cluster of one — nearly every
+/// cell, so the common case costs nothing more than the code point), the
+/// right half of a wide cluster, or a reference to a longer cluster in
+/// the side store (`Clusters`).
+const Cell = u32;
+const blank: Cell = ' ';
+const wide_tail: Cell = 0x110000;
+const ref_base: Cell = 0x120000;
 
-var lines: [scrollback][line_cap]u8 = undefined;
+const scrollback = 1000; // logical lines kept, at most
+const line_cap = 640; // cells per logical line (msh's 512 edit line + a prompt, or a soft break)
+/// The committed lines' cells: 1 MB, 1,000 lines of 262 cells on
+/// average, where a fixed slot per line would want 2.5 MB.
+const pool_cells = 1 << 18;
+
+var pool: [pool_cells]Cell = undefined;
+var line_start: [scrollback]u32 = @splat(0);
 var line_len: [scrollback]u16 = @splat(0);
+var pool_head: usize = 0; // where the next committed line goes
+var pool_first: usize = 0; // the oldest line whose cells are still in the pool
 var total: usize = 0; // logical lines committed ever
 
-var act: [line_cap]u8 = @splat(' ');
+var act: [line_cap]Cell = @splat(blank);
 var act_len: usize = 0; // written extent of the active line
 var act_cur: usize = 0; // cursor column within the active line
 
 const below_cap = 24; // rows a program can leave under its cursor
-var below: [below_cap][line_cap]u8 = undefined;
+var below: [below_cap][line_cap]Cell = undefined;
 var below_len: [below_cap]u16 = @splat(0);
 var below_n: usize = 0;
 /// The ring's first line cannot move back when the cursor does: the
@@ -116,9 +146,22 @@ var scroll_off: usize = 0; // display rows scrolled up from the live bottom (0 =
 // VT parser state.
 var esc: enum { none, esc, csi } = .none;
 var csi_n: usize = 0;
+var utf8: grapheme.Stream = .{};
+/// Segmenting the stream: the breaker's state, and the cell the last
+/// cluster went into while the cursor is still just after it (`join_at`
+/// is its lead; `join_end` the column after it). Anything else that
+/// moves the cursor or edits the line ends the chance to join.
+var seg: grapheme.Breaker = .{};
+var join_at: ?usize = null;
+var join_end: usize = 0;
+
+fn noJoin() void {
+    join_at = null;
+    seg = .{};
+}
 
 fn firstVisible() usize {
-    return @max(total - @min(total, scrollback), ring_floor);
+    return @max(@max(total - @min(total, scrollback), ring_floor), pool_first);
 }
 
 /// The model's last line: the active one, or the last row under it.
@@ -129,12 +172,53 @@ fn endPos() Pos {
     return .{ .line = lastLine(), .off = modelLine(lastLine()).len };
 }
 
+fn lenAt(li: usize) usize {
+    return line_len[li % scrollback];
+}
+
+fn cellsAt(li: usize) []const Cell {
+    const s = line_start[li % scrollback];
+    return pool[s .. s + lenAt(li)];
+}
+
+/// Commit the active line into the pool and start a fresh active line.
+/// The oldest lines give way: those past the head when it wraps to the
+/// pool's start, then those the new line's cells overlap.
+fn commitLine() void {
+    noJoin();
+    const n = @min(act_len, line_cap);
+    // The line whose slot this one takes is gone, whatever its cells.
+    pool_first = @max(pool_first, (total + 1) -| scrollback);
+    if (pool_head + n > pool_cells) {
+        const old_head = pool_head;
+        while (pool_first < total and line_start[pool_first % scrollback] >= old_head) pool_first += 1;
+        pool_head = 0;
+    }
+    while (pool_first < total) {
+        const s = line_start[pool_first % scrollback];
+        const e = s + lenAt(pool_first);
+        const overlaps = s < pool_head + n and (e > pool_head or s >= pool_head);
+        if (!overlaps) break;
+        pool_first += 1;
+    }
+    const slot = total % scrollback;
+    @memcpy(pool[pool_head..][0..n], act[0..n]);
+    line_start[slot] = @intCast(pool_head);
+    line_len[slot] = @intCast(n);
+    pool_head += n;
+    total += 1;
+    if (usys.debugOn()) noteLine(act[0..n]);
+    act_len = 0;
+    act_cur = 0;
+}
+
 /// The cursor up a line: the active line waits below, and the line
 /// committed last is the active one again. False at the top of what
-/// can be reached (the ring's start, a cleared screen's top, or more
+/// can be reached (the pool's start, a cleared screen's top, or more
 /// rows below than are kept).
 fn cursorUp() bool {
     if (total <= firstVisible() or total <= clear_base or below_n == below_cap) return false;
+    noJoin();
     ring_floor = firstVisible();
     var k = below_n;
     while (k > 0) : (k -= 1) {
@@ -146,9 +230,11 @@ fn cursorUp() bool {
     below_len[0] = n;
     below_n += 1;
     total -= 1;
-    const back = bytesAt(total);
+    const back = cellsAt(total);
     @memcpy(act[0..back.len], back);
     act_len = back.len;
+    // The line's cells are the pool's last: they are taken back.
+    pool_head = line_start[total % scrollback];
     return true;
 }
 
@@ -158,7 +244,7 @@ fn cursorDown() bool {
     if (below_n == 0) return false;
     const col = act_cur;
     const next_len = below_len[0];
-    var next: [line_cap]u8 = undefined;
+    var next: [line_cap]Cell = undefined;
     @memcpy(next[0..next_len], below[0][0..next_len]);
     below_n -= 1;
     for (0..below_n) |k| {
@@ -191,6 +277,397 @@ fn sayCursor() void {
 var said_log: u64 = 0;
 var said_once = false;
 
+// ------------------------------------------------------- the side store
+//
+// A cluster of more than one code point (a letter and its marks, a
+// Korean syllable spelled in jamo, an emoji sequence, a flag, a
+// conjunct) is kept once, by its UTF-8 bytes, and a cell refers to it.
+// The store is bounded: 1,024 clusters in 16 KB. When it is full, the
+// clusters no line still holds are swept out (every live cell is
+// renumbered); when it is still full, a new long cluster is kept as its
+// first code point alone — its marks dropped, counted, and said once.
+
+const clus_cap = 1024;
+const clus_bytes = 16 * 1024;
+/// A cluster longer than this keeps its first bytes' worth of whole
+/// code points; what follows is dropped (a pile of a hundred marks).
+const clus_max = 32;
+var clus_data: [clus_bytes]u8 = undefined;
+var clus_off: [clus_cap]u16 = undefined;
+var clus_len: [clus_cap]u8 = undefined;
+var clus_w: [clus_cap]u2 = undefined;
+var clus_n: usize = 0;
+var clus_used: usize = 0;
+/// Open addressing over the clusters' bytes: 0 empty, else index + 1.
+var clus_hash: [clus_cap * 2]u16 = @splat(0);
+var clus_dropped: u64 = 0;
+var clus_said = false;
+
+fn clusText(i: usize) []const u8 {
+    return clus_data[clus_off[i]..][0..clus_len[i]];
+}
+
+fn clusFind(bytes: []const u8) struct { slot: usize, found: ?usize } {
+    var h: usize = @intCast(std.hash.Wyhash.hash(0, bytes) % clus_hash.len);
+    while (true) : (h = (h + 1) % clus_hash.len) {
+        const e = clus_hash[h];
+        if (e == 0) return .{ .slot = h, .found = null };
+        if (std.mem.eql(u8, clusText(e - 1), bytes)) return .{ .slot = h, .found = e - 1 };
+    }
+}
+
+/// The cell for a cluster of several code points: found, or added.
+fn clusCell(bytes: []const u8) ?Cell {
+    var f = clusFind(bytes);
+    if (f.found) |i| return ref_base + @as(Cell, @intCast(i));
+    if (clus_n == clus_cap or clus_used + bytes.len > clus_bytes) {
+        clusSweep();
+        if (clus_n == clus_cap or clus_used + bytes.len > clus_bytes) return null;
+        f = clusFind(bytes);
+    }
+    const i = clus_n;
+    clus_off[i] = @intCast(clus_used);
+    clus_len[i] = @intCast(bytes.len);
+    clus_w[i] = grapheme.clusterWidth(bytes);
+    @memcpy(clus_data[clus_used..][0..bytes.len], bytes);
+    clus_used += bytes.len;
+    clus_n += 1;
+    clus_hash[f.slot] = @intCast(i + 1);
+    return ref_base + @as(Cell, @intCast(i));
+}
+
+/// Keep only the clusters a line still holds, renumbering the cells that
+/// hold them. Rare: a screenful of distinct clusters many times over.
+/// The sweep's new store, built beside the old (static: 22 KB is too
+/// much to put on a stack).
+var sweep_map: [clus_cap]u16 = undefined;
+var sweep_data: [clus_bytes]u8 = undefined;
+var sweep_off: [clus_cap]u16 = undefined;
+var sweep_len: [clus_cap]u8 = undefined;
+var sweep_w: [clus_cap]u2 = undefined;
+
+fn clusSweep() void {
+    const map = &sweep_map;
+    const data = &sweep_data;
+    const off = &sweep_off;
+    const len = &sweep_len;
+    const w = &sweep_w;
+    map.* = @splat(0xffff);
+    var n: usize = 0;
+    var used: usize = 0;
+    const Walk = struct {
+        fn cells(cs: []Cell, m: *[clus_cap]u16, d: *[clus_bytes]u8, o: *[clus_cap]u16, l: *[clus_cap]u8, ww: *[clus_cap]u2, nn: *usize, uu: *usize) void {
+            for (cs) |*c| {
+                if (c.* < ref_base) continue;
+                const old = c.* - ref_base;
+                if (m[old] == 0xffff) {
+                    const t = clusText(old);
+                    m[old] = @intCast(nn.*);
+                    o[nn.*] = @intCast(uu.*);
+                    l[nn.*] = @intCast(t.len);
+                    ww[nn.*] = clus_w[old];
+                    @memcpy(d[uu.*..][0..t.len], t);
+                    uu.* += t.len;
+                    nn.* += 1;
+                }
+                c.* = ref_base + m[old];
+            }
+        }
+    };
+    var li = firstVisible();
+    while (li < total) : (li += 1) {
+        const s = line_start[li % scrollback];
+        Walk.cells(pool[s .. s + lenAt(li)], map, data, off, len, w, &n, &used);
+    }
+    Walk.cells(act[0..act_len], map, data, off, len, w, &n, &used);
+    for (0..below_n) |k| Walk.cells(below[k][0..below_len[k]], map, data, off, len, w, &n, &used);
+    @memcpy(clus_data[0..used], data[0..used]);
+    clus_off = off.*;
+    clus_len = len.*;
+    clus_w = w.*;
+    clus_n = n;
+    clus_used = used;
+    clus_hash = @splat(0);
+    for (0..n) |i| {
+        const f = clusFind(clusText(i));
+        clus_hash[f.slot] = @intCast(i + 1);
+    }
+    // The glyphs cached by cell, and what is on screen, named old numbers.
+    cg_cache = @splat(.{});
+    run_cache = @splat(.{});
+    forgetShown();
+}
+
+/// A cell's cluster as UTF-8 (a code point is encoded into `buf`).
+fn cellText(c: Cell, buf: *[4]u8) []const u8 {
+    if (c >= ref_base) return clusText(c - ref_base);
+    if (c >= wide_tail) return "";
+    const n = std.unicode.utf8Encode(@intCast(c), buf) catch return "";
+    return buf[0..n];
+}
+
+/// The columns a cell's cluster takes: 1 or 2 (a mark standing alone
+/// is 1; the right half of a wide cluster is 0).
+fn cellWidth(c: Cell) usize {
+    if (c < 0x7f) return 1;
+    if (c == wide_tail) return 0;
+    if (c >= ref_base) return clus_w[c - ref_base];
+    return @max(grapheme.cpWidth(@intCast(c)), 1);
+}
+
+/// The first code point of a cell's cluster.
+fn cellCp(c: Cell) u21 {
+    if (c < ref_base) return if (c >= wide_tail) ' ' else @intCast(c);
+    return grapheme.decode(clusText(c - ref_base), 0).cp;
+}
+
+// ---------------------------------------------------- writing the model
+
+/// Clear what a write of `w` columns at `i` cuts in half: the lead of a
+/// wide cluster whose tail it overwrites, the tail of one whose lead it
+/// overwrites (xterm's rule: half a wide character is no character).
+fn splitHalves(i: usize, w: usize) void {
+    if (i < act_len and act[i] == wide_tail and i > 0) act[i - 1] = blank;
+    const last = i + w - 1;
+    if (last + 1 < act_len and act[last + 1] == wide_tail) act[last + 1] = blank;
+}
+
+/// A cluster of `w` columns at the cursor: overwrite (and extend) the
+/// active line. One that does not fit before the line's end starts a
+/// fresh line (a soft break, so nothing is lost).
+fn putCell(c: Cell, w: usize) void {
+    if (act_cur + w > line_cap) commitLine();
+    if (act_cur > act_len) @memset(act[act_len..act_cur], blank);
+    splitHalves(act_cur, w);
+    act[act_cur] = c;
+    if (w == 2) act[act_cur + 1] = wide_tail;
+    join_at = act_cur;
+    act_cur += w;
+    join_end = act_cur;
+    if (act_cur > act_len) act_len = act_cur;
+}
+
+/// Add a code point to the cluster in cell `at` (the one the cursor is
+/// just after). It may widen it (VS16, a second regional indicator):
+/// the cell after it becomes its right half.
+fn joinCell(at: usize, cp: u21) void {
+    var b0: [4]u8 = undefined;
+    var bytes: [clus_max + 4]u8 = undefined;
+    const old = cellText(act[at], &b0);
+    var add: [4]u8 = undefined;
+    const an = std.unicode.utf8Encode(cp, &add) catch return;
+    if (old.len + an > clus_max) {
+        clusterCut();
+        return;
+    }
+    @memcpy(bytes[0..old.len], old);
+    @memcpy(bytes[old.len..][0..an], add[0..an]);
+    const all = bytes[0 .. old.len + an];
+    const c = clusCell(all) orelse {
+        clusterCut();
+        return;
+    };
+    const was = cellWidth(act[at]);
+    const now = cellWidth(c);
+    if (now > was and at + 2 > line_cap) {
+        // No room on the line to widen it: it stays as it was.
+        clusterCut();
+        return;
+    }
+    act[at] = c;
+    if (now > was) {
+        const t = at + 1;
+        if (t + 1 < act_len and act[t + 1] == wide_tail) act[t + 1] = blank;
+        if (t >= act_len) {
+            if (t > act_len) @memset(act[act_len..t], blank);
+            act_len = t + 1;
+        }
+        act[t] = wide_tail;
+        if (act_cur == t) act_cur = t + 1;
+        join_end = at + 2;
+    }
+}
+
+/// A cluster could not be kept whole: said once, counted always.
+fn clusterCut() void {
+    clus_dropped += 1;
+    if (clus_said or builtin.is_test) return;
+    clus_said = true;
+    _ = usys.warn(said_log, "term: a cluster was cut short (too long, or the cluster store is full); its marks are dropped");
+}
+
+/// A printable code point at the cursor: it joins the cluster just
+/// written when no boundary falls before it, else starts a new cell.
+fn putCp(cp: u21) void {
+    const p = grapheme.props(cp);
+    switch (p.gcb) {
+        // A format control (U+200B, U+2028, U+FEFF…): a boundary, unseen.
+        .control, .cr, .lf => return noJoin(),
+        else => {},
+    }
+    const fresh = !seg.started;
+    const breaks = seg.feedProps(p);
+    if (!breaks) if (join_at) |at| if (act_cur == join_end and at < act_len) return joinCell(at, cp);
+    // A mark after the cursor moved: it goes on the cell before the
+    // cursor, as xterm puts it.
+    if (fresh and (p.gcb == .extend or p.gcb == .zwj or p.gcb == .spacing_mark) and act_cur > 0 and act_cur <= act_len) {
+        const at = if (act[act_cur - 1] == wide_tail and act_cur >= 2) act_cur - 2 else act_cur - 1;
+        join_at = at;
+        join_end = act_cur;
+        return joinCell(at, cp);
+    }
+    const w: usize = @max(p.cells, 1);
+    putCell(cp, w);
+}
+
+fn writeByte(b: u8) void {
+    var cps: [2]u21 = undefined;
+    for (cps[0..utf8.feed(b, &cps)]) |cp| writeCp(cp);
+}
+
+fn writeCp(cp: u21) void {
+    switch (esc) {
+        .esc => {
+            esc = if (cp == '[') .csi else .none;
+            csi_n = 0;
+            return;
+        },
+        .csi => {
+            if (cp >= '0' and cp <= '9') {
+                csi_n = csi_n * 10 + (cp - '0');
+                return;
+            }
+            esc = .none;
+            noJoin();
+            const n = if (csi_n == 0) 1 else csi_n;
+            switch (cp) {
+                'A' => for (0..n) |_| {
+                    const col = act_cur;
+                    if (!cursorUp()) break;
+                    act_cur = col;
+                },
+                'B' => for (0..n) |_| {
+                    if (!cursorDown()) break;
+                },
+                'n' => if (csi_n == 6) sayCursor(),
+                'C' => act_cur = @min(act_cur + n, line_cap - 1), // cursor right
+                'D' => act_cur -= @min(n, act_cur), // cursor left
+                'K' => eraseFromCursor(), // erase to end of line
+                '@' => insertCells(n), // ICH: blanks in at the cursor
+                'P' => deleteCells(n), // DCH: cells out at the cursor
+                // Erase: the whole screen (2: frame the viewport below
+                // all prior lines), or from the cursor down.
+                'J' => {
+                    below_n = 0;
+                    if (csi_n == 2) clear_base = total else eraseFromCursor();
+                },
+                'H' => act_cur = 0, // cursor home (paired with 2J; the redraw follows)
+                else => {},
+            }
+            return;
+        },
+        .none => {},
+    }
+    if (cp >= 0x20 and cp < 0x7f) {
+        // ASCII: always its own cluster unless a mark follows.
+        _ = seg.feedProps(.{ .gcb = .other, .pict = false, .incb = .none, .cells = 1 });
+        return putCell(cp, 1);
+    }
+    if (cp >= 0xa0) return putCp(cp);
+    noJoin();
+    switch (cp) {
+        '\n' => {
+            if (cursorDown()) act_cur = 0 else commitLine();
+        },
+        '\r' => act_cur = 0,
+        0x1b => esc = .esc,
+        0x08 => act_cur -= @min(@as(usize, 1), act_cur), // backspace: move left
+        '\t' => {
+            var next = (act_cur / 8 + 1) * 8;
+            if (next <= act_cur) next = act_cur + 1;
+            while (act_cur < next and act_cur < line_cap) putCell(blank, 1);
+            noJoin();
+        },
+        else => {}, // C0 and C1 controls: not shown
+    }
+}
+
+/// `CSI K`: the line ends at the cursor; a wide cluster cut in half by
+/// it goes whole.
+fn eraseFromCursor() void {
+    if (act_cur < act_len and act_cur > 0 and act[act_cur] == wide_tail) act[act_cur - 1] = blank;
+    act_len = @min(act_len, act_cur);
+}
+
+/// `CSI n @`: n blanks in at the cursor, what is after it moved right
+/// (and off the line's end). A wide cluster cut by the cursor, or pushed
+/// half past the end, goes whole.
+fn insertCells(n: usize) void {
+    if (act_cur >= act_len) return;
+    if (act[act_cur] == wide_tail and act_cur > 0) {
+        act[act_cur - 1] = blank;
+        act[act_cur] = blank;
+    }
+    const k = @min(n, line_cap - act_cur);
+    const keep = @min(act_len, line_cap - k) - act_cur;
+    std.mem.copyBackwards(Cell, act[act_cur + k ..][0..keep], act[act_cur..][0..keep]);
+    @memset(act[act_cur..][0..k], blank);
+    act_len = act_cur + k + keep;
+    if (act_len == line_cap and act[act_len - 1] != wide_tail and act_len >= 2 and act[act_len - 1] >= 0x7f and cellWidth(act[act_len - 1]) == 2) act[act_len - 1] = blank;
+}
+
+/// `CSI n P`: n cells out at the cursor, what is after them moved left.
+/// A wide cluster the deletion cuts in half goes whole.
+fn deleteCells(n: usize) void {
+    if (act_cur >= act_len) return;
+    if (act[act_cur] == wide_tail and act_cur > 0) act[act_cur - 1] = blank;
+    const k = @min(n, act_len - act_cur);
+    if (act_cur + k < act_len and act[act_cur + k] == wide_tail) act[act_cur + k] = blank;
+    std.mem.copyForwards(Cell, act[act_cur..], act[act_cur + k .. act_len]);
+    act_len -= k;
+}
+
+fn writeText(s: []const u8) void {
+    for (s) |b| writeByte(b);
+}
+
+/// A committed line's cells as the drill reads them, said when debugging
+/// and only for a line beyond ASCII: each cell's columns (`2-` a wide
+/// cluster and its right half), `+` after a cluster of several code
+/// points: `term: line cells=11 [1 1 1 1 1 2- 2- …]`.
+fn noteLine(cells: []const Cell) void {
+    var any = false;
+    for (cells) |c| {
+        if (c >= 0x7f) any = true;
+    }
+    if (!any) return;
+    var l: [480]u8 = undefined;
+    var n: usize = 0;
+    const head = std.fmt.bufPrint(l[0..], "term: line cells={d} [", .{cells.len}) catch return;
+    n = head.len;
+    for (cells, 0..) |c, i| {
+        if (n + 8 > 300) break;
+        if (c == wide_tail) {
+            l[n] = '-';
+            n += 1;
+            continue;
+        }
+        if (i > 0) {
+            l[n] = ' ';
+            n += 1;
+        }
+        l[n] = '0' + @as(u8, @intCast(cellWidth(c)));
+        n += 1;
+        if (c >= ref_base) {
+            l[n] = '+';
+            n += 1;
+        }
+    }
+    l[n] = ']';
+    n += 1;
+    _ = usys.log(said_log, l[0..n]);
+}
+
 // ---------------------------------------------------------------- the tally
 //
 // What a burst of output costs: from the first write after the shell last
@@ -206,6 +683,7 @@ const Tally = struct {
     rows_drawn: u64 = 0, // grid rows painted
     cells: u64 = 0, // glyph cells painted
     font_calls: u64 = 0, // layout requests to the font service (cache misses)
+    glyphless: u64 = 0, // clusters beyond ASCII the font service gave no glyph for
     began_ms: u64 = 0,
 };
 var tally: Tally = .{};
@@ -226,109 +704,10 @@ fn tallyEnd() void {
     tally_open = false;
     if (!usys.debugOn()) return;
     var l: [200]u8 = undefined;
-    _ = usys.log(said_log, std.fmt.bufPrint(&l, "term: burst {d} writes {d} bytes, {d} renders, {d} frames, {d} KB damage, {d} rows {d} cells drawn, {d} font calls, {d} ms", .{
-        tally.writes,      tally.bytes,      tally.renders, tally.frames, tally.damage_px * 4 / 1024,
-        tally.rows_drawn, tally.cells, tally.font_calls, usys.nowMs() -| tally.began_ms,
+    _ = usys.log(said_log, std.fmt.bufPrint(&l, "term: burst {d} writes {d} bytes, {d} renders, {d} frames, {d} KB damage, {d} rows {d} cells drawn, {d} font calls, {d} glyphless, {d} ms", .{
+        tally.writes,     tally.bytes, tally.renders,    tally.frames,    tally.damage_px * 4 / 1024,
+        tally.rows_drawn, tally.cells, tally.font_calls, tally.glyphless, usys.nowMs() -| tally.began_ms,
     }) catch "term: burst");
-}
-
-fn lenAt(li: usize) usize {
-    return line_len[li % scrollback];
-}
-
-fn bytesAt(li: usize) []const u8 {
-    return lines[li % scrollback][0..lenAt(li)];
-}
-
-/// Display rows a logical line of `len` bytes occupies at the current
-/// width — at least one (an empty line still shows as a blank row).
-fn wrapRows(len: usize) usize {
-    if (cols == 0) return 1;
-    if (len == 0) return 1;
-    return (len + cols - 1) / cols;
-}
-
-/// Commit the active line into the ring and start a fresh active line.
-fn commitLine() void {
-    const slot = total % scrollback;
-    const n: u16 = @intCast(@min(act_len, line_cap));
-    @memcpy(lines[slot][0..n], act[0..n]);
-    line_len[slot] = n;
-    total += 1;
-    act_len = 0;
-    act_cur = 0;
-}
-
-/// A printable byte at the cursor: overwrite (and extend) the active line.
-fn putActive(b: u8) void {
-    if (act_cur >= line_cap) {
-        // A logical line longer than the buffer: soft-break so nothing is
-        // lost, then keep going on a fresh line.
-        commitLine();
-    }
-    act[act_cur] = b;
-    act_cur += 1;
-    if (act_cur > act_len) act_len = act_cur;
-}
-
-fn writeByte(b: u8) void {
-    switch (esc) {
-        .esc => {
-            esc = if (b == '[') .csi else .none;
-            csi_n = 0;
-            return;
-        },
-        .csi => {
-            if (b >= '0' and b <= '9') {
-                csi_n = csi_n * 10 + (b - '0');
-                return;
-            }
-            esc = .none;
-            const n = if (csi_n == 0) 1 else csi_n;
-            switch (b) {
-                'A' => for (0..n) |_| {
-                    const col = act_cur;
-                    if (!cursorUp()) break;
-                    act_cur = col;
-                },
-                'B' => for (0..n) |_| {
-                    if (!cursorDown()) break;
-                },
-                'n' => if (csi_n == 6) sayCursor(),
-                'C' => act_cur = @min(act_cur + n, line_cap - 1), // cursor right
-                'D' => act_cur -= @min(n, act_cur), // cursor left
-                'K' => act_len = act_cur, // erase to end of line
-                // Erase: the whole screen (2: frame the viewport below
-                // all prior lines), or from the cursor down.
-                'J' => {
-                    below_n = 0;
-                    if (csi_n == 2) clear_base = total else act_len = @min(act_len, act_cur);
-                },
-                'H' => act_cur = 0, // cursor home (paired with 2J; the redraw follows)
-                else => {},
-            }
-            return;
-        },
-        .none => {},
-    }
-    switch (b) {
-        '\n' => {
-            if (cursorDown()) act_cur = 0 else commitLine();
-        },
-        '\r' => act_cur = 0,
-        0x1b => esc = .esc,
-        0x08 => act_cur -= @min(@as(usize, 1), act_cur), // backspace: move left
-        '\t' => {
-            var next = (act_cur / 8 + 1) * 8;
-            if (next <= act_cur) next = act_cur + 1;
-            while (act_cur < next) putActive(' ');
-        },
-        else => if ((b >= 0x20 and b < 0x7f) or b >= 0x80) putActive(b),
-    }
-}
-
-fn writeText(s: []const u8) void {
-    for (s) |b| writeByte(b);
 }
 
 // ------------------------------------------------ selection, copy & paste
@@ -366,12 +745,12 @@ fn inSel(line: usize, off: usize) bool {
 }
 
 /// The active line is stored at logical index `total`; every committed
-/// line is below it. Return the bytes of a line by model index.
-fn modelLine(li: usize) []const u8 {
-    if (li < total) return bytesAt(li);
+/// line is below it. Return the cells of a line by model index.
+fn modelLine(li: usize) []const Cell {
+    if (li < total) return cellsAt(li);
     if (li == total) return act[0..act_len];
     const k = li - total - 1;
-    return if (k < below_n) below[k][0..below_len[k]] else "";
+    return if (k < below_n) below[k][0..below_len[k]] else &.{};
 }
 
 // The clipboard service (clipsvc), reached through the `clip` give.
@@ -427,11 +806,7 @@ fn copySelection() usize {
         const lb = modelLine(li);
         const from = if (li == lo.line) @min(lo.off, lb.len) else 0;
         const to = if (li == hi.line) @min(hi.off, lb.len) else lb.len;
-        var c = from;
-        while (c < to and n < clip_buf_len) : (c += 1) {
-            clip_buf[n] = lb[c];
-            n += 1;
-        }
+        n += cellsText(lb[from..to], clip_buf[n..clip_buf_len]);
         if (li < hi.line and n < clip_buf_len) {
             clip_buf[n] = '\n';
             n += 1;
@@ -440,6 +815,21 @@ fn copySelection() usize {
     switch (usys.callTyped(shared.ClipReq, shared.ClipResp, clip_chan, .{ .set = .{ .len = n } }, 0)) {
         .ok => {},
         .err => return 0,
+    }
+    return n;
+}
+
+/// Cells as UTF-8 into `out`, as many whole clusters as fit: each
+/// cluster's text once (a wide one's right half adds nothing). Returns
+/// the bytes written.
+fn cellsText(cells: []const Cell, out: []u8) usize {
+    var n: usize = 0;
+    for (cells) |c| {
+        var tb: [4]u8 = undefined;
+        const t = cellText(c, &tb);
+        if (n + t.len > out.len) break;
+        @memcpy(out[n..][0..t.len], t);
+        n += t.len;
     }
     return n;
 }
@@ -469,9 +859,10 @@ fn pasteFromClip(log_h: u64) void {
 
 // -------------------------------------------------------- system font (fontsvc)
 // When the terminal is given a `font` cap it renders in the real mono
-// family at the effective scale: each byte's glyph is fetched from fontsvc
-// once and cached locally by codepoint, then blitted from the shared atlas
-// at fixed monospace cells.
+// family at the effective scale: an ASCII glyph is fetched from fontsvc
+// once and cached here by byte; a cluster beyond ASCII is cached by cell
+// (`clusterGlyphs`, below); both are blitted from the shared atlas into
+// fixed monospace cells.
 var font_chan: u64 = 0;
 var font_buf: [*]u8 = undefined;
 var font_buf_len: usize = 0;
@@ -552,7 +943,7 @@ fn layoutOne(b: u8) usize {
     if (font_buf_len == 0) return 0;
     tally.font_calls += 1;
     font_buf[0] = b;
-    return switch (usys.callTyped(shared.FontReq, shared.FontResp, font_chan, .{ .layout = .{ .role = mono_role, .px = mono_px, .len = 1 } }, 0)) {
+    return switch (usys.callTyped(shared.FontReq, shared.FontResp, font_chan, .{ .layout = .{ .role = shared.layoutRole(mono_role, .ltr), .px = mono_px, .len = 1 } }, 0)) {
         .ok => |rep| switch (rep) {
             .laid => |l| blk: {
                 if (l.count >= 1 and b < gcache.len) {
@@ -589,37 +980,51 @@ fn clearRect() void {
     }
 }
 
-/// Blit one glyph into cell (col, row). The cell's row is assumed already
-/// cleared, so this only lays down coverage, and nothing is drawn outside
-/// that row: a row is repainted alone, and must not leave marks in the
-/// rows beside it.
-fn drawGlyphAt(col: usize, row: usize, b: u8) void {
-    tally.cells += 1;
+/// Lay coverage from the atlas down at pen x `x0` (surface pixels) on
+/// the baseline of grid row `row`, clipped to that row and to the grid:
+/// a row is repainted alone, and must not leave marks in the rows
+/// beside it.
+fn blitGlyph(x0: i64, row: usize, g: Glyph) void {
     const row_top = goy + row * cellh;
     const row_end = @min(row_top + cellh, goy + grid_h);
+    const baseline = row_top + ascent;
+    var r: usize = 0;
+    while (r < g.h) : (r += 1) {
+        const dy = @as(i64, @intCast(baseline)) + g.top + @as(i64, @intCast(r));
+        if (dy < @as(i64, @intCast(row_top))) continue;
+        const uy: usize = @intCast(dy);
+        if (uy >= row_end) break;
+        const arow = (@as(usize, g.ay) + r) * fatlas_w + g.ax;
+        var c: usize = 0;
+        while (c < g.w) : (c += 1) {
+            const cov: u32 = fatlas[arow + c];
+            if (cov == 0) continue;
+            const dx = x0 + g.x + @as(i64, @intCast(c));
+            if (dx < @as(i64, @intCast(gox))) continue;
+            const ux: usize = @intCast(dx);
+            if (ux >= gox + grid_w) continue;
+            px[uy * stride + ux] = cov << 16 | cov << 8 | cov;
+        }
+    }
+}
+
+fn cellX(col: usize) i64 {
+    return @intCast(gox + col * cellw);
+}
+
+/// Blit one ASCII glyph into cell (col, row). The cell's row is assumed
+/// already cleared, so this only lays down coverage.
+fn drawGlyphAt(col: usize, row: usize, b: u8) void {
+    tally.cells += 1;
     if (font_ok) {
         const g = glyphOf(b) orelse return;
-        const baseline = row_top + ascent;
-        var r: usize = 0;
-        while (r < g.h) : (r += 1) {
-            const dy = @as(i64, @intCast(baseline)) + g.top + @as(i64, @intCast(r));
-            if (dy < @as(i64, @intCast(row_top))) continue;
-            const uy: usize = @intCast(dy);
-            if (uy >= row_end) break;
-            const arow = (@as(usize, g.ay) + r) * fatlas_w + g.ax;
-            var c: usize = 0;
-            while (c < g.w) : (c += 1) {
-                const cov: u32 = fatlas[arow + c];
-                if (cov == 0) continue;
-                const dx = @as(i64, @intCast(gox + col * cellw)) + g.left + @as(i64, @intCast(c));
-                if (dx < @as(i64, @intCast(gox))) continue;
-                const ux: usize = @intCast(dx);
-                if (ux >= gox + grid_w) continue;
-                px[uy * stride + ux] = cov << 16 | cov << 8 | cov;
-            }
-        }
-        return;
+        return blitGlyph(cellX(col), row, .{ .ax = g.ax, .ay = g.ay, .w = g.w, .h = g.h, .x = g.left, .top = g.top });
     }
+    drawBitmap(col, row, b);
+}
+
+/// The 8x16 bitmap face (no font service): ASCII, and `?` for the rest.
+fn drawBitmap(col: usize, row: usize, b: u8) void {
     const gi: usize = if (b < font.first or b > font.last) 0 else b - font.first;
     const bitmap = font.glyphs[gi];
     for (0..gh) |gy| {
@@ -630,6 +1035,17 @@ fn drawGlyphAt(col: usize, row: usize, b: u8) void {
             if (col * cellw + gx < grid_w and (bits & (@as(u8, 0x80) >> gx) != 0)) px[base + gx] = fg;
         }
     }
+}
+
+/// A cluster beyond ASCII in its cell(s): its glyphs from the font
+/// service (the mono face, else a fallback face: `cg` explains the
+/// fitting), or `?` without one.
+fn drawClusterAt(col: usize, row: usize, c: Cell) void {
+    tally.cells += 1;
+    if (!font_ok) return drawBitmap(col, row, '?');
+    const e = clusterGlyphs(c) orelse return;
+    if (e.n == 0) tally.glyphless += 1;
+    for (e.g[0..e.n]) |g| blitGlyph(cellX(col), row, g);
 }
 
 /// Fill cell (col, row) with a solid word (selection wash / cursor).
@@ -651,14 +1067,162 @@ fn clearRow(row: usize) void {
     }
 }
 
+// ------------------------------------------------- glyphs for a cluster
+//
+// A cluster beyond ASCII is laid out by the font service alone, in the
+// mono role, left to right: fontsvc gives it the mono face's glyphs, or
+// a fallback face's when the mono face lacks it (Korean, CJK, Devanagari,
+// Arabic…, the faces the rest of the system uses). Fitting it to the
+// grid: the box is the cluster's cells (1 or 2 × the mono advance). A
+// glyph run no wider than its box is centred in it at the mono size; a
+// Korean syllable or a CJK ideograph (about 1 em) sits in two cells (1.2
+// em). A run wider than its box is laid out again smaller, in proportion
+// (never under half the size), and centred: a Devanagari conjunct in one
+// cell, a Tamil letter wider than 0.6 em. Glyphs keep the mono baseline
+// and are clipped to the row. The glyphs are cached by cell value (the
+// atlas never moves a glyph), 512 entries of up to four glyphs; a
+// cluster of more glyphs is laid out each time it is painted.
+
+const Glyph = struct { ax: u16 = 0, ay: u16 = 0, w: u16 = 0, h: u16 = 0, x: i32 = 0, top: i16 = 0 };
+const CgEntry = struct { key: Cell = 0, n: u8 = 0, g: [4]Glyph = undefined };
+var cg_cache: [512]CgEntry = @splat(.{});
+var cg_scratch: CgEntry = .{};
+var big_glyphs: [64]Glyph = undefined;
+
+const ClusterGlyphs = struct { n: usize, g: []const Glyph };
+
+fn clusterGlyphs(c: Cell) ?ClusterGlyphs {
+    const h: usize = @intCast((c *% 0x9e37_79b1) >> 23);
+    const slot = &cg_cache[h % cg_cache.len];
+    if (slot.key == c and c != 0) return .{ .n = slot.n, .g = slot.g[0..slot.n] };
+    var tb: [4]u8 = undefined;
+    const text = cellText(c, &tb);
+    const n = layoutFit(text, cellWidth(c) * cellw, &big_glyphs) orelse return null;
+    if (n <= 4) {
+        slot.* = .{ .key = c, .n = @intCast(n) };
+        @memcpy(slot.g[0..n], big_glyphs[0..n]);
+        return .{ .n = n, .g = slot.g[0..n] };
+    }
+    return .{ .n = n, .g = big_glyphs[0..n] };
+}
+
+/// Lay `text` out in the mono role, left to right, fitted to a box `box`
+/// pixels wide (see above): its glyphs, with `x` the pen offset from the
+/// box's left. Null when the font service did not answer.
+fn layoutFit(text: []const u8, box: usize, out: []Glyph) ?usize {
+    var l = layoutRun(text, mono_px) orelse return null;
+    if (l.pen > box and box > 0 and mono_px > 0) {
+        const size = @max(mono_px / 2, mono_px * box / l.pen);
+        l = layoutRun(text, size) orelse return null;
+    }
+    const dx: i32 = @intCast((box -| l.pen) / 2);
+    const run: [*]const shared.FontGlyph = @ptrCast(@alignCast(font_buf));
+    const n = @min(l.count, out.len);
+    for (0..n) |i| {
+        const g = run[i];
+        out[i] = .{ .ax = g.atlas_x, .ay = g.atlas_y, .w = g.w, .h = g.h, .x = g.pen_x + g.left + dx, .top = g.top };
+    }
+    return n;
+}
+
+fn layoutRun(text: []const u8, size: u64) ?struct { count: usize, pen: usize } {
+    if (font_buf_len == 0 or text.len > font_buf_len) return null;
+    tally.font_calls += 1;
+    @memcpy(font_buf[0..text.len], text);
+    const role = shared.layoutRole(mono_role, .ltr);
+    return switch (usys.callTyped(shared.FontReq, shared.FontResp, font_chan, .{ .layout = .{ .role = role, .px = size, .len = text.len } }, 0)) {
+        .ok => |rep| switch (rep) {
+            .laid => |l| .{ .count = @intCast(@min(l.count, font_buf_len / @sizeOf(shared.FontGlyph))), .pen = shared.unpackHi(l.pen) },
+            else => null,
+        },
+        .err => null,
+    };
+}
+
+// --------------------------------------------- shaped runs across cells
+//
+// A script that needs shaping (Devanagari and the other Brahmic scripts,
+// Khmer, Myanmar, Sinhala…: `script.need` is `.shaper`) cannot be drawn
+// one cluster a cell: a conjunct, a pre-base vowel sign, a mark's place
+// all depend on the neighbours. So a run of adjacent cells on a row in
+// one such script (spaces and other common characters between them
+// included, when the script resumes after them) is shaped as one piece
+// of text through the font service and drawn across those cells'
+// combined box, fitted as one cluster is. The cursor and the selection
+// stay by cell. Right-to-left scripts are not reordered: see DESIGN
+// ("The Terminal's text") for why a grid keeps logical order.
+
+fn shapedScript(c: Cell) ?script.Script {
+    if (c < 0x900 or c == wide_tail) return null; // below Devanagari: none of them
+    const s = script.of(cellCp(c));
+    return if (script.need(s) == .shaper) s else null;
+}
+
+fn isCommon(c: Cell) bool {
+    if (c == wide_tail) return false;
+    const s = script.of(cellCp(c));
+    return s == .common or s == .inherited;
+}
+
+/// The end of the shaped run that starts at cells[from] (in script `s`).
+fn runEnd(cells: []const Cell, from: usize, s: script.Script) usize {
+    var end = from + 1;
+    var j = from + 1;
+    while (j < cells.len) : (j += 1) {
+        const c = cells[j];
+        if (shapedScript(c)) |t| {
+            if (t != s) break;
+            end = j + 1;
+        } else if (!isCommon(c)) break;
+    }
+    return end;
+}
+
+/// Shaped runs laid out lately, by their cells: a scroll repaints every
+/// row, and a row of Devanagari would otherwise ask the font service
+/// again each time (twice, when it is fitted smaller).
+const RunEntry = struct { hash: u64 = 0, n: u8 = 0, g: [24]Glyph = undefined };
+var run_cache: [32]RunEntry = @splat(.{});
+var run_next: usize = 0;
+
+/// Shape cells[from..to) and draw it across their box on `row` at `col`.
+fn drawShapedRun(col: usize, row: usize, cells: []const Cell) void {
+    tally.cells += cells.len;
+    const key = std.hash.Wyhash.hash(cellw, std.mem.sliceAsBytes(cells)) | 1;
+    for (&run_cache) |*e| if (e.hash == key) {
+        for (e.g[0..e.n]) |g| blitGlyph(cellX(col), row, g);
+        return;
+    };
+    var text: [line_cap * 4]u8 = undefined;
+    var n: usize = 0;
+    for (cells) |c| {
+        var tb: [4]u8 = undefined;
+        const t = cellText(c, &tb);
+        if (n + t.len > text.len) break;
+        @memcpy(text[n..][0..t.len], t);
+        n += t.len;
+    }
+    const count = layoutFit(text[0..n], cells.len * cellw, &big_glyphs) orelse return;
+    if (count == 0) tally.glyphless += 1;
+    for (big_glyphs[0..count]) |g| blitGlyph(cellX(col), row, g);
+    if (count <= run_cache[0].g.len) {
+        const e = &run_cache[run_next % run_cache.len];
+        run_next += 1;
+        e.hash = key;
+        e.n = @intCast(count);
+        @memcpy(e.g[0..count], big_glyphs[0..count]);
+    }
+}
+
 // ----------------------------------------------------- what is on screen
 //
-// Each row of the grid as it was last painted: its text, the selected
-// cells, the cursor. A render works out each row anew from the model and
-// paints only those that differ, and the commit names only the rows it
-// painted. Before this (2026-12-10) every write repainted every cell and
-// shipped the whole window: a keystroke in the history search was 31 of
-// those, 48 MB of damage. A row too wide to remember is always painted.
+// Each row of the grid as it was last painted: a hash of its cells, the
+// selected cells, the cursor. A render works out each row anew from the
+// model and paints only those that differ, and the commit names only the
+// rows it painted. Before this (2026-12-10) every write repainted every
+// cell and shipped the whole window: a keystroke in the history search
+// was 31 of those, 48 MB of damage. A row too wide to remember is always
+// painted.
 
 const max_rows = 256;
 const max_cols = 512;
@@ -668,11 +1232,13 @@ const Shown = struct {
     sel_lo: u16 = 0, // selected cells [sel_lo, sel_hi)
     sel_hi: u16 = 0,
     cursor: u16 = no_col,
-    text: [max_cols]u8 = undefined,
+    cursor_w: u16 = 1,
+    /// The cells, hashed (Wyhash, 64 bits): 8 bytes a row where the
+    /// cells themselves would be 2 KB.
+    hash: u64 = 0,
 
     fn same(a: *const Shown, b: *const Shown) bool {
-        return a.len == b.len and a.sel_lo == b.sel_lo and a.sel_hi == b.sel_hi and a.cursor == b.cursor and
-            std.mem.eql(u8, a.text[0..a.len], b.text[0..b.len]);
+        return a.len == b.len and a.sel_lo == b.sel_lo and a.sel_hi == b.sel_hi and a.cursor == b.cursor and a.cursor_w == b.cursor_w and a.hash == b.hash;
     }
 };
 var shown: [max_rows]Shown = @splat(.{});
@@ -689,11 +1255,11 @@ fn forgetShown() void {
     shown_ok = false;
 }
 
-/// Row `vr` as it should look: text b[from..to] of logical line `li`.
-fn wantRow(want: *Shown, li: usize, b: []const u8, from: usize, to: usize) void {
+/// Row `vr` as it should look: cells[from..to) of logical line `li`.
+fn wantRow(want: *Shown, li: usize, cells: []const Cell, from: usize, to: usize) void {
     const n = @min(to - from, max_cols);
     want.len = @intCast(n);
-    @memcpy(want.text[0..n], b[from .. from + n]);
+    want.hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(cells[from .. from + n]));
     want.sel_lo = 0;
     want.sel_hi = 0;
     if (sel_on) {
@@ -702,6 +1268,9 @@ fn wantRow(want: *Shown, li: usize, b: []const u8, from: usize, to: usize) void 
         if (c < n) {
             var e = c;
             while (e < n and inSel(li, from + e)) e += 1;
+            // A wide cluster is selected whole.
+            if (e < n and cells[from + e] == wide_tail) e += 1;
+            if (c > 0 and cells[from + c] == wide_tail) c -= 1;
             want.sel_lo = @intCast(c);
             want.sel_hi = @intCast(e);
         }
@@ -709,14 +1278,38 @@ fn wantRow(want: *Shown, li: usize, b: []const u8, from: usize, to: usize) void 
 }
 
 /// Paint row `vr` as `want` says, unless it already looks so.
-fn paintRow(vr: usize, want: *const Shown) void {
+fn paintRow(vr: usize, want: *const Shown, cells: []const Cell) void {
     if (shown_ok and vr < max_rows and shown[vr].same(want)) return;
     tally.rows_drawn += 1;
     if (!damage_all) clearRow(vr);
     var c: usize = want.sel_lo;
     while (c < want.sel_hi) : (c += 1) fillCell(c, vr, sel_bg);
-    for (want.text[0..want.len], 0..) |ch, i| drawGlyphAt(i, vr, ch);
-    if (want.cursor != no_col) fillCell(want.cursor, vr, fg);
+    const row = cells[0..@min(cells.len, want.len)];
+    var i: usize = 0;
+    while (i < row.len) {
+        const cell = row[i];
+        if (cell == blank or cell == wide_tail) {
+            i += 1;
+            continue;
+        }
+        if (cell < 0x7f) {
+            drawGlyphAt(i, vr, @intCast(cell));
+            i += 1;
+            continue;
+        }
+        if (font_ok) if (shapedScript(cell)) |s| {
+            const end = runEnd(row, i, s);
+            drawShapedRun(i, vr, row[i..end]);
+            i = end;
+            continue;
+        };
+        drawClusterAt(i, vr, cell);
+        i += 1;
+    }
+    if (want.cursor != no_col) {
+        fillCell(want.cursor, vr, fg);
+        if (want.cursor_w == 2) fillCell(want.cursor + 1, vr, fg);
+    }
     if (vr < max_rows) shown[vr] = want.*;
     if (damage_hi == damage_lo) {
         damage_lo = vr;
@@ -725,6 +1318,54 @@ fn paintRow(vr: usize, want: *const Shown) void {
         damage_lo = @min(damage_lo, vr);
         damage_hi = @max(damage_hi, vr + 1);
     }
+}
+
+// --------------------------------------------------------- soft wrapping
+//
+// A logical line wraps at the grid's width when it is drawn. A wide
+// cluster that would straddle the right edge goes whole to the next row,
+// and that row's last column stays empty (as xterm's wrap does).
+
+/// The end of the display row that starts at `from` in `cells` (cells
+/// past the line's end are blanks that are never wide).
+fn rowEnd(cells: []const Cell, from: usize) usize {
+    const to = from + cols;
+    if (to < cells.len and cells[to] == wide_tail and to - 1 > from) return to - 1;
+    return to;
+}
+
+/// Display rows a logical line occupies at the current width — at
+/// least one (an empty line still shows as a blank row).
+fn wrapRows(cells: []const Cell) usize {
+    if (cols == 0 or cells.len == 0) return 1;
+    var n: usize = 0;
+    var from: usize = 0;
+    while (from < cells.len) : (n += 1) from = rowEnd(cells, from);
+    return n;
+}
+
+/// The display row and column of cell `idx` of a line (`idx` may be
+/// past its end: the cursor after the text).
+fn locate(cells: []const Cell, idx: usize) struct { row: usize, col: usize } {
+    if (cols == 0) return .{ .row = 0, .col = 0 };
+    var row: usize = 0;
+    var from: usize = 0;
+    while (true) : (row += 1) {
+        const to = rowEnd(cells, from);
+        if (idx < to) return .{ .row = row, .col = idx - from };
+        from = to;
+    }
+}
+
+/// A render that painted most of the window (a scroll, a new line at
+/// the bottom, a repaint): its time, said when debugging (`debug=term`),
+/// so the cost of a whole screen is measured where it is paid.
+fn noteRender(t0: u64, drawn0: u64) void {
+    const painted = tally.rows_drawn - drawn0;
+    if (!usys.debugOn() or rows < 4 or painted + 1 < rows) return;
+    const us = (usys.cycles() -% t0) * 1_000_000 / @max(usys.cycleHz(), 1);
+    var l: [96]u8 = undefined;
+    _ = usys.log(said_log, std.fmt.bufPrint(&l, "term: painted {d} rows in {d} us", .{ painted, us }) catch "term: painted");
 }
 
 var last_top: usize = 0; // for logging
@@ -776,6 +1417,9 @@ fn menuKey(ch: u8, log_h: u64) bool {
 /// not known). Does not touch the chrome (that lives outside the grid
 /// rectangle). `push` then ships what was painted.
 fn render() void {
+    const t0 = usys.cycles();
+    const drawn0 = tally.rows_drawn;
+    defer noteRender(t0, drawn0);
     tally.renders += 1;
     publishMenu();
     damage_lo = 0;
@@ -794,15 +1438,15 @@ fn render() void {
     var li = vis0;
     while (li < total) : (li += 1) {
         if (li == clear_base) clear_dr = w;
-        w += wrapRows(lenAt(li));
+        w += wrapRows(cellsAt(li));
     }
     const committed_dr = w;
     if (clear_base >= total) clear_dr = committed_dr;
     if (clear_base < vis0) clear_dr = 0; // the clear point scrolled out of the ring
-    const cursor_sub = if (cols == 0) 0 else act_cur / cols;
-    const act_rows = @max(wrapRows(act_len), cursor_sub + 1);
+    const cur = locate(act[0..act_len], act_cur);
+    const act_rows = @max(wrapRows(act[0..act_len]), cur.row + 1);
     w += act_rows;
-    for (0..below_n) |k| w += wrapRows(below_len[k]);
+    for (0..below_n) |k| w += wrapRows(below[k][0..below_len[k]]);
 
     // The live top follows the bottom, but right after a clear it frames
     // the cleared point at the top until enough new content overflows.
@@ -821,29 +1465,34 @@ fn render() void {
     li = vis0;
     // Skip the lines wholly above the view without looking at their text.
     while (li < total) : (li += 1) {
-        const n = wrapRows(lenAt(li));
+        const n = wrapRows(cellsAt(li));
         if (dr + n > top) break;
         dr += n;
     }
-    const cursor_dr = committed_dr + cursor_sub;
+    const cursor_dr = committed_dr + cur.row;
+    const cursor_w: u16 = if (act_cur + 1 < act_len and act[act_cur + 1] == wide_tail) 2 else 1;
     while (li <= total + below_n and vr < rows) : (li += 1) {
-        const b = if (li < total) bytesAt(li) else if (li == total) act[0..act_len] else below[li - total - 1][0..below_len[li - total - 1]];
-        const nsub = if (li == total) act_rows else wrapRows(b.len);
+        const b = modelLine(li);
+        const nsub = if (li == total) act_rows else wrapRows(b);
         var sub: usize = 0;
+        var from: usize = 0;
         while (sub < nsub and vr < rows) : (sub += 1) {
             const at = dr + sub;
+            const end = rowEnd(b, from);
+            defer from = end;
             if (at < top) continue;
-            const from = @min(sub * cols, b.len);
-            const to = @min(from + cols, b.len);
-            wantRow(&want, li, b, from, to);
-            want.cursor = if (at == cursor_dr) @intCast(@min(act_cur % cols, max_cols - 1)) else no_col;
-            paintRow(vr, &want);
+            const f = @min(from, b.len);
+            const to = @min(end, b.len);
+            wantRow(&want, li, b, f, to);
+            want.cursor = if (at == cursor_dr) @intCast(@min(cur.col, max_cols - 1)) else no_col;
+            want.cursor_w = if (at == cursor_dr) cursor_w else 1;
+            paintRow(vr, &want, b[f..to]);
             vr += 1;
         }
         dr += nsub;
     }
     want = .{};
-    while (vr < rows) : (vr += 1) paintRow(vr, &want);
+    while (vr < rows) : (vr += 1) paintRow(vr, &want, &.{});
     shown_ok = !(cols > max_cols or rows > max_rows);
 }
 
@@ -921,10 +1570,13 @@ fn drColToPos(dr: usize, col: usize) Pos {
     var li = vis0;
     while (li <= lastLine()) : (li += 1) {
         const b = modelLine(li);
-        const nsub = wrapRows(b.len);
+        const nsub = wrapRows(b);
         if (dr < acc + nsub) {
-            const sub = dr - acc;
-            const off = @min(sub * cols + col, b.len);
+            var from: usize = 0;
+            for (0..dr - acc) |_| from = rowEnd(b, from);
+            var off = @min(from + col, rowEnd(b, from), b.len);
+            // The right half of a wide cluster: the cluster.
+            if (off < b.len and b[off] == wide_tail and off > 0) off -= 1;
             return .{ .line = li, .off = off };
         }
         acc += nsub;
@@ -963,6 +1615,7 @@ export fn umain(log_h: u64, chan_h: u64, role: u64) callconv(.c) noreturn {
         _ = usys.warn(log_h, "term: no display channel");
         usys.exit(169);
     }
+    said_log = log_h;
     if (setup.has(.font)) font_chan = setup.cap(.font);
     if (setup.has(.clip)) clip_chan = setup.cap(.clip);
 
@@ -1536,4 +2189,182 @@ fn routePointer(ev: wf.Event, log_h: u64) void {
     } else {
         onContent(ev, log_h, false, false); // middle-click paste / hover
     }
+}
+
+// ------------------------------------------------------------------ tests
+
+const testing = std.testing;
+
+/// A fresh model: what a terminal holds when it starts.
+fn resetModel() void {
+    total = 0;
+    pool_head = 0;
+    pool_first = 0;
+    ring_floor = 0;
+    act_len = 0;
+    act_cur = 0;
+    below_n = 0;
+    clear_base = 0;
+    esc = .none;
+    utf8 = .{};
+    noJoin();
+    clus_n = 0;
+    clus_used = 0;
+    clus_hash = @splat(0);
+    clus_dropped = 0;
+}
+
+fn actText(buf: []u8) []const u8 {
+    return buf[0..cellsText(act[0..act_len], buf)];
+}
+
+test "term: UTF-8 split across writes, and bytes that are not UTF-8" {
+    resetModel();
+    writeText("a\xed\x95");
+    try testing.expectEqual(@as(usize, 1), act_len);
+    writeText("\x9cb");
+    try testing.expectEqualSlices(Cell, &.{ 'a', 0xd55c, wide_tail, 'b' }, act[0..act_len]);
+    try testing.expectEqual(@as(usize, 4), act_cur);
+    // A cut-short sequence: U+FFFD, and the byte that cut it read afresh.
+    writeText("\xe2\x82x\xff");
+    try testing.expectEqualSlices(Cell, &.{ 0xfffd, 'x', 0xfffd }, act[4..act_len]);
+    // An escape after half a character is still an escape.
+    writeText("\xc3\x1b[2D");
+    try testing.expectEqual(@as(usize, 6), act_cur);
+}
+
+test "term: clusters join their cell, and a widened one takes the next" {
+    resetModel();
+    var b: [64]u8 = undefined;
+    writeText("e\xcc\x81x"); // e + combining acute, then x
+    try testing.expectEqual(@as(usize, 2), act_len);
+    try testing.expect(act[0] >= ref_base);
+    try testing.expectEqualStrings("e\xcc\x81x", actText(&b));
+    // A flag: two regional indicators, one wide cell.
+    resetModel();
+    writeText("\xf0\x9f\x87\xb0\xf0\x9f\x87\xb7|");
+    try testing.expectEqual(@as(usize, 3), act_len);
+    try testing.expectEqual(wide_tail, act[1]);
+    try testing.expectEqual(@as(Cell, '|'), act[2]);
+    // VS16 makes ☺ wide: its cell widens and the cursor moves on.
+    resetModel();
+    writeText("\xe2\x98\xba");
+    try testing.expectEqual(@as(usize, 1), act_cur);
+    writeText("\xef\xb8\x8f");
+    try testing.expectEqual(@as(usize, 2), act_cur);
+    try testing.expectEqual(wide_tail, act[1]);
+    // A family: one cluster of five code points in two cells.
+    resetModel();
+    writeText("\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7");
+    try testing.expectEqual(@as(usize, 2), act_len);
+    // A Devanagari conjunct: one cell.
+    resetModel();
+    writeText("\xe0\xa4\x95\xe0\xa5\x8d\xe0\xa4\xb7");
+    try testing.expectEqual(@as(usize, 1), act_len);
+    // A mark after the cursor moved goes on the cell before the cursor.
+    resetModel();
+    writeText("ab\x1b[D\xcc\x81");
+    try testing.expectEqualStrings("a\xcc\x81b", actText(&b));
+    // A mark at the line's start stands alone in a cell.
+    resetModel();
+    writeText("\xcc\x81");
+    try testing.expectEqual(@as(usize, 1), act_len);
+}
+
+test "term: half a wide cluster overwritten clears the other half" {
+    resetModel();
+    writeText("\xed\x95\x9c\rx");
+    try testing.expectEqualSlices(Cell, &.{ 'x', blank }, act[0..act_len]);
+    resetModel();
+    writeText("ab\xed\x95\x9c\r\x1b[3Cy"); // y on the right half
+    try testing.expectEqualSlices(Cell, &.{ 'a', 'b', blank, 'y' }, act[0..act_len]);
+    // A wide cluster over the left half of another.
+    resetModel();
+    writeText("a\xed\x95\x9c\xea\xb5\xad\r\x1b[2C\xe4\xb8\xad");
+    try testing.expectEqualSlices(Cell, &.{ 'a', blank, 0x4e2d, wide_tail, blank }, act[0..act_len]);
+    // Erase to the end from a right half takes the whole cluster.
+    resetModel();
+    writeText("ab\xed\x95\x9c\x1b[D\x1b[K");
+    try testing.expectEqualSlices(Cell, &.{ 'a', 'b', blank }, act[0..act_len]);
+}
+
+test "term: insert and delete cells around wide clusters" {
+    resetModel();
+    writeText("a\xed\x95\x9cb\r\x1b[1C\x1b[2@");
+    try testing.expectEqualSlices(Cell, &.{ 'a', blank, blank, 0xd55c, wide_tail, 'b' }, act[0..act_len]);
+    writeText("\x1b[2P");
+    try testing.expectEqualSlices(Cell, &.{ 'a', 0xd55c, wide_tail, 'b' }, act[0..act_len]);
+    // Deleting one cell of a wide cluster deletes into it: the rest is blank.
+    writeText("\r\x1b[1C\x1b[1P");
+    try testing.expectEqualSlices(Cell, &.{ 'a', blank, 'b' }, act[0..act_len]);
+}
+
+test "term: soft wrap keeps a wide cluster whole, and the cursor finds its row" {
+    resetModel();
+    cols = 5;
+    defer cols = 0;
+    writeText("abcd\xed\x95\x9cef");
+    const line = act[0..act_len];
+    try testing.expectEqual(@as(usize, 2), wrapRows(line));
+    try testing.expectEqual(@as(usize, 4), rowEnd(line, 0)); // the fifth column stays empty
+    try testing.expectEqual(@as(usize, 9), rowEnd(line, 4)); // the line ends at 8
+    const at = locate(line, 4);
+    try testing.expectEqual(@as(usize, 1), at.row);
+    try testing.expectEqual(@as(usize, 0), at.col);
+    const end = locate(line, act_cur);
+    try testing.expectEqual(@as(usize, 1), end.row);
+    try testing.expectEqual(@as(usize, 4), end.col);
+    // Without a wide cluster at the edge, rows are the width.
+    try testing.expectEqual(@as(usize, 2), wrapRows(&[_]Cell{ 'a', 'b', 'c', 'd', 'e', 'f' }));
+}
+
+test "term: scrollback keeps clusters; the pool gives way oldest first" {
+    resetModel();
+    var b: [64]u8 = undefined;
+    writeText("caf\xc3\xa9 \xed\x95\x9c e\xcc\x81\n");
+    try testing.expectEqual(@as(usize, 1), total);
+    try testing.expectEqualStrings("caf\xc3\xa9 \xed\x95\x9c e\xcc\x81", b[0..cellsText(cellsAt(0), &b)]);
+    // 600 lines of 600 cells: more than the pool holds.
+    var line: [601]u8 = @splat('x');
+    line[600] = '\n';
+    for (0..600) |i| {
+        line[0] = 'a' + @as(u8, @intCast(i % 26));
+        writeText(&line);
+    }
+    try testing.expectEqual(@as(usize, 601), total);
+    try testing.expect(firstVisible() > 0);
+    try testing.expect((total - firstVisible()) * 600 <= pool_cells);
+    // The lines still held are whole.
+    var li = firstVisible();
+    while (li < total) : (li += 1) {
+        const c = cellsAt(li);
+        try testing.expectEqual(@as(usize, 600), c.len);
+        try testing.expectEqual(@as(Cell, 'a' + @as(Cell, @intCast((li - 1) % 26))), c[0]);
+        try testing.expectEqual(@as(Cell, 'x'), c[599]);
+    }
+}
+
+test "term: the cluster store, full, sweeps what no line holds, then keeps bases" {
+    resetModel();
+    // 1,100 distinct clusters on lines that are then cleared away.
+    for (0..1100) |i| {
+        var buf: [8]u8 = undefined;
+        const n = std.unicode.utf8Encode(@intCast(0x4e00 + i), &buf) catch unreachable;
+        writeText(buf[0..n]);
+        writeText("\xcc\x81\r\x1b[K");
+    }
+    try testing.expectEqual(@as(u64, 0), clus_dropped);
+    try testing.expect(clus_n < clus_cap);
+    // 1,100 held at once, ten a line: the store keeps 1,024, the rest
+    // show their base alone.
+    resetModel();
+    for (0..1100) |i| {
+        var buf: [8]u8 = undefined;
+        const n = std.unicode.utf8Encode(@intCast(0x4e00 + i), &buf) catch unreachable;
+        writeText(buf[0..n]);
+        writeText(if (i % 10 == 9) "\xcc\x81\n" else "\xcc\x81");
+    }
+    try testing.expectEqual(@as(u64, 1100 - clus_cap), clus_dropped);
+    try testing.expect(cellsAt(0)[0] >= ref_base);
+    try testing.expectEqual(@as(Cell, 0x4e00 + 1099), cellsAt(109)[18]);
 }

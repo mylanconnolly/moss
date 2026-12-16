@@ -4172,6 +4172,11 @@ fn gfxDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     return desktopLogout(spec, log_path, polls, &q);
 }
 
+/// The terminal drills' line of mixed text, as msh writes it (`\u{…}`:
+/// QMP's keys type ASCII only): Latin with an accent, Korean, CJK, a
+/// combining sequence, an emoji, a Devanagari word.
+const mixed_msh = "caf\\u{e9} \\u{d55c}\\u{ad6d} \\u{4e2d}\\u{6587} e\\u{301} \\u{1f600} \\u{928}\\u{92e}\\u{938}\\u{94d}\\u{924}\\u{947}";
+
 /// The desktop-terminal drill: a windowed terminal (term in the shared
 /// frame) with a full msh behind it. Wait for the window, type a command
 /// and then `exit` — the shell only exits cleanly if the keystrokes reached
@@ -4219,6 +4224,22 @@ fn terminalDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         if (!q.typeText("range 0 40 | map { { n: $it, name: \"row-entry\" } }\n")) return sfail(spec, log_path, "QMP could not type the table");
         sleepMs(2500);
         _ = q.screendump(check_dir ++ "/terminal-table.ppm");
+        // A screen of mixed text (accents, Korean, CJK, a combining
+        // sequence, an emoji, Devanagari), drawn and scrolled: what a
+        // whole screen of it costs beside a screen of ASCII is read from
+        // the `term: painted` lines.
+        if (!q.typeText("range 0 40 | map { \"" ++ mixed_msh ++ " ${it}\" }\n")) return sfail(spec, log_path, "QMP could not type the mixed lines");
+        sleepMs(2500);
+        _ = q.screendump(check_dir ++ "/terminal-mixed.ppm");
+        for (0..4) |_| {
+            _ = q.sendKey("pgup");
+            sleepMs(120);
+        }
+        for (0..4) |_| {
+            _ = q.sendKey("pgdn");
+            sleepMs(120);
+        }
+        if (!try mixedCells(&q, spec, log_path, polls)) return false;
     }
     {
         var n: usize = 1;
@@ -4294,11 +4315,11 @@ fn terminalDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     _ = moveScanout(&q, (x0 + x1) / 2, rowy);
     _ = moveScanout(&q, x1, rowy);
     _ = q.sendClick(false);
-    if (!try waitLogN(log_path, "term: copied", 1, "the drag-selection did not copy to the clipboard", spec, polls)) return false;
+    if (!try waitLogN(log_path, "term: copied", 2, "the drag-selection did not copy to the clipboard", spec, polls)) return false;
     _ = moveScanout(&q, x0, rowy);
     _ = q.sendButton("middle", true);
     _ = q.sendButton("middle", false);
-    if (!try waitLogN(log_path, "term: pasted", 1, "middle-click did not paste the clipboard", spec, polls)) return false;
+    if (!try waitLogN(log_path, "term: pasted", 2, "middle-click did not paste the clipboard", spec, polls)) return false;
     const copied = parseNumAfter(readLog(log_path), "term: copied ") orelse 0;
     const pasted = parseNumAfter(readLog(log_path), "term: pasted ") orelse 0;
     if (copied == 0 or pasted != copied) {
@@ -4330,6 +4351,91 @@ fn terminalDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     _ = q.sendKey("ret");
     // The shell exits cleanly, its console (the terminal) dies, both tear
     // down, and systemDrill logs the PASS — which the generic watch awaits.
+    return true;
+}
+
+/// The Terminal's cells for a line of mixed text, and the line editor
+/// over them. `echo` prints the line; the Terminal says how it laid it
+/// out (`term: line`, debug=term): a cell per cluster, two for a wide
+/// one, a joined cluster marked `+`. Every cell that holds a character
+/// must have ink in the screendump (nothing blank). Then the line is
+/// copied by a drag, pasted after a typed `echo ` (QMP's keys type ASCII
+/// only: the paste is how Unicode reaches the prompt), the caret moved
+/// left over a Devanagari conjunct, an emoji and a combining sequence,
+/// the combining sequence deleted whole, a wide character backspaced
+/// whole, and the result echoed and checked the same way.
+fn mixedCells(q: *Qmp, spec: Spec, log_path: []const u8, polls: *u64) !bool {
+    // café 한국 中文 é(e + U+0301) 😀 नमस्ते: 23 cells.
+    const first = "term: line cells=23 [1 1 1 1 1 2- 2- 1 2- 2- 1 1+ 1 2- 1 1 1 1+]";
+    if (!q.typeText("echo \"" ++ mixed_msh ++ "\"\n")) return sfail(spec, log_path, "QMP could not type the mixed echo");
+    if (!try waitLogN(log_path, first, 1, "the Terminal did not lay the mixed line out a cell per cluster", spec, polls)) return false;
+    sleepMs(400);
+    const g = readLog(log_path);
+    const ox = parseGridField(g, "ox=") orelse return gridFail(spec, log_path);
+    const oy = parseGridField(g, "oy=") orelse return gridFail(spec, log_path);
+    const cw = parseGridField(g, "cw=") orelse return gridFail(spec, log_path);
+    const ch = parseGridField(g, "ch=") orelse return gridFail(spec, log_path);
+    const grows = parseGridField(g, "rows=") orelse return gridFail(spec, log_path);
+    // The echoed line is the row above the prompt's (the screen is full).
+    const rowy = oy + (grows - 2) * ch;
+    if (!try inkInCells(q, "terminal-mixed-line.ppm", ox, rowy, cw, ch, "1111 2-2- 2-2- 1 2- 111", spec, log_path)) return false;
+    // Copy it by a drag across its cells, past its end.
+    _ = moveScanout(q, ox + cw / 2, rowy + ch / 2);
+    _ = q.sendClick(true);
+    _ = moveScanout(q, ox + 12 * cw, rowy + ch / 2);
+    _ = moveScanout(q, ox + 24 * cw + cw / 2, rowy + ch / 2);
+    _ = q.sendClick(false);
+    if (!try waitLogN(log_path, "term: copied 47 bytes", 1, "the mixed line was not copied whole (47 bytes of UTF-8)", spec, polls)) return false;
+    if (!q.typeText("echo ")) return sfail(spec, log_path, "QMP could not type echo");
+    sleepMs(150);
+    _ = q.sendButton("middle", true);
+    _ = q.sendButton("middle", false);
+    if (!try waitLogN(log_path, "term: pasted 47 bytes", 1, "the mixed line was not pasted", spec, polls)) return false;
+    sleepMs(800);
+    // Left over स्ते म न, a space, 😀, a space: before é; Delete takes
+    // it whole. Left over a space and 文; Backspace takes 中 whole.
+    const edits = [_][]const u8{ "left", "left", "left", "left", "left", "left", "left", "delete", "left", "left", "backspace" };
+    for (edits) |k| {
+        sleepMs(120);
+        if (!q.sendKey(k)) return sfail(spec, log_path, "QMP could not edit the pasted line");
+    }
+    sleepMs(300);
+    _ = q.screendump(check_dir ++ "/terminal-mixed-edit.ppm");
+    _ = q.sendKey("ret");
+    // café 한국 文 😀 नमस्ते: echo joins its words with one space.
+    const second = "term: line cells=19 [1 1 1 1 1 2- 2- 1 2- 1 2- 1 1 1 1+]";
+    if (!try waitLogN(log_path, second, 1, "the edited line was not what moving and deleting by cluster leaves", spec, polls)) return false;
+    sleepMs(400);
+    return inkInCells(q, "terminal-mixed-edited.ppm", ox, rowy, cw, ch, "1111 2-2- 2- 2- 111", spec, log_path);
+}
+
+/// Screendump, then check that each character cell of a row has ink.
+/// `layout` spells the row from its first column: a digit a cluster of
+/// that many columns, `-` the right half of a wide one, a space an empty
+/// cell.
+fn inkInCells(q: *Qmp, name: []const u8, ox: u32, rowy: u32, cw: u32, ch: u32, layout: []const u8, spec: Spec, log_path: []const u8) !bool {
+    var path_buf: [160]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ check_dir, name }) catch unreachable;
+    if (!q.screendump(path)) return sfail(spec, log_path, "screendump of the mixed line");
+    sleepMs(200);
+    const img = readPpm(path) orelse return sfail(spec, log_path, "read the mixed line's screendump");
+    for (layout, 0..) |t, col| {
+        if (t == ' ' or t == '-') continue;
+        const w: u32 = t - '0';
+        var lit: usize = 0;
+        var y: usize = rowy;
+        while (y < rowy + ch and y < img.h) : (y += 1) {
+            var x: usize = ox + @as(u32, @intCast(col)) * cw;
+            while (x < ox + (@as(u32, @intCast(col)) + w) * cw and x < img.w) : (x += 1) {
+                const o = (y * img.w + x) * 3;
+                if (@as(u32, img.px[o]) + img.px[o + 1] + img.px[o + 2] > 300) lit += 1;
+            }
+        }
+        if (lit < 3) {
+            var why: [96]u8 = undefined;
+            return sfail(spec, log_path, std.fmt.bufPrint(&why, "cell {d} of the mixed line is blank on screen ({s})", .{ col, name }) catch "a cell of the mixed line is blank");
+        }
+    }
     return true;
 }
 
