@@ -1,0 +1,15 @@
+# The keyboard drill's notice service (profile keys): the session's
+# notice service, run here at the system's level for the drill's top bar
+# (keys-bar), which posts the keyboard's stopping and coming back as a
+# session's bar does and draws them as banners. Its view is one folder
+# of the drill's volume.
+{
+  image:    noticesvc
+  named:    true
+  grant:    [log]
+  budget:   { user: 8mb }
+  profiles: [keys]
+  give: [
+    { tag: view, fs: "state/notices", ro: false, mkdir: true }
+  ]
+}

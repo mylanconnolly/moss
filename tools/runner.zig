@@ -4297,9 +4297,25 @@ fn keysDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         if (!try waitLogN(log_path, st.want, 1, "what a layout typed did not reach the shell", spec, polls)) return false;
     }
     // The keyboard service stopped: the keyboard is stopped, and said to
-    // be (the shell's line goes on without it, and ends the boot).
-    if (!q.typeText("stop keysvc; sleep 2000; exit\n")) return sfail(spec, log_path, "stop the keyboard service");
+    // be (the compositor's line, the bar's notice); the compositor does
+    // not start it (init refuses it a stopped service), and nothing else
+    // reads the keyboard. The shell's line goes on without the keyboard
+    // and starts it again (as init's restart budget would after a
+    // death): the compositor takes the new instance, the bar says the
+    // keyboard is back, and what is typed next reaches the shell.
+    if (!q.typeText("stop keysvc; sleep 4000; start keysvc\n")) return sfail(spec, log_path, "stop the keyboard service");
     if (!try waitLogN(log_path, "comp: the keyboard service is not answering", 1, "the compositor did not say the keyboard stopped", spec, polls)) return false;
+    if (!try waitLogN(log_path, "topbar: the seat's keyboard stopped", 1, "the bar was not told the keyboard stopped", spec, polls)) return false;
+    if (!try waitLogN(log_path, "topbar: keyboard notice posted: The keyboard stopped", 1, "the bar did not post the keyboard's notice", spec, polls)) return false;
+    // Typed while it is stopped: it goes nowhere.
+    if (!q.typeText("log \"lost:typed\"\n")) return sfail(spec, log_path, "type while the keyboard is stopped");
+    if (!try waitLogN(log_path, "comp: the keyboard service is back (a new instance)", 1, "the compositor did not take the restarted keyboard service", spec, polls)) return false;
+    if (!try waitLogN(log_path, "topbar: the seat's keyboard typing", 1, "the bar was not told the keyboard is back", spec, polls)) return false;
+    if (!try waitLogN(log_path, "topbar: keyboard notice posted: The keyboard is back", 1, "the bar did not post that the keyboard is back", spec, polls)) return false;
+    sleepMs(300);
+    if (!q.typeText("log \"back:typed\"; exit\n")) return sfail(spec, log_path, "type after the keyboard came back");
+    if (!try waitLogN(log_path, "back:typed", 1, "typing did not resume after the keyboard service came back", spec, polls)) return false;
+    if (countOccurrences(readLog(log_path), "lost:typed") != 0) return sfail(spec, log_path, "a key typed while the keyboard was stopped reached the shell");
     return true;
 }
 

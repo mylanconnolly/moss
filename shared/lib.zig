@@ -2476,6 +2476,11 @@ pub const GpuReq = union(enum(u64)) {
     /// client's, or the trusted one's), for as long as its channel
     /// lives. -> ok.
     rich_keys: struct { on: u64 },
+    /// Whether the seat's keyboard types: what the compositor knows of
+    /// the keyboard service it reads (it is the one that sees it stop
+    /// and takes it back when init starts it again). Any client may ask;
+    /// the top bar does, to say so and post a notice. -> seat_keyboard.
+    keyboard_seat: void,
 };
 pub const GpuResp = union(enum(u64)) {
     menu: struct { token: u64, profile: u64, enabled: u64 },
@@ -2526,6 +2531,13 @@ pub const GpuResp = union(enum(u64)) {
     monitor: struct { a: u64, b: u64, c: u64 },
     /// `drop_input`: how many keys and pointer events were dropped.
     dropped: struct { keys: u64, pointer: u64 },
+    /// `keyboard_seat`: `state` 0 no keyboard was given to this
+    /// compositor, 1 it types, 2 stopped (the keyboard service does not
+    /// answer); `attached` counts the keyboard services it has read from
+    /// (1 at the start, one more each time it takes a new one: a
+    /// return the asker may have slept through); `tag` the layout
+    /// typing, as the secure strip shows it (up to 8 ASCII bytes).
+    seat_keyboard: struct { state: u64, attached: u64, tag: u64 },
 };
 
 /// The system font service (fontsvc). A client attaches a request/response

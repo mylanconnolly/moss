@@ -297,6 +297,10 @@ fn serveLoop(chan_h: u64, log_h: u64) noreturn {
                     }
                     _ = usys.capDrop(r.cap);
                 }
+                // A new reader (a keyboard service started again) reads
+                // from now: what was pressed while there was none is
+                // not typed late.
+                fifo_head = fifo_tail;
                 _ = usys.replyTypedTo(shared.KbdResp, chan_h, .ok, 0, r.token);
             },
             .read => |q| {

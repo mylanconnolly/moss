@@ -11,6 +11,9 @@
   give: [
     { tag: device, device: gpu }
     { tag: keys, unit: keysvc }
+    # init gives the keyboard service again when it was started again
+    # (its restart budget, or a `start`): the compositor reads the new one.
+    { tag: again, self: true }
     { tag: ptr, unit: ptr }
     { tag: buf, shm: 1 }
     { secret: conf/trust.token }

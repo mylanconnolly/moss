@@ -149,6 +149,7 @@ pub const commands = [_]Entry{
     .{ .name = "join", .family = 0, .summary = "Make one string of a list of strings." },
     .{ .name = "js-run", .family = 10, .summary = "Run a JavaScript program and answer what it made." },
     .{ .name = "keyboard-layouts", .family = 19, .summary = "Every keyboard layout the system has, by name and label." },
+    .{ .name = "keyboard-seat", .family = 11, .summary = "Whether the seat's keyboard types, as the display knows it." },
     .{ .name = "keyboard-select", .family = 19, .summary = "Type with another of the session's layouts." },
     .{ .name = "keyboard-state", .family = 19, .summary = "What the keyboard types with now." },
     .{ .name = "keys", .family = 0, .summary = "The field names of a record, or the column names of a table." },

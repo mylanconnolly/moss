@@ -375,6 +375,12 @@ fn serve(chan_h: u64) noreturn {
                     }
                     _ = usys.capDrop(r.cap);
                 }
+                // A new reader (a keyboard service started again) reads
+                // from now: what was pressed while there was none is
+                // not typed late.
+                lock();
+                keys_head = keys_tail;
+                unlock();
                 _ = usys.replyTypedTo(shared.KbdResp, chan_h, .ok, 0, r.token);
             },
             .read => |q| {

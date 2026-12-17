@@ -6,6 +6,10 @@
 {
   image:  keysvc
   budget: { user: 4mb }
+  # Started again when it dies, up to five times a minute: the
+  # compositor takes the new instance (its `again` give). Out of the
+  # budget it is left down, and the keyboard is stopped, said so.
+  restart: { max: 5, period: 60 }
   give: [
     # The layouts and Compose table, from the archive (needed before
     # any volume is open), and the system's keyboard settings.

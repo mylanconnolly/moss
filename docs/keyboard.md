@@ -78,4 +78,10 @@ X Compose table's sequences).
 ## When the keyboard stops
 
 If the keyboard service stops, nothing types: the top bar says
-"Keyboard stopped". No other program reads the keyboard in its place.
+"Keyboard stopped" and posts a notice. No other program reads the
+keyboard in its place, and what is pressed meanwhile is not typed
+later. The system starts the service again (up to five times a
+minute); the compositor takes it back at once, typing resumes, and a
+second notice says the keyboard is back. Until you sign in again it
+types with the system's layouts and settings: your session's choice
+went with the service that stopped.

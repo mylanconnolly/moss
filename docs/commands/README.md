@@ -303,6 +303,7 @@ For a script that has a display: a window from a description, and the screen.
 | [`download-cancel`](download-cancel.md) | Stop a download that is under way. |
 | [`download-start`](download-start.md) | Start a download beside the window: the Save dialog, then the bytes. |
 | [`gui`](gui.md) | Open a window described by a state, a view and an update. |
+| [`keyboard-seat`](keyboard-seat.md) | Whether the seat's keyboard types, as the display knows it. |
 | [`page-info`](page-info.md) | Report the memory and state of a page in a window. |
 | [`picture-info`](picture-info.md) | Tell what picture this program was last handed. |
 | [`quit-window`](quit-window.md) | Ask a running window to close itself. |

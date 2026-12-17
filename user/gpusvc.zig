@@ -55,6 +55,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         plain = true;
     }
     keys_chan = setup.cap(.keys);
+    again_chan = setup.cap(.again);
     late_chan = setup.cap(.late);
     // The font service (optional): the keep question's text and theme.
     font_chan = setup.cap(.font);
@@ -2992,7 +2993,7 @@ var layout_tag_len: usize = 0;
 var layout_tag_drawn = false;
 fn refreshKeyState() void {
     if (keys_chan == 0) return;
-    const st = switch (usys.callTyped(shared.KeyReq, shared.KeyResp, keys_chan, .state, 0)) {
+    const st = switch (usys.callTyped(shared.KeyReq, shared.KeyResp, @atomicLoad(u64, &keys_chan, .acquire), .state, 0)) {
         .ok => |rep| switch (rep) {
             .state => |x| x,
             else => return,
@@ -3060,6 +3061,8 @@ fn setupKeyboard() void {
     const km = usys.shmMap(ks.data[0]);
     if (km.err != .ok) usys.exit(172);
     keys_buf = @ptrFromInt(km.data[0]);
+    keys_shm = ks.data[0];
+    keys_attached = 1;
     _ = usys.callTyped(shared.KeyReq, shared.KeyResp, keys_chan, .setup, ks.data[0]);
 }
 
@@ -3094,7 +3097,7 @@ fn noteFocus() void {
     if (focused == focus_seen) return;
     focus_seen = focused;
     if (!walking) mruTouch(focused);
-    if (keys_chan != 0) _ = usys.callTyped(shared.KeyReq, shared.KeyResp, keys_chan, .focus, 0);
+    if (keys_chan != 0) _ = usys.callTyped(shared.KeyReq, shared.KeyResp, @atomicLoad(u64, &keys_chan, .acquire), .focus, 0);
 }
 
 fn mruTouch(id: u64) void {
@@ -3219,21 +3222,77 @@ fn keyRingPop() void {
 
 /// The reader thread: block on keysvc for key events, buffer them, ring
 /// the doorbell. keysvc not answering is the keyboard stopped: said once,
-/// and nothing stands in for it (no driver is read here); the reads go on,
-/// slowly, for when it is started again.
+/// and nothing stands in for it (no driver is read here). Meanwhile this
+/// thread asks init, slowly, for the keyboard service again (`again`:
+/// init answers with the instance that is up, and refuses while the unit
+/// is down — it comes back by its unit file's restart budget, or a
+/// `start`, never because the compositor asked) and reads from the new
+/// one when there is one.
 var keys_lost = false;
+/// How many keyboard services this compositor has read from: 1 from the
+/// start, one more for each it took back (`keyboard_seat` says it, so a
+/// client that slept through a stop sees the return).
+var keys_attached: u64 = 0;
+/// The `again` give: an end of init's that answers `reintroduce` for
+/// this unit's own gives. 0: a stopped keyboard stays stopped.
+var again_chan: u64 = 0;
+/// The shared buffer keysvc's read replies are written in (ours, mapped
+/// at `keys_buf`): lent again to a new instance.
+var keys_shm: u64 = 0;
+
+/// A new instance of the keyboard service, if init has one up: its
+/// channel replaces the dead one's, and it is lent the same buffer. The
+/// dead channel's cap is not dropped (the serve thread may be in a call
+/// on it; a handle freed under it could name something else): one cap a
+/// restart, and restarts are bounded by keysvc's budget.
+fn reattachKeys() bool {
+    if (again_chan == 0) return false;
+    const cap = switch (usys.callTypedCap(shared.InitRequest, shared.InitReply, again_chan, .{ .reintroduce = .{ .tag = @intFromEnum(shared.CapTag.keys), .index = 0 } }, 0)) {
+        .ok => |ok| blk: {
+            if (ok.rep != .connected or ok.cap == 0) {
+                if (ok.cap != 0) _ = usys.capDrop(ok.cap);
+                return false;
+            }
+            break :blk ok.cap;
+        },
+        .err => return false,
+    };
+    switch (usys.callTyped(shared.KeyReq, shared.KeyResp, cap, .setup, keys_shm)) {
+        .ok => |rep| if (rep != .ok) {
+            _ = usys.capDrop(cap);
+            return false;
+        },
+        .err => {
+            _ = usys.capDrop(cap);
+            return false;
+        },
+    }
+    @atomicStore(u64, &keys_chan, cap, .release);
+    _ = @atomicRmw(u64, &keys_attached, .Add, 1, .acq_rel);
+    return true;
+}
+
 fn keyReader(_: u64) callconv(.c) void {
     while (true) {
         const n = readKeys() orelse {
             if (!keys_lost) {
-                keys_lost = true;
+                @atomicStore(bool, &keys_lost, true, .release);
                 _ = usys.warn(comp_log, "comp: the keyboard service is not answering: nothing types until it is back");
             }
             usys.sleepMs(250);
+            if (reattachKeys()) {
+                // Back now, not at its first key: a read waits for one.
+                @atomicStore(bool, &keys_lost, false, .release);
+                _ = usys.log(comp_log, "comp: the keyboard service is back (a new instance)");
+                // The serve loop asks it which layout types (the secure
+                // strip, `keyboard_seat`), as for a change of layout.
+                keyRingPush((shared.keyboard.keymap.Event{ .action = shared.keyboard.keymap.action.layout_changed }).pack());
+                _ = usys.notifySignal(key_bell, 1);
+            }
             continue;
         };
         if (keys_lost) {
-            keys_lost = false;
+            @atomicStore(bool, &keys_lost, false, .release);
             _ = usys.log(comp_log, "comp: the keyboard service is back");
         }
         for (0..n) |i| keyRingPush(keys_buf[i]);
@@ -4385,6 +4444,12 @@ fn serveSurfaces(chan_h: u64) noreturn {
                     }
                 }
                 _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .dropped = .{ .keys = nkeys, .pointer = nptr } }, 0, token);
+            },
+            .keyboard_seat => {
+                const st: u64 = if (keys_chan == 0) 0 else if (@atomicLoad(bool, &keys_lost, .acquire)) 2 else 1;
+                var tag: [8]u8 = @splat(0);
+                @memcpy(tag[0..layout_tag_len], layout_tag[0..layout_tag_len]);
+                _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .seat_keyboard = .{ .state = st, .attached = @atomicLoad(u64, &keys_attached, .acquire), .tag = std.mem.readInt(u64, &tag, .little) } }, 0, token);
             },
             .rich_keys => |q| {
                 // From now on this client's keys come as words (`kind` 8):

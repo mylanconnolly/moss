@@ -4429,8 +4429,8 @@ switcher drawn over the screen can be built on this walk.
 
 **Failure.** keysvc not answering is the keyboard stopped: the
 compositor says so once (`comp: the keyboard service is not answering`),
-reads no driver itself, and goes on asking slowly for when the service
-is started again.
+reads no driver itself, and takes the service back when init has
+started it again (below, "keysvc's death and return").
 
 **Repeat.** keysvc's, 400 ms then every 33 ms. A device's own repeats (a
 second "down" with no "up", QEMU's host autorepeat) are not typed: the
@@ -4550,6 +4550,64 @@ is dropped, and its release with it), repeat delay, interval and off.
 compositor says so once (`comp: the keyboard service is not
 answering`), reads no driver itself, and goes on asking slowly; the top
 bar's indicator reads "Keyboard stopped". Nothing substitutes for it.
+
+**keysvc's death and return** (as built 2026-12-17). Who owns what:
+- *Bringing it back* is init's, by policy: keysvc's unit files
+  (`keysvc`, `keysvc-usb`) say `restart: { max: 5, period: 60 }`, and a
+  `stop` keeps it down until a `start`. Nobody else starts it: init's
+  `reintroduce` now refuses a plain service that is down when it was
+  stopped by request or has a restart budget of its own (its comebacks
+  are the budget's), and answers only with an instance that is up. (The
+  Editor's checker, which has no budget, is still started for the
+  client that asks.)
+- *Reading the new one* is the compositor's, by the capability it was
+  built for: the four compositor units hold `{ tag: again, self: true }`
+  (an end of init's that answers `reintroduce` for their own gives and
+  nothing else). While keysvc is gone the reader thread asks for its
+  `keys` give again every 250 ms; when init answers with the new
+  instance's channel the compositor lends it the same buffer (`setup`),
+  reads from it, says `comp: the keyboard service is back (a new
+  instance)`, and asks it which layout types (the secure strip). The
+  dead channel's cap is kept, not dropped: the serve thread may be in a
+  call on it, and a freed handle could come to name something else (one
+  cap a restart; restarts are bounded by the budget).
+- *Telling the user* is the session's top bar's: it is the keyboard's
+  indicator already, and it is the session's (a notice is a session's
+  thing; the compositor is the seat's, there before anyone signs in, and
+  holds no notice service and is given none). The compositor states
+  the fact to whoever asks (`GpuReq.keyboard_seat` → `seat_keyboard
+  { state, attached, tag }`: typing or stopped, how many keyboard
+  services it has read from, the layout typing); the bar runtime asks
+  once a second and, when it changes, calls the bar's `update` with the
+  menu event `keyboard-seat` / `stopped` or `typing` (`topbar: the
+  seat's keyboard stopped`). The bar posts a notice as itself on a plain
+  poster's end (`{ tag: notices, unit: noticesvc }` in its unit file, as
+  any application has), one notice updated in place by its key: "The
+  keyboard stopped", then "The keyboard is back". Init's own supervision
+  already tells an administrator's hub that keysvc stopped unexpectedly
+  (a death with a nonzero exit; machine notices), which is the machine's
+  record, not the person at the seat's.
+- *The drivers* start a new reader from now: `KbdReq.setup` empties
+  what was queued (inputsvc, usbhid), so keys pressed while nothing read
+  them are never typed late into whatever has the focus then.
+
+What does not come back: the session's settings. A control end is
+minted by the instance it names, and init does not give one again
+(`reintroduce` refuses control ends): the top bar's, Settings' and the
+session manager's `keyboard_control` died with the old keysvc. The new
+one types with the system's layouts until the next sign-in, and the
+notice says so; the bar's indicator shows the layout from the
+compositor (`keyboard-seat`) without its menu. Noted in ROADMAP.
+
+The drill (`keys`): the shell types `stop keysvc; sleep 4000; start
+keysvc`; the compositor says the keyboard stopped, the drill's bar
+(`keys-bar`, the session's own bar script over the drill's compositor,
+with a notice service of its own, `keys-notices`) is told and posts the
+notice, a line typed meanwhile reaches nothing (and is not typed late),
+the compositor takes the new instance, the bar posts that it is back,
+and the next line typed reaches the shell. A death by fault takes the
+same path through init's one-for-one restart (`init: unit died;
+restarted it`); no drill makes keysvc fault.
 
 **The drill** (`keys`, the terminal's kernel with profile `keys`, whose
 keysvc reads `conf/keyboard-drill.msh`: six layouts, sticky keys,

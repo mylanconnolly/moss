@@ -2663,6 +2663,15 @@ fn handleRequest(chan: u64, r: usys.IpcResult) void {
                     // last one died). Not a control end, not a network
                     // view: those are made otherwise.
                     if (g.control or g.tag == .net or g.tag == .net_control) break;
+                    // A service that is down by request (`stop`), or
+                    // one whose comebacks are its unit file's restart
+                    // budget, is not started because a client asked:
+                    // it comes back by that policy alone (the seat's
+                    // keyboard service, which the compositor asks for
+                    // while it is gone), and until then the answer is
+                    // no. One with no budget (the Editor's checker) is
+                    // started for its client, as before.
+                    if (!liveUp(dep) and (dep.stopped or dep.max_restarts != 0)) return failReply(chan, .bad_state);
                     if (!applicable(dep, 0) or !ensureUp(dep) or dep.chan_b == 0) return failReply(chan, .no_space);
                     _ = usys.replyTyped(shared.InitReply, chan, .connected, dep.chan_b);
                     logLine("init: gave its service again: ", u.name);

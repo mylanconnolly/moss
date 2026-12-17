@@ -83,7 +83,11 @@ match (cat "conf/keyboard.msh") {
 # The keyboard's indicator: the layout typing now, by its label, with
 # sticky keys' modifiers beside it, and a menu of the session's layouts
 # to choose one. When the keyboard service does not answer, the
-# keyboard is stopped, and the bar says so.
+# keyboard is stopped, and the bar says so. When the service was started
+# again, this session's control end still names the instance that
+# stopped (a control end is not given again): the compositor, which took
+# the new one, says what types (`keyboard-seat`), and the layout is shown
+# without the menu until the next sign-in.
 def kbd-item [] {
   match (try { keyboard-state }) {
     ok $ks => {
@@ -93,8 +97,23 @@ def kbd-item [] {
         })
       { kind: "menu", id: "keyboard", title: ($ks.label + $sticky), items: $ks.layouts }
     }
-    _ => { kind: "label", text: "Keyboard stopped" }
+    _ => (match (try { keyboard-seat }) {
+        ok $s => (match $s.state {
+            "typing" => { kind: "label", text: $s.label }
+            _ => { kind: "label", text: "Keyboard stopped" }
+          })
+        _ => { kind: "label", text: "Keyboard stopped" }
+      })
   }
+}
+
+# The keyboard stopping and coming back are told as notices, one updated
+# in place (its key), posted as this bar: the bar is the session's
+# keyboard indicator, and the compositor (which sees the service stop
+# and takes it back) tells it so. Said in the log either way.
+def kbd-notice [title, body] {
+  let r = (try { notice-send $title $body { key: "keyboard" } })
+  log ("topbar: keyboard notice " + (match $r { ok _ => "posted"; _ => "not posted (no notice service)" }) + ": " + $title)
 }
 
 def clock-now [] {
@@ -130,6 +149,14 @@ let final = (gui {
       })
     update: (fn [_state, ev] {
         match [$ev.menu, $ev.item] {
+          ["keyboard-seat", "stopped"] => {
+            kbd-notice "The keyboard stopped" "Nothing you type reaches any window until the keyboard service is started again. It is started again on its own; if it is not, restart the machine."
+            { note: "" }
+          }
+          ["keyboard-seat", "typing"] => {
+            kbd-notice "The keyboard is back" "The keyboard service was started again. It types with the system's layouts until you sign in again."
+            { note: "" }
+          }
           ["keyboard", $name] => {
             match (keyboard-select $name) {
               true => (log ("topbar: keyboard layout " + $name + " chosen"))

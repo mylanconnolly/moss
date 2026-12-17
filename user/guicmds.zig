@@ -193,6 +193,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "download-start")) return .{ .params = &.{.{ .name = "url", .shape = .string }}, .ret = download_started };
     if (std.mem.eql(u8, name, "download-cancel")) return .{ .params = &.{.{ .name = "id", .shape = .string }}, .ret = .bool };
     if (std.mem.eql(u8, name, "copy-text")) return .{ .params = &.{.{ .name = "text", .shape = .string }}, .ret = .bool };
+    if (std.mem.eql(u8, name, "keyboard-seat")) return .{ .ret = .record };
     if (std.mem.eql(u8, name, "display-info")) return .{ .ret = .record };
     if (std.mem.eql(u8, name, "display-modes")) return .{ .ret = .list };
     if (std.mem.eql(u8, name, "display-preview")) return .{ .params = &.{.{ .name = "mode", .shape = .string }}, .ret = .bool };
@@ -3060,6 +3061,26 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         const keys = try it.arena.dupe([]const u8, &.{ "alive", "used_kb", "limit_kb", "node", "exit" });
         const vals = try it.arena.dupe(Value, &.{ .{ .bool = alive }, .{ .int = used }, .{ .int = limit }, .{ .int = node }, .{ .int = exit } });
         return .{ .record = .{ .keys = keys, .vals = vals } };
+    }
+    if (std.mem.eql(u8, name, "keyboard-seat")) {
+        // What the compositor knows of the seat's keyboard: whether it
+        // types, and the layout typing as the secure strip shows it. For
+        // a session whose keyboard control end died with the service it
+        // named (the service was started again since).
+        const s = switch (usys.callTyped(shared.GpuReq, shared.GpuResp, wf.display, .keyboard_seat, 0)) {
+            .ok => |r| switch (r) {
+                .seat_keyboard => |v| v,
+                else => return it.fail("keyboard-seat: the display did not say", .{}),
+            },
+            .err => return it.fail("keyboard-seat: the display did not answer", .{}),
+        };
+        const tag: [8]u8 = @bitCast(std.mem.nativeToLittle(u64, s.tag));
+        const len = std.mem.indexOfScalar(u8, &tag, 0) orelse 8;
+        return try mshl.toValue(it.arena, .{ .state = @as([]const u8, switch (s.state) {
+            1 => "typing",
+            2 => "stopped",
+            else => "none",
+        }), .label = try it.arena.dupe(u8, tag[0..len]), .attached = s.attached });
     }
     if (std.mem.eql(u8, name, "display-info")) {
         const out = switch (usys.callTyped(shared.GpuReq, shared.GpuResp, wf.display, .output_info, 0)) {

@@ -1,0 +1,27 @@
+# The keyboard drill's top bar (profile keys): the session's own bar
+# script (scripts/dtopbar.msh) over the drill's compositor, with the
+# seat keyboard's control end (its indicator), the display's control end
+# (a bar), and a poster's and the control end of the drill's notice
+# service (keys-notices). Its view is an empty folder: it reads no settings, so the
+# drill's six layouts stay what keysvc was given. When the shell stops
+# keysvc and starts it again, the bar is told by the compositor and
+# posts the two notices a session's bar posts.
+{
+  image:    mshrun
+  script:   scripts/dtopbar.msh
+  budget:   { user: 16mb }
+  grant:    [log, spawner, bootfs]
+  profiles: [keys]
+  give: [
+    { tag: display, unit: compositor-ptr }
+    { tag: display_control, unit: compositor-ptr, control: true }
+    { tag: font, unit: fontsvc }
+    { tag: locale, unit: localesvc }
+    { tag: keyboard_control, unit: keysvc, control: true }
+    { tag: noticectl, unit: keys-notices, control: true }
+    { tag: notices, unit: keys-notices }
+    # A view of an empty folder: the script reads its settings files
+    # from a view, and finds none here.
+    { tag: view, fs: "state/keys-bar", ro: false, mkdir: true }
+  ]
+}

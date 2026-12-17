@@ -7,6 +7,7 @@
 # It is the notice service's one display client: `noticectl`, the
 # control end, from which it draws the bell, the banners and the list.
 # (So the notice service starts with the session, pulled up by this give.)
+# And a poster's end, for the keyboard's notices (scripts/dtopbar.msh).
 {
   image:     mshrun
   script:    scripts/dtopbar.msh
@@ -25,5 +26,9 @@
     { tag: view, fs: "", ro: true }
     { tag: init, self: true }
     { tag: noticectl, unit: noticesvc, control: true }
+    # A poster's end too, as any application has: the keyboard's
+    # stopping and coming back are told as notices of the bar's (the
+    # session's keyboard indicator), never as the compositor's.
+    { tag: notices, unit: noticesvc }
   ]
 }

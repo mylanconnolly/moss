@@ -2353,16 +2353,20 @@ not fix, each verified by reading:
      secure strip's layout, sticky/slow/bounce keys and repeat settings;
      a field takes a code point; Settings' Keyboard tab (the session's
      layouts and order, repeat, Compose key, the filters; written to the
-     home and applied at once). Open from stage 1: web key events made
-     real (keydown's `key`
+     home and applied at once); keysvc restarted by its budget and the
+     compositor reading the new instance (`again`), with the top bar's
+     notices when the keyboard stops and comes back. Open from stage 1: web key events made real (keydown's `key`
      and `code` from the word, real modifiers and `repeat`, keyup on the
      release, `beforeinput` and `input` as an InputEvent,
      `getModifierState`: the page host still synthesizes all three
-     from the byte); keysvc restarted by policy and the compositor
-     taking the new instance (today a stopped keysvc stops the keyboard
-     until the next boot: the compositor would need the unit's `again`
-     give); a notice when the keyboard stops (the indicator says it;
-     the compositor holds no notices cap); the database reloaded live
+     from the byte); the session's keyboard settings after keysvc came
+     back (keysvc is restarted by its budget and the compositor takes
+     the new instance, and the top bar posts the stop and the return,
+     but a session's `keyboard_control` named the instance that died:
+     the seat types the system's layouts until the next sign-in, and
+     the bar's menu is gone till then; a control end given again, and
+     handed on by the session manager, would bring them back); a drill
+     where keysvc faults rather than is stopped; the database reloaded live
      from the assets view (it comes from the archive, so a new one
      arrives with a system update); the drill on a non-US *system*
      layout at the login screen (the secure strip's layout is logged,

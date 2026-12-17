@@ -636,6 +636,36 @@ fn mkMenuEvent(it: *mshl.Interp, menu: []const u8, item: []const u8) mshl.Error!
     return .{ .record = .{ .keys = keys, .vals = vals } };
 }
 
+/// What the compositor says of the seat's keyboard (`keyboard_seat`):
+/// 1 types, 2 stopped, 0 none given (or not asked yet), and how many
+/// keyboard services it has read from.
+const SeatKeyboard = struct { state: u64 = 0, attached: u64 = 0 };
+fn seatKeyboard() SeatKeyboard {
+    if (core.output_control == 0) return .{};
+    return switch (usys.callTyped(shared.GpuReq, shared.GpuResp, core.output_control, .keyboard_seat, 0)) {
+        .ok => |r| switch (r) {
+            .seat_keyboard => |s| .{ .state = s.state, .attached = s.attached },
+            else => .{},
+        },
+        .err => .{},
+    };
+}
+
+/// The seat's keyboard stopped, or came back (a new keyboard service
+/// read from), since `was`: the bar's `update` is told, as an event of
+/// the menu `keyboard-seat` whose item is `stopped` or `typing`, and the
+/// script says it (the session's top bar posts a notice). Null when
+/// nothing changed.
+fn seatKeyboardChange(was: *SeatKeyboard) ?[]const u8 {
+    const now = seatKeyboard();
+    if (now.state == 0) return null;
+    defer was.* = now;
+    if (was.state == 0) return null; // the first look: nothing changed yet
+    if (now.state == 2 and was.state != 2) return "stopped";
+    if (now.state == 1 and (was.state == 2 or now.attached != was.attached)) return "typing";
+    return null;
+}
+
 /// The desktop's ground is the palette's: declared to the compositor
 /// with the strut (per-session chrome authority), and again whenever the
 /// appearance changes, so a high-contrast or light session is one to the
@@ -686,6 +716,8 @@ pub fn runBar(it: *mshl.Interp, view: Value, update: Value, init_state: Value) m
     var bar_dirty = true;
     var evaluated = true;
     var clock_ticks: usize = 0;
+    var seat_kbd: SeatKeyboard = .{};
+    _ = seatKeyboardChange(&seat_kbd);
     while (true) {
         const output_changed = wf.refreshOutput();
         // Its height follows the palette too (the rule is `border_w`,
@@ -760,6 +792,14 @@ pub fn runBar(it: *mshl.Interp, view: Value, update: Value, init_state: Value) m
                     break :input;
                 }
                 if (!anyOpen() and clock_ticks >= 10) {
+                    if (seatKeyboardChange(&seat_kbd)) |what| {
+                        var sl: [64]u8 = undefined;
+                        _ = usys.log(core.log_h, std.fmt.bufPrint(&sl, "topbar: the seat's keyboard {s}", .{what}) catch "topbar: the seat's keyboard changed");
+                        // (Its answer to this is never `done`: a stopped
+                        // keyboard does not end the session.)
+                        state = try it.callValue(update, &.{ state, try mkMenuEvent(it, "keyboard-seat", what) }, null, null);
+                        evaluated = true;
+                    }
                     tree = try it.callValue(view, &.{state}, null, null);
                     evaluated = true;
                     clock_ticks = 0;
