@@ -5610,7 +5610,16 @@ fn setAttribute(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value
     if (name.len == 0) return vm.throwError(.TypeError, "InvalidCharacterError: an empty attribute name");
     const value = try docStr(vm, arg(args, 1));
     try p.setAttr(id, name, value);
+    dropUnkeptName(p, id, name);
     return Value.undefined_;
+}
+
+/// A name made for `setAttr` in the document's allocator goes back when
+/// the node did not keep that very string (it had the attribute already,
+/// or it owns its strings and took a copy).
+fn dropUnkeptName(p: *Page, id: NodeId, name: []u8) void {
+    for (p.doc.get(id).attrs.items) |at| if (at.name.ptr == name.ptr) return;
+    p.doc.a.free(name);
 }
 
 fn removeAttribute(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
@@ -5646,6 +5655,7 @@ fn toggleAttribute(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Va
     const want = if (force.isUndefined()) !has else vm.toBoolean(force);
     if (want and !has) try p.setAttr(id, name, "");
     if (!want and has) p.removeAttr(id, name);
+    dropUnkeptName(p, id, name);
     return Value.fromBool(want);
 }
 
@@ -6691,7 +6701,7 @@ fn htmlElementConstruct(p: *Page, new_target: Value, iface: usize) Error!Value {
         // `new C()` or `document.createElement`: a fresh element, custom.
         const id = try p.doc.createElement(.html, try p.doc.a.dupe(u8, d.local));
         p.doc.node(id).flags.owns_strings = true;
-        if (!autonomous) try p.doc.setAttr(id, try p.doc.a.dupe(u8, "is"), try p.doc.a.dupe(u8, d.name));
+        if (!autonomous) try p.doc.setAttr(id, "is", try p.doc.a.dupe(u8, d.name));
         p.doc.node(id).flags.ce = .custom;
         const w = try p.wrap(id);
         _ = try vm.setPrototypeOf(w, proto);
@@ -10048,6 +10058,8 @@ const TestHost = struct {
     }
 };
 
+const heapalloc = @import("../heapalloc.zig");
+
 const TestPage = struct {
     /// Evaluate `source`; an uncaught error fails the test with its text.
     fn evalOk(tp: *TestPage, source: []const u8) !void {
@@ -10068,13 +10080,30 @@ const TestPage = struct {
     ua: stylelib.Sheet,
 
     fn open(markup: []const u8) !*TestPage {
+        return openIn(markup, true);
+    }
+
+    /// The document in a `heapalloc` heap, as the page domain keeps it:
+    /// a free of what the heap never gave is a fault there, where the
+    /// arena `open` uses takes any free in silence.
+    fn openOnHeap(markup: []const u8) !*TestPage {
+        return openIn(markup, true);
+    }
+
+    fn openIn(markup: []const u8, on_heap: bool) !*TestPage {
         const ta = std.testing.allocator;
         const tp = try ta.create(TestPage);
         tp.arena = std.heap.ArenaAllocator.init(ta);
+        var doc_a = tp.arena.allocator();
+        if (on_heap) {
+            const heap = try tp.arena.allocator().create(heapalloc.Allocator);
+            heap.* = heapalloc.Allocator.init(try tp.arena.allocator().alignedAlloc(u8, .@"16", 8 << 20));
+            doc_a = heap.allocator();
+        }
         tp.region = try ta.alloc(u8, 24 << 20); // the page domain's size: a frame realm costs a set of intrinsics
         tp.vm = try ta.create(Vm);
         try tp.vm.init(tp.region, ta);
-        tp.doc = try html.parse(tp.arena.allocator(), markup, .{ .scripting = true });
+        tp.doc = try html.parse(doc_a, markup, .{ .scripting = true });
         tp.host = try ta.create(TestHost);
         tp.host.* = .{ .a = ta };
         tp.ua = try stylelib.parseSheet(tp.arena.allocator(), stylelib.ua_sheet, .user_agent, .{ .width = 1024, .height = 768 });
@@ -10779,6 +10808,26 @@ test "script: a reclaim frees detached nodes and keeps what a script or the tree
     };
     try std.testing.expect(tp.page.click(body));
     try std.testing.expectEqualStrings("yes", tp.doc.getAttr(body, "hit").?);
+}
+
+test "script: a created element whose attributes were set by property is reclaimed whole" {
+    // The names here ("class", "style", "id", "hidden") are the engine's
+    // own literals; the node owns its strings and frees them when swept.
+    const tp = try TestPage.openOnHeap(
+        \\<body><script>
+        \\  for (var i = 0; i < 50; i++) {
+        \\    var e = document.createElement('div');
+        \\    e.className = 'a b'; e.id = 'x' + i; e.style.color = 'red'; e.hidden = true;
+        \\    e.classList.add('c'); e.toggleAttribute('open'); e.setAttribute('data-n', i); e.setAttribute('data-n', i + 1);
+        \\    var c = e.cloneNode(true); c.className = 'z'; c.title = 't';
+        \\  }
+        \\  e = null; c = null;
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    try std.testing.expect(tp.page.reclaim() >= 98);
+    try std.testing.expectEqualStrings("", tp.host.lines.items);
 }
 
 test "script: the wrappers survive a collection at every safe point" {

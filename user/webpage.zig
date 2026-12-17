@@ -1096,13 +1096,22 @@ const Opened = union(enum) { ok: u64, refused: wire.RefuseCode };
 /// What the last `open` answered with: the resource's final URL and
 /// its content type (a document's become the page's; a picture's or
 /// font's are just read).
-var res_url: [2048]u8 = undefined;
+var res_url: [8 << 10]u8 = undefined;
 var res_url_len: usize = 0;
 var res_type: [256]u8 = undefined;
 var res_type_len: usize = 0;
 
 fn openUrl(url_text: []const u8, post: bool, body: []const u8) Opened {
-    return openUrlFrom(url_text, post, body, "");
+    return openUrlFlags(url_text, post, body, "", if (fetching_picture) wire.open_image else 0);
+}
+
+/// Set around a picture's fetch: the open says so (`wire.open_image`).
+var fetching_picture = false;
+
+fn fetchPicture(a: std.mem.Allocator, url_text: []const u8, max: usize) ?[]u8 {
+    fetching_picture = true;
+    defer fetching_picture = false;
+    return fetchResourceInto(a, url_text, max);
 }
 
 /// `openUrl` for a navigation: a look (`wire.open_look`), so a file
@@ -1615,7 +1624,7 @@ fn loadPictures(budget: usize) void {
             const scratch = picture_scratch_fba.allocator();
             const u = web.url.resolve(scratch, src, base) catch continue;
             const href = u.href(scratch) catch continue;
-            const bytes = fetchResourceInto(scratch, href, 2 << 20) orelse continue;
+            const bytes = fetchPicture(scratch, href, 2 << 20) orelse continue;
             const bm = decodePicture(scratch, bytes, href) orelse continue;
             slot.bm = keepPixels(bm, href) orelse continue;
             slot.state = .loaded;
@@ -1691,7 +1700,7 @@ fn loadBackground(url_text: []const u8, base_text: ?[]const u8) bool {
     slot.url_len = url_text.len;
     slot.base_ptr = if (base_text) |bt| @intFromPtr(bt.ptr) else 0;
     page.n_backgrounds += 1;
-    const bytes = fetchResourceInto(scratch, href, 2 << 20) orelse return false;
+    const bytes = fetchPicture(scratch, href, 2 << 20) orelse return false;
     const bm = decodePicture(scratch, bytes, href) orelse return false;
     slot.bm = keepPixels(bm, href) orelse return false;
     slot.state = .loaded;

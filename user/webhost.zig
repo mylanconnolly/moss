@@ -84,7 +84,11 @@ const stall_ms: u64 = 10_000;
 const slow_body_ms: u64 = 250;
 const max_redirects = 10;
 const head_max = 16 << 10;
-const request_max = 4 << 10;
+/// The longest URL fetched: a site's bundle loader names a few hundred
+/// chunks in one query (Reddit, 2026-12-17: one over 2 KB came back
+/// refused and its components never ran).
+const url_max = 8 << 10;
+const request_max = url_max + (4 << 10);
 const url_work = 8 << 10;
 
 const Conn = union(enum) {
@@ -478,6 +482,8 @@ pub const Client = struct {
     /// `limit` refuses such an open only for a document. Cleared by the
     /// open it is for.
     look: bool = false,
+    /// The next open is a picture's (`wire.open_image`).
+    image: bool = false,
     /// HTTPS first, the browser's mode for this client (its page leaf's
     /// `https`): a navigation to an `http://` URL that
     /// `web.https_first.decideFor` does not exempt — the first hop and
@@ -557,14 +563,14 @@ pub const Host = struct {
     /// A POST's body, copied out of the page's buffer.
     body: [8192]u8 = undefined,
     /// The URL being opened (redirects rewrite it), the broker's copy.
-    url_buf: [2048]u8 = undefined,
+    url_buf: [url_max]u8 = undefined,
     /// A script request's origin, copied out of the page's buffer.
     origin_buf: [512]u8 = undefined,
     /// HTTPS first's working URLs: the http URL an https try falls back
     /// to, and the https URL being made of it.
-    plain_buf: [2048]u8 = undefined,
+    plain_buf: [url_max]u8 = undefined,
     plain_len: usize = 0,
-    up_buf: [2048]u8 = undefined,
+    up_buf: [url_max]u8 = undefined,
     /// The hosts whose https try failed while this host lives (a
     /// browser window's session): the next navigation to one goes to
     /// http at once. Memory only.
@@ -2429,6 +2435,7 @@ pub const Host = struct {
                 h.broker_lock.acquire();
                 defer h.broker_lock.release();
                 p.client.look = flags & wire.open_look != 0;
+                p.client.image = flags & wire.open_image != 0;
                 switch (h.brokerOpenFrom(&p.client, url, flags & 1 != 0, body, origin, tag)) {
                     .refused => |code| r.feed = .{ .refused = code },
                     .opened => |op| {
@@ -2542,6 +2549,8 @@ pub const Host = struct {
         // A look is for this open only: whoever wants one sets it each time.
         const look = c.look;
         c.look = false;
+        const image = c.image;
+        c.image = false;
         // HTTPS first applies to a navigation (a look) that is a GET of
         // the page's own: never a form's POST (it must not be sent
         // twice), never a script's request or a subresource.
@@ -2668,7 +2677,7 @@ pub const Host = struct {
             else
                 std.fmt.bufPrint(&host_hdr, "{s}:{d}", .{ target.host, target.port }) catch target.host;
             const headers_get = [_]http.Header{
-                .{ .name = "Accept", .value = "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5" },
+                .{ .name = "Accept", .value = if (image) "image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.5" else "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5" },
                 .{ .name = "Accept-Encoding", .value = "identity" },
                 .{ .name = "User-Agent", .value = web.agent.user_agent },
             };
@@ -2756,7 +2765,11 @@ pub const Host = struct {
                 }
                 const parsed = http.parseHead(a, head_buf[0..got]) catch |e| {
                     conn.close(h.net);
-                    logf(h.log, "webhost: {s}: {s}: the head does not parse: {s}", .{ tag, url, @errorName(e) });
+                    // What came instead, its first bytes made printable.
+                    var seen: [48]u8 = undefined;
+                    const sn = @min(got, seen.len);
+                    for (head_buf[0..sn], seen[0..sn]) |b, *o| o.* = if (b >= 0x20 and b < 0x7f) b else '.';
+                    logf(h.log, "webhost: {s}: {s}: the head does not parse: {s} ({d} bytes{s}, starting \"{s}\")", .{ tag, url[0..@min(url.len, 100)], @errorName(e), got, if (reused) " on a reused connection" else "", seen[0..sn] });
                     if (trying) {
                         url = h.fallBack(c, tag, url, &trying, &fell, "the answer was not HTTP");
                         retry_fresh = true;
@@ -2936,6 +2949,7 @@ pub const Host = struct {
         var tag_buf: [24]u8 = undefined;
         const tag = std.fmt.bufPrint(&tag_buf, "page {d}", .{id}) catch "page";
         p.client.look = flags & wire.open_look != 0;
+        p.client.image = flags & wire.open_image != 0;
         switch (h.brokerOpenFrom(&p.client, d[off .. off + len], flags & 1 != 0, h.body[0..body_len], h.origin_buf[0..origin_len], tag)) {
             .refused => |code| h.refuse(code),
             .opened => |op| {

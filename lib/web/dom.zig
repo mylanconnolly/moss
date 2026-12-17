@@ -254,7 +254,14 @@ pub const Document = struct {
             at.value = value;
             return;
         };
-        try n.attrs.append(d.a, .{ .name = name, .value = value });
+        // A node that owns its strings frees the name when it is swept,
+        // so the name it keeps is its own copy: callers pass literals
+        // ("class", "style", "value") as freely as heap strings. Sweeping
+        // a created element whose class a script had set freed the
+        // literal and faulted the page (the board, 2026-12-17).
+        const kept = if (n.flags.owns_strings) try d.a.dupe(u8, name) else name;
+        errdefer if (n.flags.owns_strings) d.a.free(kept);
+        try n.attrs.append(d.a, .{ .name = kept, .value = value });
     }
 
     pub fn getAttr(d: *const Document, id: NodeId, name: []const u8) ?[]const u8 {

@@ -34,6 +34,12 @@ pub const max_resource: u64 = 24 << 20;
 /// (`isDocumentType`); a large file is still offered as a download.
 pub const open_look: u64 = 1 << 1;
 
+/// `open`'s flag for a picture: the broker asks for the image types the
+/// engine decodes and not for a document. An image host that sees a
+/// request willing to take HTML sends its viewer page instead of the
+/// file (a post's picture came back as a redirect to a page, 2026-12-17).
+pub const open_image: u64 = 1 << 2;
+
 /// A type a page shows as a document (HTML, XHTML, any text, or none
 /// said): what a navigation reads; anything else is a download. The
 /// page and its broker decide by this one rule.
