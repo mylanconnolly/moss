@@ -15,7 +15,8 @@
 //! where two layouts of one document differ, so a restyle or an animation
 //! frame paints only that; `fonts` sets the text in real faces with fallback;
 //! `https_first` decides which `http://` navigations a browser tries
-//! over https first.
+//! over https first; `keys` makes a key event word a `KeyboardEvent`'s
+//! key, code and modifiers.
 pub const url = @import("web/url.zig");
 pub const encoding = @import("web/encoding.zig");
 pub const dom = @import("web/dom.zig");
@@ -38,9 +39,11 @@ pub const script = @import("web/script.zig");
 pub const agent = @import("web/agent.zig");
 pub const animate = @import("web/animate.zig");
 pub const https_first = @import("web/https_first.zig");
+pub const keys = @import("web/keys.zig");
 
 test {
     _ = url;
+    _ = keys;
     _ = encoding;
     _ = dom;
     _ = tokenizer;

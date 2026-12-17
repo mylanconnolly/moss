@@ -211,7 +211,7 @@ pub const Command = union(enum) {
     load: []const u8,
     scroll: i64,
     pointer: struct { kind: wire.PointerKind, x: u32, y: u32 },
-    key: struct { code: u32, ch: u32 },
+    key: struct { code: u32, ch: u32, word: u64 = 0 },
     /// A dump: the whole document, or the elements `select` matches.
     dump: struct { what: wire.Dump, select: []const u8 = "" },
     resize: struct { w: u32, h: u32 },
@@ -1224,7 +1224,7 @@ pub const Host = struct {
             },
             .scroll => |dy| .{ .scroll = .{ .dy = @bitCast(dy) } },
             .pointer => |pt| .{ .pointer = .{ .kind = @intFromEnum(pt.kind), .x = pt.x, .y = pt.y } },
-            .key => |k| .{ .key = .{ .code = k.code, .ch = k.ch } },
+            .key => |k| .{ .key = .{ .code = k.code, .ch = k.ch, .word = k.word } },
             .dump => |d| blk: {
                 const text = p.texts[2][0..p.text_len[2]];
                 const n = @min(text.len, p.data_len);
@@ -1850,7 +1850,8 @@ pub const Host = struct {
                     _ = h.sendLocked(id, .{ .pointer = .{ .kind = std.enums.fromInt(wire.PointerKind, pl[0]) orelse .move, .x = @intCast(wire.getU16(pl[1..])), .y = @intCast(wire.getU16(pl[3..])) } });
                 },
                 .key => if (pl.len >= 8) {
-                    _ = h.sendLocked(id, .{ .key = .{ .code = @intCast(wire.getU32(pl)), .ch = @intCast(wire.getU32(pl[4..])) } });
+                    const word: u64 = if (pl.len >= 16) std.mem.readInt(u64, pl[8..16], .little) else 0;
+                    _ = h.sendLocked(id, .{ .key = .{ .code = @intCast(wire.getU32(pl)), .ch = @intCast(wire.getU32(pl[4..])), .word = word } });
                 },
                 .dump => if (pl.len >= 1) {
                     _ = h.sendLocked(id, .{ .dump = .{ .what = std.enums.fromInt(wire.Dump, pl[0]) orelse .html, .select = pl[1..] } });
@@ -2319,9 +2320,10 @@ pub const Host = struct {
                 break :blk w.put(.pointer, &b);
             },
             .key => |k| blk: {
-                var b: [8]u8 = undefined;
+                var b: [16]u8 = undefined;
                 wire.putU32(b[0..4], k.code);
                 wire.putU32(b[4..8], k.ch);
+                std.mem.writeInt(u64, b[8..16], k.word, .little);
                 break :blk w.put(.key, &b);
             },
             .dump => |d| w.put2(.dump, &[_]u8{@intCast(@intFromEnum(d.what))}, p.texts[2][0..p.text_len[2]]),

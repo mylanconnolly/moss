@@ -105,10 +105,17 @@ var has_console = false;
 // The arena a top-level statement evaluates in — a whole `gui { … }`
 // program with its AST lives here for as long as its window is open;
 // 1 MiB held a 10 KB settings script and not a 19 KB one (2026-09-17);
-// nor, on 2026-12-17, the 34 KB one with its Keyboard page (out of
-// memory three events into a window that had opened). 2 MiB: lazy
-// pages, touched only as a script uses them.
-var heap_line: [2 << 20]u8 = undefined;
+// nor, on 2026-12-17, the 36 KB one with its Keyboard tab (out of
+// memory three events into a window that had opened). A script of the
+// archive larger than `big_script` gets an arena of `big_line` mapped
+// for it instead (`lineArena`): every mshrun's image (its budget's
+// charge) stays as it was. 2 MiB of static arena for all of them broke
+// the browser drill: its slow fixture's four mshrun workers no longer
+// fitted its budget (QuotaExceeded), and the session no longer had
+// room to open Settings beside the browser's pages.
+var heap_line: [1 << 20]u8 = undefined;
+const big_script = 32 << 10;
+const big_line = 2 << 20;
 var line_fba: std.heap.FixedBufferAllocator = undefined;
 // 4096 chunks (1 MB): the browser's retained set — its spec, its state,
 // two turn snapshots (the tree is copied at every checkpoint, the old
@@ -444,7 +451,17 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     const path = setup.arg();
     if (path.len == 0) fail("setup", "no script path given");
 
-    line_fba = std.heap.FixedBufferAllocator.init(&heap_line);
+    // The statements' arena: the static one, or for a large script of
+    // the archive (Settings) one mapped for it, charged to it alone.
+    var line_mem: []u8 = &heap_line;
+    if (!setup.arg_in_view and blob.len != 0) if (shared.marcFind(blob, path)) |t| if (t.len > big_script) {
+        const s = usys.shmCreate(big_line / 4096);
+        const m = if (s.err == .ok) usys.shmMap(s.data[0]) else s;
+        if (m.err == .ok) {
+            line_mem = @as([*]u8, @ptrFromInt(m.data[0]))[0..big_line];
+        } else _ = usys.warn(glog, "mshrun: no room for a large script's arena: it runs in the ordinary one, and may run out");
+    };
+    line_fba = std.heap.FixedBufferAllocator.init(line_mem);
     var interp = mshl.Interp.init(line_fba.allocator(), box_pool.allocator(), .{ .ctx = @ptrCast(&host_ctx), .call = hostCall, .signature = hostSignature });
     // A script run as a program can be stopped, and a real one will
     // pass any number: its loops have no bound.
@@ -499,7 +516,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
             };
             var msg: [240]u8 = undefined;
             const Epoch = @import("guieval.zig").Epoch;
-            fail(path, std.fmt.bufPrint(&msg, "out of memory (line heap {d}/{d} KB, box pool {d}/{d} chunks, last refused {d} chunks with a free run of {d} and {d} busy then, peak {d}; render scratch peak {d}/{d} KB, last refused {d} bytes)", .{ line_fba.end_index / 1024, heap_line.len / 1024, busy, box_pool.used.len, box_pool.last_refused, box_pool.last_free_run, box_pool.last_busy, box_pool.peak, Epoch.scratch_peak / 1024, Epoch.scratchSize() / 1024, Epoch.scratch_refused }) catch "out of memory");
+            fail(path, std.fmt.bufPrint(&msg, "out of memory (line heap {d}/{d} KB, box pool {d}/{d} chunks, last refused {d} chunks with a free run of {d} and {d} busy then, peak {d}; render scratch peak {d}/{d} KB, last refused {d} bytes)", .{ line_fba.end_index / 1024, line_fba.buffer.len / 1024, busy, box_pool.used.len, box_pool.last_refused, box_pool.last_free_run, box_pool.last_busy, box_pool.peak, Epoch.scratch_peak / 1024, Epoch.scratchSize() / 1024, Epoch.scratch_refused }) catch "out of memory");
         }
         fail(path, switch (e) {
             error.Exit => "exit",

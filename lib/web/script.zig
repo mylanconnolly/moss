@@ -642,7 +642,10 @@ pub const interfaces = [_]Iface{
     } },
     .{ .name = "UIEvent", .parent = "Event", .constructible = true },
     .{ .name = "MouseEvent", .parent = "UIEvent", .constructible = true },
-    .{ .name = "KeyboardEvent", .parent = "UIEvent", .constructible = true },
+    .{ .name = "KeyboardEvent", .parent = "UIEvent", .constructible = true, .methods = &.{
+        .{ .name = "getModifierState", .len = 1, .f = keyGetModifierState },
+    } },
+    .{ .name = "InputEvent", .parent = "UIEvent", .constructible = true },
 };
 
 /// The CSS properties `style` and `getComputedStyle` name as camelCase
@@ -765,6 +768,7 @@ const I = struct {
     const tree_walker = ifaceIndex("TreeWalker");
     const range = ifaceIndex("Range");
     const keyboard_event = ifaceIndex("KeyboardEvent");
+    const input_event = ifaceIndex("InputEvent");
     const mouse_event = ifaceIndex("MouseEvent");
 };
 
@@ -2148,6 +2152,65 @@ pub const Page = struct {
         _ = p.fireSimple(target, "change", true, false);
     }
 
+    /// A key went down (or repeats): `keydown` at the focused element
+    /// (else the body), then `keypress` when it types a character and
+    /// `keydown` was not prevented (UI Events: a keypress only for a
+    /// key that produces a character value). False when either was
+    /// prevented: the page then neither types, moves focus nor scrolls
+    /// for it. Its `keyup` is `fireKeyUp`, when the key comes up.
+    pub fn fireKeyDown(p: *Page, focus: ?NodeId, k: KeyInfo) bool {
+        p.resetDoc();
+        const target_id: NodeId = focus orelse bodyOrDocument(p);
+        const target = p.wrapValue(target_id) catch return true;
+        var ok = p.fireKeyEvent(target, "keydown", k, true);
+        if (ok and k.printable) ok = p.fireKeyEvent(target, "keypress", k, true);
+        p.runJobs();
+        return ok;
+    }
+
+    /// A key came up: `keyup`, which cancels nothing.
+    pub fn fireKeyUp(p: *Page, focus: ?NodeId, k: KeyInfo) void {
+        p.resetDoc();
+        const target_id: NodeId = focus orelse bodyOrDocument(p);
+        const target = p.wrapValue(target_id) catch return;
+        _ = p.fireKeyEvent(target, "keyup", k, false);
+        p.runJobs();
+    }
+
+    /// Text is about to go into a field: `beforeinput` (an InputEvent,
+    /// cancelable, with the text as `data` and its `inputType`). False
+    /// when it was prevented: the text is not put in.
+    pub fn fireBeforeInput(p: *Page, id: NodeId, data: ?[]const u8, input_type: []const u8) bool {
+        p.resetDoc();
+        const target = p.wrapValue(id) catch return true;
+        const ok = p.fireInputEvent(target, "beforeinput", data, input_type, true);
+        p.runJobs();
+        return ok;
+    }
+
+    /// The user's edit changed a field's value: `input` as an InputEvent
+    /// (its `data`, the text put in or null, and its `inputType`), after
+    /// the value changed.
+    pub fn fireTextInput(p: *Page, id: NodeId, data: ?[]const u8, input_type: []const u8) void {
+        p.resetDoc();
+        const target = p.wrapValue(id) catch return;
+        _ = p.fireInputEvent(target, "input", data, input_type, false);
+        p.runJobs();
+    }
+
+    fn fireInputEvent(p: *Page, target: Value, name: []const u8, data: ?[]const u8, input_type: []const u8, cancelable: bool) bool {
+        const vm = p.vm;
+        const ev = p.newEvent(I.input_event, name, true, cancelable, true) catch return true;
+        const d: Value = if (data) |t| (vm.str(t) catch return true) else Value.null_;
+        p.setEventProp(ev, "data", d) catch return true;
+        p.setEventProp(ev, "inputType", vm.str(input_type) catch return true) catch return true;
+        p.setEventProp(ev, "isComposing", Value.false_) catch return true;
+        return p.dispatch(target, ev) catch |e| {
+            p.reportError(e, name);
+            return true;
+        };
+    }
+
     /// The user pressed a key: `keydown` at the focused element (else
     /// the body), `keypress` for a character, `keyup`. False when a
     /// listener prevented the default — the page should then neither
@@ -2173,14 +2236,16 @@ pub const Page = struct {
             .{ .n = "keyCode", .v = Value.fromInt(k.key_code) },
             .{ .n = "which", .v = Value.fromInt(k.key_code) },
             .{ .n = "charCode", .v = Value.fromInt(if (std.mem.eql(u8, name, "keypress")) k.char_code else 0) },
-            .{ .n = "altKey", .v = Value.false_ },
-            .{ .n = "ctrlKey", .v = Value.false_ },
-            .{ .n = "metaKey", .v = Value.false_ },
+            .{ .n = "altKey", .v = Value.fromBool(k.alt) },
+            .{ .n = "ctrlKey", .v = Value.fromBool(k.ctrl) },
+            .{ .n = "metaKey", .v = Value.fromBool(k.meta) },
             .{ .n = "shiftKey", .v = Value.fromBool(k.shift) },
-            .{ .n = "repeat", .v = Value.false_ },
+            .{ .n = "repeat", .v = Value.fromBool(k.repeat) },
             .{ .n = "isComposing", .v = Value.false_ },
-            .{ .n = "location", .v = Value.fromInt(0) },
+            .{ .n = "location", .v = Value.fromInt(k.location) },
         };
+        // What `getModifierState` answers, kept in the event's slot.
+        ev.internal(Slot).id = k.mods | (if (k.shift) keys.lock_shift else 0);
         for (props) |pr| p.setEventProp(ev, pr.n, pr.v) catch return true;
         return p.dispatch(target, ev) catch |e| {
             p.reportError(e, name);
@@ -2881,8 +2946,11 @@ fn moTakeRecords(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
 
 // ------------------------------------------------------------ helpers
 
-/// What a key press is to the DOM: its `key`, `code` and `keyCode`.
-pub const KeyInfo = struct { key: []const u8, code: []const u8, key_code: i32, char_code: i32 = 0, printable: bool = false, shift: bool = false };
+/// What a key press is to the DOM: its `key`, `code`, `keyCode`, the
+/// modifiers, `repeat`, `location` and `getModifierState`'s answers
+/// (`keys.zig`, which makes one from a key event word).
+pub const KeyInfo = keys.KeyInfo;
+const keys = @import("keys.zig");
 
 /// A named key (an arrow, Home): `key` and `code` the DOM's names,
 /// `key_code` the legacy number.
@@ -5277,6 +5345,18 @@ fn eventComposed(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     _ = try thisEvent(vm, this);
     return Value.false_;
 }
+/// `KeyboardEvent.getModifierState(name)`: the modifiers held and the
+/// locks on when the event was made (UI Events' modifier key names).
+fn keyGetModifierState(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const ev = try thisEvent(vm, this);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const name = try strArg(vm, arg(args, 0), sc.a());
+    const eq = std.mem.eql;
+    const bit: u32 = if (eq(u8, name, "Shift")) keys.lock_shift else if (eq(u8, name, "Control")) keys.lock_ctrl else if (eq(u8, name, "Alt")) keys.lock_alt else if (eq(u8, name, "Meta")) keys.lock_meta else if (eq(u8, name, "AltGraph")) keys.lock_altgraph else if (eq(u8, name, "CapsLock")) keys.lock_caps else if (eq(u8, name, "NumLock")) keys.lock_num else 0;
+    return Value.fromBool(bit != 0 and ev.internal(Slot).id & bit != 0);
+}
+
 fn eventPreventDefault(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const ev = try thisEvent(vm, this);
     const s = ev.internal(Slot);
@@ -9088,6 +9168,82 @@ test "script: keys reach the focused element as keyboard events, and stylesheets
         \\
     , tp.host.lines.items);
     try std.testing.expect(std.mem.indexOf(u8, tp.doc.textContent(style, tp.arena.allocator()) catch "", "body { margin: 0 }") != null);
+}
+
+/// What the page host does with a key event word (user/webpage.zig's
+/// `keyWord`, without the field's editing): keydown (and keypress),
+/// then for text `beforeinput` and `input`; a release is its press's
+/// keyup.
+fn testKeyWord(p: *Page, focus: NodeId, w: u64, press: u64) void {
+    const e = keys.Event.unpack(w);
+    var b: keys.KeyText = undefined;
+    if (e.phase == .release) return p.fireKeyUp(focus, keys.releaseOf(press, w, &b));
+    const k = keys.fromWord(w, &b);
+    if (!p.fireKeyDown(focus, k)) return;
+    if (e.text() != null and p.fireBeforeInput(focus, k.key, "insertText")) p.fireTextInput(focus, k.key, "insertText");
+}
+
+test "script: a key event word is keydown, keypress, beforeinput, input and keyup, as UI Events orders them" {
+    const tp = try TestPage.open(
+        \\<body><input id="i"><script>
+        \\  var out = [];
+        \\  var i = document.getElementById('i');
+        \\  function m(e) { return (e.shiftKey ? 'S' : '') + (e.ctrlKey ? 'C' : '') + (e.altKey ? 'A' : '') + (e.metaKey ? 'M' : '') + (e.repeat ? 'R' : '') + (e.getModifierState('CapsLock') ? 'K' : '') + (e.getModifierState('AltGraph') ? 'G' : ''); }
+        \\  i.addEventListener('keydown', function (e) { out.push('down:' + e.key + ':' + e.code + ':' + e.keyCode + ':' + e.location + ':' + m(e)); if (e.key === 'q') e.preventDefault(); });
+        \\  i.addEventListener('keypress', function (e) { out.push('press:' + e.key + ':' + e.charCode); });
+        \\  i.addEventListener('beforeinput', function (e) { out.push('before:' + e.data + ':' + e.inputType + ':' + e.isComposing + ':' + (e instanceof InputEvent)); if (e.data === 'W') e.preventDefault(); });
+        \\  i.addEventListener('input', function (e) { out.push('input:' + e.data + ':' + e.inputType); });
+        \\  i.addEventListener('keyup', function (e) { out.push('up:' + e.key + ':' + e.code + ':' + m(e)); });
+        \\  window.report = function () { console.log(out.join(' ')); };
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    var w = tp.doc.walk(dom.document_id);
+    var input: NodeId = 0;
+    while (w.next()) |id| if (tp.doc.isHtml(id, "input")) {
+        input = id;
+    };
+    const E = keys.Event;
+    const K = keys;
+    const seq = [_]E{
+        // A letter.
+        .{ .cp = 'a', .code = 30 },
+        .{ .cp = 'a', .code = 30, .phase = .release },
+        // Shift and a letter: Shift alone first (no keypress), then A.
+        .{ .code = K.code.lshift, .mods = .{ .shift = true } },
+        .{ .cp = 'A', .code = 30, .mods = .{ .shift = true } },
+        .{ .cp = 'A', .code = 30, .mods = .{ .shift = true }, .phase = .release },
+        .{ .code = K.code.lshift, .phase = .release },
+        // A dead acute (it types nothing yet), then e: é.
+        .{ .code = 40, .dead_pending = true },
+        .{ .code = 40, .phase = .release },
+        .{ .cp = 0xe9, .code = 18, .composed = true },
+        .{ .code = 18, .phase = .release },
+        // An arrow: a key that types nothing.
+        .{ .action = K.action.left, .code = 105 },
+        .{ .action = K.action.left, .code = 105, .phase = .release },
+        // A held key: its press, two repeats, its release.
+        .{ .cp = 'x', .code = 45 },
+        .{ .cp = 'x', .code = 45, .phase = .repeat },
+        .{ .cp = 'x', .code = 45, .phase = .repeat },
+        .{ .cp = 'x', .code = 45, .phase = .release },
+        // Prevented: q's keydown (no keypress, no text), w's beforeinput
+        // (no input), with Caps Lock on.
+        .{ .cp = 'q', .code = 16 },
+        .{ .cp = 'W', .code = 17, .mods = .{ .caps = true } },
+    };
+    var press: [128]u64 = @splat(0);
+    for (seq) |e| {
+        const word = e.pack();
+        if (e.phase == .press) press[e.code] = word;
+        testKeyWord(&tp.page, input, word, press[e.code]);
+    }
+    tp.page.runSource("report()", "check");
+    try std.testing.expectEqualStrings(
+        \\log:down:a:KeyA:65:0: press:a:97 before:a:insertText:false:true input:a:insertText up:a:KeyA: down:Shift:ShiftLeft:16:1:S down:A:KeyA:65:0:S press:A:65 before:A:insertText:false:true input:A:insertText up:A:KeyA:S up:Shift:ShiftLeft: down:Dead:Quote:222:0: up:Dead:Quote: down:é:KeyE:69:0: press:é:233 before:é:insertText:false:true input:é:insertText up:é:KeyE: down:ArrowLeft:ArrowLeft:37:0: up:ArrowLeft:ArrowLeft: down:x:KeyX:88:0: press:x:120 before:x:insertText:false:true input:x:insertText down:x:KeyX:88:0:R press:x:120 before:x:insertText:false:true input:x:insertText down:x:KeyX:88:0:R press:x:120 before:x:insertText:false:true input:x:insertText up:x:KeyX: down:q:KeyQ:81:0: down:W:KeyW:87:0:K press:W:87 before:W:insertText:false:true
+        \\
+    , tp.host.lines.items);
 }
 
 test "script: mutation observers see the tree, attributes and text change, delivered as a microtask" {

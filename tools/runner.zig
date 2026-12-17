@@ -2084,6 +2084,128 @@ fn countRgbIn(img: Ppm, rect: [4]u32, r: u8, g: u8, b: u8) usize {
 /// and see the fake stay inside the page's rect while the real bar
 /// above it is untouched; close that tab (its domain is reaped), quit
 /// the window, log out. The leak bar closes the boot.
+/// Lines that must all be in the log after `from`, in this order.
+fn logInOrder(content: []const u8, from: usize, lines: []const []const u8) ?[]const u8 {
+    var at = from;
+    for (lines) |l| {
+        const i = std.mem.indexOfPos(u8, content, at, l) orelse return l;
+        at = i + l.len;
+    }
+    return null;
+}
+
+/// Wait until `lines` are all in the log after `from`, in order.
+fn waitInOrder(spec: Spec, log_path: []const u8, polls: *u64, from: usize, lines: []const []const u8, why: []const u8) bool {
+    var k: u64 = 0;
+    while (true) : (k += 1) {
+        const missing = logInOrder(readLog(log_path), from, lines) orelse return true;
+        if (overdue(spec, k)) {
+            std.debug.print("[FAIL] {s}: not seen in order: {s}\n", .{ spec.name, missing });
+            reportFailure(spec.name, why, log_path);
+            return false;
+        }
+        sleepMs(poll_ms);
+        polls.* += 1;
+    }
+}
+
+/// Key events in a page (boot/web/keys.html, which says every key
+/// event on its console): UI Events' order for a letter (keydown,
+/// keypress, beforeinput, input, keyup), Shift and a letter (Shift
+/// alone is keydown and keyup only), an arrow (no keypress), a held
+/// key's repeats (`repeat` true) and its one keyup, a keydown prevented
+/// (no keypress, no text) and a beforeinput prevented (no input); then
+/// the password field, which gets the same events. The keys are the
+/// seat's words: real releases, the physical key's `code`.
+fn webKeysDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, field: [2]u32) !bool {
+    if (!clickScanout(q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the keys page");
+    sleepMs(200);
+    if (!q.chord("meta_l", "a")) return false;
+    if (!q.typeText("http://www.moss.test:8080/keys.html") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "page t2: title \"moss fixture: keys\"", 1, "the keys page never loaded", spec, polls)) return false;
+    sleepMs(500);
+    const r = pageRect(readLog(log_path), "t2") orelse return sfail(spec, log_path, "the keys page's rect");
+    if (!clickScanout(q, r[0] + r[2] / 2, r[1] + r[3] - 20)) return sfail(spec, log_path, "click into the keys page");
+    sleepMs(200);
+    if (!q.sendKey("tab")) return false;
+    if (!try waitLogN(log_path, "webpage: focus k at", 1, "Tab did not focus the keys page's text field", spec, polls)) return false;
+    sleepMs(200);
+    var from = readLog(log_path).len;
+    if (!q.sendKey("a")) return false;
+    if (!waitInOrder(spec, log_path, polls, from, &.{
+        "keys: keydown a KeyA 65 loc=0 mods=- @k",
+        "keys: keypress a KeyA 65 loc=0 mods=- char=97 @k",
+        "keys: beforeinput a insertText composing=false @k",
+        "keys: input a insertText composing=false value=a @k",
+        "keys: keyup a KeyA 65 loc=0 mods=- @k",
+    }, "a letter's events were not keydown, keypress, beforeinput, input, keyup")) return false;
+    from = readLog(log_path).len;
+    if (!q.chord("shift", "a")) return false;
+    if (!waitInOrder(spec, log_path, polls, from, &.{
+        "keys: keydown Shift ShiftLeft 16 loc=1 mods=S @k",
+        "keys: keydown A KeyA 65 loc=0 mods=S @k",
+        "keys: keypress A KeyA 65 loc=0 mods=S char=65 @k",
+        "keys: input A insertText composing=false value=aA @k",
+        "keys: keyup A KeyA 65 loc=0 mods=S @k",
+        "keys: keyup Shift ShiftLeft 16 loc=1",
+    }, "Shift and a letter were not their events")) return false;
+    if (std.mem.indexOfPos(u8, readLog(log_path), from, "keys: keypress Shift") != null) return sfail(spec, log_path, "Shift alone had a keypress");
+    from = readLog(log_path).len;
+    if (!q.sendKey("left")) return false;
+    if (!waitInOrder(spec, log_path, polls, from, &.{
+        "keys: keydown ArrowLeft ArrowLeft 37 loc=0 mods=- @k",
+        "keys: keyup ArrowLeft ArrowLeft 37 loc=0 mods=- @k",
+    }, "an arrow was not keydown and keyup")) return false;
+    if (std.mem.indexOfPos(u8, readLog(log_path), from, "keys: keypress ArrowLeft") != null) return sfail(spec, log_path, "an arrow had a keypress");
+    from = readLog(log_path).len;
+    const hold = "{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":DOWN,\"key\":{\"type\":\"qcode\",\"data\":\"x\"}}}]}}";
+    if (!q.execute(std.mem.replaceOwned(u8, gpa, hold, "DOWN", "true") catch return false)) return sfail(spec, log_path, "hold x");
+    sleepMs(1000);
+    if (!q.execute(std.mem.replaceOwned(u8, gpa, hold, "DOWN", "false") catch return false)) return sfail(spec, log_path, "let x go");
+    if (!waitInOrder(spec, log_path, polls, from, &.{
+        "keys: keydown x KeyX 88 loc=0 mods=- @k",
+        "keys: keydown x KeyX 88 loc=0 mods=- repeat @k",
+        "keys: keyup x KeyX 88 loc=0 mods=- @k",
+    }, "a held key was not keydown, repeats, one keyup")) return false;
+    {
+        const after = readLog(log_path)[from..];
+        const repeats = std.mem.count(u8, after, "keys: keydown x KeyX 88 loc=0 mods=- repeat @k");
+        const ups = std.mem.count(u8, after, "keys: keyup x");
+        std.debug.print("keys: x held 1000 ms in a page: {d} repeats, {d} keyup\n", .{ repeats, ups });
+        if (repeats < 5 or ups != 1) return sfail(spec, log_path, "a held key's repeats or its keyup in a page");
+    }
+    // Prevented: q's keydown (nothing typed), w's beforeinput (no input).
+    from = readLog(log_path).len;
+    if (!q.sendKey("q") or !q.sendKey("w")) return false;
+    if (!waitInOrder(spec, log_path, polls, from, &.{
+        "keys: keydown q KeyQ 81 loc=0 mods=- @k",
+        "keys: keyup q KeyQ 81",
+        "keys: keydown w KeyW 87 loc=0 mods=- @k",
+        "keys: beforeinput w insertText composing=false @k",
+        "keys: keyup w KeyW 87",
+    }, "the prevented keys' events")) return false;
+    {
+        const after = readLog(log_path)[from..];
+        if (std.mem.indexOf(u8, after, "keys: keypress q") != null or std.mem.indexOf(u8, after, "keys: beforeinput q") != null) return sfail(spec, log_path, "a keydown prevented still typed");
+        if (std.mem.indexOf(u8, after, "keys: input w") != null) return sfail(spec, log_path, "a beforeinput prevented still put its text in");
+    }
+    // The password field: the same events, the page's own.
+    if (!q.sendKey("tab")) return false;
+    if (!try waitLogN(log_path, "webpage: focus p at", 1, "Tab did not reach the password field", spec, polls)) return false;
+    from = readLog(log_path).len;
+    if (!q.sendKey("a")) return false;
+    if (!waitInOrder(spec, log_path, polls, from, &.{
+        "keys: keydown a KeyA 65 loc=0 mods=- @p",
+        "keys: keypress a KeyA 65 loc=0 mods=- char=97 @p",
+        "keys: beforeinput a insertText composing=false @p",
+        "keys: input a insertText composing=false value=1 @p",
+        "keys: keyup a KeyA 65 loc=0 mods=- @p",
+    }, "the password field did not get a key's events")) return false;
+    sleepMs(300);
+    _ = q.screendump(check_dir ++ "/browser-keys.ppm");
+    return true;
+}
+
 fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     var q = qmpConnect(qmpPort()) catch {
         reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
@@ -2434,6 +2556,7 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
             return false;
         }
     }
+    if (!try webKeysDrive(spec, log_path, polls, &q, field)) return false;
     // A download: the page reports a resource it will not show, and the
     // window offers it in its own chrome. Nothing is fetched and no
     // dialog opens until Save… there is pressed; then the Save dialog

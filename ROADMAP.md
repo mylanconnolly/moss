@@ -2355,11 +2355,14 @@ not fix, each verified by reading:
      layouts and order, repeat, Compose key, the filters; written to the
      home and applied at once); keysvc restarted by its budget and the
      compositor reading the new instance (`again`), with the top bar's
-     notices when the keyboard stops and comes back. Open from stage 1: web key events made real (keydown's `key`
-     and `code` from the word, real modifiers and `repeat`, keyup on the
-     release, `beforeinput` and `input` as an InputEvent,
-     `getModifierState`: the page host still synthesizes all three
-     from the byte); the session's keyboard settings after keysvc came
+     notices when the keyboard stops and comes back; a web page's key
+     events from the word (keydown and its repeats, keypress for a
+     character, keyup on the release, `beforeinput` and `input` as
+     InputEvents, `code`, `location`, `getModifierState`). Open from
+     stage 1: in pages, `beforeinput`/`input` for an edit that is not a
+     typed character (Backspace, Delete, a paste: a plain `input` as
+     before), and a keyup's `key` that is its keydown's (Chrome names
+     the release's own); the session's keyboard settings after keysvc came
      back (keysvc is restarted by its budget and the compositor takes
      the new instance, and the top bar posts the stop and the return,
      but a session's `keyboard_control` named the instance that died:

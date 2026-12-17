@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>moss fixture: keys</title>
+<style>
+  body { font-family: sans-serif; margin: 16px; }
+  label { display: block; margin: 8px 0; }
+</style>
+</head>
+<body>
+<h1>Keys</h1>
+<p>Every key event the page is told goes to its console, in order: the
+browser drill reads them (UI Events: keydown, keypress for a key that
+types, beforeinput and input for text, keyup).</p>
+<label>Text <input id="k" name="k" type="text" value=""></label>
+<label>Password <input id="p" name="p" type="password" value=""></label>
+<script>
+  function mods(e) {
+    var s = '';
+    if (e.shiftKey) s += 'S';
+    if (e.ctrlKey) s += 'C';
+    if (e.altKey) s += 'A';
+    if (e.metaKey) s += 'M';
+    if (e.getModifierState('CapsLock')) s += 'K';
+    if (e.getModifierState('AltGraph')) s += 'G';
+    return s || '-';
+  }
+  function key(e) {
+    var line = 'keys: ' + e.type + ' ' + e.key + ' ' + e.code + ' ' + e.keyCode + ' loc=' + e.location + ' mods=' + mods(e);
+    if (e.repeat) line += ' repeat';
+    if (e.type === 'keypress') line += ' char=' + e.charCode;
+    console.log(line + ' @' + e.target.id);
+    // q's keydown is prevented: nothing is typed for it.
+    if (e.type === 'keydown' && e.key === 'q') e.preventDefault();
+  }
+  function input(e) {
+    var line = 'keys: ' + e.type + ' ' + e.data + ' ' + e.inputType + ' composing=' + e.isComposing;
+    if (e.type === 'input') line += ' value=' + (e.target.id === 'p' ? e.target.value.length : e.target.value);
+    console.log(line + ' @' + e.target.id);
+    // w's beforeinput is prevented: it is not put in.
+    if (e.type === 'beforeinput' && e.data === 'w') e.preventDefault();
+  }
+  ['keydown', 'keypress', 'keyup'].forEach(function (t) { document.addEventListener(t, key); });
+  ['beforeinput', 'input'].forEach(function (t) { document.addEventListener(t, input); });
+</script>
+</body>
+</html>

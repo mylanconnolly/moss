@@ -700,8 +700,11 @@ pub fn scroll(s: *Slot, dy: i64) void {
     s.touched();
 }
 
-pub fn key(s: *Slot, ch: u8, cp: u21) void {
-    _ = host.send(s.page, .{ .key = .{ .code = ch, .ch = cp } });
+/// A key for the page: its legacy byte, the character it types, and the
+/// whole key event word (0 when the window has none); a word alone (`ch`
+/// and `cp` 0) is a key that types nothing: a release, a modifier.
+pub fn key(s: *Slot, ch: u8, cp: u21, word: u64) void {
+    _ = host.send(s.page, .{ .key = .{ .code = ch, .ch = cp, .word = word } });
     s.touched();
 }
 

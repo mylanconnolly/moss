@@ -2616,7 +2616,7 @@ fn fieldCommit(id: dom.NodeId) void {
     if (std.mem.eql(u8, fieldValue(id), field.buf[0..field.len])) return;
     setValue(id, field.buf[0..field.len]);
     if (scripts_up) {
-        scripts.fireInput(id);
+        if (input_kind) |kind| scripts.fireTextInput(id, input_text[0..input_text_len], kind) else scripts.fireInput(id);
         afterScript();
     }
 }
@@ -2963,7 +2963,6 @@ fn keyInfo(ch: u8) script.KeyInfo {
 
 fn key(ch: u8, cp: u21) void {
     if (page.doc == null) return;
-    const kb = shared.keyboard;
     // The script sees the key first: a listener that prevents the
     // default keeps it from typing, moving focus or scrolling.
     if (scripts_up) {
@@ -2971,6 +2970,89 @@ fn key(ch: u8, cp: u21) void {
         afterScript();
         if (!go_on) return;
     }
+    keyDefault(ch, cp);
+}
+
+/// Each physical key's press word while it is down (by its evdev code),
+/// so its keyup says what its keydown said and a release whose press
+/// this page never had (the key that moved the focus here) is no keyup.
+var held: [web.keys.max_code]u64 = @splat(0);
+
+// The web library reads the word without the seat's module: what it
+// decodes and names must be what the seat packs.
+comptime {
+    const S = shared.keyboard.keymap;
+    const W = web.keys;
+    const sample = (S.Event{ .cp = 0xe9, .action = S.action.left, .code = 300, .mods = .{ .shift = true, .level3 = true, .num = true }, .phase = .repeat, .dead_pending = true, .composed = true }).pack();
+    const read_back = W.Event.unpack(sample);
+    if (read_back.cp != 0xe9 or read_back.action != S.action.left or read_back.code != 300 or !read_back.mods.shift or !read_back.mods.level3 or !read_back.mods.num or read_back.mods.ctrl or read_back.phase != .repeat or !read_back.dead_pending or !read_back.composed) @compileError("lib/web/keys.zig reads the key event word otherwise than lib/keymap.zig packs it");
+    for (.{ "back_tab", "home", "end", "delete", "up", "down", "left", "right", "doc_home", "doc_end", "page_up", "page_down" }) |n| {
+        if (@field(W.action, n) != @field(S.action, n)) @compileError("lib/web/keys.zig's action " ++ n ++ " is not the seat's");
+    }
+    for (.{ "esc", "backspace", "tab", "enter", "lctrl", "lshift", "rshift", "lalt", "space", "caps", "num", "scroll", "kp_enter", "rctrl", "ralt", "lmeta", "rmeta", "menu" }) |n| {
+        if (@field(W.code, n) != @field(S.code, n)) @compileError("lib/web/keys.zig's key " ++ n ++ " is not the seat's");
+    }
+}
+
+/// A key from a window that has the whole key event word (every window
+/// on a seat with a keyboard service): UI Events' order. keydown on a
+/// press and on each repeat (`repeat` true), keypress for a key that
+/// types a character, then for text in a field `beforeinput` (prevented:
+/// nothing is put in) and, once the value changed, `input` with the
+/// text as `data`; keyup when the key comes up. A modifier alone and a
+/// dead key still pending are keydown and keyup only. A password field
+/// is the page's own, and gets the same events. `isComposing` is always
+/// false: no input method composes here yet.
+fn keyWord(ch: u8, cp: u21, w: u64) void {
+    if (w == 0) return key(ch, cp);
+    if (page.doc == null) return;
+    const e = shared.keyboard.Event.unpack(w);
+    const at: usize = e.code;
+    if (at >= held.len) return key(ch, cp);
+    var buf: web.keys.KeyText = undefined;
+    if (e.phase == .release) {
+        const press = held[at];
+        if (press == 0) return;
+        held[at] = 0;
+        if (scripts_up) {
+            scripts.fireKeyUp(page.focus, web.keys.releaseOf(press, w, &buf));
+            afterScript();
+        }
+        return;
+    }
+    if (e.phase == .press or held[at] == 0) held[at] = w;
+    const k = web.keys.fromWord(w, &buf);
+    if (scripts_up) {
+        const go_on = scripts.fireKeyDown(page.focus, k);
+        afterScript();
+        if (!go_on) return;
+    }
+    if (ch == 0 and cp == 0) return; // a modifier alone, a dead key pending
+    if (e.text() != null) if (page.focus) |f| if (fieldKind(f) != null and scripts_up) {
+        if (!scripts.fireBeforeInput(f, k.key, "insertText")) {
+            afterScript();
+            return;
+        }
+        afterScript();
+        // The `input` that follows the edit carries the text.
+        input_text_len = @min(k.key.len, input_text.len);
+        @memcpy(input_text[0..input_text_len], k.key[0..input_text_len]);
+        input_kind = "insertText";
+    };
+    keyDefault(ch, cp);
+    input_kind = null;
+}
+
+/// What the next `input` says it was (`fieldCommit`): set by a typed
+/// character for the edit it makes, null for any other edit (a plain
+/// `input`, as before).
+var input_kind: ?[]const u8 = null;
+var input_text: [4]u8 = undefined;
+var input_text_len: usize = 0;
+
+/// What a key does when the page's scripts let it.
+fn keyDefault(ch: u8, cp: u21) void {
+    const kb = shared.keyboard;
     switch (ch) {
         '\t' => return moveFocus(false),
         kb.back_tab => return moveFocus(true),
@@ -3304,7 +3386,7 @@ fn serve() noreturn {
                 // A key told by its character alone (`code` 0) is its
                 // byte when it is ASCII.
                 const byte: u8 = if (k.code != 0) @truncate(k.code) else if (k.ch < 128) @truncate(k.ch) else 0;
-                key(byte, @truncate(k.ch));
+                keyWord(byte, @truncate(k.ch), k.word);
                 timedStep(steps);
             },
             .dump => |d| {

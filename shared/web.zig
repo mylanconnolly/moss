@@ -125,8 +125,13 @@ pub const HostResp = union(enum(u64)) {
     pointer: struct { kind: u64, x: u64, y: u64 },
     /// A key: `code` its legacy byte (an action, a control code,
     /// printable ASCII; 0 for a character beyond ASCII), `ch` the
-    /// character it types (a code point; 0 when it types none).
-    key: struct { code: u64, ch: u64 },
+    /// character it types (a code point; 0 when it types none), and
+    /// `word` the whole key event word (`shared.keyboard.Event`: its
+    /// physical key, modifiers and phase; 0 from a window that has
+    /// none). A word with `code` and `ch` 0 is a key that types nothing
+    /// (a release, a modifier alone, a dead key pending): the page's
+    /// keyup and its lone modifiers.
+    key: struct { code: u64, ch: u64, word: u64 = 0 },
     /// Write the document out into the data buffer (`what` is a `Dump`);
     /// the page answers with a `dumped` event.
     /// `what` is a `Dump`; for `selected`, the selector is data[0..len].
@@ -352,7 +357,7 @@ pub const Rec = enum(u8) {
     load = 1, // url
     scroll = 2, // i64
     pointer = 3, // kind u8, x u16, y u16
-    key = 4, // code u32, ch u32
+    key = 4, // code u32, ch u32, word u64
     dump = 5, // what u8, selector
     resize = 6, // w u16, h u16
     find = 7, // index u32, text

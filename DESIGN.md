@@ -4509,7 +4509,13 @@ script's AST for as long as the window is open; Settings at 34 KB ran
 out of its 1 MiB three events into a window (`out of memory (line heap
 1017/1024 KB …)`), even with the seat's 36 layouts asked for at each
 draw of the tab rather than kept in the state (the state is copied at
-every event). The arena is 2 MiB now: lazy pages, touched as used. And
+every event). A script of the archive over 32 KB now gets a 2 MiB
+arena mapped for it (`lineArena` in `user/mshrun.zig`), charged to it
+alone. The first fix made the static arena 2 MiB for every mshrun,
+and every mshrun's image (its budget's charge) 1 MB larger: the
+browser drill's slow fixture's four workers no longer fitted its
+budget (`spawn by webslow refused: QuotaExceeded`), and the session
+could no longer open Settings beside the browser's pages. And
 six tabs did not fit 760 px at 1.5x (795 wanted): the window is 840.
 And msh's `try` passes a result through as it is: the top bar's
 sign-in push matched `ok $r` and then matched `$r` again as a result,
@@ -4620,6 +4626,45 @@ byte for byte (`de:zyüöäé`, `fr:azqéê`, `ru:привет`, `il:שלום`,
 `hi:कि`); Cmd on AZERTY's key printed Z is Undo and on Russian's key at
 US C is Copy (keysvc says each action with `debug=keysvc`); then the
 shell stops keysvc and the compositor says the keyboard stopped.
+
+**Key events in web pages** (as built 2026-12-17, slice 1d). The page
+host had one byte a key and fired keydown, keypress and keyup together
+from it. Now the word travels to the page: the window's runtime
+(guicmds) sends a focused page every key with its word
+(`HostResp.key.word`, the relay's `key` record 16 bytes), and the keys
+that type nothing (a release, a modifier alone, a dead key pending:
+`kind` 8, which the main loop now reads while a nested dialog still
+reads past them) as a word alone. `lib/web/keys.zig` makes a word a
+`KeyboardEvent`'s fields, by the W3C's UI Events key and code values:
+`key` the character typed (`"é"` from a dead key, `"z"` for the key at
+US Y on German), the named key (`ArrowLeft`, `Enter`, `Shift`,
+`AltGraph` for Right Alt where it is Level 3), or `Dead` for a dead key
+that has typed nothing yet; `code` where the key sits on a US keyboard
+(`KeyY`, `Digit1`, `ShiftLeft`, `Numpad7`); the legacy `keyCode`; the
+four held modifiers; `repeat`; `location`; and `getModifierState`
+(Shift, Control, Alt, Meta, AltGraph, CapsLock, NumLock, kept in the
+event's slot). The web library is not built with the seat's module, so
+`keys.zig` decodes the word itself and `user/webpage.zig` checks at
+compile time that it reads what `lib/keymap.zig` packs (the bits, the
+actions and the key numbers it names). The page host (`keyWord`)
+follows UI Events' order: keydown on a press and on each repeat;
+keypress when the key types a character (Enter too); for text in a
+field `beforeinput` (an InputEvent, cancelable, `data` the text,
+`inputType` "insertText") and, once the value changed, `input` with
+the same; keyup when the key comes up, naming what its keydown named
+(it keeps each key's press word by its code; a release whose press it
+never had, such as the key that moved the focus into the page, is no
+keyup). preventDefault on keydown or keypress keeps the key from
+typing, moving focus or scrolling; on beforeinput, from being put in.
+`isComposing` is false: nothing composes yet (stage 2). A password
+field is the page's own and gets the same events. A window with no word
+(a legacy client) still gets the old synthesized three. The host test
+(`script: a key event word is …`) types a letter, Shift and a letter,
+a dead acute then e, an arrow, a held key's two repeats, a prevented
+keydown and a prevented beforeinput; the browser drill types all but
+the dead key (its session types US) on `boot/web/keys.html`, whose
+console says each event, through the whole path from QMP to the page,
+and a letter in its password field.
 
 **Sizes.** keysvc's image carries the data parser (mshl) for the
 system's layer; the database is 127 KB in the archive and mapped by

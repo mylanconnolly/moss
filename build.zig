@@ -1059,6 +1059,7 @@ pub fn build(b: *std.Build) void {
         "web/hello.txt.gz",                  "scripts/worker-demo.msh",
         "web/visits.html",                   "web/long.html",
         "web/entry.html",                    "web/landed.html",
+        "web/keys.html",
         "web/portal.html",                   "web/portal.js",
         "web/img/sprite.svg",                "web/scripts.html",
         "conf/units/svc-pub.msh",            "scripts/svc-pub.msh",

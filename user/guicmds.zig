@@ -3632,7 +3632,17 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         const once_more = remote_node == 0 and wantsAgain(state);
         if (once_more) fired = "again";
         input: while (!once_more) {
+            // Keys that type nothing (a release, a modifier alone, a dead
+            // key pending) are read here too, for a focused page: its
+            // keyup and its lone modifiers. Only here: a nested loop (a
+            // dialog) reads past them as before.
+            wf.want_key_events = true;
             const ev = wf.nextInput() orelse return it.fail("gui: the display channel closed", .{});
+            wf.want_key_events = false;
+            if (ev.kind == 8) {
+                if (nfocus > 0 and focus < nfocus and focusables[focus].is_page) guipage.key(pageOf(focusables[focus]), 0, 0, ev.word);
+                continue :input;
+            }
             wf.frame_began = usys.cycles(); // what the next frame costs, from its event (debug=gfx)
             if (ev.kind == 7) {
                 if (!wf.outputChanged(ev, title, minimized)) _ = usys.warn(log_h, "gui: output resize failed; keeping the window");
@@ -4055,14 +4065,14 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                     }
                     const sel = guipage.selectionOf(pageOf(c));
                     if (sel.len > 0) _ = @import("clipboard.zig").set(sel);
-                    guipage.key(pageOf(c), ch, cp);
+                    guipage.key(pageOf(c), ch, cp, ev.word);
                     continue :input;
                 }
                 // Printable keys, the editing keys and chords (the Emacs
                 // control codes among them: a field in the page edits by
                 // the same rules as the chrome's), the arrows and Tab.
                 if ((ch >= 0x20 and ch != 0x7f) or cp >= 0x80 or ch == key_up or ch == key_down or ch == 0x1e or ch == 0x1f or ch == '\n' or ch == '\t' or ch == shared.keyboard.back_tab or ch == 8 or ch == 0x7f or ch == shared.keyboard.home or ch == shared.keyboard.end or textkeys.textCommand(ch, cp) != null) {
-                    guipage.key(pageOf(c), ch, cp);
+                    guipage.key(pageOf(c), ch, cp, ev.word);
                     continue :input;
                 }
             };
