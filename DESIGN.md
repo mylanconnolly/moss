@@ -21782,8 +21782,9 @@ Reddit answers a first visit with an 8 KB page: a logo, a hidden GET
 form, and one script that waits for `DOMContentLoaded` in an async
 listener, awaits a value, writes it into the form's `solution` field
 (`form.elements.namedItem`), and calls `requestSubmit()`. On moss the
-logo sat there for ever, with nothing in the log. Three faults, each
-enough alone, found by running the page's own script as a host test
+logo sat there for ever, with nothing in the log. Four faults, each
+enough alone; the first three found by running the page's own script
+as a host test
 (`script: a page that fills a hidden form on DOMContentLoaded and
 submits it`):
 
@@ -21804,6 +21805,22 @@ submits it`):
   is one live value now, the attribute, for both writers and every
   reader.
 
+- *The submit loaded the next page under the running script* (found
+  on the board the same day, once the first three were out of the
+  way). `location.href = …` has always waited for the script to end
+  (`nav_pending`); a script's `requestSubmit()`, `submit()` and
+  `a.click()` went straight to `load`, which tears down the document
+  and re-initializes the script engine. From a listener the user's
+  click started that was survivable by luck; from a promise job the
+  old script's frames were still on the native stack, and when the new
+  page had finished loading they unwound into its engine: the call
+  depth counter, zeroed by the re-initialization, went below zero
+  ("integer overflow", twelve frames of `callValue` and
+  `resumeCoroutine`). The page host now carries a script's submit or
+  click (URL, method, body) to the same pending slot and takes it when
+  the script has returned. The browser drill loads `entry.html`, which
+  does all of this, and fails with that very panic without the fix.
+
 *Residuals.* `defaultValue` and `getAttribute('value')` follow the live
 value (they did already for typed text), so `form.reset()` cannot
 restore the markup's value after a script or the user changed it. A
@@ -21815,6 +21832,11 @@ fault threw a TypeError inside the async listener and no line said so.
   Run the page's own script in a host test with a `console.log`
   between each step before reading any engine code: two of the three
   faults were named by the first two runs.
+- A panic's frames are worth symbolizing before theorizing: the
+  balanced `depth += 1; defer depth -= 1` could only underflow if the
+  engine had been re-initialized between the two, and the log's
+  "loaded in 1886 ms" on the line before the panic said what had run
+  in between.
 - A value with two homes has two bugs. The "dirty value on the
   wrapper" looked faithful to the specification and was invisible to
   everything outside the script engine.

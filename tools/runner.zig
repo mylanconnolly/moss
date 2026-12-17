@@ -2375,6 +2375,20 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "webhost: storage: kept http://www.moss.test:8080", 1, "the visits page's localStorage was not kept on the disk", spec, polls)) return false;
     if (!try waitLogN(log_path, "page t2: load done", visits_done, "the visits page never finished loading", spec, polls)) return false;
     if (std.mem.indexOf(u8, readLog(log_path), "webhost: storage: cannot open") != null) return sfail(spec, log_path, "the page storage could not be written in the Browser's folder");
+    // A page whose script submits a form from a promise job (a site's
+    // entry page: await, fill a hidden field by name, requestSubmit).
+    // Until 2026-12-17 the continuation never ran, the field went out
+    // empty, and the submit loaded the next page under the running
+    // script, whose frames unwound into the new page's engine: the page
+    // domain faulted once the page it led to had loaded.
+    if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the entry page");
+    sleepMs(200);
+    if (!q.chord("meta_l", "a")) return false;
+    if (!q.typeText("http://www.moss.test:8080/entry.html") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "webpage: form submits GET to http://www.moss.test:8080/landed.html?solution=abab&entry=1", 1, "the entry page's script did not submit its form with the value it set", spec, polls)) return false;
+    if (!try waitLogN(log_path, "page t2: title \"moss fixture: landed ?solution=abab&entry=1\"", 1, "the page the entry page led to never ran its script", spec, polls)) return false;
+    sleepMs(500);
+    if (std.mem.indexOf(u8, readLog(log_path), "page t2: crashed") != null) return sfail(spec, log_path, "the page domain died after a script's form submit");
     // A page's own history is not a load: app.html's script pushes
     // `?step=1` and goes back, and the page reports both URLs. Until
     // 2026-12-14 the window loaded each reported URL it had not seen

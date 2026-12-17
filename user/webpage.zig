@@ -418,10 +418,23 @@ fn scriptRequest(_: *anyopaque, a: std.mem.Allocator, url_text: []const u8, post
 var nav_pending = false;
 var nav_url: [2048]u8 = undefined;
 var nav_len: usize = 0;
+/// The same for a form a script submits and a link a script clicks
+/// (`requestSubmit()`, `submit()`, `a.click()`): the load they ask for
+/// waits here, with its method and body. Taken at once it replaced the
+/// document and the script engine under the script that asked, whose
+/// frames then unwound into the new page's engine (2026-12-17: a
+/// site's entry page that submits a form from a promise job faulted
+/// with "integer overflow" once the page it led to had loaded).
+var nav_post = false;
+var nav_body: [16 * 1024]u8 = undefined;
+var nav_body_len: usize = 0;
+/// Set while a script's own submit or click is being carried out.
+var from_script = false;
 
 fn scriptNavigate(_: *anyopaque, abs_url: []const u8) void {
     nav_len = @min(abs_url.len, nav_url.len);
     @memcpy(nav_url[0..nav_len], abs_url[0..nav_len]);
+    nav_post = false;
     nav_pending = true;
 }
 
@@ -430,7 +443,25 @@ fn runPendingNavigation() void {
     nav_pending = false;
     var line: [1024]u8 = undefined;
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: script navigates to {s}", .{nav_url[0..@min(nav_len, 180)]}) catch "webpage: script navigates");
-    load(nav_url[0..nav_len], false, "");
+    const post = nav_post;
+    nav_post = false;
+    load(nav_url[0..nav_len], post, if (post) nav_body[0..nav_body_len] else "");
+}
+
+/// A load that a form or a link asks for: at once from the user's own
+/// click or key, after the running script from a script's.
+fn go(target: []const u8, post: bool, body: []const u8) void {
+    if (!from_script) return load(target, post, body);
+    if (target.len > nav_url.len or body.len > nav_body.len) {
+        _ = usys.warn(glog, "webpage: a script's submit is too long to carry; dropped");
+        return;
+    }
+    nav_len = target.len;
+    @memcpy(nav_url[0..nav_len], target);
+    nav_post = post;
+    nav_body_len = body.len;
+    @memcpy(nav_body[0..body.len], body);
+    nav_pending = true;
 }
 
 /// The document's URL or title changed under script: the host's chrome
@@ -457,10 +488,16 @@ fn scriptChanged(_: *anyopaque, what: script.Changed, text: []const u8) void {
 }
 
 fn scriptSubmit(_: *anyopaque, form: dom.NodeId) void {
+    const was = from_script;
+    from_script = true;
+    defer from_script = was;
     submitFormOf(form, null);
 }
 
 fn scriptActivate(_: *anyopaque, id: dom.NodeId) void {
+    const was = from_script;
+    from_script = true;
+    defer from_script = was;
     activate(id, false);
 }
 
@@ -2867,7 +2904,7 @@ fn submitFormOf(f: dom.NodeId, submitter: ?dom.NodeId) void {
     const target = action.href(arena()) catch outOfMemory();
     var line: [1024]u8 = undefined;
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: form submits {s} to {s}", .{ if (post) "POST" else "GET", target[0..@min(target.len, 180)] }) catch "webpage: form submits");
-    load(target, post, if (post) query.items else "");
+    go(target, post, if (post) query.items else "");
 }
 
 /// A control or link activated (a click, Enter, Space).
@@ -2878,7 +2915,7 @@ fn activate(id: dom.NodeId, from_keyboard: bool) void {
             var line: [1024]u8 = undefined;
             _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: link activated: {s}", .{link[0..@min(link.len, 180)]}) catch "webpage: link activated");
         }
-        load(link, false, "");
+        go(link, false, "");
         return;
     }
     const kind = web.paint.controlOf(doc, id) orelse return;

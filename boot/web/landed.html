@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>moss fixture: arriving</title>
+</head>
+<body>
+<h1>Landed</h1>
+<p id="q">?</p>
+<script>
+  // This page's own promise job runs in a fresh engine: the page that
+  // led here is gone, script and all.
+  Promise.resolve(location.search).then(function (s) {
+    document.getElementById('q').textContent = s;
+    document.title = 'moss fixture: landed ' + s;
+  });
+</script>
+</body>
+</html>
