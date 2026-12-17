@@ -31,13 +31,34 @@ const large_min: usize = 4096 + 16;
 const large_class: u32 = 0xffff_ffff;
 
 const Header = extern struct {
-    /// The block's first byte (the payload may sit later, for a large
+    /// How far before this header the block's first byte is (the
+    /// payload may sit later than the block's start, for a large
     /// alignment).
-    block: usize,
+    back: u32,
+    /// The owner's word about the block (`setTag`, `tagOf`): a program's
+    /// census of who holds its heap. The allocator never reads it.
+    tag: u32 = 0,
+    /// After the first eight bytes, which a free block's list link
+    /// takes while `free` still reads the class.
     class: u32,
     /// A large block's size (`class` is `large_class`).
     size: u32 = 0,
+
+    fn block(h: *const Header) usize {
+        return @intFromPtr(h) - h.back;
+    }
 };
+
+/// The word the owner keeps with a live block (0 until set).
+pub fn tagOf(ptr: [*]const u8) u32 {
+    const h: *const Header = @ptrFromInt(@intFromPtr(ptr) - header_len);
+    return h.tag;
+}
+
+pub fn setTag(ptr: [*]u8, tag: u32) void {
+    const h: *Header = @ptrFromInt(@intFromPtr(ptr) - header_len);
+    h.tag = tag;
+}
 
 pub const Allocator = struct {
     region: []u8,
@@ -246,7 +267,7 @@ pub const Allocator = struct {
         const block = a.base() + off;
         const payload = alignment.forward(block + header_len);
         const h: *Header = @ptrFromInt(payload - header_len);
-        h.* = .{ .block = block, .class = class, .size = @intCast(size) };
+        h.* = .{ .back = @intCast(payload - header_len - block), .class = class, .size = @intCast(size) };
         a.live += size;
         return @ptrFromInt(payload);
     }
@@ -261,7 +282,7 @@ pub const Allocator = struct {
 
     fn capacity(ptr: [*]u8) usize {
         const h = headerOf(ptr);
-        return h.block + blockSize(h) - @intFromPtr(ptr);
+        return h.block() + blockSize(h) - @intFromPtr(ptr);
     }
 
     fn resizeFn(ctx: *anyopaque, memory: []u8, _: Alignment, new_len: usize, _: usize) bool {
@@ -272,8 +293,8 @@ pub const Allocator = struct {
         const a: *Allocator = @ptrCast(@alignCast(ctx));
         const h = headerOf(memory.ptr);
         const old_size = blockSize(h);
-        if (h.block + old_size != a.base() + a.top) return false;
-        const need = (@intFromPtr(memory.ptr) - h.block) + new_len;
+        if (h.block() + old_size != a.base() + a.top) return false;
+        const need = (@intFromPtr(memory.ptr) - h.block()) + new_len;
         var new_size: usize = undefined;
         var class: u32 = undefined;
         if (classFor(need)) |ci| {
@@ -284,8 +305,8 @@ pub const Allocator = struct {
             if (new_size > std.math.maxInt(u32)) return false;
             class = large_class;
         }
-        if (h.block - a.base() + new_size > a.region.len) return false;
-        a.top = h.block - a.base() + new_size;
+        if (h.block() - a.base() + new_size > a.region.len) return false;
+        a.top = h.block() - a.base() + new_size;
         a.live += new_size - old_size;
         h.class = class;
         h.size = @intCast(new_size);
@@ -301,7 +322,7 @@ pub const Allocator = struct {
         const h = headerOf(memory.ptr);
         const size = blockSize(h);
         a.live -= size;
-        const at = h.block - a.base();
+        const at = h.block() - a.base();
         if (h.class == large_class) {
             a.freeLarge(at, size);
             return;
@@ -312,7 +333,7 @@ pub const Allocator = struct {
             a.top = at;
             return;
         }
-        const f: *Free = @ptrFromInt(h.block);
+        const f: *Free = @ptrFromInt(h.block());
         f.next = a.free_lists[h.class];
         a.free_lists[h.class] = f;
     }

@@ -41,7 +41,10 @@ const Transition = struct {
 
 const Animation = struct {
     node: NodeId = 0,
-    name: []const u8 = "",
+    /// The animation's name, its own copy: the sheets it was read from
+    /// are freed when a page's sheets are collected again.
+    name_buf: [64]u8 = undefined,
+    name_len: u8 = 0,
     start_ms: f64 = 0,
     spec: Computed = .{},
     /// The element's base style at the last restyle (the frames apply
@@ -206,7 +209,7 @@ pub const Engine = struct {
         }
         if (cur) |ai| {
             const an = &e.animations[ai];
-            if (std.mem.eql(u8, an.name, c.animation_name)) {
+            if (std.mem.eql(u8, an.name_buf[0..an.name_len], c.animation_name)) {
                 an.base = c.*;
                 an.spec = c.*;
                 return;
@@ -218,7 +221,10 @@ pub const Engine = struct {
             for (e.a_used, 0..) |u, i| if (!u) break :blk i;
             return;
         };
-        e.animations[si] = .{ .node = id, .name = c.animation_name, .start_ms = now_ms + c.animation_delay, .spec = c.*, .base = c.* };
+        // A name longer than the buffer is not animated (none is, in practice).
+        if (c.animation_name.len > 64) return;
+        e.animations[si] = .{ .node = id, .name_len = @intCast(c.animation_name.len), .start_ms = now_ms + c.animation_delay, .spec = c.*, .base = c.* };
+        @memcpy(e.animations[si].name_buf[0..c.animation_name.len], c.animation_name);
         e.a_used[si] = true;
     }
 
@@ -260,7 +266,7 @@ pub const Engine = struct {
                 e.a_used[ai] = false;
                 continue;
             }
-            const kf = style.keyframesNamed(sheets, an.name) orelse {
+            const kf = style.keyframesNamed(sheets, an.name_buf[0..an.name_len]) orelse {
                 e.a_used[ai] = false;
                 continue;
             };

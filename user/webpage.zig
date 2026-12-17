@@ -85,63 +85,84 @@ const doc_vtable: std.mem.Allocator.VTable = .{ .alloc = docAlloc, .resize = doc
 
 fn docAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
     const p = doc_heap.allocator().rawAlloc(len, alignment, ra) orelse return null;
-    docNote(len, ra);
+    docNote(p, len, ra);
     return p;
 }
 
 fn docResize(_: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
-    return doc_heap.allocator().rawResize(mem, alignment, new_len, ra);
+    if (!doc_heap.allocator().rawResize(mem, alignment, new_len, ra)) return false;
+    docResized(mem.ptr, mem.len, new_len);
+    return true;
 }
 
 fn docRemap(_: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-    return doc_heap.allocator().rawRemap(mem, alignment, new_len, ra);
+    // The heap's remap is its resize: in place or not at all (the
+    // caller then allocates, copies and frees through this table).
+    const p = doc_heap.allocator().rawRemap(mem, alignment, new_len, ra) orelse return null;
+    docResized(p, mem.len, new_len);
+    return p;
 }
 
 fn docFree(_: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ra: usize) void {
+    const tag = mosslib.heapalloc.tagOf(mem.ptr);
+    if (tag != 0) {
+        const s = &doc_sites[tag - 1];
+        s.live -|= mem.len;
+        s.blocks -|= 1;
+    }
     doc_heap.allocator().rawFree(mem, alignment, ra);
 }
 
-/// The document arena's census: bytes by the caller that asked (its
-/// return address, symbolized with objdump on the host) and by size,
-/// printed when the arena runs out. The BBC's page filled 40 MB in ten
-/// seconds of timers with the node count flat (2026-09-28), and the
-/// arena never frees: this says what the churn is made of.
-const DocSite = struct { ra: usize = 0, bytes: usize = 0, count: usize = 0 };
-var doc_sites: [512]DocSite = @splat(.{});
-var doc_histo: [32]struct { count: usize = 0, bytes: usize = 0 } = @splat(.{});
+/// The document heap's census: the bytes each caller holds now (by its
+/// return address, symbolized with addr2line on the host) and how much
+/// it ever asked for, printed when the heap runs out. Each block carries
+/// its site's number in the heap's header (`heapalloc.setTag`), so a
+/// free gives the bytes back to the site that took them. The first
+/// census counted only what was asked for and never what came back,
+/// which named the busiest callers and not the holders (Reddit's page,
+/// 2026-12-17: ten sites "held" 58 MB of a 32 MB heap).
+const DocSite = struct { ra: usize = 0, live: usize = 0, blocks: usize = 0, asked: usize = 0, shown: bool = false };
+var doc_sites: [1024]DocSite = @splat(.{});
 
-fn docNote(len: usize, ra: usize) void {
-    const b = if (len == 0) 0 else @min(31, std.math.log2_int_ceil(usize, len));
-    doc_histo[b].count += 1;
-    doc_histo[b].bytes += len;
+fn docNote(p: [*]u8, len: usize, ra: usize) void {
     var i: usize = (ra >> 2) % doc_sites.len;
     var n: usize = 0;
     while (n < doc_sites.len) : (n += 1) {
         const s = &doc_sites[i];
         if (s.ra == ra or s.ra == 0) {
             s.ra = ra;
-            s.bytes += len;
-            s.count += 1;
+            s.live += len;
+            s.blocks += 1;
+            s.asked += len;
+            mosslib.heapalloc.setTag(p, @intCast(i + 1));
             return;
         }
         i = (i + 1) % doc_sites.len;
     }
 }
 
+fn docResized(p: [*]u8, old_len: usize, new_len: usize) void {
+    const tag = mosslib.heapalloc.tagOf(p);
+    if (tag == 0) return;
+    const s = &doc_sites[tag - 1];
+    s.live = s.live -| old_len + new_len;
+    if (new_len > old_len) s.asked += new_len - old_len;
+}
+
 fn docCensus() void {
-    var line: [200]u8 = undefined;
-    for (doc_histo, 0..) |h, i| if (h.count > 0) {
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: document allocs <{d} B: {d} for {d} KB", .{ @as(usize, 1) << @intCast(i), h.count, h.bytes / 1024 }) catch "");
-    };
+    var line: [400]u8 = undefined;
+    var rep: [300]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: document heap: {s}", .{doc_heap.report(&rep)}) catch "");
+    for (&doc_sites) |*s| s.shown = false;
     var shown: usize = 0;
-    while (shown < 10) : (shown += 1) {
+    while (shown < 16) : (shown += 1) {
         var best: ?*DocSite = null;
-        for (&doc_sites) |*s| if (s.ra != 0 and s.bytes > 0 and (best == null or s.bytes > best.?.bytes)) {
+        for (&doc_sites) |*s| if (s.ra != 0 and !s.shown and s.live > 0 and (best == null or s.live > best.?.live)) {
             best = s;
         };
         const b = best orelse break;
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: document site 0x{x}: {d} KB in {d} blocks", .{ b.ra, b.bytes / 1024, b.count }) catch "");
-        b.bytes = 0;
+        b.shown = true;
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: document site 0x{x}: holds {d} KB in {d} blocks (asked for {d} KB in all)", .{ b.ra, b.live / 1024, b.blocks, b.asked / 1024 }) catch "");
     }
 }
 
@@ -635,6 +656,9 @@ fn afterScript() void {
 /// class, id, tag or attribute no element had then): in the document
 /// arena, made again with each reading.
 var sheet_wanted: ?web.style.Wanted = null;
+/// What the kept sheets live in: one generation, freed whole when the
+/// sheets are collected again (`collectSheets`). In the document heap.
+var sheet_arena: ?std.heap.ArenaAllocator = null;
 
 /// Whether the document's sheets must be read again before the next
 /// layout: a script changed one, they were never read, or the tree now
@@ -1327,6 +1351,7 @@ fn fresh() void {
     nav_pending = false;
     page = .{};
     sheet_wanted = null;
+    sheet_arena = null; // the document heap it lived in is reset below
     field_node = null;
     field_drag = false;
     anim.reset();
@@ -1485,8 +1510,16 @@ fn sheetFetch(_: *anyopaque, href: []const u8, base_text: ?[]const u8) ?web.styl
 fn collectSheets(doc: *dom.Document) []const web.style.Sheet {
     resetLayout();
     const scratch = layoutArena();
-    const keep: web.style.Keep = .{ .ctx = @ptrCast(&region), .a = arena(), .keep = keepSheet };
-    sheet_wanted = web.style.Wanted.init(arena());
+    // The sheets kept last time go back first. They were never freed:
+    // a page that changes its sheets as it runs (a component library
+    // adopting one per shadow root, a style element rewritten) kept
+    // every generation, and Reddit's front page held 32 MB of document
+    // heap at 9,900 nodes when it ran out (the board, 2026-12-17).
+    if (sheet_arena) |*sa| sa.deinit();
+    sheet_arena = std.heap.ArenaAllocator.init(arena());
+    const sheet_a = sheet_arena.?.allocator();
+    const keep: web.style.Keep = .{ .ctx = @ptrCast(&region), .a = sheet_a, .keep = keepSheet };
+    sheet_wanted = web.style.Wanted.init(sheet_a);
     const kept = web.style.collectDocumentSheetsWatched(scratch, doc, env(), uaSheet(env()), sheetLoader(), keep, &sheet_wanted.?) catch outOfMemory();
     resetLayout();
     return kept;
@@ -1495,7 +1528,7 @@ fn collectSheets(doc: *dom.Document) []const web.style.Sheet {
 /// A parsed sheet deep-copied into the document arena; the scratch is
 /// then reset, so each sheet's parse starts from an empty one.
 fn keepSheet(_: *anyopaque, sheet: web.style.Sheet) web.style.Error!web.style.Sheet {
-    const kept = try web.style.cloneSheet(arena(), sheet);
+    const kept = try web.style.cloneSheet(sheet_arena.?.allocator(), sheet);
     resetLayout();
     return kept;
 }
