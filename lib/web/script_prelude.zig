@@ -230,7 +230,27 @@ pub const source =
     \\  }
     \\  if (miss('Worker')) { var Wk = function Worker() { this.onmessage = this.onerror = null; }; Wk.prototype = { postMessage: function () {}, terminate: function () {}, addEventListener: function () {}, removeEventListener: function () {} }; def(g, 'Worker', Wk); def(g, 'SharedWorker', Wk); }
     \\  if (miss('BroadcastChannel')) { var BC = function BroadcastChannel(n) { this.name = n; this.onmessage = null; }; BC.prototype = { postMessage: function () {}, close: function () {}, addEventListener: function () {}, removeEventListener: function () {} }; def(g, 'BroadcastChannel', BC); }
-    \\  if (miss('MessageChannel')) { var MP = function MessagePort() { this.onmessage = null; }; MP.prototype = { postMessage: function () {}, start: function () {}, close: function () {}, addEventListener: function () {}, removeEventListener: function () {} }; def(g, 'MessageChannel', function MessageChannel() { this.port1 = new MP(); this.port2 = new MP(); }); }
+    \\  // Posted messages (HTML §9.4/§9.5): a MessageChannel's two ports
+    \\  // and the window's postMessage deliver a `message` event as a task
+    \\  // of the loop's next turn (__postTask), the data cloned. React's
+    \\  // scheduler runs its work this way. A port delivers whether or not
+    \\  // it was started.
+    \\  if (miss('MessageEvent')) {
+    \\    var ME = function MessageEvent(type, init) { var e = new Event(type, init); init = init || {}; Object.setPrototypeOf(e, ME.prototype); Object.defineProperty(e, 'data', { value: init.data === undefined ? null : init.data, enumerable: true, configurable: true }); Object.defineProperty(e, 'origin', { value: init.origin === undefined ? '' : String(init.origin), enumerable: true, configurable: true }); Object.defineProperty(e, 'lastEventId', { value: init.lastEventId === undefined ? '' : String(init.lastEventId), enumerable: true, configurable: true }); Object.defineProperty(e, 'source', { value: init.source === undefined ? null : init.source, enumerable: true, configurable: true }); Object.defineProperty(e, 'ports', { value: init.ports || [], enumerable: true, configurable: true }); return e; };
+    \\    ME.prototype = Object.create(Event.prototype, { constructor: { value: ME, writable: true, configurable: true } });
+    \\    def(g, 'MessageEvent', ME);
+    \\  }
+    \\  var postClone = function (v) { return typeof g.structuredClone === 'function' ? g.structuredClone(v) : v; };
+    \\  if (miss('MessageChannel')) {
+    \\    var MP = function MessagePort() { var t = new EventTarget(); Object.setPrototypeOf(t, MP.prototype); t.onmessage = null; t.onmessageerror = null; def(t, '_other', null); def(t, '_closed', false); return t; };
+    \\    MP.prototype = Object.create(EventTarget.prototype, { constructor: { value: MP, writable: true, configurable: true } });
+    \\    def(MP.prototype, 'postMessage', function (data) { var to = this._other; if (!to || this._closed) return; var d = postClone(data); __postTask(function () { if (!to._closed) to.dispatchEvent(new g.MessageEvent('message', { data: d })); }); });
+    \\    def(MP.prototype, 'start', function () {});
+    \\    def(MP.prototype, 'close', function () { this._closed = true; });
+    \\    def(g, 'MessagePort', MP);
+    \\    def(g, 'MessageChannel', function MessageChannel() { this.port1 = new MP(); this.port2 = new MP(); this.port1._other = this.port2; this.port2._other = this.port1; });
+    \\  }
+    \\  if (miss('postMessage')) def(g, 'postMessage', function postMessage(data, target) { var o = location.origin; var t = typeof target === 'object' && target !== null ? target.targetOrigin : target; if (t === undefined) t = '/'; t = String(t); if (t !== '*' && t !== '/' && t !== o) return; var d = postClone(data); __postTask(function () { g.dispatchEvent(new g.MessageEvent('message', { data: d, origin: o, source: g })); }); });
     \\  if (miss('Notification')) { var Nt = function Notification() {}; Nt.permission = 'denied'; Nt.requestPermission = function () { return Promise.resolve('denied'); }; def(g, 'Notification', Nt); }
     \\  if (miss('Image')) def(g, 'Image', function Image(w, h) { var i = document.createElement('img'); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; });
     \\  if (miss('Audio')) def(g, 'Audio', function Audio(src) { var a = document.createElement('audio'); if (src !== undefined) a.src = src; return a; });

@@ -251,8 +251,10 @@ pub const PointerKind = enum(u64) { move = 0, down = 1, up = 2 };
 /// — a host that wants one part of a big page pays for that part; or
 /// the value of a script expression the host sends (`eval`: data[0..len]
 /// is the source, the dump its completion value as text — a headless
-/// render asking the page what its scripts concluded).
-pub const Dump = enum(u64) { html = 0, selected = 1, eval = 2 };
+/// render asking the page what its scripts concluded); or the focused
+/// field's value (`field`: what the user typed there, which markup does
+/// not carry — the `value` attribute is only the field's default).
+pub const Dump = enum(u64) { html = 0, selected = 1, eval = 2, field = 3 };
 
 pub const ChunkEnd = enum(u64) { more = 0, done = 1, failed = 2 };
 

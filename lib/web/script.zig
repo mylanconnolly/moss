@@ -94,6 +94,10 @@ pub const Host = struct {
     submit: ?*const fn (ctx: *anyopaque, form: NodeId) void = null,
     /// `el.click()` not prevented: the host does what a click does.
     activate: ?*const fn (ctx: *anyopaque, id: NodeId) void = null,
+    /// A script moved the focus (`el.focus()`, `el.blur()`: null is the
+    /// viewport): the host's caret and focus ring follow. The page has
+    /// fired the focus events already; the host does not call `focus`.
+    focused: ?*const fn (ctx: *anyopaque, id: ?NodeId) void = null,
     /// A document's script element ran: what fetching, compiling and
     /// running it took (by `clock`; nothing is timed without one), for
     /// the host's log — a load's "scripts N ms" says nothing of where.
@@ -296,7 +300,7 @@ pub const interfaces = [_]Iface{
         .{ .name = "clonable", .get = shadowClonable },
         .{ .name = "serializable", .get = shadowSerializable },
         .{ .name = "innerHTML", .get = getInnerHTML, .set = setInnerHTML },
-        .{ .name = "activeElement", .get = getNull },
+        .{ .name = "activeElement", .get = getActiveElement },
         .{ .name = "adoptedStyleSheets", .get = getAdoptedSheets, .set = setAdoptedSheets },
     } },
     .{ .name = "DocumentType", .parent = "Node", .attrs = &.{
@@ -458,8 +462,8 @@ pub const interfaces = [_]Iface{
     }, .methods = &.{
         .{ .name = "getSVGDocument", .f = getContentDocument },
         .{ .name = "click", .f = clickNative },
-        .{ .name = "focus", .f = noopNative },
-        .{ .name = "blur", .f = noopNative },
+        .{ .name = "focus", .f = focusNative },
+        .{ .name = "blur", .f = blurNative },
     } },
     .{ .name = "HTMLInputElement", .parent = "HTMLElement", .attrs = &.{
         .{ .name = "value", .get = getValueAttr, .set = setValueAttr },
@@ -474,10 +478,14 @@ pub const interfaces = [_]Iface{
         .{ .name = "defaultValue", .get = getValueAttrRaw, .set = setValueAttrRaw },
         .{ .name = "defaultChecked", .get = getDefaultChecked, .set = setDefaultChecked },
         .{ .name = "maxLength", .get = getMaxLength, .set = setMaxLength },
+        .{ .name = "selectionStart", .get = getSelectionStart, .set = setSelectionStart },
+        .{ .name = "selectionEnd", .get = getSelectionEnd, .set = setSelectionEnd },
+        .{ .name = "selectionDirection", .get = getSelectionDirection },
     }, .methods = &.{
         .{ .name = "add", .len = 1, .f = selectAdd },
         .{ .name = "remove", .f = selectRemove },
-        .{ .name = "select", .f = noopNative },
+        .{ .name = "select", .f = selectText },
+        .{ .name = "setSelectionRange", .len = 2, .f = setSelectionRange },
         .{ .name = "checkValidity", .f = trueNative },
         .{ .name = "reportValidity", .f = trueNative },
     } },
@@ -682,6 +690,7 @@ pub const interfaces = [_]Iface{
         .{ .name = "getModifierState", .len = 1, .f = keyGetModifierState },
     } },
     .{ .name = "InputEvent", .parent = "UIEvent", .constructible = true },
+    .{ .name = "FocusEvent", .parent = "UIEvent", .constructible = true },
 };
 
 /// The CSS properties `style` and `getComputedStyle` name as camelCase
@@ -808,6 +817,7 @@ const I = struct {
     const keyboard_event = ifaceIndex("KeyboardEvent");
     const input_event = ifaceIndex("InputEvent");
     const mouse_event = ifaceIndex("MouseEvent");
+    const focus_event = ifaceIndex("FocusEvent");
 };
 
 const Timer = struct {
@@ -901,6 +911,8 @@ pub const Page = struct {
     sym_listeners: *Symbol = undefined,
     sym_slot: *Symbol = undefined,
     sym_style: *Symbol = undefined,
+    /// A text control's selection (`setSelectionRange`), on its wrapper.
+    sym_selection: *Symbol = undefined,
     document_obj: *Object = undefined,
     location_obj: *Object = undefined,
     dom_exception_proto: Value = Value.undefined_,
@@ -978,6 +990,16 @@ pub const Page = struct {
     slot_seen: std.AutoHashMapUnmanaged(NodeId, u64) = .empty,
     slots_queued: bool = false,
     slot_fn: Value = Value.undefined_,
+    /// The focused element of the main document (HTML §6.6.4's focused
+    /// area; null: the viewport, `activeElement` is the body), and a
+    /// text control's value when it took the focus or last committed —
+    /// `change` fires when the user commits a different one.
+    focused: ?NodeId = null,
+    focus_value: std.ArrayList(u8) = .empty,
+    /// Messages posted (`postMessage` on a MessagePort or the window):
+    /// each a task of the loop's next turn, in order (HTML §9.4's posted
+    /// message task source), not a timer.
+    posted: std.ArrayList(Value) = .empty,
 
     /// Install the bindings into `vm` for `doc`. The VM's `host_data`
     /// becomes this page and its embedder roots this page's tables.
@@ -992,6 +1014,7 @@ pub const Page = struct {
         p.sym_listeners = try vm.newSymbol(try vm.strings.fromUtf8("listeners"));
         p.sym_slot = try vm.newSymbol(try vm.strings.fromUtf8("slot"));
         p.sym_style = try vm.newSymbol(try vm.strings.fromUtf8("style"));
+        p.sym_selection = try vm.newSymbol(try vm.strings.fromUtf8("selection"));
         if (host.clock) |c| p.setup_t0 = c();
         try p.installInterfaces();
         p.stamp(0);
@@ -1027,6 +1050,8 @@ pub const Page = struct {
             p.a.free(it.value);
         }
         p.session_items.deinit(p.a);
+        p.focus_value.deinit(p.a);
+        p.posted.deinit(p.a);
         p.observers.deinit(p.a);
         p.mutation_records.deinit(p.a);
         p.ranges.deinit(p.a);
@@ -1067,6 +1092,7 @@ pub const Page = struct {
         m.markCell(&p.sym_listeners.header);
         m.markCell(&p.sym_slot.header);
         m.markCell(&p.sym_style.header);
+        m.markCell(&p.sym_selection.header);
         m.markCell(p.document_obj.cell());
         m.markCell(p.location_obj.cell());
         m.markValue(p.dom_exception_proto);
@@ -1074,6 +1100,7 @@ pub const Page = struct {
             m.markValue(t.func);
             for (t.args[0..t.argc]) |v| m.markValue(v);
         }
+        for (p.posted.items) |f| m.markValue(f);
         for (p.history.items) |h| m.markValue(h.state);
         for (p.observers.items) |o| m.markValue(o.observer);
         for (p.mutation_records.items) |r| {
@@ -1340,6 +1367,25 @@ pub const Page = struct {
             }
             _ = try vm.objects.defineOwn(proto, .{ .symbol = vm.symbols.to_string_tag }, try vm.str(iface.name), .{ .writable = false, .enumerable = false, .configurable = true });
         }
+        try p.installHandlerAttributes();
+    }
+
+    /// The event handler IDL attributes (HTML §8.1.8.1,
+    /// GlobalEventHandlers) on HTMLElement, SVGElement and Document: an
+    /// accessor reading null until a script sets one, when the value
+    /// becomes the object's own property, where dispatch looks for it
+    /// (`invokeHandlerAttribute`). A library asks `'onclick' in el` to
+    /// learn an event's name (Preact lowercases `onClick` only when it
+    /// is), or `'onhashchange' in window` to choose its router.
+    fn installHandlerAttributes(p: *Page) Error!void {
+        const vm = p.vm;
+        const protos = [_]*Object{ p.protosOf()[I.html_element], p.protosOf()[I.svg_element], p.protosOf()[I.document] };
+        inline for (global_handlers) |name| {
+            const atom_key: Key = .{ .atom = try vm.atom("on" ++ name) };
+            const g = try vm.newNativeNamed(try vm.str("get on" ++ name), 0, getNull, Value.undefined_, false);
+            const s = try vm.newNativeNamed(try vm.str("set on" ++ name), 1, setHandlerAttribute, try vm.str("on" ++ name), false);
+            for (protos) |proto| try vm.defineAccessor(proto, atom_key, g, s, .{ .enumerable = true, .configurable = true });
+        }
     }
 
     fn installWindow(p: *Page, frame_owner: ?FrameOwner) Error!void {
@@ -1438,13 +1484,13 @@ pub const Page = struct {
         if (frame_owner == null) try ceInstall(p);
         _ = try vm.defineNative(g, "__urlParse", 2, urlParseNative);
         _ = try vm.defineNative(g, "__perfNow", 0, perfNowNative);
+        _ = try vm.defineNative(g, "__postTask", 1, postTaskNative);
         _ = try vm.defineNative(g, "__currentScript", 0, currentScriptNative);
         p.runSource(@import("script_prelude.zig").source, "the web APIs prelude");
         if (frame_owner == null) p.stamp(3);
         if (frame_owner == null) p.scripts_run = 0; // the page's own count starts at its scripts
         _ = try vm.defineNative(g, "matchMedia", 1, matchMedia);
         try p.installDomException();
-        _ = try vm.defineNative(g, "postMessage", 1, noopNative);
         _ = try vm.defineNative(g, "open", 0, windowOpen);
         _ = try vm.defineNative(g, "close", 0, noopNative);
         _ = try vm.defineNative(g, "focus", 0, noopNative);
@@ -1459,6 +1505,9 @@ pub const Page = struct {
         try vm.defineValue(g, "scrollY", Value.fromInt(0), .hidden);
         try vm.defineValue(g, "pageXOffset", Value.fromInt(0), .hidden);
         try vm.defineValue(g, "pageYOffset", Value.fromInt(0), .hidden);
+        // The window's event handler attributes, null until set: its
+        // own properties, where dispatch reads them.
+        inline for (global_handlers ++ window_handlers) |name| try vm.defineValue(g, "on" ++ name, Value.null_, .hidden);
     }
 
     /// `DOMException`: an Error with a `name` and the legacy `code`, and
@@ -1628,8 +1677,9 @@ pub const Page = struct {
             const here = try b.serialize(sa, true);
             const there = try u.serialize(sa, true);
             if (std.mem.eql(u8, here, there) and u.fragment != null) {
+                const old = try sa.dupe(u8, p.url);
                 try p.historyEntry(abs, Value.null_, false);
-                _ = p.fireSimple(p.vm.global.asValue(), "hashchange", false, false);
+                p.fragmentNavigated(old);
                 return;
             }
         }
@@ -1703,6 +1753,11 @@ pub const Page = struct {
     pub fn reclaim(p: *Page) usize {
         if (p.cur != 0) return 0;
         p.vm.heap.collect();
+        // A focused element taken out of the document lost the focus
+        // (HTML's focus fixup); its slot may be swept and reused.
+        if (p.focused) |f| if (!p.inMainTree(f)) {
+            p.focused = null;
+        };
         const d = p.main_doc;
         const n = d.nodes.len;
         const bits = p.a.alloc(u8, n / 8 + 1) catch return 0;
@@ -2290,20 +2345,207 @@ pub const Page = struct {
 
     /// A user's click on `id` (the page's pointer landed): the `click`
     /// event through the tree; false when a listener prevented the
-    /// default (the link should not be followed, the box not toggled).
+    /// default (the link should not be followed). A checkbox or radio
+    /// is the page's to toggle (`clickActivating`): the host does not.
     pub fn click(p: *Page, id: NodeId) bool {
+        return p.clickCounted(id, 1);
+    }
+
+    /// The `count`th click of a quick succession on the same element
+    /// (its `detail`, UI Events §3.5): a double click's second click is
+    /// 2, and the host fires `dblclick` after it.
+    pub fn clickCounted(p: *Page, id: NodeId, count: u32) bool {
         p.resetDoc();
-        return p.clickHere(id);
+        const ok = p.clickActivating(id, @intCast(@min(count, 1000)));
+        p.runJobs();
+        return ok;
+    }
+
+    /// A click at a checkbox or radio as HTML §4.10.5.1.15–16 orders it:
+    /// the box toggles (a radio checks) before the listeners hear the
+    /// click — so a listener reads the new `checked` — and goes back if
+    /// one prevented it; otherwise `input` and `change`. Any other
+    /// element: the click alone.
+    fn clickActivating(p: *Page, id: NodeId, detail: i32) bool {
+        const kind = boxKind(p.doc, id) orelse return p.clickHere(id, detail);
+        const was = p.doc.isChecked(id);
+        var prev_radio: ?NodeId = null;
+        if (kind == .radio) prev_radio = checkedInGroup(p, id);
+        const w = p.wrapValue(id) catch return true;
+        _ = setChecked(p.vm, w, &.{Value.fromBool(if (kind == .checkbox) !was else true)}, Value.undefined_) catch {};
+        const ok = p.clickHere(id, detail);
+        if (!ok) {
+            // The legacy-canceled-activation behaviour: as it was.
+            if (kind == .checkbox) {
+                _ = setChecked(p.vm, w, &.{Value.fromBool(was)}, Value.undefined_) catch {};
+            } else if (prev_radio) |r| {
+                _ = setChecked(p.vm, p.wrapValue(r) catch return ok, &.{Value.true_}, Value.undefined_) catch {};
+            } else _ = setChecked(p.vm, w, &.{Value.false_}, Value.undefined_) catch {};
+            return ok;
+        }
+        if (p.doc.isConnected(id)) if (kind == .checkbox or !was) p.changeHere(id);
+        return ok;
+    }
+
+    /// A user's double click on `id`: its second click was `click`;
+    /// this is the `dblclick` after it (UI Events §3.5: a MouseEvent
+    /// that bubbles, is cancelable and composed, `detail` 2). False
+    /// when a listener prevented it.
+    pub fn dblclick(p: *Page, id: NodeId) bool {
+        p.resetDoc();
+        const target = p.wrapValue(id) catch return true;
+        const ev = p.newEvent(I.mouse_event, "dblclick", true, true, true) catch return true;
+        ev.internal(Slot).flags |= ev_composed;
+        p.setEventProp(ev, "button", Value.fromInt(0)) catch {};
+        p.setEventProp(ev, "buttons", Value.fromInt(0)) catch {};
+        p.setEventProp(ev, "detail", Value.fromInt(2)) catch {};
+        const ok = p.dispatch(target, ev) catch |e| {
+            p.reportError(e, "dblclick");
+            return true;
+        };
+        p.runJobs();
+        return ok;
+    }
+
+    /// The host moved the focus (a click, Tab; null: to the viewport):
+    /// the focus events, as HTML §6.6.4's focus update steps fire them.
+    pub fn moveFocus(p: *Page, id: ?NodeId) void {
+        p.resetDoc();
+        p.focusUpdate(id);
+        p.runJobs();
+    }
+
+    /// The user committed a text control's value (Enter in a field):
+    /// `change`, when it differs from the value it had when it took the
+    /// focus or last committed (HTML §4.10.5.5: "when the user commits
+    /// the change"). The host calls it before the implicit submission.
+    pub fn commitField(p: *Page, id: NodeId) void {
+        p.resetDoc();
+        p.commitHere(id);
+        p.runJobs();
+    }
+
+    fn commitHere(p: *Page, id: NodeId) void {
+        if (p.focused != id or !isTextControl(p.doc, id)) return;
+        var now_value: std.ArrayList(u8) = .empty;
+        defer now_value.deinit(p.a);
+        p.fieldText(id, &now_value) catch return;
+        if (std.mem.eql(u8, now_value.items, p.focus_value.items)) return;
+        std.mem.swap(std.ArrayList(u8), &now_value, &p.focus_value);
+        const target = p.wrapValue(id) catch return;
+        _ = p.fireSimple(target, "change", true, false);
+    }
+
+    /// A text control's value as the user sees it.
+    fn fieldText(p: *Page, id: NodeId, out: *std.ArrayList(u8)) Error!void {
+        out.clearRetainingCapacity();
+        if (p.doc.isHtml(id, "textarea") and p.doc.values.get(id) == null) {
+            // textContent's slice is a list's items: an arena takes it back.
+            var ar = std.heap.ArenaAllocator.init(p.a);
+            defer ar.deinit();
+            try out.appendSlice(p.a, try p.doc.textContent(id, ar.allocator()));
+        } else try out.appendSlice(p.a, p.doc.controlValue(id) orelse "");
+    }
+
+    /// The focus update steps for a move from the focused element to
+    /// `new` (main document only): a text control whose value the user
+    /// changed commits it (`change`), then `blur` and `focusout` at the
+    /// old with the new as `relatedTarget`, `focus` and `focusin` at
+    /// the new with the old. `activeElement` is the body while the old
+    /// one hears its blur. A listener may move the focus again; the
+    /// steps it starts run inside these.
+    fn focusUpdate(p: *Page, new: ?NodeId) void {
+        if (p.cur != 0) return;
+        var old = p.focused;
+        if (old) |o| if (!p.inMainTree(o)) {
+            old = null;
+        };
+        if (old == new) return;
+        p.touch(); // `:focus` and `:focus-within` match elsewhere now
+        if (old) |o| {
+            p.commitHere(o);
+            p.focused = null;
+            p.doc.focused = null;
+            const t = p.wrapValue(o) catch return;
+            const rel = p.wrapValue(new) catch return;
+            p.fireFocusEvent(t, "blur", false, rel);
+            p.fireFocusEvent(t, "focusout", true, rel);
+            // A blur listener took the focus somewhere: that move is the
+            // one that happened.
+            if (p.focused != null) return;
+        }
+        p.focused = new;
+        p.doc.focused = new;
+        const n = new orelse return;
+        p.fieldText(n, &p.focus_value) catch {};
+        const t = p.wrapValue(n) catch return;
+        const rel = p.wrapValue(old) catch return;
+        p.fireFocusEvent(t, "focus", false, rel);
+        p.fireFocusEvent(t, "focusin", true, rel);
+    }
+
+    fn fireFocusEvent(p: *Page, target: Value, name: []const u8, bubbles: bool, related: Value) void {
+        const ev = p.newEvent(I.focus_event, name, bubbles, false, true) catch return;
+        ev.internal(Slot).flags |= ev_composed;
+        p.setEventProp(ev, "relatedTarget", related) catch return;
+        p.setEventProp(ev, "detail", Value.fromInt(0)) catch return;
+        _ = p.dispatch(target, ev) catch |e| p.reportError(e, name);
+    }
+
+    /// The user followed a link to `href`: when it differs from the
+    /// document's URL only in its fragment, that is HTML's "navigate to
+    /// a fragment" (§7.4.2.3.3) — a new history entry, the URL
+    /// changed, `popstate` and `hashchange` — and true; anything else
+    /// is a load, the host's, and false.
+    pub fn followFragment(p: *Page, href: []const u8) bool {
+        p.resetDoc();
+        var scratch = std.heap.ArenaAllocator.init(p.a);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        const base = url.parse(sa, p.url, null) catch return false;
+        const u = url.parse(sa, href, &base) catch return false;
+        if (u.fragment == null) return false;
+        const here = base.serialize(sa, true) catch return false;
+        const there = u.serialize(sa, true) catch return false;
+        if (!std.mem.eql(u8, here, there)) return false;
+        const abs = u.href(sa) catch return false;
+        if (std.mem.eql(u8, abs, p.url)) return true; // the same fragment: no entry, no event
+        const old = sa.dupe(u8, p.url) catch return true;
+        p.historyEntry(abs, Value.null_, false) catch |e| {
+            p.reportError(e, "a fragment navigation");
+            return true;
+        };
+        p.fragmentNavigated(old);
+        p.runJobs();
+        return true;
+    }
+
+    /// After a fragment navigation moved the URL from `old`: `popstate`
+    /// (state null) and then `hashchange` with `oldURL` and `newURL`,
+    /// in the order every browser fires them (HTML §7.4.6.2's "update
+    /// document for history step application", §7.4.2.3.3). A router
+    /// may hear either: React Router's hears only `popstate`.
+    fn fragmentNavigated(p: *Page, old: []const u8) void {
+        const vm = p.vm;
+        const g = vm.global.asValue();
+        if (p.newEvent(I.event, "popstate", false, false, true)) |ev| {
+            p.setEventProp(ev, "state", Value.null_) catch {};
+            _ = p.dispatch(g, ev) catch |e| p.reportError(e, "popstate");
+        } else |_| {}
+        const ev = p.newEvent(I.event, "hashchange", false, false, true) catch return;
+        p.setEventProp(ev, "oldURL", vm.str(old) catch return) catch return;
+        p.setEventProp(ev, "newURL", vm.str(p.url) catch return) catch return;
+        _ = p.dispatch(g, ev) catch |e| p.reportError(e, "hashchange");
     }
 
     /// `click` on a node of the current document (a script's `el.click()`).
-    fn clickHere(p: *Page, id: NodeId) bool {
+    fn clickHere(p: *Page, id: NodeId, detail: i32) bool {
         const target = p.wrapValue(id) catch return true;
         const ev = p.newEvent(I.mouse_event, "click", true, true, true) catch return true;
         ev.internal(Slot).flags |= ev_composed;
         p.setEventProp(ev, "button", Value.fromInt(0)) catch {};
         p.setEventProp(ev, "buttons", Value.fromInt(0)) catch {};
-        p.setEventProp(ev, "detail", Value.fromInt(1)) catch {};
+        p.setEventProp(ev, "detail", Value.fromInt(detail)) catch {};
         const ok = p.dispatch(target, ev) catch |e| {
             p.reportError(e, "click");
             return true;
@@ -2790,6 +3032,22 @@ pub const Page = struct {
             p.runJobs();
             p.resetDoc();
         }
+        // Messages posted before this turn, each its own task; one a
+        // handler posts is the next turn's (a scheduler that loops by
+        // posting to itself gives the loop back between slices).
+        const n_posted = p.posted.items.len;
+        for (0..n_posted) |_| {
+            if (p.posted.items.len == 0) break;
+            const f = p.posted.orderedRemove(0);
+            ran = true;
+            const vm = p.vm;
+            const mark = vm.heap.tempMark();
+            defer vm.heap.tempRelease(mark);
+            if (f.isCell()) vm.heap.tempPush(f.asCell());
+            p.resetDoc();
+            _ = vm.callRooted(f, vm.global.asValue(), &.{}) catch |e| p.reportError(e, "a posted message");
+            p.runJobs();
+        }
         // The timers that exist now: one a callback sets runs on a later
         // turn even when it is due at once (an animation frame asked for
         // in an animation frame is the next frame's; a page that polls
@@ -2829,7 +3087,7 @@ pub const Page = struct {
 
     /// When the next timer is due, or null with none pending.
     pub fn nextDue(p: *Page) ?f64 {
-        if (p.pending_loads.items.len > 0 or p.pending_scripts.items.len > 0) return p.now();
+        if (p.pending_loads.items.len > 0 or p.pending_scripts.items.len > 0 or p.posted.items.len > 0) return p.now();
         var best: ?f64 = null;
         for (p.timers.items) |t| if (best == null or t.when < best.?) {
             best = t.when;
@@ -4850,8 +5108,100 @@ fn getCompatMode(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     return jsStr(vm, if (pageOf(vm).doc.quirks == .quirks) "BackCompat" else "CSS1Compat");
 }
 
+/// `document.activeElement` and a shadow root's (HTML §6.6.5): the
+/// focused element retargeted against the tree asked — the host in the
+/// document of a focused element inside a component — else the body for
+/// a document and null for a shadow root.
 fn getActiveElement(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
-    return getBody(vm, this, &.{}, Value.undefined_);
+    const p = pageOf(vm);
+    const root = try thisNode(vm, this);
+    const is_doc = p.doc.get(root).kind == .document;
+    if (p.cur == 0) if (p.focused) |f| if (p.inMainTree(f)) {
+        var a = f;
+        while (true) {
+            const r = p.doc.treeRoot(a);
+            if (r == root) return p.wrapValue(a);
+            a = p.doc.get(r).shadow orelse break; // not in a shadow tree
+        }
+    };
+    return if (is_doc) getBody(vm, this, &.{}, Value.undefined_) else Value.null_;
+}
+
+/// HTML §8.1.8.2's GlobalEventHandlers, by event name (those a page
+/// here can hear, and the common rest).
+const global_handlers = [_][]const u8{
+    "abort",      "animationend",  "animationiteration", "animationstart", "auxclick",    "beforeinput",  "blur",         "cancel",
+    "change",     "click",         "close",              "contextmenu",    "dblclick",    "drag",         "dragend",      "dragenter",
+    "dragleave",  "dragover",      "dragstart",          "drop",           "error",       "focus",        "input",        "invalid",
+    "keydown",    "keypress",      "keyup",              "load",           "mousedown",   "mouseenter",   "mouseleave",   "mousemove",
+    "mouseout",   "mouseover",     "mouseup",            "pointercancel",  "pointerdown", "pointerenter", "pointerleave", "pointermove",
+    "pointerout", "pointerover",   "pointerup",          "reset",          "resize",      "scroll",       "select",       "submit",
+    "toggle",     "transitionend", "wheel",
+};
+
+/// WindowEventHandlers, the window's alone.
+const window_handlers = [_][]const u8{ "beforeunload", "hashchange", "languagechange", "message", "offline", "online", "pagehide", "pageshow", "popstate", "rejectionhandled", "storage", "unhandledrejection", "unload" };
+
+/// An event handler attribute's setter: the value (an object, else
+/// null — WebIDL's [LegacyTreatNonObjectAsNull]) becomes the target's
+/// own property of the attribute's name, which dispatch reads.
+fn setHandlerAttribute(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    if (!this.isObject()) return Value.undefined_;
+    const f = vm.current_native orelse return Value.undefined_;
+    const key = try vm.toPropertyKey(Vm.functionData(f).data);
+    const v = arg(args, 0);
+    _ = try vm.objects.defineOwn(Vm.asObject(this), key, if (v.isObject()) v else Value.null_, .hidden);
+    return Value.undefined_;
+}
+
+/// Whether the element can take the focus by a script's `focus()`:
+/// HTML §6.6.3's focusable areas that need no layout to name — a
+/// control not disabled (an input not hidden), a link with an href, an
+/// element with a `tabindex` or `contenteditable`.
+fn isFocusable(d: *const dom.Document, id: NodeId) bool {
+    const n = d.get(id);
+    if (n.kind != .element) return false;
+    if (d.hasAttr(id, "tabindex")) return true;
+    if (n.namespace != .html) return false;
+    if (d.isHtml(id, "a") or d.isHtml(id, "area")) return d.hasAttr(id, "href");
+    if (d.isHtml(id, "input") or d.isHtml(id, "button") or d.isHtml(id, "select") or d.isHtml(id, "textarea")) {
+        if (d.hasAttr(id, "disabled")) return false;
+        if (d.isHtml(id, "input")) if (d.getAttr(id, "type")) |t| if (std.ascii.eqlIgnoreCase(t, "hidden")) return false;
+        return true;
+    }
+    if (d.getAttr(id, "contenteditable")) |v| return !std.ascii.eqlIgnoreCase(v, "false");
+    return false;
+}
+
+/// An input whose value is text the user types, or a textarea.
+fn isTextControl(d: *const dom.Document, id: NodeId) bool {
+    if (d.isHtml(id, "textarea")) return true;
+    if (!d.isHtml(id, "input")) return false;
+    const t = d.getAttr(id, "type") orelse return true;
+    for ([_][]const u8{ "text", "search", "url", "tel", "email", "password", "number" }) |k| if (std.ascii.eqlIgnoreCase(t, k)) return true;
+    return false;
+}
+
+/// `el.focus()` (HTML §6.6.6): a focusable, connected element of the
+/// page's document takes the focus, with its events; the host follows.
+fn focusNative(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    if (p.cur != 0 or !p.inMainTree(id) or !isFocusable(p.doc, id)) return Value.undefined_;
+    if (p.focused == id) return Value.undefined_;
+    p.focusUpdate(id);
+    if (p.host.focused) |f| f(p.host.ctx, p.focused);
+    return Value.undefined_;
+}
+
+/// `el.blur()`: the focused element lets the focus go to the viewport.
+fn blurNative(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    if (p.cur != 0 or p.focused != id) return Value.undefined_;
+    p.focusUpdate(null);
+    if (p.host.focused) |f| f(p.host.ctx, p.focused);
+    return Value.undefined_;
 }
 
 fn hasFocus(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
@@ -5394,8 +5744,17 @@ fn setTabIndex(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value 
 fn getValueAttr(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
-    // A textarea's value is its text; a select's is its selected option's.
-    if (p.doc.isHtml(id, "textarea")) return getTextContent(vm, this, &.{}, Value.undefined_);
+    // A textarea's value is its raw value, else its text; a select's is
+    // its selected option's; an input's by its type's value mode.
+    if (p.doc.isHtml(id, "textarea")) {
+        if (p.doc.values.get(id)) |v| return jsStr(vm, v);
+        return getTextContent(vm, this, &.{}, Value.undefined_);
+    }
+    if (p.doc.isHtml(id, "input")) switch (valueMode(p.doc, id)) {
+        .value => return jsStr(vm, p.doc.controlValue(id) orelse ""),
+        .default_on => return jsStr(vm, p.doc.getAttr(id, "value") orelse "on"),
+        .default => {},
+    };
     if (p.doc.isHtml(id, "select")) {
         var first: ?NodeId = null;
         var w = p.doc.walk(id);
@@ -5418,12 +5777,35 @@ fn optionValue(vm: *Vm, id: NodeId) Error!Value {
 fn setValueAttr(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
-    if (p.doc.isHtml(id, "textarea")) return setTextContent(vm, this, args, Value.undefined_);
-    // One live value, where the page's own typing keeps it: what a
-    // script sets is what paints and what the form submits (a value
-    // kept apart on the wrapper was neither shown nor sent — a site's
-    // entry page that fills a hidden field and submits sent it empty).
+    // A text control's value is the document's (`controlValue`), where
+    // the page's typing keeps it and paint and form submission read it
+    // (a value kept apart on the wrapper was neither shown nor sent — a
+    // site's entry page that fills a hidden field and submits sent it
+    // empty). The `value` attribute stays the default: React rewrites
+    // `defaultValue` on every render, and with one value for both that
+    // undid the user's typing in an edit field.
+    if (p.doc.isHtml(id, "textarea") or (p.doc.isHtml(id, "input") and valueMode(p.doc, id) == .value)) {
+        var sc = Scratch.init(vm);
+        defer sc.deinit();
+        const v = try strArg(vm, arg(args, 0), sc.a());
+        try p.doc.setControlValue(id, v);
+        p.touch();
+        return Value.undefined_;
+    }
     return attrSetter(vm, this, "value", arg(args, 0));
+}
+
+/// HTML §4.10.5's value modes: a text-like input's value is its own
+/// ("value"); a button's or a hidden input's is the attribute
+/// ("default"); a checkbox's or radio's the attribute, else "on".
+const ValueMode = enum { value, default, default_on };
+
+fn valueMode(d: *const dom.Document, id: NodeId) ValueMode {
+    const t = d.getAttr(id, "type") orelse return .value;
+    const eq = std.ascii.eqlIgnoreCase;
+    if (eq(t, "checkbox") or eq(t, "radio")) return .default_on;
+    for ([_][]const u8{ "hidden", "submit", "image", "reset", "button" }) |k| if (eq(t, k)) return .default;
+    return .value;
 }
 
 /// The `value` attribute itself (`defaultValue`).
@@ -5441,6 +5823,103 @@ fn getMaxLength(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
 fn setMaxLength(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     return attrSetter(vm, this, "maxlength", try vm.toStringValue(arg(args, 0)));
 }
+// The text control selection API (HTML §4.10.5.2.10): a text control's
+// selection is kept on its wrapper as [start, end, direction] in UTF-16
+// units of its value, clamped to it; with none set, the caret is at the
+// end. The page host's own caret does not follow it yet.
+
+/// The control's value length in UTF-16 code units, or null when the
+/// selection API does not apply to it.
+fn selectionLength(p: *Page, id: NodeId) Error!?u32 {
+    if (!isTextControl(p.doc, id)) return null;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(p.a);
+    try p.fieldText(id, &text);
+    var n: u32 = 0;
+    var it = std.unicode.Utf8View.initUnchecked(text.items).iterator();
+    while (it.nextCodepoint()) |cp| n += if (cp >= 0x10000) 2 else 1;
+    return n;
+}
+
+const Selection = struct { start: u32, end: u32, dir: u8 };
+
+fn selectionOf(vm: *Vm, this: Value) Error!?Selection {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    const len = (try selectionLength(p, id)) orelse return null;
+    var s: Selection = .{ .start = len, .end = len, .dir = 0 };
+    if (try vm.objects.getOwn(Vm.asObject(this), .{ .symbol = p.sym_selection })) |own| if (own.val.isObject()) {
+        const o = Vm.asObject(own.val);
+        s.start = @intFromFloat(try vm.toNumber(try vm.get(o, .{ .index = 0 }, own.val)));
+        s.end = @intFromFloat(try vm.toNumber(try vm.get(o, .{ .index = 1 }, own.val)));
+        s.dir = @intFromFloat(try vm.toNumber(try vm.get(o, .{ .index = 2 }, own.val)));
+    };
+    s.end = @min(s.end, len);
+    s.start = @min(s.start, s.end);
+    return s;
+}
+
+fn storeSelection(vm: *Vm, this: Value, start_in: f64, end_in: f64, dir: u8) Error!void {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    const len = (try selectionLength(p, id)) orelse return throwDom(vm, .InvalidStateError, "the element has no text selection");
+    const end: u32 = @intFromFloat(@min(@max(end_in, 0), @as(f64, @floatFromInt(len))));
+    const start: u32 = @min(@as(u32, @intFromFloat(@min(@max(start_in, 0), @as(f64, @floatFromInt(len))))), end);
+    const arr = try vm.newArray(0);
+    _ = try vm.objects.defineOwn(arr, .{ .index = 0 }, Value.fromInt(@intCast(start)), .default);
+    _ = try vm.objects.defineOwn(arr, .{ .index = 1 }, Value.fromInt(@intCast(end)), .default);
+    _ = try vm.objects.defineOwn(arr, .{ .index = 2 }, Value.fromInt(dir), .default);
+    _ = try vm.objects.defineOwn(Vm.asObject(this), .{ .symbol = p.sym_selection }, arr.asValue(), .hidden);
+}
+
+fn getSelectionStart(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const s = (try selectionOf(vm, this)) orelse return Value.null_;
+    return Value.fromInt(@intCast(s.start));
+}
+fn getSelectionEnd(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const s = (try selectionOf(vm, this)) orelse return Value.null_;
+    return Value.fromInt(@intCast(s.end));
+}
+fn getSelectionDirection(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const s = (try selectionOf(vm, this)) orelse return Value.null_;
+    return jsStr(vm, switch (s.dir) {
+        1 => "forward",
+        2 => "backward",
+        else => "none",
+    });
+}
+fn setSelectionStart(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const s = (try selectionOf(vm, this)) orelse return throwDom(vm, .InvalidStateError, "the element has no text selection");
+    const start = try vm.toIntegerOrInfinity(arg(args, 0));
+    try storeSelection(vm, this, start, @max(start, @as(f64, @floatFromInt(s.end))), s.dir);
+    return Value.undefined_;
+}
+fn setSelectionEnd(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const s = (try selectionOf(vm, this)) orelse return throwDom(vm, .InvalidStateError, "the element has no text selection");
+    try storeSelection(vm, this, @floatFromInt(s.start), try vm.toIntegerOrInfinity(arg(args, 0)), s.dir);
+    return Value.undefined_;
+}
+fn setSelectionRange(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    var dir: u8 = 0;
+    if (args.len > 2 and !args[2].isUndefined()) {
+        var sc = Scratch.init(vm);
+        defer sc.deinit();
+        const d = try strArg(vm, args[2], sc.a());
+        dir = if (std.mem.eql(u8, d, "forward")) 1 else if (std.mem.eql(u8, d, "backward")) 2 else 0;
+    }
+    try storeSelection(vm, this, try vm.toIntegerOrInfinity(arg(args, 0)), try vm.toIntegerOrInfinity(arg(args, 1)), dir);
+    return Value.undefined_;
+}
+/// `select()`: the whole value (a control with no text selection
+/// ignores it).
+fn selectText(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    if ((try selectionLength(p, id)) == null) return Value.undefined_;
+    try storeSelection(vm, this, 0, std.math.inf(f64), 0);
+    return Value.undefined_;
+}
+
 fn trueNative(_: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
     return Value.true_;
 }
@@ -5845,25 +6324,48 @@ fn insertAdjacentText(vm: *Vm, this: Value, args: []const Value, _: Value) Error
     return Value.undefined_;
 }
 
+const BoxKind = enum { checkbox, radio };
+
+/// A checkbox or radio a click toggles (not a disabled one).
+fn boxKind(d: *const dom.Document, id: NodeId) ?BoxKind {
+    if (!d.isHtml(id, "input") or d.hasAttr(id, "disabled")) return null;
+    const t = d.getAttr(id, "type") orelse return null;
+    if (std.ascii.eqlIgnoreCase(t, "checkbox")) return .checkbox;
+    if (std.ascii.eqlIgnoreCase(t, "radio")) return .radio;
+    return null;
+}
+
+/// The radio of `id`'s group that is checked now (same name, same form
+/// or none), else null.
+fn checkedInGroup(p: *Page, id: NodeId) ?NodeId {
+    const name = p.doc.getAttr(id, "name") orelse return if (p.doc.isChecked(id)) id else null;
+    var scope: NodeId = p.doc.treeRoot(id);
+    var up = p.doc.get(id).parent;
+    while (up) |u| : (up = p.doc.get(u).parent) if (p.doc.isHtml(u, "form")) {
+        scope = u;
+        break;
+    };
+    var w = p.doc.walk(scope);
+    while (w.next()) |o| if (boxKind(p.doc, o) == .radio and p.doc.isChecked(o)) {
+        if (std.mem.eql(u8, p.doc.getAttr(o, "name") orelse "", name)) return o;
+    };
+    return null;
+}
+
 fn clickNative(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
-    if (!p.clickHere(id)) return Value.undefined_;
-    // The activation behaviour a script's click() has here: a box
-    // toggles, a radio checks, a submit button submits its form (the
-    // `submit` event, then the host); a link is the host's to follow.
+    // A box toggles, a radio checks, as for the user's click.
+    if (boxKind(p.doc, id) != null) {
+        _ = p.clickActivating(id, 1);
+        return Value.undefined_;
+    }
+    if (!p.clickHere(id, 1)) return Value.undefined_;
+    // The activation behaviour a script's click() has here: a submit
+    // button submits its form (the `submit` event, then the host); a
+    // link is the host's to follow.
     if (p.doc.isHtml(id, "input") or p.doc.isHtml(id, "button")) {
         const t = p.doc.getAttr(id, "type") orelse (if (p.doc.isHtml(id, "button")) "submit" else "text");
-        if (std.ascii.eqlIgnoreCase(t, "checkbox")) {
-            _ = try setChecked(vm, this, &.{Value.fromBool(!p.doc.isChecked(id))}, Value.undefined_);
-            p.changeHere(id);
-            return Value.undefined_;
-        }
-        if (std.ascii.eqlIgnoreCase(t, "radio")) {
-            _ = try setChecked(vm, this, &.{Value.true_}, Value.undefined_);
-            p.changeHere(id);
-            return Value.undefined_;
-        }
         if (std.ascii.eqlIgnoreCase(t, "submit")) {
             var up = p.doc.get(id).parent;
             while (up) |u| : (up = p.doc.get(u).parent) if (p.doc.isHtml(u, "form")) {
@@ -6297,8 +6799,9 @@ fn locationSetHash(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value
     const base = if (std.mem.indexOfScalar(u8, p.url, '#')) |i| p.url[0..i] else p.url;
     const next = try std.fmt.allocPrint(sc.a(), "{s}#{s}", .{ base, frag });
     if (std.mem.eql(u8, next, p.url)) return Value.undefined_;
+    const old = try sc.a().dupe(u8, p.url);
     try p.historyEntry(next, Value.null_, false);
-    _ = p.fireSimple(vm.global.asValue(), "hashchange", false, false);
+    p.fragmentNavigated(old);
     return Value.undefined_;
 }
 
@@ -7474,10 +7977,8 @@ fn formReset(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     if (!p.fireSimple(target, "reset", true, true)) return Value.undefined_;
     var w = p.doc.walk(id);
     while (w.next()) |c| if (isControl(p, c)) {
-        // Back to the markup's values: what the user typed or toggled goes.
-        if (p.doc.isHtml(c, "textarea")) continue;
-        if (p.doc.getAttr(c, "type")) |t| if (std.ascii.eqlIgnoreCase(t, "checkbox") or std.ascii.eqlIgnoreCase(t, "radio")) continue;
-        if (p.doc.isHtml(c, "input")) p.doc.removeAttr(c, "value");
+        // Back to the defaults: what the user typed goes.
+        p.doc.resetControlValue(c);
     };
     p.touch();
     return Value.undefined_;
@@ -8431,6 +8932,16 @@ fn urlParseNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value 
     try vm.defineValue(o, "hash", try jsStr(vm, hash), .default);
     try vm.defineValue(o, "origin", try jsStr(vm, try u.origin(a)), .default);
     return o.asValue();
+}
+
+/// The prelude's `__postTask(f)`: `f` runs as a task of the loop's next
+/// turn (what a posted message is).
+fn postTaskNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const f = arg(args, 0);
+    if (!vm.isCallable(f)) return vm.throwTypeError("__postTask needs a function");
+    try p.posted.append(p.a, f);
+    return Value.undefined_;
 }
 
 fn perfNowNative(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
@@ -10419,7 +10930,7 @@ test "script: module scripts run deferred through the loader, location and histo
     try std.testing.expect(std.mem.indexOf(u8, tp.host.lines.items, "does not provide an export named 'nothing'") != null);
     const last = std.mem.lastIndexOf(u8, tp.host.lines.items, "log:").?;
     try std.testing.expectEqualStrings(
-        \\log:classic-first:undefined hash:#sec len:4:2:/two pop:{"n":1}:/one?a=1 pop:null:/dir/page.html?q=1 pop:{"n":1}:/one?a=1 state:9:/nine xo:true modules:hi moss:42:string|second:hi moss:42:string|late
+        \\log:classic-first:undefined pop:null:/dir/page.html?q=1 hash:#sec len:4:2:/two pop:{"n":1}:/one?a=1 pop:null:/dir/page.html?q=1 pop:{"n":1}:/one?a=1 state:9:/nine xo:true modules:hi moss:42:string|second:hi moss:42:string|late
         \\
     , tp.host.lines.items[last..]);
     // Relative to the document's URL as pushState left it (/nine).

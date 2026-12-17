@@ -3643,7 +3643,7 @@ pub fn dirAttribute(doc: *const Document, id: NodeId) ?Direction {
 /// text field's is its value's.
 pub fn autoDirection(doc: *const Document, id: NodeId) Direction {
     if (doc.isHtml(id, "input") or doc.isHtml(id, "textarea")) {
-        const v = doc.getAttr(id, "value") orelse "";
+        const v = doc.controlValue(id) orelse "";
         return if (bidiFirstStrong(v)) |d| d else .ltr;
     }
     return autoIn(doc, id, 0) orelse .ltr;

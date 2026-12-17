@@ -146,6 +146,12 @@ pub const Document = struct {
     /// root). The cascade reads both (`style.collectDocumentSheets…`).
     constructed: std.ArrayList(?[]u8) = .empty,
     adopted: std.ArrayList(AdoptedSheet) = .empty,
+    /// A text control's value once it is dirty (HTML §4.10.5.4: the
+    /// user edited it, or a script set `.value`), by node, in `a`. Until
+    /// then the `value` attribute is the value; after, the attribute is
+    /// only the default (`defaultValue`), and a framework that rewrites
+    /// it on every render does not undo what the user typed.
+    values: std.AutoHashMapUnmanaged(NodeId, []u8) = .empty,
 
     pub fn init(a: std.mem.Allocator) Error!Document {
         var d: Document = .{ .a = a };
@@ -212,6 +218,7 @@ pub const Document = struct {
             }
             n.text.deinit(d.a);
             n.attrs.deinit(d.a);
+            d.resetControlValue(id);
             n.* = .{ .kind = .fragment, .flags = .{ .freed = true } };
             d.free_ids.append(d.a, id) catch {};
             if (on_freed) |f| f(ctx, id);
@@ -346,6 +353,29 @@ pub const Document = struct {
         const n = d.node(id);
         n.flags.checked_set = true;
         n.flags.checked = on;
+    }
+
+    /// A text control's value as the user sees it and a form sends it:
+    /// its dirty value, else its `value` attribute (a textarea's
+    /// default is its text, the caller's to read).
+    pub fn controlValue(d: *const Document, id: NodeId) ?[]const u8 {
+        if (d.values.get(id)) |v| return v;
+        return d.getAttr(id, "value");
+    }
+
+    /// The user or a script set the control's value: it is dirty now,
+    /// and keeps a copy of `v`.
+    pub fn setControlValue(d: *Document, id: NodeId, v: []const u8) Error!void {
+        const kept = try d.a.dupe(u8, v);
+        errdefer d.a.free(kept);
+        const gop = try d.values.getOrPut(d.a, id);
+        if (gop.found_existing) d.a.free(gop.value_ptr.*);
+        gop.value_ptr.* = kept;
+    }
+
+    /// Back to the default (a form's reset; the node swept).
+    pub fn resetControlValue(d: *Document, id: NodeId) void {
+        if (d.values.fetchRemove(id)) |kv| d.a.free(kv.value);
     }
 
     pub fn childCount(d: *const Document, id: NodeId) usize {

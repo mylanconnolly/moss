@@ -1547,13 +1547,13 @@ const Painter = struct {
         const cy = b.y + b.border[0] + b.padding[0];
         const ch = b.h - b.border[0] - b.border[2] - b.padding[0] - b.padding[2];
         var value: []const u8 = switch (kind) {
-            .textarea => doc.getAttr(node, "value") orelse (doc.textContent(node, p.l.a) catch ""),
+            .textarea => doc.controlValue(node) orelse (doc.textContent(node, p.l.a) catch ""),
             .select => selectedOption(doc, node),
             .button => blk: {
                 const v = doc.getAttr(node, "value") orelse "";
                 break :blk if (v.len == 0) "Submit" else v;
             },
-            else => doc.getAttr(node, "value") orelse "",
+            else => doc.controlValue(node) orelse "",
         };
         var dots: [256]u8 = undefined;
         if (kind == .password) {

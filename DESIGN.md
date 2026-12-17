@@ -22266,6 +22266,160 @@ layouts (each re-reads the 120 KB stylesheet).
 - A fake clock turns every polling loop into a hang; a turn of the event
   loop must only run what was due when it began.
 
+### The TodoMVC corpus: framework-built apps driven as a user would (as built, 2026-12-17)
+
+Every fault this week's sites found was found on the board: the DOM and
+script layer had only hand-written tests, each the shape of the bug it
+was written for. The corpus is the other kind of test — real apps,
+built by their frameworks, that nobody here wrote. TodoMVC publishes
+the same small app (a todo list with a counter, filters, editing,
+"clear completed") prebuilt in many frameworks; eleven are vendored
+under `third_party/todomvc/` (1.37 MB; the README says which commit,
+which files, and each licence): plain ES6 and ES5, jQuery (with
+Handlebars and Director), Backbone, React 19, Preact, Vue 3, Svelte 5,
+Lit 3, Angular 21 and the plain custom-elements one Speedometer uses.
+Between them they drive the DOM every way a site does: `innerHTML`
+templates, a virtual DOM reconciled with event delegation at the root,
+compiled fine-grained updates, ES-module bundles, custom elements with
+shadow roots and constructed sheets, zone.js patching every async API.
+
+**The harness** (`lib/web/todomvc_test.zig`, its own test binary so it
+runs beside the library's tests; `zig build todomvc` alone) is a page
+host in miniature: the document on a `heapalloc` heap and the engine's
+bookkeeping on another, the sizes the page domain gives them; files
+and requests served from the app's directory by URL (`learn.json`, which
+`base.js` asks for, is a 404 as on any static server); a `localStorage`
+that outlives a load; a fake clock the loop jumps to each due task; the
+cascade over the app's own sheets for what is visible. It drives the app
+only through the events the page host fires, in the page host's order:
+a press moves the focus, then the click (`clickCounted`); typing is
+keydown, keypress, beforeinput, the value changed, input, keyup per
+character; Enter commits the field, then keyup; a double click is two
+counted clicks 120 ms apart and `dblclick`; a filter link is followed
+as the page host follows one. Each app: add three todos, check the
+list and "3 items left"; complete one (its class and its box, the
+count); Active, Completed, All (what the cascade shows); double-click
+one, clear it, retype, Enter; delete one; clear completed; reload with
+the same storage (none of these persists — TodoMVC 2.0 keeps its todos
+in memory — so the reload must come back empty and clean); no error
+line and no unhandled rejection anywhere. Every app runs twice: plainly
+and under stress, a collection and a `Page.reclaim()` between every task
+(the timing both board crashes this week needed). `TODOMVC_GC_STRESS=1`
+also collects at every safe point inside them (`Heap.stress`, as
+test262 does), `TODOMVC_EVENTS=1` logs every user event the page hears
+with `document.activeElement`, `TODOMVC_ONLY=react` runs one app.
+
+**What it found.** The plain ES6 app found the first three faults below;
+with those fixed, ES5, jQuery, Vue and Svelte passed as they were.
+Every other failure was the engine's or the page host's, and each now
+has a test of its own
+beside the apps (`todomvc engine: …`), its expectations checked against
+headless Chrome on the same probe page:
+
+- *A checkbox toggled after its click listeners* (ES6 app, React). HTML
+  §4.10.5.1.15 toggles the box first (legacy-pre-activation), so a
+  `click` listener reads the new `checked`, puts it back if a listener
+  prevented the click, and fires `input` and `change` after. Both the
+  page host and a script's `click()` toggled afterwards. `Page.click`
+  owns it now (`clickActivating`); the host no longer toggles a box
+  when scripts run, and a key's activation of a box is a click.
+- *The page had no focus.* `focus()` and `blur()` did nothing,
+  `activeElement` was always the body, no focus event ever fired. The
+  page keeps the focused element now (`Page.focused`, and the
+  document's for `:focus`): `focus()`/`blur()` run HTML's focus update
+  steps (blur and focusout at the old element, focus and focusin at the
+  new, `relatedTarget` each way, FocusEvent), `activeElement` is
+  retargeted into the tree asked (a shadow root's names its inner
+  element, the document the host). The host moves the focus with
+  `moveFocus` — at the *press*, before the click, as every browser does
+  (the click had moved it after, which blurred the edit field the
+  web-components app focused in its click listener) — and hears a
+  script's move by `Host.focused`.
+- *A text field never fired `change`* (ES6 app: it adds a todo on
+  `change`). "When the user commits the change": Enter, or leaving the
+  field with a value other than the one it had when it took the focus
+  (`Page.commitField`, and the focus update steps).
+- *The fragment link reloaded the page.* The page host loaded every
+  link; a `#/active` filter link reloaded the app and lost its list.
+  A fragment of the same document is `Page.followFragment` now (HTML's
+  "navigate to a fragment": a history entry, the URL, then `popstate`
+  and `hashchange` with `oldURL`/`newURL`) — and `popstate` was not
+  fired for a fragment at all, which is all React Router's hash history
+  listens for. A script's `location.hash` fires both too.
+- *No event handler attributes before one was set.* `'onclick' in el`
+  was false, so Preact named its events `Click` and `KeyDown` (it
+  lowercases only when the property exists) and none ever fired; and
+  Backbone, finding no `onhashchange`, would poll. HTMLElement,
+  SVGElement and Document have the GlobalEventHandlers accessors now,
+  the window its own properties.
+- *React rendered nothing.* Its scheduler runs work from a
+  MessageChannel message, and the prelude's MessageChannel was a stub
+  whose `postMessage` dropped the message — a silent fallback of the
+  kind the design forbids. Ports and `window.postMessage` deliver a
+  MessageEvent as a task of the loop's next turn (`Page.posted`, one
+  turn per message so a scheduler that posts to itself gives the loop
+  back), data cloned, target origin checked.
+- *React's edit field undid the typing.* React rewrites `defaultValue`
+  on every render, and since 2026-12-17 a control's value *was* its
+  `value` attribute. The value is the document's own once dirty
+  (`dom.Document.values`, `controlValue`/`setControlValue`) — the user's
+  typing and a script's `.value` set it; paint, the page host, form
+  submission, `:placeholder-shown` and the direction read it; the
+  attribute is the default again, and `form.reset()` restores it. This
+  was a named residual; a framework made it a bug. The webpage drill
+  had read typed text back from the serialized markup; it asks the
+  page for the focused field's value now (`wire.Dump.field`), since
+  markup — in every browser — carries only the default.
+- *No selection API* (Preact's edit field: `setSelectionRange` to the
+  end after focusing): `selectionStart`/`End`/`Direction`,
+  `setSelectionRange`, `select()`, kept on the wrapper.
+- *No `dblclick`* (every app edits on a double click), and a click's
+  `detail` was always 1. The page host counts clicks on the same node
+  within its double-click time and fires `dblclick` after the second.
+- *The engine:* a class's own name was bound after its static fields
+  ran, so Angular's `static ɵfac = … new (t || e)` threw "e before
+  initialization" and the app never booted (ECMA-262 binds it first);
+  and a `return` inside a `try` whose block has its own environment
+  jumped to the `finally` without leaving that environment, so the
+  finally read the block's slots for its own names — Angular's
+  `ComponentFactory.create` took an index-out-of-bounds panic in
+  `getenv`. Both are compiler fixes (`compiler.zig`).
+
+Stress found nothing new: the eleven apps run clean with a collection
+and a reclaim between every task, and the smaller ones with
+`TODOMVC_GC_STRESS`. That is a result too — the reclaim and the
+wrapper table hold up under the churn of a virtual DOM — but it is not
+proof; the board's long pages remain the stronger test.
+
+*Residuals.* No app here persists, so a stored state's return is
+exercised only as "comes back empty". The host's click focus and Tab
+skip `[tabindex]` elements; `autofocus` is not honoured; a
+`relatedTarget` is not retargeted across a shadow boundary; the page
+host's caret does not follow `setSelectionRange`; a port delivers
+without `start()`; an event handler set once becomes an own data
+property (a later non-function value is kept, not nulled); the page
+host still fires no `mousedown`/`mouseup`/pointer events, and Enter or
+Space on a button submits without a `click`; `hashchange` is fired at
+once, not queued; named elements are not window properties. No browser
+drill loads an app: they change no title, and the runner has no
+in-page coordinates to type into.
+
+*Lessons.*
+- A framework app is a conformance test with a narrow aperture: it
+  asks for exactly the platform facts it was written against, and
+  when one is missing it fails silently and completely (React's empty
+  root, Preact's events that never fired). The first question is
+  never "which line threw" but "which event never came".
+- A stub that answers is worse than a missing API: `typeof
+  MessageChannel` said yes, so React never fell back to its timer path.
+  If a facility cannot work, it should not be there.
+- The order a host does things in is semantics. Focus after the click
+  instead of at the press, toggling after the click instead of before:
+  each was invisible to hand-written tests and broke a framework.
+- Drive through the host's own order, not the engine's API: every
+  driver step here mirrors a line of `user/webpage.zig`, so the corpus
+  tests the page host's contract too.
+
 
 ## Distribution: the fabric
 

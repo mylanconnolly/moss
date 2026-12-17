@@ -2560,14 +2560,34 @@ not fix, each verified by reading:
   (2026-12-17; DESIGN, "A site's entry page that awaits, fills a form
   and submits").** ~~A promise rejected with no handler prints
   nothing~~ (said in the log once the jobs drain, 2026-12-17; the
-  `unhandledrejection` event itself is not fired yet). An input's live value is its `value` attribute, so
+  `unhandledrejection` event itself is not fired yet). ~~An input's live value is its `value` attribute, so
   `defaultValue` and `form.reset()` lose the markup's value once it is
   changed: keep the live value apart from the attribute in the DOM
   (not on the script wrapper), read by paint, the page host and
-  scripts alike. ~~Reddit's entry page also draws its logo wrong (an SVG
+  scripts alike.~~ Done 2026-12-17 (`dom.Document.values`; React's edit
+  field made it a bug: Landed, "The TodoMVC corpus"). ~~Reddit's entry page also draws its logo wrong (an SVG
   with `fill: url(#gradient) fallback` and radial gradients)~~ — SVG
   gradients paint since 2026-12-17 (a gradient stroke is still its
   stops' mean).
+- **What the TodoMVC corpus left (2026-12-17; DESIGN, "The TodoMVC
+  corpus").** No vendored app persists (TodoMVC 2.0 keeps its todos in
+  memory), so a stored state's return is tested only as "comes back
+  empty": add an app that keeps `localStorage` when one is at hand. The
+  page host fires no `mousedown`, `mouseup` or pointer events (a click
+  and a double click only), and Enter or Space on a button submits
+  without a `click`. Its click focus and Tab skip `[tabindex]`
+  elements; `autofocus` is not honoured; the caret does not follow a
+  script's `setSelectionRange`. A `relatedTarget` is not retargeted
+  across a shadow boundary; a MessagePort delivers without `start()`
+  and transfers no ports (`structuredClone` is still JSON's); an event
+  handler set once is an own data property (a later non-function value
+  stays); `hashchange` fires at once rather than as a queued task;
+  named elements are not window properties. No browser drill loads an
+  app (they change no title; the runner has no in-page coordinates to
+  type into). Upstream licence files for React, Vue, Svelte, Preact,
+  Lit, jQuery, Underscore and Backbone were not in the clone: the
+  standard texts with each project's notice stand in
+  (`third_party/todomvc/README.md`); check them against upstream.
 - **Web components, what Reddit's front page still lacks (2026-12-17;
   DESIGN, "A site built of web components").** The 32 MB bookkeeping
   heap: the page's scripts leave 22 MB live with the heap's top at its
@@ -6893,6 +6913,31 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The TodoMVC corpus: eleven framework-built apps, driven as a
+  user would (2026-12-17).** TodoMVC's prebuilt apps — plain ES6 and
+  ES5, jQuery, Backbone, React 19, Preact, Vue 3, Svelte 5, Lit 3,
+  Angular 21 and the plain custom-elements one — vendored under
+  `third_party/todomvc/` (1.37 MB, licences and commit in its README)
+  and run in `zig build test` by `lib/web/todomvc_test.zig`, its own
+  binary: add, complete, filter, edit by double-click, delete, clear,
+  reload, through the events the page host fires and in its order,
+  asserted on the DOM and the cascade, no error and no unhandled
+  rejection; every app again with a collection and a reclaim between
+  every task (`TODOMVC_GC_STRESS=1` for every safe point). All eleven
+  pass. Bugs they found, each with a test of its own: a checkbox
+  toggled after its click listeners; no focus at all (`focus()`,
+  `blur()`, the focus events, `activeElement`; the host now moves the
+  focus at the press); no `change` when a field is committed; a
+  fragment link that reloaded the page, and no `popstate` for a
+  fragment; no event handler attributes until set (Preact's events
+  never fired); a MessageChannel stub that dropped React's scheduler
+  messages (React rendered nothing); a control's value that was its
+  `value` attribute (React's re-render undid the typing in an edit
+  field); no selection API; no `dblclick`; and in the compiler, a
+  class's name bound after its static fields (Angular never booted)
+  and a `return` through a `finally` that kept the try block's
+  environment (Angular's component factory panicked).
 
 - ✅ **Web components: custom elements, inserted scripts, shadow trees
   (2026-12-17).** Reddit's front page, saved by the owner and rendered

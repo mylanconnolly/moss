@@ -491,7 +491,7 @@ fn matchPseudo(doc: *const Document, id: NodeId, ps: Pseudo) bool {
         .optional => return isFormField(n.name) and attrValue(doc, id, "required") == null,
         .read_write => return isEditable(doc, id),
         .read_only => return !isEditable(doc, id),
-        .placeholder_shown => return isEditable(doc, id) and attrValue(doc, id, "placeholder") != null and (attrValue(doc, id, "value") orelse @as([]const u8, "")).len == 0,
+        .placeholder_shown => return isEditable(doc, id) and attrValue(doc, id, "placeholder") != null and (doc.controlValue(id) orelse @as([]const u8, "")).len == 0,
         .defined => return dom.isDefined(doc, id),
         .host => |arg| {
             const h = match_host orelse return false;

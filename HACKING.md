@@ -1006,6 +1006,25 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   subresource is refused on both sides, never fetched — render the page
   with `zig build webshot` first to cache it. Needs Python's PIL for
   the picture.
+- A framework that misbehaves: the TodoMVC corpus
+  (`lib/web/todomvc_test.zig`, `third_party/todomvc/`) runs eleven
+  framework-built apps through the page host's events on the host;
+  `zig build todomvc` runs it alone (`zig build test` runs it too, in
+  its own binary). `TODOMVC_ONLY=react` runs one app,
+  `TODOMVC_VERBOSE=1` prints its console, `TODOMVC_EVENTS=1` logs every
+  user event the page hears with the `activeElement` at the time (the
+  first question when an app sits still is which event never came),
+  `TODOMVC_GC_STRESS=1` collects at every safe point in the stress runs.
+  To add an app: copy its prebuilt output (no build, no package
+  manager) under `third_party/todomvc/<name>/` without source maps, put
+  its licence in `licenses/` and a row in the README, and add an `App`
+  row in `apps` (its "All" link's href, `newest_first`, and `sel` when
+  its class names are not TodoMVC's) and a `test "todomvc: <name>"`.
+  An engine fault an app finds gets its own `todomvc engine: …` test
+  (`expectProbe`: a few lines of markup, an optional `drive` that acts
+  as the user, the console expected) — check the expected output in
+  headless Chrome on the same probe page first (`--headless=new
+  --dump-dom file://…`, under `unshare --user --net`).
 - Budgets: the kernel charges a child's *image* (text, data, BSS,
   stack) to the parent chain at spawn and refuses when the parent's room
   is short of it; a child's own limit is its cap, not what it costs

@@ -466,6 +466,10 @@ fn runPendingNavigation() void {
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: script navigates to {s}", .{nav_url[0..@min(nav_len, 180)]}) catch "webpage: script navigates");
     const post = nav_post;
     nav_post = false;
+    if (!post and scripts_up and scripts.followFragment(nav_url[0..nav_len])) {
+        afterScript();
+        return;
+    }
     load(nav_url[0..nav_len], post, if (post) nav_body[0..nav_body_len] else "");
 }
 
@@ -615,7 +619,7 @@ fn runScripts(doc: *dom.Document) void {
     // The bindings cascade a frame's document themselves (the page lays
     // out only its own): they need the user-agent sheet, parsed once.
     _ = uaSheet(env());
-    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .request = scriptRequest, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock }) catch {
+    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .request = scriptRequest, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .focused = scriptFocused, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock }) catch {
         _ = usys.warn(glog, "webpage: the bindings did not fit");
         return;
     };
@@ -1354,6 +1358,7 @@ fn fresh() void {
     sheet_arena = null; // the document heap it lived in is reset below
     field_node = null;
     field_drag = false;
+    last_click = null;
     anim.reset();
     resetDocument();
     resetLayout();
@@ -2509,7 +2514,26 @@ fn moveFocus(backwards: bool) void {
 /// Focus moves to `target` (none: away). A field reached by the
 /// keyboard has its text selected, as browsers do; one clicked gets
 /// its caret from the pointer (`fieldPress`).
+/// The user moved the focus (a press, Tab): the chrome follows, and the
+/// page's scripts hear blur and focus (`moveFocus`); a listener that
+/// moves it again is `scriptFocused`.
 fn setFocus(target: ?dom.NodeId, select_all: bool) void {
+    showFocus(target, select_all);
+    if (scripts_up) {
+        scripts.moveFocus(target);
+        afterScript();
+    }
+}
+
+/// A script moved the focus (`el.focus()`, `el.blur()`): the page has
+/// fired its events; the caret and the window follow.
+fn scriptFocused(_: *anyopaque, id: ?dom.NodeId) void {
+    showFocus(id, false);
+}
+
+/// The focus is on `target` now: the field's editor, the scroll that
+/// keeps it in view, the window's focus event.
+fn showFocus(target: ?dom.NodeId, select_all: bool) void {
     page.focus = target;
     const doc = page.doc orelse return;
     var name: []const u8 = "";
@@ -2545,9 +2569,9 @@ fn setFocus(target: ?dom.NodeId, select_all: bool) void {
 
 fn setValue(id: dom.NodeId, value: []const u8) void {
     const doc = page.doc orelse return;
-    // The DOM keeps the slice it is given: a copy in the document's arena.
-    const kept = arena().dupe(u8, value) catch outOfMemory();
-    doc.setAttr(id, "value", kept) catch outOfMemory();
+    // The control's own value (it keeps a copy); its `value` attribute
+    // stays the default a script may rewrite.
+    doc.setControlValue(id, value) catch outOfMemory();
 }
 
 // ------------------------------------------------------------- fields
@@ -2576,6 +2600,11 @@ const blink_ms: u64 = 530;
 var field_drag: bool = false;
 /// Clicks in a row on one field: a second selects the word, a third
 /// the line.
+/// The last click the page's scripts heard, for a double click's count
+/// (`clickCounted`, `dblclick`).
+var last_click: ?dom.NodeId = null;
+var last_click_ms: u64 = 0;
+var last_click_count: u32 = 0;
 var click_ms: u64 = 0;
 var click_node: ?dom.NodeId = null;
 var click_count: u32 = 0;
@@ -2601,7 +2630,7 @@ fn focusedField() ?dom.NodeId {
 /// The field's value as the DOM has it.
 fn fieldValue(id: dom.NodeId) []const u8 {
     const doc = page.doc orelse return "";
-    return doc.getAttr(id, "value") orelse (if (doc.isHtml(id, "textarea")) (doc.textContent(id, arena()) catch "") else "");
+    return doc.controlValue(id) orelse (if (doc.isHtml(id, "textarea")) (doc.textContent(id, arena()) catch "") else "");
 }
 
 /// Bring the editor to the field: seeded from the DOM when the field is
@@ -2686,7 +2715,14 @@ fn fieldKey(id: dom.NodeId, ch: u8, cp: u21) bool {
         if (field.multiline) {
             field.paste("\n");
             fieldChanged(id);
-        } else activate(id, true);
+        } else {
+            // Enter commits the field (`change`), then submits its form.
+            if (scripts_up) {
+                scripts.commitField(id);
+                afterScript();
+            }
+            activate(id, true);
+        }
         return true;
     }
     if (textkeys.isClipboardKey(ch)) {
@@ -2931,9 +2967,9 @@ fn submitFormOf(f: dom.NodeId, submitter: ?dom.NodeId) void {
                 if (doc.isChecked(c)) addPair(&query, name, doc.getAttr(c, "value") orelse "on");
             } else if (eq(t, "submit") or eq(t, "button") or eq(t, "reset")) {
                 if (submitter == c) addPair(&query, name, doc.getAttr(c, "value") orelse "");
-            } else addPair(&query, name, doc.getAttr(c, "value") orelse "");
+            } else addPair(&query, name, doc.controlValue(c) orelse "");
         } else if (doc.isHtml(c, "textarea")) {
-            addPair(&query, name, doc.getAttr(c, "value") orelse (doc.textContent(c, arena()) catch ""));
+            addPair(&query, name, doc.controlValue(c) orelse (doc.textContent(c, arena()) catch ""));
         } else if (doc.isHtml(c, "select")) {
             var chosen: ?dom.NodeId = null;
             var first: ?dom.NodeId = null;
@@ -2970,12 +3006,28 @@ fn activate(id: dom.NodeId, from_keyboard: bool) void {
             var line: [1024]u8 = undefined;
             _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: link activated: {s}", .{link[0..@min(link.len, 180)]}) catch "webpage: link activated");
         }
+        // A fragment of this document is the page's to follow: its URL,
+        // its history entry, `popstate` and `hashchange` — not a load
+        // (a TodoMVC filter link reloaded the app and lost its list).
+        // (A script's `a.click()` waits for the script to end:
+        // `runPendingNavigation` asks the same.)
+        if (scripts_up and !from_script and scripts.followFragment(link)) {
+            afterScript();
+            return;
+        }
         go(link, false, "");
         return;
     }
     const kind = web.paint.controlOf(doc, id) orelse return;
     switch (kind) {
-        .checkbox, .radio, .select => toggle(id),
+        // With scripts a box is the page's to toggle (`Page.click`
+        // toggles it before its listeners hear the click); a key's
+        // activation is a click.
+        .checkbox, .radio => if (!scripts_up) toggleRaw(id) else if (from_keyboard) {
+            _ = scripts.click(id);
+            afterScript();
+        },
+        .select => toggle(id),
         .button => {
             const t = doc.getAttr(id, "type") orelse (if (doc.isHtml(id, "button")) "submit" else "submit");
             if (std.ascii.eqlIgnoreCase(t, "reset") or std.ascii.eqlIgnoreCase(t, "button")) return;
@@ -3260,6 +3312,17 @@ fn pointer(kind: wire.PointerKind, x: u64, y: u64) void {
             page.press_y = y;
             page.dragging = true;
             activeChanged(page.pressed);
+            // The press moves the focus (to what takes it, else away),
+            // before the click: a click listener that focuses a field
+            // keeps it (HTML's focusing steps run at mousedown in every
+            // browser).
+            {
+                var target: ?dom.NodeId = page.pressed;
+                if (page.doc) |doc| {
+                    while (target) |t| : (target = doc.flatParent(t)) if (isFocusable(doc, t)) break;
+                } else target = null;
+                if (target != page.focus) setFocus(target, false);
+            }
             press_us = usSince(t_down);
             const had = page.sel_from != null;
             page.sel_from = null;
@@ -3303,19 +3366,28 @@ fn pointer(kind: wire.PointerKind, x: u64, y: u64) void {
             var what_buf: [96]u8 = undefined;
             const what = describe(doc, now.?, &what_buf);
             defer sayClick(what, release_us, script_us, c0, t_script, running_before);
+            // The second click on the same element in quick succession
+            // is a double click: its `detail` says 2, and `dblclick`
+            // follows it.
+            const t_ms = usys.nowMs();
+            const count: u32 = if (last_click == now.? and t_ms -| last_click_ms < multi_click_ms) last_click_count + 1 else 1;
+            last_click = now.?;
+            last_click_ms = t_ms;
+            last_click_count = count;
             if (scripts_up) {
-                const go_on = scripts.click(now.?);
+                const go_on = scripts.clickCounted(now.?, count);
                 script_us = usSince(t_script);
                 afterScript();
                 if (!go_on) return;
             }
-            // A click: focus what takes focus, then act on it.
+            // A click acts on what takes the focus (the press focused it).
             var target: ?dom.NodeId = now;
             while (target) |t| : (target = doc.flatParent(t)) if (isFocusable(doc, t)) break;
-            if (target) |t| {
-                if (page.focus != t) setFocus(t, false);
-                activate(t, false);
-            } else if (page.focus != null) setFocus(null, false);
+            if (target) |t| activate(t, false);
+            if (count == 2 and scripts_up and page.doc == doc) {
+                _ = scripts.dblclick(now.?);
+                afterScript();
+            }
         },
     }
 }
@@ -3396,6 +3468,7 @@ fn dump(what: wire.Dump, selector: []const u8) void {
             sel.queryAll(doc, dom.document_id, sa, &ids) catch outOfMemory();
             for (ids.items) |id| web.html.serializeOuter(sa, doc, id, &out) catch outOfMemory();
         },
+        .field => if (focusedField()) |f| out.appendSlice(sa, fieldValue(f)) catch outOfMemory(),
         .eval => {
             // The expression's value as text, when scripts run here.
             if (scripts_up and scripting) {

@@ -258,11 +258,13 @@ fn click(id: webhost.PageId, x: u64, y: u64) void {
     serveUntilParked(id);
 }
 
-/// Whether the document holds a field whose value is `expect`.
+/// Whether the focused field's value is `expect`.
 fn fieldIs(id: webhost.PageId, comptime expect: []const u8) bool {
-    demand(host.send(id, .{ .dump = .{ .what = .html } }), "send dump", 82);
+    // The field's own value: since 2026-12-17 typing no longer writes
+    // the `value` attribute, which stays the field's default.
+    demand(host.send(id, .{ .dump = .{ .what = .field } }), "send dump", 82);
     waitEvent(id, .dumped, 100);
-    return std.mem.indexOf(u8, host.page(id).dumped(), "value=\"" ++ expect ++ "\"") != null;
+    return std.mem.eql(u8, host.page(id).dumped(), expect);
 }
 
 fn endsWith(s: []const u8, suffix: []const u8) bool {

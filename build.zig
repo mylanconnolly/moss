@@ -2054,6 +2054,16 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(bcmgrants_tests).step);
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
     test_step.dependOn(&b.addRunArtifact(mossfs_tests).step);
+    // The TodoMVC corpus (lib/web/todomvc_test.zig: framework-built apps
+    // from third_party/todomvc driven as a user would, plainly and under
+    // collector stress): its own binary, so it runs beside the library's
+    // tests rather than after them.
+    const todomvc_tests = b.addTest(.{
+        .root_module = b.createModule(.{ .root_source_file = b.path("lib/todomvc.zig"), .target = host_target, .optimize = optimize }),
+        .filters = &.{"todomvc"},
+    });
+    test_step.dependOn(&b.addRunArtifact(todomvc_tests).step);
+    b.step("todomvc", "Run the TodoMVC corpus alone (TODOMVC_ONLY, TODOMVC_GC_STRESS, TODOMVC_VERBOSE, TODOMVC_EVENTS)").dependOn(&b.addRunArtifact(todomvc_tests).step);
 
     // ------------------------------------------------------------- check
     // `zig build check`: one kernel variant per OS test (built in
