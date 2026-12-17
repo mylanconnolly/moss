@@ -1578,14 +1578,22 @@ pub const Compiler = struct {
 
     fn emitReturnFrom(c: *Compiler, reg: u16, from: usize) Error!void {
         var i = from;
+        // Block environments left on the way: a `ret` drops them with
+        // the frame, but a finally that takes the return over runs in
+        // its own scope, so they are popped before it (a finally after
+        // `try { let c; return () => c; }` read the block's slots for
+        // its own names — Angular's `ComponentFactory.create`).
+        var envs: u32 = 0;
         while (i > 0) {
             i -= 1;
             switch (c.fs.controls.items[i]) {
+                .env => envs += 1,
                 .for_of => |f| {
                     try c.emit(.poptry, 0, 0, 0);
                     if (f.is_await) try c.asyncIteratorClose(f.iter, false) else try c.emit(.iterclose, f.iter, 0, 0);
                 },
                 .finally => |*fi| {
+                    for (0..envs) |_| try c.emit(.popenv, 0, 0, 0);
                     try c.emit(.mov, fi.val, reg, 0);
                     try c.emitBc(.ldint, fi.kind, 2);
                     try fi.entries.append(c.scratch, try c.jump(.jmp, 0));
@@ -3392,6 +3400,11 @@ pub const Compiler = struct {
             try c.emit(.setfields, dst, f, 0);
             c.release(f);
         }
+        // The inner name binding, before the static elements run: they
+        // may name the class (ECMA-262 ClassDefinitionEvaluation
+        // initializes it, then defines the static fields and runs the
+        // static blocks — Angular's `static ɵfac = … new (t || e)`).
+        if (cl.name) |n| try c.initialize(c.resolve(n), dst, n);
         // Static fields and blocks, in order, with this = the class.
         if (static_inits.items.len > 0) {
             const init_code = try c.fieldInitializer(cl, static_inits.items, &.{}, true, dst);
@@ -3404,8 +3417,6 @@ pub const Compiler = struct {
             const r = try c.tmp();
             try c.emit(.call, r, base, 0);
         }
-        // The inner name binding.
-        if (cl.name) |n| try c.initialize(c.resolve(n), dst, n);
         if (cs.has_env) _ = c.fs.controls.pop();
         try c.leaveScope(cs);
         c.scope = saved;
