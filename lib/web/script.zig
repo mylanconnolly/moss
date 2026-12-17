@@ -4201,6 +4201,26 @@ fn cloneSubtree(p: *Page, id: NodeId, deep: bool) Error!NodeId {
             doc.appendChild(copy, cc);
         }
     }
+    // HTML §4.12.3's cloning steps: a template's copy has contents of
+    // its own, holding copies of the original's when deep (a clone had
+    // none: `template.cloneNode(true).content` was empty).
+    if (doc.get(id).template_contents) |tc| {
+        const contents = try doc.createFragment();
+        doc.node(copy).template_contents = contents;
+        if (deep) {
+            var c = doc.get(tc).first_child;
+            while (c) |cid| : (c = doc.get(cid).next) doc.appendChild(contents, try cloneSubtree(p, cid, true));
+        }
+    }
+    // DOM §4.5 "clone a node" step 7: a clonable shadow root comes with
+    // its host, its whole tree, deep or not.
+    if (doc.get(id).kind == .element) if (doc.get(id).shadow) |sr| if (doc.get(sr).shadow_init.clonable) {
+        const root = try doc.attachShadow(copy, doc.get(sr).flags.shadow_closed);
+        doc.node(root).shadow_init = doc.get(sr).shadow_init;
+        doc.node(root).shadow_init.declarative = false;
+        var c = doc.get(sr).first_child;
+        while (c) |cid| : (c = doc.get(cid).next) doc.appendChild(root, try cloneSubtree(p, cid, true));
+    };
     return copy;
 }
 
@@ -4482,7 +4502,7 @@ fn dispatchEventNative(vm: *Vm, this: Value, args: []const Value, _: Value) Erro
     const p = pageOf(vm);
     _ = try thisTarget(vm, this);
     const ev = try thisEvent(vm, arg(args, 0));
-    if (ev.internal(Slot).flags & ev_dispatching != 0) return vm.throwError(.TypeError, "InvalidStateError: the event is being dispatched");
+    if (ev.internal(Slot).flags & ev_dispatching != 0) return throwDom(vm, .InvalidStateError, "the event is being dispatched");
     ev.internal(Slot).flags &= ~ev_trusted;
     return Value.fromBool(try p.dispatch(this, ev));
 }
@@ -4684,7 +4704,21 @@ fn replaceChild(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value
 fn cloneNode(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisNode(vm, this);
-    const copy = try cloneSubtree(p, id, vm.toBoolean(arg(args, 0)));
+    const deep = vm.toBoolean(arg(args, 0));
+    if (p.doc.get(id).kind == .document) {
+        // A document's clone is a new document of the same kind, its
+        // children copied in when deep.
+        const from = p.doc;
+        const di = try p.newDocument(null, p.isHtmlDoc(), null, if (p.cur == 0) p.url else p.docs.items[p.cur].url);
+        p.switchTo(di);
+        p.doc.quirks = from.quirks;
+        if (deep) {
+            var c = from.get(dom.document_id).first_child;
+            while (c) |cid| : (c = from.get(cid).next) p.doc.appendChild(dom.document_id, try adopt(p, from, cid));
+        }
+        return p.wrapValue(dom.document_id);
+    }
+    const copy = try cloneSubtree(p, id, deep);
     return p.wrapValue(copy);
 }
 
@@ -5726,7 +5760,7 @@ fn querySelector(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Valu
     const text = try strArg(vm, arg(args, 0), sc.a());
     const sel = selectors.Selector.parse(sc.a(), text) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return vm.throwError(.SyntaxError, "SyntaxError: not a valid selector"),
+        else => return throwDom(vm, .SyntaxError, "not a valid selector"),
     };
     return p.wrapValue(sel.queryFirst(p.doc, root));
 }
@@ -5739,7 +5773,7 @@ fn querySelectorAll(vm: *Vm, this: Value, args: []const Value, _: Value) Error!V
     const text = try strArg(vm, arg(args, 0), sc.a());
     const sel = selectors.Selector.parse(sc.a(), text) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return vm.throwError(.SyntaxError, "SyntaxError: not a valid selector"),
+        else => return throwDom(vm, .SyntaxError, "not a valid selector"),
     };
     var ids: std.ArrayList(NodeId) = .empty;
     sel.queryAll(p.doc, root, sc.a(), &ids) catch return error.OutOfMemory;
@@ -6528,7 +6562,7 @@ fn setAttribute(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
     const name = try attrKey(vm, arg(args, 0), p.doc.a);
-    if (name.len == 0) return vm.throwError(.TypeError, "InvalidCharacterError: an empty attribute name");
+    if (name.len == 0) return throwDom(vm, .InvalidCharacterError, "an empty attribute name");
     const value = try docStr(vm, arg(args, 1));
     try p.setAttr(id, name, value);
     dropUnkeptName(p, id, name);
@@ -6700,7 +6734,7 @@ fn matchesSelector(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Va
     const text = try strArg(vm, arg(args, 0), sc.a());
     const sel = selectors.Selector.parse(sc.a(), text) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return vm.throwError(.SyntaxError, "SyntaxError: not a valid selector"),
+        else => return throwDom(vm, .SyntaxError, "not a valid selector"),
     };
     return Value.fromBool(sel.matches(p.doc, id));
 }
@@ -6713,7 +6747,7 @@ fn closest(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const text = try strArg(vm, arg(args, 0), sc.a());
     const sel = selectors.Selector.parse(sc.a(), text) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return vm.throwError(.SyntaxError, "SyntaxError: not a valid selector"),
+        else => return throwDom(vm, .SyntaxError, "not a valid selector"),
     };
     var cur: ?NodeId = id;
     while (cur) |c| : (cur = p.doc.get(c).parent) if (sel.matches(p.doc, c)) return p.wrapValue(c);
@@ -6786,26 +6820,32 @@ fn getPreviousElementSibling(vm: *Vm, this: Value, _: []const Value, _: Value) E
 
 const Adjacent = enum { beforebegin, afterbegin, beforeend, afterend };
 
-fn adjacentPlace(vm: *Vm, id: NodeId, where_v: Value) Error!struct { parent: NodeId, before: ?NodeId } {
+/// Where `insertAdjacent*`'s position puts a node (DOM §4.9 "insert
+/// adjacent"); null for beforebegin/afterend on an element with no
+/// parent. A position that is none of the four is a SyntaxError.
+fn adjacentPlace(vm: *Vm, id: NodeId, where_v: Value) Error!?struct { parent: NodeId, before: ?NodeId } {
     const p = pageOf(vm);
     var sc = Scratch.init(vm);
     defer sc.deinit();
     const where = try strArg(vm, where_v, sc.a());
     for (where) |*c| c.* = std.ascii.toLower(c.*);
-    const w = std.meta.stringToEnum(Adjacent, where) orelse return vm.throwError(.SyntaxError, "SyntaxError: not a position");
+    const w = std.meta.stringToEnum(Adjacent, where) orelse return throwDom(vm, .SyntaxError, "not a position");
     const n = p.doc.get(id);
     return switch (w) {
-        .beforebegin => .{ .parent = n.parent orelse return vm.throwError(.TypeError, "NoModificationAllowedError: no parent"), .before = id },
+        .beforebegin => .{ .parent = n.parent orelse return null, .before = id },
         .afterbegin => .{ .parent = id, .before = n.first_child },
         .beforeend => .{ .parent = id, .before = null },
-        .afterend => .{ .parent = n.parent orelse return vm.throwError(.TypeError, "NoModificationAllowedError: no parent"), .before = n.next },
+        .afterend => .{ .parent = n.parent orelse return null, .before = n.next },
     };
 }
 
 fn insertAdjacentHTML(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
-    const place = try adjacentPlace(vm, id, arg(args, 0));
+    // HTML §8.5.2: outside the element its parent is the context, and
+    // none, or a document, is NoModificationAllowedError.
+    const place = (try adjacentPlace(vm, id, arg(args, 0))) orelse return throwDom(vm, .NoModificationAllowedError, "insertAdjacentHTML: the element has no parent");
+    if (p.doc.get(place.parent).kind == .document) return throwDom(vm, .NoModificationAllowedError, "insertAdjacentHTML: the parent is a document");
     var sc = Scratch.init(vm);
     defer sc.deinit();
     const markup = try strArg(vm, arg(args, 1), sc.a());
@@ -6817,7 +6857,7 @@ fn insertAdjacentHTML(vm: *Vm, this: Value, args: []const Value, _: Value) Error
 fn insertAdjacentElement(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
-    const place = try adjacentPlace(vm, id, arg(args, 0));
+    const place = (try adjacentPlace(vm, id, arg(args, 0))) orelse return Value.null_;
     const el = p.adoptArg(arg(args, 1)) orelse return vm.throwTypeError("not an element");
     try insertNode(p, place.parent, el, place.before);
     return arg(args, 1);
@@ -6826,7 +6866,7 @@ fn insertAdjacentElement(vm: *Vm, this: Value, args: []const Value, _: Value) Er
 fn insertAdjacentText(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
-    const place = try adjacentPlace(vm, id, arg(args, 0));
+    const place = (try adjacentPlace(vm, id, arg(args, 0))) orelse return Value.undefined_;
     const t = try p.doc.createText(try docStr(vm, arg(args, 1)));
     try insertNode(p, place.parent, t, place.before);
     return Value.undefined_;
@@ -6978,8 +7018,8 @@ fn tokensContains(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Val
 }
 
 fn checkToken(vm: *Vm, t: []const u8) Error!void {
-    if (t.len == 0) return vm.throwError(.SyntaxError, "SyntaxError: an empty token");
-    for (t) |c| if (std.ascii.isWhitespace(c)) return vm.throwError(.TypeError, "InvalidCharacterError: a token with whitespace");
+    if (t.len == 0) return throwDom(vm, .SyntaxError, "an empty token");
+    for (t) |c| if (std.ascii.isWhitespace(c)) return throwDom(vm, .InvalidCharacterError, "a token with whitespace");
 }
 
 fn tokensAdd(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
@@ -7348,7 +7388,7 @@ fn historyPush(vm: *Vm, args: []const Value, replace: bool) Error!Value {
     const u = arg(args, 2);
     if (!u.isNullish()) {
         const raw = try strArg(vm, u, sc.a());
-        next_url = sameOriginUrl(p, raw, sc.a()) orelse return vm.throwError(.TypeError, "SecurityError: a history entry must be same-origin");
+        next_url = sameOriginUrl(p, raw, sc.a()) orelse return throwDom(vm, .SecurityError, "a history entry must be same-origin");
     }
     try p.historyEntry(next_url, arg(args, 0), replace);
     return Value.undefined_;
@@ -8725,7 +8765,7 @@ fn frameEnv(p: *Page) stylelib.Env {
 fn stylePropertySet(vm: *Vm, this: Value, name: []const u8, v: Value, important: bool) Error!Value {
     const p = pageOf(vm);
     const ref = try thisStyle(vm, this);
-    if (ref.computed) return vm.throwError(.TypeError, "NoModificationAllowedError: a computed style is read-only");
+    if (ref.computed) return throwDom(vm, .NoModificationAllowedError, "a computed style is read-only");
     var sc = Scratch.init(vm);
     defer sc.deinit();
     const raw = if (v.isNullish()) "" else try strArg(vm, v, sc.a());
@@ -8835,7 +8875,7 @@ fn styleCssText(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
 fn styleSetCssText(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const ref = try thisStyle(vm, this);
-    if (ref.computed) return vm.throwError(.TypeError, "NoModificationAllowedError: a computed style is read-only");
+    if (ref.computed) return throwDom(vm, .NoModificationAllowedError, "a computed style is read-only");
     const v = arg(args, 0);
     const text = if (v.isNullish()) "" else try docStr(vm, v);
     if (std.mem.trim(u8, text, " \t\r\n").len == 0) p.removeAttr(ref.id, "style") else try p.setAttr(ref.id, "style", text);
@@ -9312,7 +9352,7 @@ fn sheetRules(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
 /// `index` (or a rule taken out): a `<style>`'s content rewritten.
 fn rewriteSheet(vm: *Vm, id: NodeId, insert: ?[]const u8, index: usize, remove: bool) Error!void {
     const p = pageOf(vm);
-    if (id & sheet_constructed == 0 and !p.doc.isHtml(id, "style")) return vm.throwError(.TypeError, "NotAllowedError: only a <style> sheet can be changed here");
+    if (id & sheet_constructed == 0 and !p.doc.isHtml(id, "style")) return throwDom(vm, .NotAllowedError, "only a <style> sheet can be changed here");
     var sc = Scratch.init(vm);
     defer sc.deinit();
     const a = sc.a();
@@ -9508,7 +9548,7 @@ fn currentScriptNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!V
 // ---------------------------------------------------------- DOMException
 
 /// The DOM's exception names and their legacy codes.
-const DomError = enum { IndexSizeError, HierarchyRequestError, WrongDocumentError, InvalidCharacterError, NotFoundError, NotSupportedError, InvalidStateError, SyntaxError, InvalidModificationError, NamespaceError, InvalidAccessError, TypeMismatchError, SecurityError, NetworkError, AbortError, InvalidNodeTypeError, DataCloneError, NotAllowedError, QuotaExceededError };
+const DomError = enum { IndexSizeError, HierarchyRequestError, WrongDocumentError, InvalidCharacterError, NoModificationAllowedError, NotFoundError, NotSupportedError, InvalidStateError, SyntaxError, InvalidModificationError, NamespaceError, InvalidAccessError, TypeMismatchError, SecurityError, NetworkError, AbortError, InvalidNodeTypeError, DataCloneError, NotAllowedError, QuotaExceededError };
 
 const DomCode = struct { name: []const u8, legacy: []const u8, code: i32 };
 const dom_codes = [_]DomCode{
@@ -10850,7 +10890,7 @@ fn xhrSend(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     defer sc.deinit();
     const method_v = try vm.get(o, .{ .atom = try vm.atom("__method") }, this);
     const url_v = try vm.get(o, .{ .atom = try vm.atom("__url") }, this);
-    if (!url_v.isString()) return vm.throwError(.TypeError, "InvalidStateError: send() before open()");
+    if (!url_v.isString()) return throwDom(vm, .InvalidStateError, "send() before open()");
     const origin_v = try vm.get(o, .{ .atom = try vm.atom("__origin") }, this);
     const req: Request = .{ .url = try strArg(vm, url_v, sc.a()), .post = std.ascii.eqlIgnoreCase(try strArg(vm, method_v, sc.a()), "POST"), .body = if (arg(args, 0).isNullish()) "" else try strArg(vm, arg(args, 0), sc.a()), .origin = if (origin_v.isString()) try strArg(vm, origin_v, sc.a()) else "" };
     var out: Response = .{};
@@ -11383,7 +11423,7 @@ test "script: the style object reads and writes the attribute, computed style an
         \\  out.push(cs.display, cs.color, cs.getPropertyValue('display'), cs.width);
         \\  var r = q.getBoundingClientRect();
         \\  out.push(r.x, r.y, r.width, r.height, r.right, r.bottom, q.offsetWidth, q.clientHeight, q.offsetTop, q.getClientRects().length);
-        \\  var threw = false; try { cs.display = 'block'; } catch (e) { threw = e instanceof TypeError; }
+        \\  var threw = false; try { cs.display = 'block'; } catch (e) { threw = e.name === 'NoModificationAllowedError'; }
         \\  out.push(threw);
         \\  window.scrollTo(0, 120); q.scrollIntoView();
         \\  console.log(out.join('|'));
@@ -11629,6 +11669,53 @@ test "script: import() from an inline classic script and from eval resolves agai
     const out = tp.page.evalText("a + ',' + b", std.testing.allocator).?;
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualStrings("moss,moss", out);
+}
+
+test "script: a declarative shadow root at a fragment's top stays a template; insertAdjacent* by the standard" {
+    // WPT declarative-shadow-dom-attachment.html: after a void element,
+    // the adjusted current node is the fragment's context, which took
+    // the shadow root and lost the template. insert_adjacent_html.html:
+    // the errors are DOMExceptions; insertAdjacentElement on an element
+    // with no parent gives null.
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  var w = document.createElement('div');
+        \\  w.setHTMLUnsafe('<area><template shadowrootmode=open>S</template>');
+        \\  var e = document.createElement('p'), errs = [];
+        \\  try { e.insertAdjacentHTML('afterend', 'x'); } catch (x) { errs.push(x.name + x.code); }
+        \\  try { e.insertAdjacentHTML('bogus', 'x'); } catch (x) { errs.push(x.name + x.code); }
+        \\  try { document.documentElement.insertAdjacentHTML('beforebegin', 'x'); } catch (x) { errs.push(x.name + x.code); }
+        \\  try { document.querySelector('[['); } catch (x) { errs.push(x.name + x.code); }
+        \\  window.result = [w.innerHTML, errs.join(), e.insertAdjacentElement('beforebegin', document.createElement('i'))].join('|');
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    const out = tp.page.evalText("result", std.testing.allocator).?;
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("<area><template shadowrootmode=\"open\">S</template>|NoModificationAllowedError7,SyntaxError12,NoModificationAllowedError7,SyntaxError12|", out);
+}
+
+test "script: cloneNode copies a template's contents, a clonable shadow root, and a whole document" {
+    // WPT: template.cloneNode(true).content was empty (the clone had no
+    // contents); Event-dispatch-bubbles-*.html clones the document,
+    // which gave a fragment.
+    const tp = try TestPage.open(
+        \\<body><template id=t><b>in</b></template><script>
+        \\  var t = document.getElementById('t').cloneNode(true), s = document.getElementById('t').cloneNode(false);
+        \\  var h = document.createElement('div');
+        \\  h.attachShadow({ mode: 'open', clonable: true }).innerHTML = '<i>sh</i>';
+        \\  var k = document.createElement('div');
+        \\  k.attachShadow({ mode: 'open' }).innerHTML = '<i>no</i>';
+        \\  var d = document.cloneNode(true);
+        \\  window.result = [t.content.firstChild.outerHTML, s.content.childNodes.length, h.cloneNode(false).shadowRoot.innerHTML, k.cloneNode(true).shadowRoot, d.nodeType, d === document, d.body.lastChild.nodeName, d.documentElement !== document.documentElement].join();
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    const out = tp.page.evalText("result", std.testing.allocator).?;
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("<b>in</b>,0,<i>sh</i>,,9,false,SCRIPT,true", out);
 }
 
 test "script: a module graph that failed to load fails again for the next graph sharing a module" {

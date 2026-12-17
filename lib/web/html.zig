@@ -382,7 +382,9 @@ pub const Parser = struct {
         const closed = std.ascii.eqlIgnoreCase(m, "closed");
         if (!closed and !std.ascii.eqlIgnoreCase(m, "open")) return false;
         const host = p.adjustedCurrentNode() orelse return false;
-        if (p.open.items.len > 0 and host == p.open.items[0]) return false;
+        // The topmost element is no host — nor, in a fragment parse, the
+        // context element the adjusted current node stands for then.
+        if (p.open.items.len <= 1) return false;
         const hn = p.doc.get(host);
         if (hn.kind != .element or hn.shadow != null or !dom.validShadowHost(hn)) return false;
         const id = try p.createElementFor(t, .html);
