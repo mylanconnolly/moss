@@ -7,8 +7,8 @@
 #
 # directory                                         passed  crashed+hung
 dom/nodes                                           5314    0
-dom/events                                          1657    0
-dom/ranges                                          20463   0
+dom/events                                          1659    0
+dom/ranges                                          24380   0
 dom/collections                                     15      0
 dom/lists                                           164     0
 custom-elements                                     2725    0

@@ -108,7 +108,6 @@ const Child = struct {
     ua: web.style.Sheet = undefined,
     /// The clock's jumps (ms); see `childNow`.
     now: f64 = 0,
-    t0: std.Io.Timestamp = undefined,
     done: bool = false,
     verbose: bool = false,
     out: std.ArrayList(u8) = .empty,
@@ -120,12 +119,14 @@ const Child = struct {
 
 var child: *Child = undefined;
 
-/// The page's clock: the wall clock since the file started (time passes
-/// while a script runs: a test may spin until it moves), plus every
-/// jump the loop made to the next timer while idle.
+/// The page's clock, fake and deterministic: it jumps to the next timer
+/// when the loop is idle, and every read moves it a microsecond on, so
+/// a test that spins until the clock moves ends. Not the wall clock:
+/// under GC stress a wall clock ran the harness's own timeout out on
+/// tests that pass, and the counts would depend on the machine.
 fn childNow() f64 {
-    const wall: f64 = @floatFromInt(@divTrunc(child.t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_us));
-    return child.now + wall / 1000.0;
+    child.now += 0.001;
+    return child.now;
 }
 
 fn childLog(_: *anyopaque, level: script.Level, text: []const u8) void {
@@ -263,7 +264,6 @@ fn runOne(gpa: std.mem.Allocator, path_q: []const u8, stack_top: usize) !u8 {
         .verbose = std.c.getenv("WPT_CHILD_VERBOSE") != null,
     };
     child = c;
-    c.t0 = std.Io.Clock.awake.now(io);
     const qpos = std.mem.indexOfScalar(u8, path_q, '?') orelse path_q.len;
     const path = path_q[0..qpos];
     // The document: the file, or the wrapper of a script test.
@@ -308,10 +308,9 @@ fn runOne(gpa: std.mem.Allocator, path_q: []const u8, stack_top: usize) !u8 {
     while (!c.done and turns < 1_000_000) : (turns += 1) {
         if (stress) _ = c.page.reclaim();
         const due = c.page.nextDue() orelse break;
-        const at = childNow();
-        if (due > at) c.now += due - at;
+        if (due > c.now) c.now = due;
         if (c.now > 600_000) break;
-        _ = c.page.runDue(childNow());
+        _ = c.page.runDue(c.now);
     }
     if (stress) _ = c.page.reclaim();
     var w = std.Io.File.stdout().writer(io, &.{});

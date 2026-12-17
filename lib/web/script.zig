@@ -1158,7 +1158,9 @@ pub const Page = struct {
         m.markValue(p.deliver_fn);
         m.markValue(p.slot_fn);
         for (p.docs.items) |d| m.markValue(d.view);
-        for (p.ranges.items) |r| m.markValue(r);
+        // The live ranges are not roots: one nothing else holds goes
+        // (`domFinalizer` drops it from the list), or every Range a page
+        // ever made would live, and every mutation walk them all.
         for (p.iterators.items) |r| m.markValue(r);
         ceTrace(p, m);
     }
@@ -1780,6 +1782,14 @@ pub const Page = struct {
     fn domFinalizer(vm: *Vm, o: *Object) void {
         const p: *Page = @ptrCast(@alignCast(vm.host_data orelse return));
         const s = o.internal(Slot);
+        if (s.kind == slot_range) {
+            // A range nothing holds: out of the live list.
+            for (p.ranges.items, 0..) |rv, i| if (rv.isObject() and Vm.asObject(rv) == o) {
+                _ = p.ranges.swapRemove(i);
+                break;
+            };
+            return;
+        }
         if (s.kind != slot_node) return;
         const k = (@as(u64, s.doc) << 32) | s.id;
         if (p.wrappers.get(k)) |w| if (w == o) {
@@ -3459,10 +3469,20 @@ pub const Page = struct {
 
     // ------------------------------------------- live ranges, iterators
 
+    /// The live ranges rooted while a mutation walks them (they are weak
+    /// otherwise, and the walk allocates); the mark to release.
+    fn rootRanges(p: *Page) usize {
+        const mark = p.vm.heap.tempMark();
+        for (p.ranges.items) |rv| if (rv.isCell()) p.vm.heap.tempPush(rv.asCell());
+        return mark;
+    }
+
     /// `count` children inserted into `parent` at `index`: boundary
     /// points in the parent past the index move by count.
     fn rangesOnInsert(p: *Page, parent: NodeId, index: usize, count: usize) void {
         const vm = p.vm;
+        const ranges_mark = p.rootRanges();
+        defer p.vm.heap.tempRelease(ranges_mark);
         for (p.ranges.items) |rv| {
             const o = Vm.asObject(rv);
             if (o.internal(Slot).doc != p.cur) continue;
@@ -3486,6 +3506,8 @@ pub const Page = struct {
     fn rangesOnRemove(p: *Page, id: NodeId, parent: NodeId) void {
         const vm = p.vm;
         const index = childIndex(p.doc, id);
+        const ranges_mark = p.rootRanges();
+        defer p.vm.heap.tempRelease(ranges_mark);
         for (p.ranges.items) |rv| {
             const o = Vm.asObject(rv);
             if (o.internal(Slot).doc != p.cur) continue;
@@ -3542,6 +3564,8 @@ pub const Page = struct {
     /// Data replaced in a node: points after the replaced run move.
     fn rangesOnReplaceData(p: *Page, id: NodeId, offset: usize, count: usize, new_len: usize) void {
         const vm = p.vm;
+        const ranges_mark = p.rootRanges();
+        defer p.vm.heap.tempRelease(ranges_mark);
         for (p.ranges.items) |rv| {
             const o = Vm.asObject(rv);
             if (o.internal(Slot).doc != p.cur) continue;
@@ -9804,6 +9828,8 @@ fn splitText(vm: *Vm, id: NodeId, offset: usize) Error!NodeId {
         // Ranges: a point in the old node past the split goes to the new
         // node; a point in the parent just after the old node moves past
         // the new one.
+        const ranges_mark = p.rootRanges();
+        defer p.vm.heap.tempRelease(ranges_mark);
         for (p.ranges.items) |rv| {
             const r = try rangeState(vm, rv);
             var st = r;
@@ -10371,7 +10397,9 @@ fn rangePoint(vm: *Vm, node_v: Value, offset_v: Value) Error!struct { node: Node
     const p = pageOf(vm);
     const node = p.nodeSwitching(node_v) orelse return vm.throwTypeError("a node is needed");
     if (p.doc.get(node).kind == .doctype) return throwDom(vm, .InvalidNodeTypeError, "a doctype cannot be a boundary point");
-    const offset: usize = @intFromFloat(@max(0, try vm.toIntegerOrInfinity(offset_v)));
+    // An `unsigned long` (WebIDL §3.2.4.5): -1 is 4294967295, past any
+    // node's length, not 0.
+    const offset: usize = try vm.toUint32(offset_v);
     if (offset > nodeLength(p.doc, node)) return throwDom(vm, .IndexSizeError, "the offset is past the node's length");
     return .{ .node = node, .offset = offset };
 }
@@ -10738,36 +10766,46 @@ fn rangeToString(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     return jsStr(vm, out.items);
 }
 
-fn rangeComparePointInner(vm: *Vm, this: Value, args: []const Value) Error!i8 {
+/// Where a point lies against a range (DOM §5.5): before, in, after,
+/// or in another tree — which the caller answers (false, or
+/// WrongDocumentError). The root is checked before the doctype and the
+/// offset, as the standard orders them; a node of another of the page's
+/// documents is in another tree (its ids are not this one's).
+const PointPlace = enum { before, inside, after, other_root };
+
+fn rangeComparePointInner(vm: *Vm, this: Value, args: []const Value) Error!PointPlace {
     const p = pageOf(vm);
     const o = try thisRange(vm, this);
-    const pt = try rangePoint(vm, arg(args, 0), arg(args, 1));
+    const range_doc = o.internal(Slot).doc;
+    const node = p.nodeSwitching(arg(args, 0)) orelse return vm.throwTypeError("a node is needed");
+    if (p.cur != range_doc) return .other_root;
     const st = try rangeState(vm, o.asValue());
-    if (rootOf(p.doc, pt.node) != rootOf(p.doc, st.sc)) return throwDom(vm, .WrongDocumentError, "the node is in another tree");
-    if (bpCompare(p.doc, pt.node, pt.offset, st.sc, st.so) < 0) return -1;
-    if (bpCompare(p.doc, pt.node, pt.offset, st.ec, st.eo) > 0) return 1;
-    return 0;
+    if (rootOf(p.doc, node) != rootOf(p.doc, st.sc)) return .other_root;
+    const pt = try rangePoint(vm, arg(args, 0), arg(args, 1));
+    if (bpCompare(p.doc, pt.node, pt.offset, st.sc, st.so) < 0) return .before;
+    if (bpCompare(p.doc, pt.node, pt.offset, st.ec, st.eo) > 0) return .after;
+    return .inside;
 }
 
 fn rangeIsPointInRange(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
-    const r = rangeComparePointInner(vm, this, args) catch |e| switch (e) {
-        error.Exception => {
-            vm.exception = Value.undefined_;
-            return Value.false_;
-        },
-        else => return e,
-    };
-    return Value.fromBool(r == 0);
+    return Value.fromBool(try rangeComparePointInner(vm, this, args) == .inside);
 }
 
 fn rangeComparePoint(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
-    return Value.fromInt(try rangeComparePointInner(vm, this, args));
+    return Value.fromInt(switch (try rangeComparePointInner(vm, this, args)) {
+        .before => -1,
+        .inside => 0,
+        .after => 1,
+        .other_root => return throwDom(vm, .WrongDocumentError, "the node is in another tree"),
+    });
 }
 
 fn rangeIntersectsNode(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const o = try thisRange(vm, this);
-    const node = p.nodeOfValue(arg(args, 0)) orelse return vm.throwTypeError("a node is needed");
+    const range_doc = o.internal(Slot).doc;
+    const node = p.nodeSwitching(arg(args, 0)) orelse return vm.throwTypeError("a node is needed");
+    if (p.cur != range_doc) return Value.false_;
     const st = try rangeState(vm, o.asValue());
     if (rootOf(p.doc, node) != rootOf(p.doc, st.sc)) return Value.false_;
     const parent = p.doc.get(node).parent orelse return Value.true_;
@@ -11814,6 +11852,31 @@ test "script: CDATA sections and processing instructions are nodes of their own 
     const out = tp.page.evalText("result", std.testing.allocator).?;
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualStrings("4|#cdata-section|true|true|7|t|t|d d|1234|1234<?t d d>|4|t|NotSupportedError,InvalidCharacterError,InvalidCharacterError", out);
+}
+
+test "script: a range answers for a point in another document, takes an unsigned offset, and goes when unheld" {
+    // WPT Range-comparePoint/isPointInRange/intersectsNode: a node of
+    // another document was "a node is needed" (or compared by ids that
+    // are another document's); Range-set: setStart(n, -1) set 0. And the
+    // live-range list held every Range ever made.
+    const tp = try TestPage.open(
+        \\<body><p id=p>text</p><script>
+        \\  var t = document.getElementById('p').firstChild, other = document.implementation.createHTMLDocument('');
+        \\  var r = document.createRange(); r.setStart(t, 1); r.setEnd(t, 3);
+        \\  var out = [r.isPointInRange(other.body, 0), r.intersectsNode(other.body), r.comparePoint(t, 0), r.comparePoint(t, 2), r.comparePoint(t, 4)];
+        \\  try { r.comparePoint(other.body, 0); } catch (e) { out.push(e.name); }
+        \\  try { r.setStart(t, -1); } catch (e) { out.push(e.name); }
+        \\  for (var i = 0; i < 500; i++) document.createRange();
+        \\  window.result = out.join();
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    tp.vm.heap.collect();
+    const out = tp.page.evalText("result", std.testing.allocator).?;
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("false,false,-1,0,1,WrongDocumentError,IndexSizeError", out);
+    try std.testing.expect(tp.page.ranges.items.len < 10);
 }
 
 test "script: role and the aria properties reflect their attributes" {
