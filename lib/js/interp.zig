@@ -83,7 +83,8 @@ pub fn callValue(vm: *Vm, f: Value, this: Value, args: []const Value) Error!Valu
                 const caller_realm = vm.realm;
                 if (fd.realm) |r| vm.switchRealm(r);
                 defer vm.switchRealm(caller_realm);
-                return n(vm, this, args, Value.undefined_);
+                const rbase = vm.reaction_count;
+                return afterNative(vm, rbase, n(vm, this, args, Value.undefined_));
             }
             if (fd.is_class_constructor) return vm.throwTypeError("Class constructor cannot be invoked without 'new'");
             const code = fd.code.?;
@@ -128,7 +129,8 @@ pub fn constructValue(vm: *Vm, f: Value, args: []const Value, new_target: Value)
                 const caller_realm = vm.realm;
                 if (fd.realm) |r| vm.switchRealm(r);
                 defer vm.switchRealm(caller_realm);
-                return n(vm, Value.undefined_, args, new_target);
+                const rbase = vm.reaction_count;
+                return afterNative(vm, rbase, n(vm, Value.undefined_, args, new_target));
             }
             const code = fd.code.?;
             const base = try placeArgs(vm, args);
@@ -160,6 +162,20 @@ pub fn constructValue(vm: *Vm, f: Value, args: []const Value, new_target: Value)
         .proxy => return realm.proxyConstruct(vm, o, args, new_target),
         else => return vm.throwTypeError("is not a constructor"),
     }
+}
+
+/// A native returned (or threw): what the host queued while it ran
+/// runs now (`Vm.host_reactions`), with the native's result or
+/// exception kept aside for it. The result stays in a local, which the
+/// collector reads (the native stack is scanned).
+inline fn afterNative(vm: *Vm, rbase: u32, r: Error!Value) Error!Value {
+    if (vm.reaction_count == rbase) return r;
+    const h = vm.host_reactions orelse return r;
+    const saved = vm.exception;
+    vm.exception = Value.undefined_;
+    h(vm, rbase);
+    vm.exception = saved;
+    return r;
 }
 
 /// Where `args` sit for a call from Zig: at the stack top, copied there

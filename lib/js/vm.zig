@@ -303,6 +303,16 @@ pub const Vm = struct {
     /// The native function object being called (so a native reads the
     /// data it closed over).
     current_native: ?*Object = null,
+    /// A host's work owed when a native returns (HTML's custom element
+    /// reactions, §4.13.6 [CEReactions]: what a DOM operation queued
+    /// runs after the operation and before the script sees its result).
+    /// The host keeps the count of what it has queued here; a native
+    /// call that ends with the count changed hands the host the count it
+    /// began with, and the host runs what was queued since and puts the
+    /// count back. A nested native's queue is run at its own return,
+    /// so the queues nest as the specification's element-queue stack.
+    reaction_count: u32 = 0,
+    host_reactions: ?*const fn (vm: *Vm, base: u32) void = null,
     /// Module records by canonical name, and the host's loader.
     modules: std.StringArrayHashMapUnmanaged(*module.Module) = .empty,
     host_load: ?module.HostLoad = null,

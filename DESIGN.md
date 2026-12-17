@@ -22041,6 +22041,97 @@ when the job queue drains, as it does an uncaught error. The
   wrapper" looked faithful to the specification and was invisible to
   everything outside the script engine.
 
+### A site built of web components: custom elements, inserted scripts and shadow trees (as built, 2026-12-17)
+
+Past its entry page, Reddit's front page is a web-components site: a
+few hundred custom elements (`shreddit-*`, `faceplate-*`, `rpl-*`) in
+the server's HTML, their classes in module bundles a small loader
+(`SML`) requests by inserting `<script type=module src>` elements, and
+Lit underneath, which renders into shadow roots styled by constructed
+stylesheets. moss had a `customElements` stub that remembered classes
+and nothing else, never ran a script a script inserted, and had no
+shadow DOM, so the page was its server-rendered grey skeleton. The
+owner saved the real page; `webshot` renders it from the cache in a
+second (`WEBSHOT_ALLOW_HOSTS`/`WEBSHOT_OFFLINE_HOSTS` keep every host
+but the static one to the cache: the site's own host refuses automated
+clients and is never asked). The work went in the order the page asked
+for it.
+
+**Custom elements, natively (HTML §4.13).** `customElements` is a
+`CustomElementRegistry` made by `script.zig` for the page's own document
+(`ce*` functions): `define` checks the name (`dom.validCustomName`),
+the constructor and `extends`, reads the four lifecycle callbacks off
+the prototype and `observedAttributes` off the class, records the
+definition, and queues an upgrade for every element of that name
+already in the document in shadow-including tree order; `get`,
+`getName`, `whenDefined` (one promise per name) and `upgrade(root)`
+answer as the specification says. An element's state is two bits of
+`dom.Flags` (`ce`: none, custom, failed, precustomized), which is all
+`:defined` needs (`dom.isDefined`: a valid custom name not yet custom,
+or one whose construction failed, is not defined). The HTML element
+constructor is the interface table's `construct` for `HTMLElement` and
+its descendants, reached through a class's `super()`: with the
+definition's construction stack empty it makes a new element of the
+definition's name (`new C()`, `createElement`); upgrading, it hands back
+the element on top of the stack after setting its prototype to the
+class's, and marks the entry "already constructed". `createElement` of a
+defined name constructs at once and checks what came back; a clone, an
+`importNode` (new, as is `adoptNode`) and every element that becomes
+connected try to upgrade. A custom element's wrapper is a root for as
+long as its node exists: it is the element's JavaScript object, fields
+and all, even while detached.
+
+*Reactions run when the native returns.* §4.13.6 puts the callbacks
+(connected, disconnected, attribute changed, the upgrade itself) on a
+queue the DOM operation fills and the end of the operation drains —
+"[CEReactions]" — never inside the tree mutation and always before the
+script sees the operation return. The engine gained one hook for it:
+`Vm.reaction_count` is the length of the host's queue, and the two
+places a native is called (`interp.callValue`, `constructValue`) note it
+before the call and, if it moved, hand the host the count they started
+from (`Vm.host_reactions`); the host runs what was queued since —
+element by element in the order the elements were first queued, each
+element's reactions in order — and truncates back. A nested native's
+reactions run at its own return, so the queues nest exactly as the
+specification's element-queue stack does; a microtask checkpoint with no
+native on the stack runs anything left (the backup queue). The test
+(`script: custom elements upgrade, construct and hear their reactions
+when the operation ends`) logs a callback between every operation and
+its return.
+
+**Scripts a script inserts run (HTML §4.12.1.1).** The loader's way of
+fetching a bundle is `document.createElement('script')`, `type` and
+`src`, `appendChild`, then `onload` — and moss had only ever run the
+parser's scripts, giving an inserted one a `load` event it had not
+earned. "Prepare the script element" now runs on connection (and on a
+`src` given to a connected script, and on text given to an empty one):
+the parser's scripts are marked "already started" as `runScriptsIn`
+collects them (a flag in `dom.Flags`), `innerHTML`'s never start
+(`parseInto`), `createContextualFragment`'s (new on `Range`; the page
+uses it) do; an inline classic script runs when the inserting native
+returns (it rides the reaction queue), a `src` or module script from
+the loop's next turn in insertion order (`pending_scripts`), followed by
+`load` or, when its fetch failed, `error`. `currentScript` is null in a
+module, as the specification says. The saved page had its head modules
+inlined as `data:` URLs and runs them by `import(script.src)`; the
+module loader takes a `data:` specifier as its own text.
+
+*A module's memory.* The first bundles ran the bookkeeping heap out:
+a 345 KB module took 15 MB of compile scratch. The parser drops the
+body of a function that will compile on first call, and the compiler
+agrees by its own rules — one of which looked for the word `super` in
+an arrow's text, since an arrow's `super` is its enclosing method's.
+The bundles are module factories, `SML.dm(name, deps, async (…) => {…})`,
+arrows full of classes that say `super`, and every one of them was
+reparsed and compiled at load. A dropped body was analysed by the parser
+already (its summary's `uses_super`): the compiler now trusts that and
+keeps the text test for bodies it parsed itself; the module's scratch
+went from 15 MB to 64 KB. And a module's source is no longer copied into
+the bookkeeping heap on its way to the compiler: `module.create` reads
+the caller's buffer, and a host's loader may lend the fetched body
+(`Loaded.release`), which the page's does — the 4.5 MB chat bundle had
+been held three times over.
+
 
 ## Distribution: the fabric
 

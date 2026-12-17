@@ -27,7 +27,43 @@ pub const Namespace = enum(u8) { html, svg, mathml, other };
 /// namespace URI are its own allocations (a node a script made, or one
 /// adopted from a fragment parse), freed with it; a parser's node shares
 /// its strings with the token stream and static names.
-pub const Flags = packed struct(u8) { checked_set: bool = false, checked: bool = false, freed: bool = false, owns_strings: bool = false, _pad: u4 = 0 };
+/// `ce`: the element's custom element state (HTML §4.13: "undefined"
+/// or "uncustomized" is `none` — which of the two a name tells — then
+/// `custom` once upgraded or constructed, `failed` when that threw).
+/// `script_started`: a script element's "already started" (it ran, or
+/// will run, once). `shadow_closed`: a shadow root's mode is closed.
+pub const Flags = packed struct(u8) { checked_set: bool = false, checked: bool = false, freed: bool = false, owns_strings: bool = false, ce: CeState = .none, script_started: bool = false, shadow_closed: bool = false };
+
+pub const CeState = enum(u2) { none, custom, failed, precustomized };
+
+/// HTML §4.13.2: a valid custom element name — a lowercase ASCII
+/// letter first, a hyphen somewhere, no uppercase ASCII, and none of
+/// the hyphenated names SVG and MathML already use.
+pub fn validCustomName(name: []const u8) bool {
+    if (name.len < 2 or name[0] < 'a' or name[0] > 'z') return false;
+    var hyphen = false;
+    for (name) |c| {
+        if (c == '-') hyphen = true;
+        if (c >= 'A' and c <= 'Z') return false;
+        if (c < 0x80 and !(std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_')) return false;
+    }
+    if (!hyphen) return false;
+    const reserved = [_][]const u8{ "annotation-xml", "color-profile", "font-face", "font-face-src", "font-face-uri", "font-face-format", "font-face-name", "missing-glyph" };
+    for (reserved) |r| if (std.mem.eql(u8, r, name)) return false;
+    return true;
+}
+
+/// Selectors 4 `:defined`: an element whose custom element state is
+/// "uncustomized" or "custom" — anything but a valid custom element
+/// name not (yet) upgraded, or one whose construction failed.
+pub fn isDefined(d: *const Document, id: NodeId) bool {
+    const n = d.get(id);
+    return switch (n.flags.ce) {
+        .custom => true,
+        .failed, .precustomized => false,
+        .none => !(n.namespace == .html and validCustomName(n.name)),
+    };
+}
 
 pub const Kind = enum(u8) { document, doctype, element, text, comment, fragment };
 
@@ -64,6 +100,10 @@ pub const Node = struct {
     /// A `template` element's contents: a fragment node that is not one
     /// of the element's children.
     template_contents: ?NodeId = null,
+    /// A shadow host's shadow root (an element), or a shadow root's host
+    /// (a fragment that is a shadow root): DOM §4.8. A shadow root is not
+    /// one of its host's children; its children are the shadow tree.
+    shadow: ?NodeId = null,
 };
 
 pub const Document = struct {

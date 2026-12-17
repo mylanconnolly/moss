@@ -887,7 +887,13 @@ pub const Compiler = struct {
         }
         const text = c.text;
         // An arrow's `super` is the enclosing method's: compiled with it.
-        if (f.is_arrow and std.mem.indexOf(u8, text[f.start..f.end], "super") != null) {
+        // A body the parser dropped was analysed already and does not
+        // say `super` (the summary's flags; the parser keeps one that
+        // does). The text is only a guess — the word in a class nested in
+        // the arrow, or in a string, is not the arrow's — and a bundle's
+        // module factories, arrows full of classes, all compiled eagerly
+        // on it: 15 MB of scratch for a 345 KB module (2026-12-17).
+        if (f.is_arrow and f.body != .lazy and std.mem.indexOf(u8, text[f.start..f.end], "super") != null) {
             stats.super_arrow += 1;
             return false;
         }

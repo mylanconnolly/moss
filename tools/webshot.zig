@@ -36,6 +36,13 @@
 //! starts each scroll-bench mode with no glyph rasterized, and
 //! WEBSHOT_GLYPH_KB sizes the glyph heap (the page's is 2048).
 //!
+//! WEBSHOT_EVAL=EXPR (with scripts) prints an expression's value once
+//! the timers settle; WEBSHOT_ALLOW_HOSTS and WEBSHOT_OFFLINE_HOSTS
+//! (comma-separated) keep fetches to the cache for every host but the
+//! allowed ones, or for the offline ones (see `mayFetch`);
+//! WEBSHOT_OOMSITES=1 names the bookkeeping heap's holders at its first
+//! refusal.
+//!
 //! WEBSHOT_GEOM=PATH writes every element's box as JSON for
 //! `tools/webref`, which compares it with headless Chrome's;
 //! WEBSHOT_CLICK=#id clicks that element's centre and WEBSHOT_CLICKS=N
@@ -72,6 +79,10 @@ fn fetch(url_text: []const u8) ?Fetched {
         const body = cwd.readFileAlloc(io, body_path, gpa, .limited(64 << 20)) catch return null;
         return parseMeta(meta, body);
     } else |_| {}
+    if (!mayFetch(url_text)) {
+        std.debug.print("webshot: not fetched (host not allowed, cache only): {s}\n", .{url_text});
+        return null;
+    }
     cwd.createDirPath(io, cache_dir) catch {};
     const r = std.process.run(gpa, io, .{ .argv = &.{ "curl", "-sL", "--max-time", "30", "-A", user_agent, "-o", body_path, "-w", "%{http_code}\n%{content_type}\n%{url_effective}", url_text } }) catch return null;
     if (r.term != .exited or r.term.exited != 0) {
@@ -82,6 +93,31 @@ fn fetch(url_text: []const u8) ?Fetched {
     const body = cwd.readFileAlloc(io, body_path, gpa, .limited(64 << 20)) catch return null;
     std.debug.print("webshot: fetched {s} ({d} bytes)\n", .{ url_text, body.len });
     return parseMeta(r.stdout, body);
+}
+
+/// Whether a URL missing from the cache may go to the network.
+/// WEBSHOT_ALLOW_HOSTS (comma-separated host names) lets only those
+/// hosts through; WEBSHOT_OFFLINE_HOSTS (comma-separated host names or
+/// `.suffix`es) keeps those hosts to the cache. A host that guards
+/// itself against automated clients, or one a fixture must not reach,
+/// is served from the cache or not at all.
+fn mayFetch(url_text: []const u8) bool {
+    const u = web.url.parse(gpa, url_text, null) catch return false;
+    const host = u.hostname(gpa) catch return false;
+    if (std.c.getenv("WEBSHOT_OFFLINE_HOSTS")) |z| {
+        var it = std.mem.splitScalar(u8, std.mem.span(z), ',');
+        while (it.next()) |h| {
+            if (h.len == 0) continue;
+            if (std.ascii.eqlIgnoreCase(h, host)) return false;
+            if (h[0] == '.' and (std.ascii.endsWithIgnoreCase(host, h) or std.ascii.eqlIgnoreCase(host, h[1..]))) return false;
+        }
+    }
+    if (std.c.getenv("WEBSHOT_ALLOW_HOSTS")) |z| {
+        var it = std.mem.splitScalar(u8, std.mem.span(z), ',');
+        while (it.next()) |h| if (h.len != 0 and std.ascii.eqlIgnoreCase(h, host)) return true;
+        return false;
+    }
+    return true;
 }
 
 fn parseMeta(meta: []const u8, body: []const u8) ?Fetched {
@@ -864,6 +900,27 @@ fn ownerSlot(ptr: usize) *Owner {
     if (meta_owners[i].ptr == 0) meta_owners_used += 1;
     return &meta_owners[i];
 }
+var oom_sites_shown = false;
+
+/// The `n` allocation sites holding the most of the bookkeeping heap,
+/// each named by its frames; the census goes on counting after.
+fn dumpTopSites(n: usize) void {
+    var done: [32]*Site = undefined;
+    var shown: usize = 0;
+    while (shown < @min(n, done.len)) : (shown += 1) {
+        var best: ?*Site = null;
+        for (&meta_sites) |*s| {
+            if (s.ra == 0 or s.live == 0) continue;
+            if (std.mem.indexOfScalar(*Site, done[0..shown], s) != null) continue;
+            if (best == null or s.live > best.?.live) best = s;
+        }
+        const b = best orelse break;
+        done[shown] = b;
+        std.debug.print("webshot: scripts: meta site {d} KB live in {d} blocks from:\n", .{ b.live / 1024, b.count });
+        dumpSite(b);
+    }
+}
+
 fn metaAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
     const b = &meta_histo[metaBucket(len)];
     b.count += 1;
@@ -872,6 +929,13 @@ fn metaAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize)
     b.live_bytes += len;
     const p = js_meta.allocator().rawAlloc(len, alignment, ra) orelse {
         std.debug.print("webshot: scripts: meta refused {d} bytes (live {d} KB, top {d} KB of {d})\n", .{ len, js_meta.live / 1024, js_meta.top / 1024, js_meta_buf.len / 1024 });
+        // WEBSHOT_OOMSITES=1: who holds the heap at the first refusal.
+        if (std.c.getenv("WEBSHOT_OOMSITES") != null and !oom_sites_shown) {
+            oom_sites_shown = true;
+            dumpTopSites(12);
+            std.debug.print("webshot: scripts: the refused allocation, from:\n", .{});
+            std.debug.dumpCurrentStackTrace(.{});
+        }
         return null;
     };
     if (meta_owners_used < meta_owners.len / 2) {
@@ -1187,6 +1251,12 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
             } else std.debug.print("webshot: click at {d},{d} hits nothing\n", .{ cx, cy });
         }
     }
+    // WEBSHOT_EVAL=EXPR: what the page's scripts concluded, asked once
+    // they have settled (an expression, its value printed as text).
+    if (std.c.getenv("WEBSHOT_EVAL")) |ez| {
+        const out = page.evalText(std.mem.span(ez), gpa) orelse "(did not compile)";
+        std.debug.print("webshot: eval: {s}\n", .{out});
+    }
     const t_settle = std.Io.Clock.awake.now(io);
     var rbuf: [1024]u8 = undefined;
     std.debug.print("webshot: scripts: meta {s}; cell heap {s}\n", .{ js_meta.report(&rbuf), if (vm.heap.exhausted) "EXHAUSTED" else "fit" });
@@ -1201,17 +1271,7 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
         };
         // The dozen callers holding the most, each named by its source line.
         std.debug.print("webshot: scripts: meta {d} KB allocated without a site (table full)\n", .{meta_unattributed / 1024});
-        var shown: usize = 0;
-        while (shown < 16) : (shown += 1) {
-            var best: ?*Site = null;
-            for (&meta_sites) |*s| if (s.ra != 0 and s.live > 0 and (best == null or s.live > best.?.live)) {
-                best = s;
-            };
-            const b = best orelse break;
-            std.debug.print("webshot: scripts: meta site {d} KB live in {d} blocks from:\n", .{ b.live / 1024, b.count });
-            dumpSite(b);
-            b.live = 0;
-        }
+        dumpTopSites(16);
     }
     std.debug.print("webshot: scripts: {d} scripts ran in {d} ms, {d} errors; settled {d} ticks to {d} ms of page time in {d} ms wall ({d} timers left); {d} layouts for script reads ({d} ms); {d} requests; heap {d} KB of {d}, meta {d} KB of {d}\n", .{ page.scripts_run, @divTrunc(t0.durationTo(t_run).nanoseconds, std.time.ns_per_ms), page.script_errors, ticks, @as(u64, @intFromFloat(fake_now)), @divTrunc(t_run.durationTo(t_settle).nanoseconds, std.time.ns_per_ms), page.pendingTimers(), ctx.layouts, ctx.layout_ms, ctx.requests, vm.heap.live_bytes / 1024, js_region.len / 1024, js_meta.live / 1024, js_meta_buf.len / 1024 });
 }

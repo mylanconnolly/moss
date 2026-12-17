@@ -271,6 +271,8 @@ pub const interfaces = [_]Iface{
         .{ .name = "createNodeIterator", .len = 1, .f = createNodeIterator },
         .{ .name = "createTreeWalker", .len = 1, .f = createTreeWalker },
         .{ .name = "createRange", .f = createRange },
+        .{ .name = "importNode", .len = 1, .f = importNode },
+        .{ .name = "adoptNode", .len = 1, .f = adoptNode },
         .{ .name = "hasFocus", .f = hasFocus },
         .{ .name = "write", .f = documentWrite },
         .{ .name = "writeln", .f = documentWriteln },
@@ -363,6 +365,7 @@ pub const interfaces = [_]Iface{
         .{ .name = "isPointInRange", .len = 2, .f = rangeIsPointInRange },
         .{ .name = "comparePoint", .len = 2, .f = rangeComparePoint },
         .{ .name = "intersectsNode", .len = 1, .f = rangeIntersectsNode },
+        .{ .name = "createContextualFragment", .len = 1, .f = rangeCreateContextualFragment },
     } },
     .{ .name = "Comment", .parent = "CharacterData" },
     .{ .name = "Element", .parent = "Node", .attrs = &parent_attrs ++ [_]Attr{
@@ -895,6 +898,10 @@ pub const Page = struct {
     /// Frames and pictures inserted by script: each gets its `load`
     /// event from the next turn of the loop (a task, not a microtask).
     pending_loads: std.ArrayList(struct { doc: u32, id: NodeId }) = .empty,
+    /// Script elements a script inserted (HTML §4.12.1.1 "prepare the
+    /// script element"): a `src` or a module runs from the loop's next
+    /// turn, in insertion order, then hears `load` (or `error`).
+    pending_scripts: std.ArrayList(struct { doc: u32, id: NodeId }) = .empty,
     /// The session history the page's scripts made: `pushState` entries
     /// and where the page is in them (the host keeps the real history).
     history: std.ArrayList(HistoryEntry) = .empty,
@@ -915,6 +922,14 @@ pub const Page = struct {
     /// and rule lists, the prelude, and the rest of the window.
     setup_t0: u64 = 0,
     setup_ms: [5]u32 = @splat(0),
+    /// Custom elements (HTML §4.13): the page's registry object, its
+    /// definitions, the reactions queued and not yet run, the
+    /// `whenDefined` promises waiting on a name.
+    ce_registry: Value = Value.undefined_,
+    ce_defs: std.ArrayList(CeDef) = .empty,
+    ce_reactions: std.ArrayList(CeReaction) = .empty,
+    ce_waiting: std.ArrayList(CeWait) = .empty,
+    ce_defining: bool = false,
 
     /// Install the bindings into `vm` for `doc`. The VM's `host_data`
     /// becomes this page and its embedder roots this page's tables.
@@ -969,6 +984,8 @@ pub const Page = struct {
         p.ranges.deinit(p.a);
         p.iterators.deinit(p.a);
         p.pending_loads.deinit(p.a);
+        p.pending_scripts.deinit(p.a);
+        ceDeinit(p);
         if (p.import_map) |*m| {
             for (m.items) |e| {
                 p.a.free(e.key);
@@ -978,6 +995,7 @@ pub const Page = struct {
         }
         if (p.url_owned) p.a.free(p.url);
         p.vm.embedder_roots = null;
+        p.vm.host_reactions = null;
         p.vm.host_data = null;
         p.vm.compile_scratch = null;
     }
@@ -991,7 +1009,9 @@ pub const Page = struct {
         var it = p.wrappers.iterator();
         while (it.next()) |e| {
             const k = e.key_ptr.*;
-            if ((k >> 32) != 0 or p.inMainTree(@truncate(k))) m.markCell(e.value_ptr.*.cell());
+            // A custom element's wrapper is its JavaScript object (its
+            // fields, its shadow root's state): it lives with the node.
+            if ((k >> 32) != 0 or p.inMainTree(@truncate(k)) or p.isCustomNode(@truncate(k))) m.markCell(e.value_ptr.*.cell());
         }
         for (p.protos) |o| m.markCell(o.cell());
         for (p.ctors) |o| m.markCell(o.cell());
@@ -1015,6 +1035,39 @@ pub const Page = struct {
         for (p.docs.items) |d| m.markValue(d.view);
         for (p.ranges.items) |r| m.markValue(r);
         for (p.iterators.items) |r| m.markValue(r);
+        ceTrace(p, m);
+    }
+
+    fn isCustomNode(p: *const Page, id: NodeId) bool {
+        const d = p.main_doc;
+        if (id >= d.nodes.len) return false;
+        return d.get(id).flags.ce == .custom;
+    }
+
+    /// Run the custom element reactions queued since `base` (see
+    /// `hostReactions`), in the page's main document.
+    fn runReactions(p: *Page, base: u32) void {
+        const saved_doc = p.cur;
+        defer p.switchTo(saved_doc);
+        while (p.ce_reactions.items.len > base) {
+            const first = p.ce_reactions.items[base];
+            var i: usize = base;
+            while (i < p.ce_reactions.items.len) {
+                const r = p.ce_reactions.items[i];
+                if (r.doc != first.doc or r.id != first.id) {
+                    i += 1;
+                    continue;
+                }
+                _ = p.ce_reactions.orderedRemove(i);
+                p.vm.reaction_count = @intCast(p.ce_reactions.items.len);
+                ceRunOne(p, r);
+                ceFreeReaction(p, r);
+                // A reaction that failed its upgrade emptied the element's
+                // queue: what follows `i` may have moved down past it.
+                if (i > p.ce_reactions.items.len) i = p.ce_reactions.items.len;
+            }
+        }
+        p.vm.reaction_count = @intCast(p.ce_reactions.items.len);
     }
 
     // ---------------------------------------------------- documents
@@ -1193,7 +1246,7 @@ pub const Page = struct {
         while (true) {
             const n = cur orelse (w.next() orelse break);
             cur = null;
-            if (p.doc.isHtml(n, "iframe") or p.doc.isHtml(n, "object") or p.doc.isHtml(n, "frame") or p.doc.isHtml(n, "img") or p.doc.isHtml(n, "link") or p.doc.isHtml(n, "script")) {
+            if (p.doc.isHtml(n, "iframe") or p.doc.isHtml(n, "object") or p.doc.isHtml(n, "frame") or p.doc.isHtml(n, "img") or p.doc.isHtml(n, "link")) {
                 p.pending_loads.append(p.a, .{ .doc = p.cur, .id = n }) catch {};
             }
         }
@@ -1331,6 +1384,7 @@ pub const Page = struct {
         if (frame_owner == null) p.stamp(2);
         // The platform's smaller APIs, in JavaScript (`script_prelude.zig`),
         // over three natives: the URL parser, the clock, the current script.
+        if (frame_owner == null) try ceInstall(p);
         _ = try vm.defineNative(g, "__urlParse", 2, urlParseNative);
         _ = try vm.defineNative(g, "__perfNow", 0, perfNowNative);
         _ = try vm.defineNative(g, "__currentScript", 0, currentScriptNative);
@@ -1700,7 +1754,11 @@ pub const Page = struct {
         var list: std.ArrayList(NodeId) = .empty;
         defer list.deinit(p.a);
         var w = p.doc.walk(dom.document_id);
-        while (w.next()) |id| if (p.doc.isHtml(id, "script")) list.append(p.a, id) catch return;
+        while (w.next()) |id| if (p.doc.isHtml(id, "script")) {
+            // The parser's: started now, so moving one never runs it again.
+            p.doc.node(id).flags.script_started = true;
+            list.append(p.a, id) catch return;
+        };
         // Classic scripts as the parser meets them; module scripts are
         // deferred, so they run after, in document order.
         for (list.items) |id| {
@@ -1730,23 +1788,38 @@ pub const Page = struct {
         return std.ascii.eqlIgnoreCase(std.mem.trim(u8, t, " \t\r\n"), "module");
     }
 
+    /// What running a script element came to: run (or tried: its own
+    /// errors are reported), not a script this engine runs, or its
+    /// `src` could not be fetched (an `error` event for an inserted one).
+    const ScriptOutcome = enum { ran, skipped, failed };
+
+    /// Whether a script element's `type` is one that runs (HTML
+    /// §4.12.1.1: classic or module); a `nomodule` one never does here.
+    fn runnableScript(p: *Page, id: NodeId) bool {
+        if (p.doc.getAttr(id, "nomodule") != null) return false;
+        if (isModuleScript(p, id)) return true;
+        const t = p.doc.getAttr(id, "type") orelse return true;
+        const tt = std.mem.trim(u8, t, " \t\r\n");
+        return tt.len == 0 or std.ascii.eqlIgnoreCase(tt, "text/javascript") or std.ascii.eqlIgnoreCase(tt, "application/javascript") or std.ascii.eqlIgnoreCase(tt, "text/ecmascript") or std.ascii.eqlIgnoreCase(tt, "application/ecmascript");
+    }
+
     fn runScriptElement(p: *Page, id: NodeId) void {
+        _ = p.runScriptElementOutcome(id);
+    }
+
+    fn runScriptElementOutcome(p: *Page, id: NodeId) ScriptOutcome {
         // In the current document and realm: the caller set them (a
         // frame's scripts run in the frame's).
         const doc = p.doc;
-        p.current_script = id;
-        defer p.current_script = null;
         const module = isModuleScript(p, id);
-        if (!module) if (doc.getAttr(id, "type")) |t| {
-            const tt = std.mem.trim(u8, t, " \t\r\n");
-            const classic = tt.len == 0 or std.ascii.eqlIgnoreCase(tt, "text/javascript") or std.ascii.eqlIgnoreCase(tt, "application/javascript") or std.ascii.eqlIgnoreCase(tt, "text/ecmascript") or std.ascii.eqlIgnoreCase(tt, "application/ecmascript");
-            if (!classic) return;
-        };
-        if (doc.getAttr(id, "nomodule") != null) return;
+        // A module script is not `currentScript` (HTML §3.1.5).
+        p.current_script = if (module) null else id;
+        defer p.current_script = null;
+        if (!p.runnableScript(id)) return .skipped;
         if (doc.getAttr(id, "src")) |src| {
             const fetch = p.host.fetch orelse {
                 p.logf(.warn, "script: no way to fetch {s}", .{src});
-                return;
+                return .failed;
             };
             var scratch = std.heap.ArenaAllocator.init(p.a);
             defer scratch.deinit();
@@ -1760,7 +1833,7 @@ pub const Page = struct {
             const t0 = p.clockMs();
             const text: []const u8 = if (inline_data) |d| d.bytes else (fetch(p.host.ctx, abs) orelse {
                 p.logf(.err, "script: could not load {s}", .{abs});
-                return;
+                return .failed;
             });
             const fetched = p.clockMs();
             p.last_compile_ms = 0;
@@ -1768,21 +1841,71 @@ pub const Page = struct {
             p.reportRan(abs, text.len, fetched - t0, fetched);
             // The compile copied what it keeps: the body goes back.
             if (inline_data == null) if (p.host.release) |rel| rel(p.host.ctx, text);
-            return;
+            return .ran;
         }
         var scratch = std.heap.ArenaAllocator.init(p.a);
         defer scratch.deinit();
-        const text = doc.textContent(id, scratch.allocator()) catch return;
+        const text = doc.textContent(id, scratch.allocator()) catch return .failed;
         const t0 = p.clockMs();
         p.last_compile_ms = 0;
         if (module) {
             // An inline module is named after the document, so its
             // imports resolve against it; a fragment keeps each distinct.
             p.modules_run += 1;
-            const name = std.fmt.allocPrint(scratch.allocator(), "{s}#module{d}", .{ p.url, p.modules_run }) catch return;
+            const name = std.fmt.allocPrint(scratch.allocator(), "{s}#module{d}", .{ p.url, p.modules_run }) catch return .failed;
             p.runModule(text, name);
         } else p.runSource(text, "inline script");
         p.reportRan("inline script", text.len, 0, t0);
+        return .ran;
+    }
+
+    /// HTML §4.12.1.1 "prepare the script element", for the script
+    /// elements under `root` (shadow trees included) a script has just
+    /// connected: one that has not started, has something to run and is
+    /// of a type that runs, starts. An inline classic script runs when
+    /// the operation that inserted it returns (as a custom element
+    /// reaction would); a `src` or a module script from the loop's next
+    /// turn. The parser's scripts were started by `runScriptsIn`, and
+    /// those `innerHTML` made never start (`parseInto`).
+    fn prepareScripts(p: *Page, root: NodeId) void {
+        var it = ShadowWalk.init(p.doc, root);
+        while (it.next()) |id| {
+            if (!p.doc.isHtml(id, "script")) continue;
+            p.prepareScript(id);
+        }
+    }
+
+    fn prepareScript(p: *Page, id: NodeId) void {
+        const n = p.doc.get(id);
+        if (n.flags.script_started) return;
+        if (p.docs.items[p.cur].scripts_off) return;
+        const has_src = p.doc.getAttr(id, "src") != null;
+        if (!has_src and n.first_child == null) return;
+        if (!isConnected(p.doc, id)) return;
+        if (!p.runnableScript(id)) return;
+        p.doc.node(id).flags.script_started = true;
+        if (has_src or isModuleScript(p, id)) {
+            p.pending_scripts.append(p.a, .{ .doc = p.cur, .id = id }) catch {};
+            return;
+        }
+        ceEnqueue(p, .{ .doc = p.cur, .id = id, .def = 0, .kind = .run_script });
+    }
+
+    /// An inserted script's turn: run, then `load` (a `src` one) or
+    /// `error` (its fetch failed).
+    fn runInsertedScript(p: *Page, id: NodeId) void {
+        const vm = p.vm;
+        const saved_realm = vm.realm;
+        defer vm.switchRealm(saved_realm);
+        if (p.docs.items[p.cur].realm) |r| vm.switchRealm(r);
+        const doc_at = p.cur;
+        const had_src = p.doc.getAttr(id, "src") != null;
+        const outcome = p.runScriptElementOutcome(id);
+        p.switchTo(doc_at);
+        if (!had_src and outcome != .failed) return;
+        const target = p.wrapValue(id) catch return;
+        _ = p.fireSimple(target, if (outcome == .failed) "error" else "load", false, false);
+        p.runJobs();
     }
 
     fn clockMs(p: *const Page) u64 {
@@ -1949,6 +2072,7 @@ pub const Page = struct {
             p.vm.exception = reason;
             p.reportError(error.Exception, "a promise nobody handled");
         }
+        ceFlush(p);
     }
 
     fn reportError(p: *Page, e: Error, where: []const u8) void {
@@ -2515,6 +2639,16 @@ pub const Page = struct {
     pub fn runDue(p: *Page, now_ms: f64) bool {
         p.resetDoc();
         var ran = false;
+        // Scripts a script inserted, in order.
+        while (p.pending_scripts.items.len > 0) {
+            const item = p.pending_scripts.orderedRemove(0);
+            ran = true;
+            if (item.doc >= p.docs.items.len) continue;
+            p.switchTo(item.doc);
+            if (item.id >= p.doc.nodes.len or p.doc.get(item.id).kind != .element) continue;
+            p.runInsertedScript(item.id);
+            p.resetDoc();
+        }
         // Frames and pictures inserted since: loaded, then their `load`.
         while (p.pending_loads.items.len > 0) {
             const item = p.pending_loads.orderedRemove(0);
@@ -2562,7 +2696,7 @@ pub const Page = struct {
 
     /// When the next timer is due, or null with none pending.
     pub fn nextDue(p: *Page) ?f64 {
-        if (p.pending_loads.items.len > 0) return p.now();
+        if (p.pending_loads.items.len > 0 or p.pending_scripts.items.len > 0) return p.now();
         var best: ?f64 = null;
         for (p.timers.items) |t| if (best == null or t.when < best.?) {
             best = t.when;
@@ -2844,26 +2978,42 @@ pub const Page = struct {
     /// The DOM primitives, with the observers told.
     fn setAttr(p: *Page, id: NodeId, name: []const u8, value: []const u8) Error!void {
         if (p.doc.isHtml(id, "link") or p.doc.isHtml(id, "style")) p.markSheets();
+        // The old value, for a custom element's attributeChangedCallback
+        // (the node may free it when it takes the new one).
+        var old: ?[]u8 = null;
+        defer if (old) |o| p.a.free(o);
+        const watched = ceObserves(p, id, name);
+        if (watched) if (p.doc.getAttr(id, name)) |o| {
+            old = try p.a.dupe(u8, o);
+        };
         try p.doc.setAttr(id, name, value);
         p.touch();
         p.notify(.attributes, id, name, &.{}, &.{});
+        if (watched) ceEnqueueCallback(p, id, .attribute_changed, name, old, value, false);
     }
 
     fn removeAttr(p: *Page, id: NodeId, name: []const u8) void {
         if (!p.doc.hasAttr(id, name)) return;
         if (p.doc.isHtml(id, "link") or p.doc.isHtml(id, "style")) p.markSheets();
+        var old: ?[]u8 = null;
+        defer if (old) |o| p.a.free(o);
+        const watched = ceObserves(p, id, name);
+        if (watched) old = p.a.dupe(u8, p.doc.getAttr(id, name).?) catch null;
         p.doc.removeAttr(id, name);
         p.touch();
         p.notify(.attributes, id, name, &.{}, &.{});
+        if (watched) ceEnqueueCallback(p, id, .attribute_changed, name, old, null, false);
     }
 
     fn detachNode(p: *Page, id: NodeId) void {
         const parent = p.doc.get(id).parent orelse return;
         if (p.touchesSheets(id)) p.markSheets();
+        const was_connected = isConnected(p.doc, id);
         p.rangesOnRemove(id, parent);
         p.doc.detach(id);
         p.touch();
         p.notify(.child_list, parent, null, &.{}, &.{id});
+        if (was_connected) ceDisconnected(p, id);
     }
 
     fn setText(p: *Page, id: NodeId, text: []const u8) Error!void {
@@ -3301,11 +3451,21 @@ fn insertNode(p: *Page, parent: NodeId, child: NodeId, before: ?NodeId) Error!vo
         }
         p.touch();
         p.notify(.child_list, parent, null, added.items, &.{});
+        if (isConnected(doc, parent)) for (added.items) |n| {
+            ceConnected(p, n);
+            p.prepareScripts(n);
+        };
     } else {
         p.detachNode(child);
         doc.insertBefore(parent, child, before);
         p.touch();
         p.notify(.child_list, parent, null, &.{child}, &.{});
+        if (isConnected(doc, parent)) {
+            ceConnected(p, child);
+            p.prepareScripts(child);
+        }
+        // Text put into a connected script that had none (§4.12.1.1).
+        if (doc.isHtml(parent, "script") and doc.get(child).kind == .text) p.prepareScript(parent);
     }
 }
 
@@ -3330,6 +3490,9 @@ fn cloneSubtree(p: *Page, id: NodeId, deep: bool) Error!NodeId {
             for (n.attrs.items) |at| try doc.setAttr(e, try doc.a.dupe(u8, at.name), try doc.a.dupe(u8, at.value));
             if (n.ns_uri) |u| doc.node(e).ns_uri = try doc.a.dupe(u8, u);
             doc.node(e).flags.owns_strings = true;
+            // A defined custom element's clone upgrades (HTML's "create
+            // an element", not synchronous: a reaction).
+            ceTryUpgrade(p, e);
             break :blk e;
         },
         .text => try doc.createText(n.text.items),
@@ -3383,6 +3546,12 @@ fn parseInto(p: *Page, markup: []const u8, ctx: NodeId) Error!NodeId {
         const copy = try adopt(p, frag_doc, cid);
         doc.appendChild(frag, copy);
     }
+    // HTML §8.5's fragment parsing: its scripts are marked already
+    // started, so inserting them never runs them.
+    var sw = doc.walk(frag);
+    while (sw.next()) |id| if (doc.isHtml(id, "script")) {
+        doc.node(id).flags.script_started = true;
+    };
     return frag;
 }
 
@@ -3436,6 +3605,8 @@ fn construct(vm: *Vm, this: Value, args: []const Value, new_target: Value) Error
     const fo = vm.current_native orelse return vm.throwTypeError("Illegal constructor");
     const idx: usize = @intFromFloat(Vm.functionData(fo).data.asNumber());
     if (new_target.isUndefined()) return vm.throwTypeError("a constructor needs new");
+    // HTMLElement and its kin, from a custom element's `super()`.
+    if (!interfaces[idx].constructible and isHtmlElementIface(idx)) return htmlElementConstruct(p, new_target, idx);
     if (!interfaces[idx].constructible) return vm.throwTypeError("Illegal constructor");
     if (idx == I.event_target) {
         const o = try vm.objects.create(p.protosOf()[idx].asValue(), .ordinary, 0);
@@ -3483,6 +3654,22 @@ fn construct(vm: *Vm, this: Value, args: []const Value, new_target: Value) Error
         if (proto.isObject()) _ = try vm.setPrototypeOf(ev, proto);
     }
     return ev.asValue();
+}
+
+/// Whether an interface is HTMLElement or one of its descendants.
+fn isHtmlElementIface(idx: usize) bool {
+    @setEvalBranchQuota(100_000);
+    inline for (interfaces, 0..) |iface, k| if (k == idx) {
+        return comptime blk: {
+            var name: ?[]const u8 = iface.name;
+            while (name) |nm| {
+                if (std.mem.eql(u8, nm, "HTMLElement")) break :blk true;
+                name = interfaces[ifaceIndex(nm)].parent;
+            }
+            break :blk false;
+        };
+    };
+    return false;
 }
 
 // ---------------------------------------------------------- EventTarget
@@ -3691,7 +3878,7 @@ fn getOwnerDocument(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Valu
 fn getIsConnected(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisNode(vm, this);
-    return Value.fromBool(isAncestor(p.doc, dom.document_id, id));
+    return Value.fromBool(isConnected(p.doc, id));
 }
 
 fn getBaseURI(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
@@ -3743,6 +3930,51 @@ fn cloneNode(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const id = try thisNode(vm, this);
     const copy = try cloneSubtree(p, id, vm.toBoolean(arg(args, 0)));
     return p.wrapValue(copy);
+}
+
+/// `document.importNode(node, deep)` (DOM §4.5): a clone in this
+/// document; a node of another of the page's documents is copied over.
+fn importNode(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const here = try thisNode(vm, this);
+    if (p.doc.get(here).kind != .document) return vm.throwTypeError("importNode: not a document");
+    const v = arg(args, 0);
+    if (!v.isObject() or Vm.asObject(v).class != .dom or Vm.asObject(v).internal(Slot).kind != slot_node) return vm.throwTypeError("importNode: not a node");
+    const s = Vm.asObject(v).internal(Slot);
+    const deep = vm.toBoolean(arg(args, 1));
+    if (s.doc == p.cur) {
+        if (p.doc.get(s.id).kind == .document) return throwDom(vm, .NotSupportedError, "importNode: a document cannot be imported");
+        return p.wrapValue(try cloneSubtree(p, s.id, deep));
+    }
+    if (s.doc >= p.docs.items.len) return vm.throwTypeError("importNode: not a node");
+    const from = p.docs.items[s.doc].doc;
+    if (from.get(s.id).kind == .document) return throwDom(vm, .NotSupportedError, "importNode: a document cannot be imported");
+    const copy = try adopt(p, from, s.id);
+    if (!deep) while (p.doc.get(copy).first_child) |c| p.doc.detach(c);
+    var it = ShadowWalk.init(p.doc, copy);
+    while (it.next()) |id| ceTryUpgrade(p, id);
+    return p.wrapValue(copy);
+}
+
+/// `document.adoptNode(node)` (DOM §4.5): out of its parent, into this
+/// document (a node of another of the page's documents is copied over,
+/// its wrapper following the copy).
+fn adoptNode(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const here = try thisNode(vm, this);
+    if (p.doc.get(here).kind != .document) return vm.throwTypeError("adoptNode: not a document");
+    const v = arg(args, 0);
+    if (!v.isObject() or Vm.asObject(v).class != .dom or Vm.asObject(v).internal(Slot).kind != slot_node) return vm.throwTypeError("adoptNode: not a node");
+    const s = Vm.asObject(v).internal(Slot);
+    if (s.doc == p.cur) {
+        const n = p.doc.get(s.id);
+        if (n.kind == .document) return throwDom(vm, .NotSupportedError, "adoptNode: a document cannot be adopted");
+        if (n.kind == .fragment and n.shadow != null) return throwDom(vm, .HierarchyRequestError, "adoptNode: a shadow root cannot be adopted");
+        p.detachNode(s.id);
+        return v;
+    }
+    _ = p.adoptArg(v) orelse return vm.throwTypeError("adoptNode: not a node");
+    return v;
 }
 
 fn containsNode(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
@@ -4172,6 +4404,11 @@ fn createElement(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Valu
     try checkName(vm, name, false);
     if (p.isHtmlDoc()) for (name) |*c| {
         c.* = std.ascii.toLower(c.*);
+    };
+    // A defined autonomous custom element is constructed now (HTML's
+    // "create an element" with the synchronous flag).
+    if (p.cur == 0 and p.isHtmlDoc()) if (ceLookup(p, name, null)) |di| {
+        if (std.mem.eql(u8, p.ce_defs.items[di].name, name)) return ceCreate(p, di, name);
     };
     const id = try p.doc.createElement(.html, name);
     p.doc.node(id).flags.owns_strings = true; // the name is this node's copy
@@ -4657,7 +4894,11 @@ fn setSrcAttr(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
     const r = try attrSetter(vm, this, "src", arg(args, 0));
-    if (p.doc.get(id).parent != null) p.pending_loads.append(p.a, .{ .doc = p.cur, .id = id }) catch {};
+    // A connected script given a `src` is prepared (§4.12.1.1); a
+    // picture or a frame loads.
+    if (p.doc.isHtml(id, "script")) {
+        p.prepareScript(id);
+    } else if (p.doc.get(id).parent != null) p.pending_loads.append(p.a, .{ .doc = p.cur, .id = id }) catch {};
     return r;
 }
 fn getHtmlFor(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
@@ -5645,6 +5886,12 @@ fn hostLoad(vm: *Vm, referrer: ?[]const u8, specifier_in: []const u8) Error!?js.
     // The page's import map (`<script type="importmap">`), read once:
     // a bare specifier maps by its entry or its longest prefix entry.
     const specifier = try p.mapImport(specifier_in, sa);
+    // A `data:` module is its own text (a saved page inlines its
+    // modules so; `import(script.src)` of one is how it runs them).
+    if (std.ascii.startsWithIgnoreCase(specifier, "data:")) {
+        const d = (url.decodeData(sa, specifier) catch null) orelse return null;
+        return .{ .name = try vm.meta.dupe(u8, specifier), .source = try vm.meta.dupe(u8, d.bytes) };
+    }
     const relative = std.mem.startsWith(u8, specifier, "./") or std.mem.startsWith(u8, specifier, "../") or std.mem.startsWith(u8, specifier, "/");
     const absolute = std.mem.indexOf(u8, specifier, "://") != null;
     if (!relative and !absolute) return null;
@@ -5654,8 +5901,591 @@ fn hostLoad(vm: *Vm, referrer: ?[]const u8, specifier_in: []const u8) Error!?js.
     const abs = u.serialize(sa, true) catch return null;
     const fetch = p.host.fetch orelse return null;
     const text = fetch(p.host.ctx, abs) orelse return null;
-    return .{ .name = try vm.meta.dupe(u8, abs), .source = try vm.meta.dupe(u8, text) };
+    // Compiled where the host put it, then handed back (`Host.release`).
+    return .{ .name = try vm.meta.dupe(u8, abs), .source = @constCast(text), .release = hostLoadRelease };
 }
+
+fn hostLoadRelease(vm: *Vm, source: []u8) void {
+    const p = pageOf(vm);
+    if (p.host.release) |rel| rel(p.host.ctx, source);
+}
+
+// ---------------------------------------------------- custom elements
+//
+// HTML §4.13, natively: the registry (`customElements`), the element
+// definitions, upgrades and the HTML element constructor, and the
+// custom element reactions. A reaction is queued where the DOM changes
+// (an insertion, a removal, an attribute) and run when the native that
+// changed it returns (`Vm.host_reactions`, §4.13.6's [CEReactions]):
+// never inside the tree mutation, always before script sees the
+// result. Only the page's own document has a registry; a frame's realm
+// and a document a script made have none.
+
+/// A custom element definition (§4.13.4).
+const CeDef = struct {
+    name: []u8,
+    /// The element's local name: the name, or for a customized
+    /// built-in the element it extends.
+    local: []u8,
+    ctor: Value,
+    observed: [][]u8,
+    /// connectedCallback, disconnectedCallback, adoptedCallback,
+    /// attributeChangedCallback (undefined when the class has none).
+    callbacks: [4]Value,
+    /// The construction stack (§4.13.5's upgrade): the elements being
+    /// upgraded, innermost last; null once the constructor has taken
+    /// its element ("already constructed").
+    stack: std.ArrayList(?NodeId) = .empty,
+};
+
+const CeKind = enum(u3) { connected, disconnected, adopted, attribute_changed, upgrade, run_script };
+
+const CeReaction = struct {
+    doc: u32,
+    id: NodeId,
+    def: u32,
+    kind: CeKind,
+    /// attributeChangedCallback's name, old and new value (owned).
+    name: ?[]u8 = null,
+    old: ?[]u8 = null,
+    new: ?[]u8 = null,
+};
+
+const CeWait = struct { name: []u8, promise: Value, resolve: Value };
+
+const ce_callback_names = [_][]const u8{ "connectedCallback", "disconnectedCallback", "adoptedCallback", "attributeChangedCallback" };
+
+fn ceInstall(p: *Page) Error!void {
+    const vm = p.vm;
+    const proto = try vm.newObject();
+    const ctor = try vm.newNativeNamed(try vm.str("CustomElementRegistry"), 0, illegalConstructor, Value.undefined_, true);
+    try vm.defineValue(ctor, "prototype", proto.asValue(), .frozen);
+    try vm.defineValue(proto, "constructor", ctor.asValue(), .hidden);
+    _ = try vm.defineNative(proto, "define", 2, ceDefine);
+    _ = try vm.defineNative(proto, "get", 1, ceGet);
+    _ = try vm.defineNative(proto, "getName", 1, ceGetName);
+    _ = try vm.defineNative(proto, "whenDefined", 1, ceWhenDefined);
+    _ = try vm.defineNative(proto, "upgrade", 1, ceUpgradeNative);
+    _ = try vm.objects.defineOwn(proto, .{ .symbol = vm.symbols.to_string_tag }, try vm.str("CustomElementRegistry"), .{ .writable = false, .enumerable = false, .configurable = true });
+    const reg = try vm.objects.create(proto.asValue(), .ordinary, 0);
+    try vm.defineValue(vm.global, "CustomElementRegistry", ctor.asValue(), .hidden);
+    try vm.defineValue(vm.global, "customElements", reg.asValue(), .hidden);
+    p.ce_registry = reg.asValue();
+    vm.host_reactions = hostReactions;
+}
+
+fn illegalConstructor(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
+    return vm.throwTypeError("Illegal constructor");
+}
+
+fn ceTrace(p: *Page, m: *js.heap.Marker) void {
+    m.markValue(p.ce_registry);
+    for (p.ce_defs.items) |d| {
+        m.markValue(d.ctor);
+        for (d.callbacks) |c| m.markValue(c);
+    }
+    for (p.ce_waiting.items) |w| {
+        m.markValue(w.promise);
+        m.markValue(w.resolve);
+    }
+}
+
+fn ceDeinit(p: *Page) void {
+    for (p.ce_defs.items) |*d| {
+        p.a.free(d.name);
+        p.a.free(d.local);
+        for (d.observed) |o| p.a.free(o);
+        p.a.free(d.observed);
+        d.stack.deinit(p.a);
+    }
+    p.ce_defs.deinit(p.a);
+    for (p.ce_reactions.items) |r| ceFreeReaction(p, r);
+    p.ce_reactions.deinit(p.a);
+    for (p.ce_waiting.items) |w| p.a.free(w.name);
+    p.ce_waiting.deinit(p.a);
+}
+
+fn ceFreeReaction(p: *Page, r: CeReaction) void {
+    if (r.name) |s| p.a.free(s);
+    if (r.old) |s| p.a.free(s);
+    if (r.new) |s| p.a.free(s);
+}
+
+/// The definition for an element of `local` (with `is`), if any (§4.13.4
+/// "look up a custom element definition").
+fn ceLookup(p: *const Page, local: []const u8, is: ?[]const u8) ?u32 {
+    for (p.ce_defs.items, 0..) |d, i| {
+        if (!std.mem.eql(u8, d.local, local)) continue;
+        const autonomous = std.mem.eql(u8, d.name, d.local);
+        if (autonomous or (is != null and std.mem.eql(u8, d.name, is.?))) return @intCast(i);
+    }
+    return null;
+}
+
+fn ceLookupCtor(p: *const Page, ctor: Value) ?u32 {
+    for (p.ce_defs.items, 0..) |d, i| if (d.ctor.eqlBits(ctor)) return @intCast(i);
+    return null;
+}
+
+/// The definition of an element already custom (or being upgraded).
+fn ceDefOf(p: *Page, id: NodeId) ?u32 {
+    const n = p.doc.get(id);
+    if (n.kind != .element or n.namespace != .html) return null;
+    return ceLookup(p, n.name, p.doc.getAttr(id, "is"));
+}
+
+fn ceEnqueue(p: *Page, r: CeReaction) void {
+    p.ce_reactions.append(p.a, r) catch {
+        ceFreeReaction(p, r);
+        return;
+    };
+    p.vm.reaction_count = @intCast(p.ce_reactions.items.len);
+}
+
+/// §4.13.6 "try to upgrade an element": a definition for it queues its
+/// upgrade.
+fn ceTryUpgrade(p: *Page, id: NodeId) void {
+    if (p.cur != 0 or p.ce_defs.items.len == 0) return;
+    const n = p.doc.get(id);
+    if (n.kind != .element or n.flags.ce != .none) return;
+    const di = ceDefOf(p, id) orelse return;
+    ceEnqueue(p, .{ .doc = p.cur, .id = id, .def = di, .kind = .upgrade });
+}
+
+/// §4.13.6 "enqueue a custom element callback reaction", for an element
+/// that is custom (or, `force`, being upgraded).
+fn ceEnqueueCallback(p: *Page, id: NodeId, kind: CeKind, attr: ?[]const u8, old: ?[]const u8, new: ?[]const u8, force: bool) void {
+    if (p.cur != 0) return;
+    const n = p.doc.get(id);
+    if (!force and n.flags.ce != .custom) return;
+    const di = ceDefOf(p, id) orelse return;
+    const d = p.ce_defs.items[di];
+    if (d.callbacks[@intFromEnum(kind)].isUndefined()) return;
+    if (kind == .attribute_changed) {
+        const name = attr orelse return;
+        const seen = for (d.observed) |o| {
+            if (std.mem.eql(u8, o, name)) break true;
+        } else false;
+        if (!seen) return;
+    }
+    var r: CeReaction = .{ .doc = p.cur, .id = id, .def = di, .kind = kind };
+    if (attr) |s| r.name = p.a.dupe(u8, s) catch return;
+    if (old) |s| r.old = p.a.dupe(u8, s) catch null;
+    if (new) |s| r.new = p.a.dupe(u8, s) catch null;
+    ceEnqueue(p, r);
+}
+
+/// Whether an attribute change on `id` is one a callback watches: the
+/// caller then keeps the old value for the reaction.
+fn ceObserves(p: *Page, id: NodeId, name: []const u8) bool {
+    if (p.cur != 0 or p.ce_defs.items.len == 0) return false;
+    if (p.doc.get(id).flags.ce != .custom) return false;
+    const di = ceDefOf(p, id) orelse return false;
+    const d = p.ce_defs.items[di];
+    if (d.callbacks[3].isUndefined()) return false;
+    for (d.observed) |o| if (std.mem.eql(u8, o, name)) return true;
+    return false;
+}
+
+/// The custom elements under `root` (inclusive, the shadow trees
+/// included) that are now connected hear of it; the rest try to
+/// upgrade (§4.2.3's insertion steps).
+fn ceConnected(p: *Page, root: NodeId) void {
+    if (p.cur != 0 or p.ce_defs.items.len == 0) return;
+    var it = ShadowWalk.init(p.doc, root);
+    while (it.next()) |id| {
+        const n = p.doc.get(id);
+        if (n.kind != .element) continue;
+        if (n.flags.ce == .custom) ceEnqueueCallback(p, id, .connected, null, null, null, false) else ceTryUpgrade(p, id);
+    }
+}
+
+/// The custom elements under `root` (inclusive) leaving the document.
+fn ceDisconnected(p: *Page, root: NodeId) void {
+    if (p.cur != 0 or p.ce_defs.items.len == 0) return;
+    var it = ShadowWalk.init(p.doc, root);
+    while (it.next()) |id| {
+        if (p.doc.get(id).flags.ce == .custom) ceEnqueueCallback(p, id, .disconnected, null, null, null, false);
+    }
+}
+
+/// `Vm.host_reactions`: a native returned with reactions queued since
+/// `base`; run them, element by element in the order the elements were
+/// first queued (§4.13.6 "invoke custom element reactions").
+fn hostReactions(vm: *Vm, base: u32) void {
+    const p: *Page = @ptrCast(@alignCast(vm.host_data orelse return));
+    p.runReactions(base);
+}
+
+/// Every reaction still queued (a microtask checkpoint with no native
+/// on the stack: the backup element queue's job).
+fn ceFlush(p: *Page) void {
+    if (p.vm.depth != 0 or p.ce_reactions.items.len == 0) return;
+    p.runReactions(0);
+}
+
+fn ceRunOne(p: *Page, r: CeReaction) void {
+    const vm = p.vm;
+    p.switchTo(r.doc);
+    if (r.id >= p.doc.nodes.len or p.doc.get(r.id).flags.freed) return;
+    if (r.kind == .run_script) {
+        // An inline script a script inserted: it runs now, in the realm
+        // of its document.
+        const saved_realm = vm.realm;
+        defer vm.switchRealm(saved_realm);
+        if (p.docs.items[r.doc].realm) |rr| vm.switchRealm(rr);
+        p.runScriptElement(r.id);
+        return;
+    }
+    if (r.def >= p.ce_defs.items.len) return;
+    if (r.kind == .upgrade) {
+        ceUpgradeElement(p, r.id, r.def) catch |e| {
+            // The element's queue goes with the failure.
+            var i: usize = 0;
+            while (i < p.ce_reactions.items.len) {
+                const q = p.ce_reactions.items[i];
+                if (q.doc == r.doc and q.id == r.id) {
+                    ceFreeReaction(p, p.ce_reactions.orderedRemove(i));
+                } else i += 1;
+            }
+            vm.reaction_count = @intCast(p.ce_reactions.items.len);
+            p.reportError(e, "a custom element's constructor");
+        };
+        return;
+    }
+    const cb = p.ce_defs.items[r.def].callbacks[@intFromEnum(r.kind)];
+    if (!vm.isCallable(cb)) return;
+    const this = p.wrapValue(r.id) catch return;
+    var args: [4]Value = .{ Value.undefined_, Value.null_, Value.null_, Value.null_ };
+    var argc: usize = 0;
+    if (r.kind == .attribute_changed) {
+        args[0] = vm.str(r.name orelse "") catch return;
+        args[1] = if (r.old) |s| (vm.str(s) catch return) else Value.null_;
+        args[2] = if (r.new) |s| (vm.str(s) catch return) else Value.null_;
+        args[3] = Value.null_;
+        argc = 4;
+    }
+    _ = vm.call(cb, this, args[0..argc]) catch |e| p.reportError(e, ce_callback_names[@intFromEnum(r.kind)]);
+}
+
+/// §4.13.5 "upgrade an element".
+fn ceUpgradeElement(p: *Page, id: NodeId, di: u32) Error!void {
+    const vm = p.vm;
+    const n = p.doc.node(id);
+    if (n.flags.ce != .none) return;
+    n.flags.ce = .failed;
+    // The attributes as they are, and the connection, are reactions of
+    // their own, run after the constructor (the element's queue).
+    {
+        var names: std.ArrayList([]u8) = .empty;
+        defer {
+            for (names.items) |s| p.a.free(s);
+            names.deinit(p.a);
+        }
+        for (p.doc.get(id).attrs.items) |at| try names.append(p.a, try p.a.dupe(u8, at.name));
+        for (names.items) |nm| ceEnqueueCallback(p, id, .attribute_changed, nm, null, p.doc.getAttr(id, nm), true);
+    }
+    if (isConnected(p.doc, id)) ceEnqueueCallback(p, id, .connected, null, null, null, true);
+    const w = try p.wrap(id);
+    const mark = vm.heap.tempMark();
+    defer vm.heap.tempRelease(mark);
+    vm.heap.tempPush(w.cell());
+    try p.ce_defs.items[di].stack.append(p.a, id);
+    p.doc.node(id).flags.ce = .precustomized;
+    const ctor = p.ce_defs.items[di].ctor;
+    const result = vm.construct(ctor, &.{}, ctor);
+    // `define` may not run inside a constructor, so the list holds still.
+    _ = p.ce_defs.items[di].stack.pop();
+    p.switchTo(0);
+    const got = result catch |e| {
+        p.doc.node(id).flags.ce = .failed;
+        return e;
+    };
+    if (!got.eqlBits(w.asValue())) {
+        p.doc.node(id).flags.ce = .failed;
+        return vm.throwTypeError("a custom element's constructor did not return the element it upgraded");
+    }
+    p.doc.node(id).flags.ce = .custom;
+    // `:defined` matches it now.
+    p.touch();
+}
+
+/// The HTML element constructor (§3.2.3): `super()` from a custom
+/// element's class. Upgrading, it hands back the element on top of the
+/// definition's construction stack; else it makes a new element.
+fn htmlElementConstruct(p: *Page, new_target: Value, iface: usize) Error!Value {
+    const vm = p.vm;
+    if (!new_target.isObject() or Vm.asObject(new_target) == p.ctorsOf()[iface]) return vm.throwTypeError("Illegal constructor");
+    p.switchTo(0);
+    const di = ceLookupCtor(p, new_target) orelse return vm.throwTypeError("Illegal constructor: the class is not a defined custom element");
+    const d = &p.ce_defs.items[di];
+    const autonomous = std.mem.eql(u8, d.name, d.local);
+    if (autonomous and iface != I.html_element) return vm.throwTypeError("Illegal constructor: an autonomous custom element extends HTMLElement");
+    var proto = try vm.get(Vm.asObject(new_target), .{ .atom = try vm.atom("prototype") }, new_target);
+    if (!proto.isObject()) proto = p.protos[iface].asValue();
+    if (d.stack.items.len == 0) {
+        // `new C()` or `document.createElement`: a fresh element, custom.
+        const id = try p.doc.createElement(.html, try p.doc.a.dupe(u8, d.local));
+        p.doc.node(id).flags.owns_strings = true;
+        if (!autonomous) try p.doc.setAttr(id, try p.doc.a.dupe(u8, "is"), try p.doc.a.dupe(u8, d.name));
+        p.doc.node(id).flags.ce = .custom;
+        const w = try p.wrap(id);
+        _ = try vm.setPrototypeOf(w, proto);
+        return w.asValue();
+    }
+    const top = d.stack.items[d.stack.items.len - 1] orelse return throwDom(vm, .InvalidStateError, "the custom element was already constructed");
+    const w = try p.wrap(top);
+    _ = try vm.setPrototypeOf(w, proto);
+    d.stack.items[d.stack.items.len - 1] = null;
+    return w.asValue();
+}
+
+/// `document.createElement` of a defined autonomous custom element
+/// (§4.13 "create an element", synchronous): its constructor runs now;
+/// what it hands back must be a fresh element of that name, and a throw
+/// leaves an HTMLUnknownElement marked failed, the error reported.
+fn ceCreate(p: *Page, di: u32, name: []const u8) Error!Value {
+    const vm = p.vm;
+    const ctor = p.ce_defs.items[di].ctor;
+    const ok: Error!Value = blk: {
+        const v = vm.construct(ctor, &.{}, ctor) catch |e| break :blk e;
+        p.switchTo(0);
+        const id = p.nodeOfValue(v) orelse break :blk vm.throwTypeError("a custom element's constructor did not return an element");
+        const n = p.doc.get(id);
+        if (n.kind != .element or n.attrs.items.len > 0 or n.first_child != null or n.parent != null or !std.mem.eql(u8, n.name, name))
+            break :blk throwDom(vm, .NotSupportedError, "a custom element's constructor must return a new, empty element of its name");
+        break :blk v;
+    };
+    return ok catch |e| {
+        if (e == error.OutOfMemory) return e;
+        p.reportError(e, "a custom element's constructor");
+        p.switchTo(0);
+        const id = try p.doc.createElement(.html, try p.doc.a.dupe(u8, name));
+        p.doc.node(id).flags.owns_strings = true;
+        p.doc.node(id).flags.ce = .failed;
+        return p.wrapValue(id);
+    };
+}
+
+fn ceDefine(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    p.switchTo(0);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const name = try strArg(vm, arg(args, 0), sc.a());
+    const ctor = arg(args, 1);
+    if (!vm.isConstructor(ctor)) return vm.throwTypeError("customElements.define: the constructor is not a constructor");
+    if (!dom.validCustomName(name)) return throwDom(vm, .SyntaxError, "customElements.define: not a valid custom element name");
+    for (p.ce_defs.items) |d| {
+        if (std.mem.eql(u8, d.name, name)) return throwDom(vm, .NotSupportedError, "customElements.define: the name has already been defined");
+        if (d.ctor.eqlBits(ctor)) return throwDom(vm, .NotSupportedError, "customElements.define: the constructor has already been defined");
+    }
+    var local: []const u8 = name;
+    const opts = arg(args, 2);
+    if (opts.isObject()) {
+        const ext = try vm.get(Vm.asObject(opts), .{ .atom = try vm.atom("extends") }, opts);
+        if (!ext.isUndefined()) {
+            const e = try strArg(vm, ext, sc.a());
+            if (dom.validCustomName(e)) return throwDom(vm, .NotSupportedError, "customElements.define: extends names a custom element");
+            for (e) |*c| c.* = std.ascii.toLower(c.*);
+            local = e;
+        }
+    }
+    if (p.ce_defining) return throwDom(vm, .NotSupportedError, "customElements.define: a definition is already being made");
+    p.ce_defining = true;
+    defer p.ce_defining = false;
+    const proto = try vm.get(Vm.asObject(ctor), .{ .atom = try vm.atom("prototype") }, ctor);
+    if (!proto.isObject()) return vm.throwTypeError("customElements.define: the constructor's prototype is not an object");
+    var callbacks: [4]Value = @splat(Value.undefined_);
+    for (ce_callback_names, 0..) |cn, k| {
+        const v = try vm.get(Vm.asObject(proto), .{ .atom = try vm.atom(cn) }, proto);
+        if (!v.isUndefined() and !vm.isCallable(v)) return vm.throwTypeError("customElements.define: a lifecycle callback is not a function");
+        callbacks[k] = v;
+    }
+    const mark = vm.heap.tempMark();
+    defer vm.heap.tempRelease(mark);
+    for (callbacks) |c| if (c.isCell()) vm.heap.tempPush(c.asCell());
+    var observed: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (observed.items) |o| p.a.free(o);
+        observed.deinit(p.a);
+    }
+    if (!callbacks[3].isUndefined()) {
+        const oa = try vm.get(Vm.asObject(ctor), .{ .atom = try vm.atom("observedAttributes") }, ctor);
+        if (!oa.isUndefined()) {
+            var list: std.ArrayList(Value) = .empty;
+            defer list.deinit(vm.meta);
+            try vm.iterableToList(oa, &list);
+            for (list.items) |v| try observed.append(p.a, try strArg(vm, v, p.a));
+        }
+    }
+    // Read as the specification reads them (a getter may throw); not used.
+    _ = try vm.get(Vm.asObject(ctor), .{ .atom = try vm.atom("disabledFeatures") }, ctor);
+    _ = try vm.get(Vm.asObject(ctor), .{ .atom = try vm.atom("formAssociated") }, ctor);
+    const d: CeDef = .{
+        .name = try p.a.dupe(u8, name),
+        .local = try p.a.dupe(u8, local),
+        .ctor = ctor,
+        .observed = try observed.toOwnedSlice(p.a),
+        .callbacks = callbacks,
+    };
+    try p.ce_defs.append(p.a, d);
+    const di: u32 = @intCast(p.ce_defs.items.len - 1);
+    // The elements already in the document, in shadow-including tree
+    // order, upgrade (when `define` returns).
+    var it = ShadowWalk.init(p.doc, dom.document_id);
+    while (it.next()) |id| {
+        const n = p.doc.get(id);
+        if (n.kind != .element or n.namespace != .html or n.flags.ce != .none) continue;
+        if (ceLookup(p, n.name, p.doc.getAttr(id, "is")) != di) continue;
+        ceEnqueue(p, .{ .doc = 0, .id = id, .def = di, .kind = .upgrade });
+    }
+    // whenDefined's promises for the name.
+    var i: usize = 0;
+    while (i < p.ce_waiting.items.len) {
+        const w = p.ce_waiting.items[i];
+        if (std.mem.eql(u8, w.name, name)) {
+            _ = p.ce_waiting.orderedRemove(i);
+            p.a.free(w.name);
+            _ = try vm.call(w.resolve, Value.undefined_, &.{ctor});
+        } else i += 1;
+    }
+    return Value.undefined_;
+}
+
+fn ceGet(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const name = try strArg(vm, arg(args, 0), sc.a());
+    for (p.ce_defs.items) |d| if (std.mem.eql(u8, d.name, name)) return d.ctor;
+    return Value.undefined_;
+}
+
+fn ceGetName(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const di = ceLookupCtor(p, arg(args, 0)) orelse return Value.null_;
+    return jsStr(vm, p.ce_defs.items[di].name);
+}
+
+fn ceWhenDefined(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const name = try strArg(vm, arg(args, 0), sc.a());
+    const cap = try js.builtins.promise.newCapability(vm, vm.intrinsics.promise_ctor.asValue());
+    if (!dom.validCustomName(name)) {
+        _ = try vm.call(cap.reject, Value.undefined_, &.{try domException(vm, "SyntaxError", "whenDefined: not a valid custom element name")});
+        return cap.promise;
+    }
+    for (p.ce_defs.items) |d| if (std.mem.eql(u8, d.name, name)) {
+        _ = try vm.call(cap.resolve, Value.undefined_, &.{d.ctor});
+        return cap.promise;
+    };
+    // One promise per name, as the map in the specification keeps.
+    for (p.ce_waiting.items) |w| if (std.mem.eql(u8, w.name, name)) return w.promise;
+    try p.ce_waiting.append(p.a, .{ .name = try p.a.dupe(u8, name), .promise = cap.promise, .resolve = cap.resolve });
+    return cap.promise;
+}
+
+fn ceUpgradeNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const root = p.nodeSwitching(arg(args, 0)) orelse return vm.throwTypeError("customElements.upgrade: not a node");
+    var it = ShadowWalk.init(p.doc, root);
+    while (it.next()) |id| ceTryUpgrade(p, id);
+    return Value.undefined_;
+}
+
+/// Whether `id` is connected: its shadow-including root is the document.
+fn isConnected(doc: *const dom.Document, id: NodeId) bool {
+    var cur: NodeId = id;
+    while (true) {
+        const n = doc.get(cur);
+        if (n.parent) |par| {
+            cur = par;
+            continue;
+        }
+        if (n.kind == .fragment) if (n.shadow) |host| {
+            cur = host;
+            continue;
+        };
+        return cur == dom.document_id;
+    }
+}
+
+/// Shadow-including tree order under a root (the root first): a host's
+/// shadow root and its tree come right after the host, before its
+/// children (DOM §4.2.2.1's shadow-including preorder).
+const ShadowWalk = struct {
+    doc: *const dom.Document,
+    stack: [64]NodeId = undefined,
+    depth: usize = 0,
+    root: NodeId,
+    cur: ?NodeId,
+    started: bool = false,
+
+    fn init(doc: *const dom.Document, root: NodeId) ShadowWalk {
+        return .{ .doc = doc, .root = root, .cur = root };
+    }
+
+    fn next(w: *ShadowWalk) ?NodeId {
+        if (!w.started) {
+            w.started = true;
+            return w.cur;
+        }
+        const cur = w.cur orelse return null;
+        const d = w.doc;
+        const n = d.get(cur);
+        // Into the shadow tree first, then the children.
+        if (n.kind == .element) if (n.shadow) |sr| if (w.depth < w.stack.len) {
+            w.stack[w.depth] = cur;
+            w.depth += 1;
+            w.cur = sr;
+            return sr;
+        };
+        return w.after(cur, true);
+    }
+
+    /// The node after `cur` in the walk: its first child (when `down`),
+    /// else the next sibling of it or of an ancestor, climbing out of a
+    /// shadow tree back to its host's children.
+    fn after(w: *ShadowWalk, cur: NodeId, down: bool) ?NodeId {
+        const d = w.doc;
+        if (down) if (d.get(cur).first_child) |c| {
+            w.cur = c;
+            return c;
+        };
+        var up: NodeId = cur;
+        while (true) {
+            if (up == w.root) {
+                w.cur = null;
+                return null;
+            }
+            const un = d.get(up);
+            if (un.next) |nx| {
+                w.cur = nx;
+                return nx;
+            }
+            if (un.parent) |par| {
+                up = par;
+                continue;
+            }
+            // The top of a shadow tree: back to its host's children.
+            if (w.depth > 0 and un.kind == .fragment and un.shadow != null) {
+                w.depth -= 1;
+                const host = w.stack[w.depth];
+                if (d.get(host).first_child) |c| {
+                    w.cur = c;
+                    return c;
+                }
+                up = host;
+                continue;
+            }
+            w.cur = null;
+            return null;
+        }
+    }
+};
 
 // ------------------------------------------------------------- tables
 
@@ -7758,6 +8588,28 @@ fn bpCompare(doc: *const dom.Document, a: NodeId, ao: usize, b: NodeId, bo: usiz
     return treeOrder(doc, a, b);
 }
 
+/// DOM Parsing §7.1 `createContextualFragment(markup)`: the markup
+/// parsed as a fragment in the context of the range's start (its
+/// element, or a text's parent; the body for the document). Unlike
+/// `innerHTML`'s, its scripts are not marked started: inserted, they run.
+fn rangeCreateContextualFragment(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const o = try thisRange(vm, this);
+    const st = try rangeState(vm, o.asValue());
+    var ctx: NodeId = st.sc;
+    const k = p.doc.get(ctx).kind;
+    if (k != .element) ctx = if (k == .document or k == .fragment) bodyOrDocument(p) else (p.doc.get(ctx).parent orelse bodyOrDocument(p));
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const markup = try strArg(vm, arg(args, 0), sc.a());
+    const frag = try parseInto(p, markup, ctx);
+    var w = p.doc.walk(frag);
+    while (w.next()) |id| if (p.doc.isHtml(id, "script")) {
+        p.doc.node(id).flags.script_started = false;
+    };
+    return p.wrapValue(frag);
+}
+
 fn rangeStartContainer(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     return slotGet(vm, try thisRange(vm, this), "__sc");
 }
@@ -9435,4 +10287,107 @@ test "script: the wrappers survive a collection at every safe point" {
     try std.testing.expectEqualStrings("yes", tp.doc.getAttr(div, "clicked").?);
     try std.testing.expectEqualStrings("log:202 true n1\n", tp.host.lines.items);
     try std.testing.expect(tp.vm.heap.collections > 0);
+}
+
+test "script: custom elements upgrade, construct and hear their reactions when the operation ends" {
+    // HTML §4.13: the parser's elements upgrade in document order when
+    // their definition arrives; createElement constructs at once; each
+    // callback runs after the DOM operation that caused it and before
+    // the script sees the operation return.
+    const tp = try TestPage.open(
+        \\<body><x-a id=one data-k=1></x-a><div><x-a id=two></x-a></div><x-b id=early></x-b><script>
+        \\  var out = [];
+        \\  var log = function (s) { out.push(s); };
+        \\  log('undef:' + document.querySelectorAll(':not(:defined)').length);
+        \\  class A extends HTMLElement {
+        \\    static get observedAttributes() { return ['data-k']; }
+        \\    constructor() { super(); this.made = true; log('ctor:' + (this.id || '?')); }
+        \\    connectedCallback() { log('conn:' + this.id); }
+        \\    disconnectedCallback() { log('disc:' + this.id); }
+        \\    attributeChangedCallback(n, o, v) { log('attr:' + this.id + ':' + n + ':' + o + '>' + v); }
+        \\  }
+        \\  customElements.whenDefined('x-a').then(function (c) { log('when:' + (c === A)); });
+        \\  customElements.define('x-a', A);
+        \\  log('defined:' + (customElements.get('x-a') === A) + ':' + customElements.getName(A));
+        \\  var one = document.getElementById('one');
+        \\  log('proto:' + (one instanceof A) + ':' + one.made + ':' + one.matches(':defined'));
+        \\  one.setAttribute('data-k', '2');
+        \\  log('after-set');
+        \\  one.setAttribute('title', 'not watched');
+        \\  var c = document.createElement('x-a');
+        \\  log('created:' + (c instanceof A) + ':' + c.made);
+        \\  c.id = 'three';
+        \\  document.body.appendChild(c);
+        \\  log('appended');
+        \\  c.remove();
+        \\  log('removed');
+        \\  var host = document.createElement('div');
+        \\  host.innerHTML = '<x-a id=four></x-a>';
+        \\  log('detached:' + (host.firstChild instanceof A));
+        \\  document.body.appendChild(host);
+        \\  log('inner:' + (host.firstChild instanceof A));
+        \\  var n = new A();
+        \\  log('new:' + n.localName + ':' + n.made);
+        \\  var clone = one.cloneNode();
+        \\  log('clone:' + (clone instanceof A));
+        \\  try { customElements.define('x-a', class extends HTMLElement {}); } catch (e) { log('dup:' + e.name); }
+        \\  try { customElements.define('nohyphen', class extends HTMLElement {}); } catch (e) { log('bad:' + e.name); }
+        \\  try { new HTMLElement(); } catch (e) { log('illegal:' + e.name); }
+        \\  customElements.define('x-b', class extends HTMLElement { constructor() { super(); throw new Error('boom'); } });
+        \\  log('failed:' + document.getElementById('early').matches(':defined'));
+        \\  window.report = function () { console.log(out.join(' ')); };
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    tp.page.runSource("report()", "check");
+    try std.testing.expect(std.mem.startsWith(u8, tp.host.lines.items, "err:script: uncaught Error: boom"));
+    const want = "undef:3 ctor:one attr:one:data-k:null>1 conn:one ctor:two conn:two defined:true:x-a proto:true:true:true attr:one:data-k:1>2 after-set ctor:? created:true:true conn:three appended disc:three removed detached:false ctor:four conn:four inner:true ctor:? new:x-a:true ctor:one attr:one:data-k:null>2 clone:true dup:NotSupportedError bad:SyntaxError illegal:TypeError failed:false when:true\n";
+    const at = std.mem.indexOf(u8, tp.host.lines.items, "log:") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(want, tp.host.lines.items[at + 4 ..]);
+}
+
+test "script: scripts a script inserts run, a src or a module on the next turn, then hear load or error" {
+    // HTML §4.12.1.1: an inline classic script runs as its insertion
+    // returns; a `src` or module script from the loop's next turn, in
+    // order, then `load` (or `error`); one `innerHTML` made never runs;
+    // a `data:` module is importable (a saved page's inlined modules).
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  var out = [];
+        \\  var s = document.createElement('script');
+        \\  s.textContent = "out.push('inline:' + (document.currentScript === s));";
+        \\  document.body.appendChild(s);
+        \\  out.push('after-inline');
+        \\  var c = document.createElement('script');
+        \\  c.onload = function () { out.push('load:' + fromClassic); };
+        \\  c.src = 'classic.js';
+        \\  document.body.appendChild(c);
+        \\  out.push('queued:' + typeof fromClassic);
+        \\  var m = document.createElement('script');
+        \\  m.type = 'module';
+        \\  m.src = 'lib/greet.js';
+        \\  m.addEventListener('load', function () { out.push('module-load'); });
+        \\  document.body.appendChild(m);
+        \\  var bad = document.createElement('script');
+        \\  bad.src = 'nowhere.js';
+        \\  bad.onerror = function () { out.push('error'); };
+        \\  document.body.appendChild(bad);
+        \\  var d = document.createElement('div');
+        \\  d.innerHTML = "<script>out.push('never')<\/script>";
+        \\  document.body.appendChild(d);
+        \\  document.body.appendChild(s);
+        \\  import('data:text/javascript,export const v = 41 + 1;').then(function (ns) { out.push('data:' + ns.v); });
+        \\  window.report = function () { console.log(out.join(' ')); };
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    while (tp.page.nextDue()) |due| {
+        tp.page.fake_now = due;
+        _ = tp.page.runDue(due);
+    }
+    tp.page.runSource("report()", "check");
+    const at = std.mem.indexOf(u8, tp.host.lines.items, "log:") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("inline:true after-inline queued:undefined data:42 load:classic module-load error\n", tp.host.lines.items[at + 4 ..]);
 }

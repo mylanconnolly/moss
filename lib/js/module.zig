@@ -38,7 +38,21 @@ const strValue = Vm.strValue;
 
 /// What the host returns for a specifier: the canonical name (the key
 /// under which the module is remembered) and the source text.
-pub const Loaded = struct { name: []u8, source: []u8 };
+/// What a host's loader found: the canonical name (the engine's to
+/// free) and the source text — the engine's to free too, unless the
+/// host lends its own buffer and says how to give it back (`release`):
+/// a page's fetched module is read where it landed, not copied into
+/// the bookkeeping heap first (a 4.5 MB bundle was held three times).
+pub const Loaded = struct {
+    name: []u8,
+    source: []u8,
+    release: ?*const fn (vm: *Vm, source: []u8) void = null,
+
+    fn free(l: Loaded, vm: *Vm) void {
+        vm.meta.free(l.name);
+        if (l.release) |r| r(vm, l.source) else vm.meta.free(l.source);
+    }
+};
 pub const HostLoad = *const fn (vm: *Vm, referrer: ?[]const u8, specifier: []const u8) Error!?Loaded;
 
 /// An import binding's indirection (heap kind `.binding`).
@@ -141,7 +155,9 @@ pub const Module = struct {
 pub fn create(vm: *Vm, name: []const u8, source: []const u8) Error!*Module {
     if (vm.modules.get(name)) |m| return m;
     const m = try vm.meta.create(Module);
-    m.* = .{ .name = try vm.meta.dupe(u8, name), .source = try vm.meta.dupe(u8, source), .arena = std.heap.ArenaAllocator.init(vm.meta) };
+    // The source is read where the caller has it: the parse and the
+    // compile both finish here, and the code keeps its own copy.
+    m.* = .{ .name = try vm.meta.dupe(u8, name), .source = &.{}, .arena = std.heap.ArenaAllocator.init(vm.meta) };
     errdefer {
         m.deinit(vm.meta);
         vm.meta.destroy(m);
@@ -150,20 +166,18 @@ pub fn create(vm: *Vm, name: []const u8, source: []const u8) Error!*Module {
     // is small compared to running it).
     var arena = @import("scratch.zig").ChunkArena.init(vm.compile_scratch orelse vm.meta, compiler.scratch_chunk);
     defer arena.deinit();
-    const prog = parser.parse(arena.allocator(), m.source, .{ .module = true, .lazy = true, .scratch_arena = &arena }) catch |e| switch (e) {
+    const prog = parser.parse(arena.allocator(), source, .{ .module = true, .lazy = true, .scratch_arena = &arena }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SyntaxError => return vm.throwSyntaxError(compiler.last_error),
     };
     try collectEntries(vm, m, prog);
-    m.code = compiler.compile(vm.meta, &vm.heap, &vm.strings, m.source, .{ .module = true, .name = m.name, .module_record = m, .scratch = vm.compile_scratch }) catch |e| switch (e) {
+    // The entries' tree goes before the compile parses again.
+    arena.deinit();
+    arena = @import("scratch.zig").ChunkArena.init(vm.compile_scratch orelse vm.meta, compiler.scratch_chunk);
+    m.code = compiler.compile(vm.meta, &vm.heap, &vm.strings, source, .{ .module = true, .name = m.name, .module_record = m, .scratch = vm.compile_scratch }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SyntaxError => return vm.throwSyntaxError(compiler.last_error),
     };
-    // The code keeps the text (a function's `toString`); the record's
-    // copy has served (a site's two megabytes of modules were held
-    // twice, 2026-09-28).
-    vm.meta.free(m.source);
-    m.source = &.{};
     // Remembered only once it exists in full: a failed parse leaves no trace.
     m.index = @intCast(vm.modules.count());
     try vm.modules.put(vm.meta, m.name, m);
@@ -271,10 +285,7 @@ fn loadTree(vm: *Vm, m: *Module) Error!void {
             const msg = std.fmt.bufPrint(&buf, "Cannot find module '{s}'", .{spec}) catch "Cannot find module";
             return vm.throwSyntaxError(msg);
         };
-        defer {
-            vm.meta.free(loaded.name);
-            vm.meta.free(loaded.source);
-        }
+        defer loaded.free(vm);
         const dep = try createTyped(vm, loaded.name, loaded.source, m.request_types.items[i]);
         m.resolved.items[i] = dep;
         if (dep.status == .new) try loadTree(vm, dep);
@@ -764,10 +775,7 @@ fn dynamicImportInner(vm: *Vm, referrer: ?[]const u8, specifier: Value, options:
         const msg = std.fmt.bufPrint(&buf, "Cannot find module '{s}'", .{spec}) catch "Cannot find module";
         return vm.throwSyntaxError(msg);
     };
-    defer {
-        vm.meta.free(loaded.name);
-        vm.meta.free(loaded.source);
-    }
+    defer loaded.free(vm);
     const m = try createTyped(vm, loaded.name, loaded.source, type_attr);
     try link(vm, m);
     const p = try evaluate(vm, m);
