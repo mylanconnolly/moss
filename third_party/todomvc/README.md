@@ -56,16 +56,15 @@ stylesheets (todomvc-app-css), as the example ships them.
     Attribution 4.0, © Sindre Sorhus), `todomvc-common.MIT` (© TasteJS),
     `classnames.MIT` (© Jed Watson), `director.MIT` (© Charlie Robbins,
     Paolo Fragomeni and contributors);
-  - the standard licence text with the project's copyright notice, for
-    the libraries whose own LICENSE file is not in the clone and could
-    not be fetched (the download was scoped to the one clone):
-    `react.MIT`, `react-router.MIT`, `vue.MIT`, `vue-router.MIT`,
-    `svelte.MIT`, `preact.MIT`, `jquery.MIT`, `underscore.MIT`,
-    `backbone.MIT` (all MIT) and `lit.BSD-3-Clause` (BSD 3-Clause, ©
-    Google LLC). The licences are the ones each project declares (and
-    its bundle's header where it kept one); the notices should be
-    checked against the upstream LICENSE files when they are next at
-    hand.
+  - verbatim from each project's own repository, its default branch
+    on 2026-12-17 (the LICENSE file is not in the TodoMVC clone):
+    `react.MIT` (facebook/react), `react-router.MIT`
+    (remix-run/react-router), `vue.MIT` (vuejs/core), `vue-router.MIT`
+    (vuejs/router), `svelte.MIT` (sveltejs/svelte), `preact.MIT`
+    (preactjs/preact), `jquery.MIT` (jquery/jquery), `underscore.MIT`
+    and `backbone.MIT` (jashkenas), `lit.BSD-3-Clause` (lit/lit). The
+    bundles here are older releases than those branches; the licences
+    are the same, a notice's years may differ.
 
 The stylesheets are CC-BY-4.0: credit to Sindre Sorhus and the TodoMVC
 team, as above; moss uses them unmodified, for the corpus's visibility

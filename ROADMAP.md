@@ -2584,10 +2584,7 @@ not fix, each verified by reading:
   stays); `hashchange` fires at once rather than as a queued task;
   named elements are not window properties. No browser drill loads an
   app (they change no title; the runner has no in-page coordinates to
-  type into). Upstream licence files for React, Vue, Svelte, Preact,
-  Lit, jQuery, Underscore and Backbone were not in the clone: the
-  standard texts with each project's notice stand in
-  (`third_party/todomvc/README.md`); check them against upstream.
+  type into).
 - **Web components, what Reddit's front page still lacks (2026-12-17;
   DESIGN, "A site built of web components").** The 32 MB bookkeeping
   heap: the page's scripts leave 22 MB live with the heap's top at its
