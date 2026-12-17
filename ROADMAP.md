@@ -31,7 +31,8 @@ list, followed by the story of what has **Landed** since.
 | Namespaces | Per-process, Plan 9 style: a process's filesystem *is* the directory caps it was handed; its network *is* the network-service cap it was handed (or a filtered proxy, or nothing). | The empty sandbox is the zero value. |
 | Init | Two layers: a tiny, near-finished **root task** (dispenses boot resources, supervises only init) and a replaceable, restartable **init service** with no special kernel status. Init = capability wiring + supervision + lazy start. | Init crashing must not take the resource ledger with it; no PID-1 mystique. |
 | Filesystem hierarchy | Organized by **lifecycle and ownership**, never file type: `boot/` (immutable boot image), `img/` (immutable images, future), `conf/` (admin-written config), `state/<service>/` (private mutable state), `data/` (shared-by-grant payload), `volatile/<service>/` (cleared each boot). The hierarchy is the default view-grant policy: a service gets `state/X` + `volatile/X` rw and `conf/X` ro as separate derived views — isolation by construction, not discipline. No shared /tmp, ever. | FHS's failure modes are lifecycle confusion; capability views make the clean split enforceable for free. |
-| GUI input | Plain Tab belongs to the focused window (widget traversal, terminal completion); Alt-Tab is the compositor's and cycles windows, bringing the one it switches to forward (2026-12-10) and restoring a minimized one. (Landed 2026-09-11; recorded here 2026-09-16.) | A key the compositor steals is a key no application can rely on; one reserved chord keeps every other one predictable. |
+| GUI input | Plain Tab belongs to the focused window (widget traversal, terminal completion); Alt-Tab is the compositor's and walks windows most recently used first, bringing the one it switches to forward (2026-12-10) and restoring a minimized one; releasing Alt commits the walk (2026-12-17). (Landed 2026-09-11; recorded here 2026-09-16.) | A key the compositor steals is a key no application can rely on; one reserved chord keeps every other one predictable. |
+| The keyboard (decided 2026-12-17) | **A seat keyboard service owns what a key means; drivers own only their devices.** (1) Privacy: no domain but the device's driver, the seat (keysvc and the compositor) and the focused application ever sees that application's keystrokes; composition (stage 2) runs as a library in the domain that owns the field — no input-method process. (2) `keysvc`, a system domain between the drivers and the compositor, owns layout, modifiers, repeat, dead keys and Compose, the shortcut table, the accessibility filters and the lights; drivers emit raw `{evdev code, down/up}`; several keyboards are one seat; layouts are data; a session push at sign-in and a revert at logout; `keyboard_control` only to the session's shell, top bar and Settings. (3) Shortcuts match by character: a Latin layout's base-level letter, a non-Latin one's Latin companion (US positions by default); Ctrl codes and the Emacs Alt keys the same; F-keys, arrows, Tab physical. (4) Control-Alt-Space cycles the session's layouts (and a top-bar menu); per session, not per window; Hangul/Hanja and Henkan/Muhenkan reserved for later stages. (5) Right Alt is Level 3 where the layout has one, Left Alt stays Alt; the Compose key is a setting (Right Meta, Menu, Caps Lock), off by default. (6) Password fields, `passform`, login and unlock get layout-applied text, never composition; the system's list applies before sign-in; the secure strip shows the layout and the chord works there. (7) keysvc dead is the keyboard visibly stopped until restarted by policy; no driver fallback. (8) The accessibility filters are part of the keyboard, not an add-on. | Unix put keymaps in the kernel's console and the display server; here the one domain that must see every key anyway is the one that interprets it, and nothing else does. A layout chosen by character keeps Cmd-Z where it is printed. |
 | Service model | The sandbox manifest **is** the unit file (one typed Zig value: budgets + caps + restart policy). Dependencies are capability wiring, never ordering — no `After=`-style graph; the channel is the synchronization point. **Channel activation** by default: init retains server ends and spawns services on first message. | Boot-ordering bugs become unrepresentable; boot time = time to first useful service; systemd's good ideas without its ambient-authority sprawl. |
 | Supervision | OTP-style supervision trees: crash-only services, restart strategies (one-for-one / all-for-one), restart budgets with backoff and escalation. Restart = domain revoke + respawn from manifest; dependents observe channel death and re-wire through init. Supervisors nest with domains. | Domain teardown makes restarts provably leak-free; crash-only means no separate graceful-shutdown protocol to get wrong. |
 | Orchestration | A unit file, a sandbox manifest, and a remote-spawn request are the **same artifact**. Node-local init and the multi-node fabric are the same operation at different radii (fabric adds placement + cap proxying). | Cluster orchestration becomes an extension of init, not a k8s-shaped bolt-on. |
@@ -931,10 +932,11 @@ form); a window cannot say how small it may be made.
 
 **The Terminal, the prompt and window switching: what the round of
 2026-12-10 left.** (DESIGN, "The Terminal's drawing, the prompt's
-keys, scripts by path".) Open: Alt-Tab walks windows in the order they
-opened, not the order last used — the compositor is handed keys, never
-the Alt key's release, so a most-recently-used walk has no moment to
-commit; it needs the seat to say when a modifier is let go. A scroll
+keys, scripts by path".) ~~Open: Alt-Tab walks windows in the order they
+opened~~ — closed 2026-12-17: the seat's keyboard service tells the
+compositor every release, and Alt-Tab walks most recently used first,
+committing when Alt is let go (DESIGN, "The keyboard: a seat service,
+layouts as data"). A scroll
 repaints every row of the Terminal (a blit within the surface, or a
 compositor scroll, would make it one row). The full-screen console seat
 (term mode 0) draws each write without the 16 ms frame pacing. The
@@ -2342,10 +2344,43 @@ not fix, each verified by reading:
      whether the Terminal segments by cluster; it always does), and a
      shaped run drawn smaller than its natural width when its script's
      letters are wider than the mono cell.
-  3. **Input methods and keyboard layouts** (a separate arc): typing
-     a script needs a keyboard layout or an IME; today only ASCII
-     reaches a field (`Command.insert` is one printable byte); pasting
-     works, and a pasted Hebrew or Arabic line edits correctly.
+  3. **Input methods and keyboard layouts** (a separate arc; decided
+     2026-12-17, the locked decision "The keyboard"). Stage 1 landed
+     2026-12-17 (DESIGN, "The keyboard: a seat service, layouts as
+     data"): keysvc, raw driver events, the key event word, 36 layouts
+     from the X keyboard data, Compose and dead keys, Control-Alt-Space
+     and the top bar's indicator, the session push and revert, the
+     secure strip's layout, sticky/slow/bounce keys and repeat settings;
+     a field takes a code point. Open from stage 1: a Keyboard page in
+     Settings (the session's layouts and order, repeat, Compose key, the
+     filters: today `conf/keyboard.msh` is written by hand and pushed by
+     the top bar at sign-in); web key events made real (keydown's `key`
+     and `code` from the word, real modifiers and `repeat`, keyup on the
+     release, `beforeinput` and `input` as an InputEvent,
+     `getModifierState`: the page host still synthesizes all three
+     from the byte); keysvc restarted by policy and the compositor
+     taking the new instance (today a stopped keysvc stops the keyboard
+     until the next boot: the compositor would need the unit's `again`
+     give); a notice when the keyboard stops (the indicator says it;
+     the compositor holds no notices cap); the database reloaded live
+     from the assets view (it comes from the archive, so a new one
+     arrives with a system update); the drill on a non-US *system*
+     layout at the login screen (the secure strip's layout is logged,
+     `comp: secure strip shows EN`, and the chord works there, but no
+     drill types a password on another system layout yet); the Pi's
+     USB path on hardware (LEDs, the LANG keys in boot protocol, repeat
+     timing: the board log lines are in DESIGN). **Stage 2**:
+     composition as a library in the field's domain (Korean Hangul from
+     jamo, Japanese kana-kanji with a dictionary, Chinese pinyin), the
+     word's input-method id (6 bits, 0 today) naming which; the
+     Hangul/Hanja and Henkan/Muhenkan keys (they arrive today as their
+     Linux codes, 122/123 and 92/94, and do nothing); `isComposing` and
+     the composition events on the web; Korean and Japanese layouts
+     (left out of the database for want of it). **Stage 3**: a
+     candidate window drawn by the field's own domain, per-window
+     layout memory if ever wanted (decided against for now: the layout
+     is the session's), on-screen keyboard. Pasting already works, and
+     a pasted Hebrew or Arabic line edits correctly.
   4. Residuals: dictionary line breaking for Thai, Lao, Khmer, Myanmar
      (today any cluster boundary: UAX #14 class SA without a
      dictionary; Chrome breaks at words); Latin kerning and ligatures
@@ -2373,13 +2408,14 @@ not fix, each verified by reading:
      Nagri).
 
 - **An app switcher (asked 2026-12-15, "at some point"; not designed).**
-  Today Alt-Tab is the compositor's and walks windows in the order they
-  opened, with nothing on screen. Wanted: a visible switcher (the
-  running applications, icon and name, the choice moving while the
-  modifier is held, the switch on its release) in most-recently-used
-  order. What it needs first is the residual above ("window switching:
-  what the round of 2026-12-10 left"): the seat telling the compositor
-  when a modifier is let go. To decide with the user when it is taken
+  Today Alt-Tab is the compositor's and walks windows most recently
+  used first (2026-12-17), each step shown at once, with nothing else
+  on screen. Wanted: a visible switcher (the running applications, icon
+  and name, the choice moving while the modifier is held, the switch on
+  its release). What it needed first is there: the seat tells the
+  compositor when a modifier is let go, and the walk (`walkStep`,
+  `commitWalk` in user/gpusvc.zig) is the mechanism a drawn switcher
+  sits on: it would draw `walk[]` and stop raising each step. To decide with the user when it is taken
   up: by application or by window, which chord (Alt-Tab, Cmd-Tab), who
   draws it (the compositor's top layer, or resident chrome like the
   dock given the window list), and whether the dock's list and its

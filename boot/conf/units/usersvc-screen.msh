@@ -19,6 +19,8 @@
     { tag: docs, fs: boot/docs, ro: true, optional: true }
     { tag: display, unit: screen }
     { tag: display_control, unit: screen, control: true }
+    # The seat keyboard's control end: the session's layouts and filters.
+    { tag: keyboard_control, unit: keysvc-usb, control: true }
     { tag: font, unit: fontsvc }
     { tag: locale, unit: localesvc }
     { tag: net, netview: net-rp1, optional: true }

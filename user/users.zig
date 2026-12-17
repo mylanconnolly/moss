@@ -201,6 +201,9 @@ var disp_cap: u64 = 0;
 var output_cap: u64 = 0;
 var font_cap: u64 = 0;
 var locale_cap: u64 = 0;
+/// The seat keyboard service's control end: forwarded to each GUI
+/// session (its settings, top bar), and told to revert when one ends.
+var kbd_cap: u64 = 0;
 var net_cap: u64 = 0;
 var assets_cap: u64 = 0;
 var assets_buf: ?[*]u8 = null;
@@ -378,6 +381,7 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
     n_debug_units = setup.n_debug_units;
     font_cap = setup.cap(.font);
     locale_cap = setup.cap(.locale);
+    kbd_cap = setup.cap(.keyboard_control);
     net_cap = setup.cap(.net);
     assets_cap = setup.cap(.assets);
     docs_cap = setup.cap(.docs);
@@ -643,6 +647,11 @@ fn close(s: *Session) void {
     forgetShares(s);
     releaseHome(s);
     @memset(std.mem.asBytes(&s.kp), 0);
+    // The seat's keyboard goes back to the system's layouts and
+    // settings: the next person at the login screen types on those,
+    // whatever this session chose (its top bar reverts too, as it ends;
+    // this is for a session that ended without it).
+    if (kbd_cap != 0) _ = usys.callTyped(shared.KeyCtlReq, shared.KeyResp, kbd_cap, .revert, 0);
     logName("usersvc: session closed for ", s.name[0..s.name_len]);
     s.* = .{};
 }
@@ -1433,6 +1442,7 @@ fn spawnSession(s: *Session, budget: Budget, console: u64) bool {
     if (ok and gui_sessions) ok = boot.giveCap(b, .display, disp_cap) and boot.giveCap(b, .font, font_cap);
     if (ok and gui_sessions and output_cap != 0) ok = boot.giveCap(b, .display_control, output_cap);
     if (ok and gui_sessions and locale_cap != 0) ok = boot.giveCap(b, .locale, locale_cap);
+    if (ok and gui_sessions and kbd_cap != 0) ok = boot.giveCap(b, .keyboard_control, kbd_cap);
     // The network: every GUI session may read the interfaces' status; only
     // an administrator's session may configure them.
     // A view of its own for each session (a view is one holder's buffer

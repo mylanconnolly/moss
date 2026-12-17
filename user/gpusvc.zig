@@ -2475,6 +2475,9 @@ fn composeRect(clip: Rect) void {
         const secure = if (findSurface(focused)) |sf| sf.trusted else false;
         const word = if (secure) secure_word else bg_word;
         if (intersect(.{ .x = 0, .y = 0, .w = fb_w, .h = trust_strip }, clip)) |ir| fillRect(ir, word);
+        // The layout the keyboard types, on the strip, while the login
+        // has the keys: a field there cannot say it, nor fake it.
+        if (secure) drawLayoutTag(clip);
     }
     // The pointer cursor, last of all — the compositor draws it (trusted),
     // so it may sit over any surface and even the secure strip.
@@ -2514,6 +2517,16 @@ fn syncTrust() void {
     if (st != strip_drawn) {
         strip_drawn = st;
         recompose(.{ .x = 0, .y = 0, .w = fb_w, .h = trust_strip }, .focus);
+        recompose(layoutTagRect(), .focus);
+        if (st == 2 and !layout_tag_drawn) {
+            layout_tag_drawn = true;
+            var lb: [48]u8 = undefined;
+            _ = usys.log(comp_log, std.fmt.bufPrint(&lb, "comp: secure strip shows {s}", .{layout_tag[0..layout_tag_len]}) catch "comp: secure strip");
+        }
+    } else if (st == 2 and !layout_tag_drawn) {
+        layout_tag_drawn = true;
+        var lb: [48]u8 = undefined;
+        _ = usys.log(comp_log, std.fmt.bufPrint(&lb, "comp: secure strip shows {s}", .{layout_tag[0..layout_tag_len]}) catch "comp: secure strip");
     }
 }
 
@@ -2969,6 +2982,75 @@ fn fbRead(off: usize, dst: [*]u8, len: usize) void {
 }
 
 // ------------------------------------------------------------- focus
+
+/// The layout the seat types with, as the secure strip shows it: up to
+/// eight ASCII bytes (its label when that is ASCII, else its xkb name in
+/// capitals: "EN", "DE", "RU", "IN(DEVA)"), and whether it changed since
+/// the strip was drawn.
+var layout_tag: [8]u8 = @splat(0);
+var layout_tag_len: usize = 0;
+var layout_tag_drawn = false;
+fn refreshKeyState() void {
+    if (keys_chan == 0) return;
+    const st = switch (usys.callTyped(shared.KeyReq, shared.KeyResp, keys_chan, .state, 0)) {
+        .ok => |rep| switch (rep) {
+            .state => |x| x,
+            else => return,
+        },
+        .err => return,
+    };
+    var name: [8]u8 = @bitCast(std.mem.nativeToLittle(u64, st.name));
+    const label: [8]u8 = @bitCast(std.mem.nativeToLittle(u64, st.label));
+    const label_len = std.mem.indexOfScalar(u8, &label, 0) orelse 8;
+    var ascii = label_len > 0;
+    for (label[0..label_len]) |c| {
+        if (c < 32 or c >= 127) ascii = false;
+    }
+    var tag: [8]u8 = @splat(0);
+    var n: usize = 0;
+    if (ascii) {
+        @memcpy(tag[0..label_len], label[0..label_len]);
+        n = label_len;
+    } else {
+        n = std.mem.indexOfScalar(u8, &name, 0) orelse 8;
+        for (name[0..n], 0..) |c, i| tag[i] = std.ascii.toUpper(c);
+    }
+    if (n == layout_tag_len and std.mem.eql(u8, tag[0..n], layout_tag[0..n])) return;
+    layout_tag = tag;
+    layout_tag_len = n;
+    layout_tag_drawn = false;
+    var lb: [48]u8 = undefined;
+    _ = usys.log(comp_log, std.fmt.bufPrint(&lb, "comp: the keyboard types {s}", .{tag[0..n]}) catch "comp: layout");
+    if (stripState() == 2) recompose(layoutTagRect(), .focus);
+}
+
+/// Where the secure strip shows the layout: a tab hanging from the strip
+/// at the right, in the strip's colour, the compositor's alone.
+fn layoutTagRect() Rect {
+    const w = layout_tag_len * shared.font8x16.width + 12;
+    return .{ .x = fb_w -| w -| 16, .y = trust_strip, .w = w, .h = shared.font8x16.height + 4 };
+}
+
+fn drawLayoutTag(clip: Rect) void {
+    if (layout_tag_len == 0) return;
+    const box = layoutTagRect();
+    const ir = intersect(box, clip) orelse return;
+    fillRect(ir, secure_word);
+    for (layout_tag[0..layout_tag_len], 0..) |ch, ci| {
+        const x0 = box.x + 6 + ci * shared.font8x16.width;
+        const gi: usize = if (ch < shared.font8x16.first or ch > shared.font8x16.last) 0 else ch - shared.font8x16.first;
+        const glyph = shared.font8x16.glyphs[gi];
+        for (0..shared.font8x16.height) |gy| {
+            const py = box.y + 2 + gy;
+            if (py < ir.y or py >= ir.y + ir.h) continue;
+            for (0..shared.font8x16.width) |gx| {
+                const px = x0 + gx;
+                if (px < ir.x or px >= ir.x + ir.w) continue;
+                if (glyph[gy] & (@as(u8, 0x80) >> @intCast(gx)) != 0) fbPx(px, py, 0x00ff_ffff);
+            }
+        }
+    }
+}
 
 /// Set up the keyboard the seat gave us: our own shm buffer for
 /// keysvc's read replies. Called once if we hold a keys channel.
@@ -3435,6 +3517,13 @@ fn dispatchKeys(chan_h: u64) void {
             } else if (isModifier(code)) {
                 if (findSurface(focused) != null) deliverKey(chan_h, focused, w);
             }
+            continue;
+        }
+        // The seat's layout changed: the secure strip says which, and no
+        // window is told.
+        if (e.action == shared.keyboard.keymap.action.layout_changed) {
+            keyRingPop();
+            refreshKeyState();
             continue;
         }
         // A key pressed without Alt ends a walk (its release was lost).
@@ -4712,6 +4801,7 @@ fn afterScanout(chan_h: u64) noreturn {
         if (usys.notifyBind(key_bell) != .ok) usys.exit(189);
         if (keys_chan != 0) {
             setupKeyboard();
+            refreshKeyState();
             if (usys.threadCreate(keyReader, 0, &key_reader_stack) != .ok) usys.exit(188);
         }
         if (ptr_chan != 0) {

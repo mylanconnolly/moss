@@ -59,6 +59,7 @@ const families = [_]Family{
     .{ .title = "Accounts and sessions", .about = "For the login screen and the first-boot setup: signing in and making the first account.", .source = "user/sesscmds.zig", .signature = cmds.sesscmds.signature },
     .{ .title = "System settings", .about = "The system's layer of settings.", .source = "user/confcmds.zig", .signature = cmds.confcmds.signature },
     .{ .title = "Language and region", .about = "Numbers, dates and money written the way a locale writes them.", .source = "user/localecmds.zig", .signature = cmds.localecmds.signature },
+    .{ .title = "Keyboard", .about = "The session's keyboard layouts, repeat, Compose key and accessibility filters.", .source = "user/keyboardcmds.zig", .signature = cmds.keyboardcmds.signature },
     .{ .title = "Notices", .about = "Notices to the user, through the session's notice service: posting and waiting for an answer, the control end the top bar holds, and the preferences end Settings holds. [Notices](../notices.md) is the guide to them.", .source = "user/noticecmds.zig", .signature = cmds.noticecmds.signature },
 };
 

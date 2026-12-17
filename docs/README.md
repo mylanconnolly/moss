@@ -39,6 +39,7 @@ For someone sitting at a machine that runs it.
 |---|---|
 | [Getting started](getting-started.md) | From nothing to a desktop on a Raspberry Pi 5: the SD card, installing to the drive, the first start's three questions, updating. |
 | [The desktop](desktop.md) | Signing in and out, the applications, windows, the keys, saving files, the terminal. |
+| [The keyboard](keyboard.md) | Layouts and switching between them, shortcuts on any layout, the Compose key, sticky, slow and bounce keys, repeat, the settings file. |
 | [Updating](updating.md) | `update` and what it checks before it installs anything; serving updates from the build computer. |
 | [Wi-Fi](wireless.md) | Joining a wireless network, the commands, what is saved and what is not done. |
 | [Notices](notices.md) | The messages programs leave for you: who may post one, how each says who posted it, the commands, the limits, the history in your home. |

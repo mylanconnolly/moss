@@ -308,6 +308,20 @@ pub fn className(class: u8) []const u8 {
 
 const testing = std.testing;
 
+test "the HID usages through LANG2 have their Linux codes" {
+    try testing.expectEqual(@as(u16, 30), hid.keyCode(0x04)); // a
+    try testing.expectEqual(@as(u16, 86), hid.keyCode(0x64)); // the ISO key
+    try testing.expectEqual(@as(u16, 127), hid.keyCode(0x65)); // Menu
+    try testing.expectEqual(@as(u16, 183), hid.keyCode(0x68)); // F13
+    try testing.expectEqual(@as(u16, 89), hid.keyCode(0x87)); // Ro
+    try testing.expectEqual(@as(u16, 124), hid.keyCode(0x89)); // Yen
+    try testing.expectEqual(@as(u16, 92), hid.keyCode(0x8a)); // Henkan
+    try testing.expectEqual(@as(u16, 94), hid.keyCode(0x8b)); // Muhenkan
+    try testing.expectEqual(@as(u16, 122), hid.keyCode(0x90)); // Hangul (LANG1)
+    try testing.expectEqual(@as(u16, 123), hid.keyCode(0x91)); // Hanja (LANG2)
+    try testing.expectEqual(@as(u16, 0), hid.keyCode(0x92));
+}
+
 // QEMU's USB keyboard, as it answers (hw/usb/dev-hid.c).
 const kbd_device = [_]u8{ 18, 1, 0x00, 0x02, 0, 0, 0, 8, 0x27, 0x06, 0x01, 0x00, 0x00, 0x00, 1, 2, 3, 1 };
 const kbd_config = [_]u8{
@@ -351,12 +365,20 @@ pub const hid = struct {
         59, 60,  61,  62,  63,  64,  65,  66,  67,  68,  87,  88, // F1-F12
         99, 70,  119, 110, 102, 104, 111, 107, 109, 106, 105, 108, 103, // print screen .. up
         69, 98,  55,  74,  78,  96,  79,  80,  81,  75,  76,  77,  71,  72,  73, 82, 83, // the number pad
-        86, 127,
+        86, 127, // the ISO key beside left Shift, Menu
+        116, 117, // power, keypad =
+        183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, // F13-F24
+        134, 138, 130, 132, 128, 129, 131, 137, 133, 135, 136, // open .. find
+        113, 115, 114, 0, 0, 0, 121, 0, // mute, volume, keypad comma
+        // The international and language keys (0x87..0x91), as Linux
+        // names them: Ro, Katakana/Hiragana, Yen, Henkan, Muhenkan,
+        // keypad Japanese comma; Hangul and Hanja (LANG1, LANG2).
+        89, 93, 124, 92, 94, 95, 0, 0, 0, 122, 123,
     };
 
     /// The key code of a keyboard report's key (a usage of the
-    /// keyboard page); 0 for none this knows, and for the "too many
-    /// keys" markers (1 to 3).
+    /// keyboard page, through LANG2, 0x91); 0 for none this knows, and
+    /// for the "too many keys" markers (1 to 3).
     pub fn keyCode(usage: u8) u16 {
         if (usage < 4 or usage - 4 >= keys.len) return 0;
         return keys[usage - 4];

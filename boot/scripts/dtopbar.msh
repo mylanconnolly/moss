@@ -62,6 +62,42 @@ match (sessionzone $zone) {
   err $e => (log ("topbar: zone " + $zone + " (" + $zfrom + ") refused: " + $e))
 }
 
+# The keyboard: this user's layouts, repeat, Compose key and filters for
+# the session (conf/keyboard.msh); the system's apply until now, and
+# again from logout. (`try`: a session handed no keyboard control has no
+# such command.)
+match (cat "conf/keyboard.msh") {
+  ok $k => {
+    match (try { sessionkeyboard $k }) {
+      ok $r => {
+        match $r {
+          ok $l => (log ("topbar: keyboard " + $l + " (mine)"))
+          err $e => (log ("topbar: keyboard refused: " + $e))
+        }
+      }
+      _ => null
+    }
+  }
+  _ => null
+}
+
+# The keyboard's indicator: the layout typing now, by its label, with
+# sticky keys' modifiers beside it, and a menu of the session's layouts
+# to choose one. When the keyboard service does not answer, the
+# keyboard is stopped, and the bar says so.
+def kbd-item [] {
+  match (try { keyboard-state }) {
+    ok $ks => {
+      let sticky = (match $ks.locked {
+          "" => (match $ks.latched { "" => ""; _ => (" [" + $ks.latched + "]") })
+          _ => (" [" + $ks.latched + " locked " + $ks.locked + "]")
+        })
+      { kind: "menu", id: "keyboard", title: ($ks.label + $sticky), items: $ks.layouts }
+    }
+    _ => { kind: "label", text: "Keyboard stopped" }
+  }
+}
+
 def clock-now [] {
   match (fmt-time) {
     ok $t => $t
@@ -86,6 +122,7 @@ let final = (gui {
             { kind: "label", muted: true, text: $state.note }
           ]
           right: [
+            (kbd-item)
             { kind: "label", muted: true, text: (date-now) }
             # The clock is pressed for the month: Calendar's window.
             { kind: "button", id: "clock", text: (clock-now) }
@@ -93,19 +130,26 @@ let final = (gui {
         }
       })
     update: (fn [_state, ev] {
-        match $ev.item {
-          "Log Out" => { { note: "logging out", done: true } }
-          "Restart" => {
+        match [$ev.menu, $ev.item] {
+          ["keyboard", $name] => {
+            match (keyboard-select $name) {
+              true => (log ("topbar: keyboard layout " + $name + " chosen"))
+              _ => (log ("topbar: keyboard layout " + $name + " refused"))
+            }
+            { note: "" }
+          }
+          [_, "Log Out"] => { { note: "logging out", done: true } }
+          [_, "Restart"] => {
             if (power "restart") { { note: "restarting", done: true } } else { { note: "Only an administrator can restart this machine." } }
           }
-          "Shut Down" => {
+          [_, "Shut Down"] => {
             if (power "shutdown") { { note: "shutting down", done: true } } else { { note: "Only an administrator can shut this machine down." } }
           }
-          "clock" => {
+          [_, "clock"] => {
             launch "calendar"
             { note: "" }
           }
-          "Settings…" => {
+          [_, "Settings…"] => {
             launch "settings"
             { note: "opened settings" }
           }
@@ -118,4 +162,9 @@ let final = (gui {
 sessionfont
 sessionlocale
 sessionzone
+# And the keyboard, to the system's layouts (the session manager reverts
+# it too, for a session that ends without this).
+match (try { sessionkeyboard }) {
+  _ => null
+}
 echo ("topbar: exit note=" + (str $final.note))

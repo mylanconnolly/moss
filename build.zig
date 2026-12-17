@@ -948,6 +948,21 @@ pub fn build(b: *std.Build) void {
     const cldrgen_run = b.addRunArtifact(cldrgen);
     cldrgen_run.addArgs(&.{ "assets/locale/cldr.db", "third_party/cldr", "en-US", "de-DE", "fr-FR", "ja-JP" });
     b.step("cldrgen", "Regenerate assets/locale/cldr.db from third_party/cldr").dependOn(&cldrgen_run.step);
+    // kbdgen: the keyboard layouts and Compose table, from
+    // third_party/xkeyboard-config, xorgproto and libX11, into assets/keyboard/layouts.db (and the host
+    // test's golden values). Offline, like cldrgen: commit what it writes.
+    const kbdgen = b.addExecutable(.{
+        .name = "kbdgen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/kbdgen.zig"),
+            .target = host_target,
+            .optimize = .Debug,
+            .imports = &.{.{ .name = "keymap", .module = b.createModule(.{ .root_source_file = b.path("lib/keymap.zig"), .target = host_target, .optimize = .Debug }) }},
+        }),
+    });
+    const kbdgen_run = b.addRunArtifact(kbdgen);
+    kbdgen_run.addArgs(&.{ "assets/keyboard/layouts.db", "third_party/xkeyboard-config/symbols", "third_party/xorgproto/keysymdef.h", "third_party/libX11", "lib/testdata/keyboard-golden.txt" });
+    b.step("kbdgen", "Regenerate assets/keyboard/layouts.db from third_party/xkeyboard-config, xorgproto and libX11").dependOn(&kbdgen_run.step);
 
     const pack = b.addRunArtifact(mkmarc);
     const marc_out = pack.addOutputFileArg("bootfs.marc");
@@ -1096,6 +1111,8 @@ pub fn build(b: *std.Build) void {
         "conf/units/netroute.msh",           "scripts/netroute.msh",
         "conf/units/locale-drill.msh",       "scripts/locale-drill.msh",
         "conf/units/localeupd.msh",          "conf/locale.msh",
+        "conf/keyboard.msh",                 "conf/keyboard-drill.msh",
+        "conf/units/keys-shell.msh",
         "conf/units/localesvc.msh",          "conf/units/clipsvc.msh",
         "conf/units/win-alpha.msh",          "conf/units/win-beta.msh",
         "scripts/win-alpha.msh",             "scripts/win-beta.msh",
@@ -1286,6 +1303,15 @@ pub fn build(b: *std.Build) void {
         // The time zone database (tools/tz-project.py from the IANA
         // database of the machine it was run on), beside it.
         .{ .at = "assets/locale/tz.db", .from = "assets/locale/tz.db" },
+        // The keyboard layouts and Compose table (tools/kbdgen from
+        // third_party/xkeyboard-config, xorgproto and libX11, whose
+        // notices go beside it): keysvc's, from the
+        // archive (it is needed before any volume is open: the
+        // passphrase is typed on it).
+        .{ .at = "assets/keyboard/layouts.db", .from = "assets/keyboard/layouts.db" },
+        .{ .at = "assets/licenses/xkeyboard-config.txt", .from = "third_party/xkeyboard-config/COPYING" },
+        .{ .at = "assets/licenses/xorgproto.txt", .from = "third_party/xorgproto/COPYING-x11proto" },
+        .{ .at = "assets/licenses/libX11.txt", .from = "third_party/libX11/COPYING" },
     };
     for (asset_files) |a| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{a.at}), b.path(a.from));
@@ -1792,6 +1818,14 @@ pub fn build(b: *std.Build) void {
     shared_test_mod.addImport("keymap", keymap_test_mod);
     const shared_tests = b.addTest(.{ .root_module = shared_test_mod });
     const keymap_tests = b.addTest(.{ .root_module = keymap_test_mod });
+    const keymap_db_test_mod = b.createModule(.{
+        .root_source_file = b.path("lib/keymap_db_test.zig"),
+        .target = host_target,
+        .optimize = optimize,
+    });
+    keymap_db_test_mod.addAnonymousImport("layouts_db", .{ .root_source_file = b.path("assets/keyboard/layouts.db") });
+    keymap_db_test_mod.addAnonymousImport("keyboard_golden", .{ .root_source_file = b.path("lib/testdata/keyboard-golden.txt") });
+    const keymap_db_tests = b.addTest(.{ .root_module = keymap_db_test_mod });
     const dt_test_mod = b.createModule(.{
         .root_source_file = b.path("lib/dt.zig"),
         .target = host_target,
@@ -2008,6 +2042,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(shared_tests).step);
     test_step.dependOn(&b.addRunArtifact(dt_tests).step);
     test_step.dependOn(&b.addRunArtifact(keymap_tests).step);
+    test_step.dependOn(&b.addRunArtifact(keymap_db_tests).step);
     test_step.dependOn(&b.addRunArtifact(fbcon_tests).step);
     test_step.dependOn(&b.addRunArtifact(refusalrun_tests).step);
     test_step.dependOn(&b.addRunArtifact(bcmgrants_tests).step);
@@ -2196,7 +2231,7 @@ pub fn build(b: *std.Build) void {
     // Rows that are another drill's kernel with a profile of their own
     // (the kernel watches the boot the same way; what runs is the
     // profile's): the notice preferences drill on the notices kernel.
-    const reuse_rows = [_][2][]const u8{ .{ "gfx", "guishell" }, .{ "noticeprefs", "notices" }, .{ "noticehub", "notices" }, .{ "noticefab", "notices" }, .{ "noticetime", "notices" }, .{ "flipfake", "gui" }, .{ "flipbare", "gui" }, .{ "flipstand", "gui" }, .{ "fliplate", "gui" }, .{ "trial", "update" } };
+    const reuse_rows = [_][2][]const u8{ .{ "gfx", "guishell" }, .{ "noticeprefs", "notices" }, .{ "noticehub", "notices" }, .{ "noticefab", "notices" }, .{ "noticetime", "notices" }, .{ "flipfake", "gui" }, .{ "flipbare", "gui" }, .{ "flipstand", "gui" }, .{ "fliplate", "gui" }, .{ "trial", "update" }, .{ "keys", "terminal" } };
     for (reuse_rows) |row| {
         if (!check_filter.selected(only, row[0])) continue;
         _ = Variant.add(b, run_check, row[1], row[0], optimize, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);

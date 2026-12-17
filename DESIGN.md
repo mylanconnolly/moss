@@ -4436,11 +4436,130 @@ is started again.
 second "down" with no "up", QEMU's host autorepeat) are not typed: the
 seat ignores a down for a key it holds, so nothing is repeated twice.
 
-**Board log lines** for what QEMU cannot show of real USB: `keysvc:
-layout …, repeat after … ms then every … ms`, `usbhid: a keyboard, in
-its boot protocol`, `usbhid: first key from keyboard N`, `keysvc: first
-key from the USB keyboards (code N)`, `usbhid: the lights were set (mask
-N)` (a few times a boot), `keysvc: lights N acknowledged by …`.
+**Layouts as data.** `tools/kbdgen.zig` reads the vendored X keyboard
+data, each project's in a directory of its own with its licence verbatim
+and a README saying what was taken (third_party/xkeyboard-config: the
+2.49 symbol files; third_party/xorgproto: 2026.1's `keysymdef.h`;
+third_party/libX11: 1.8.14's en_US and am_ET Compose tables; their
+notices also ship in `assets/licenses/`) and writes
+`assets/keyboard/layouts.db`: 36 layouts (US, US International, UK,
+German, French AZERTY, Spanish, Italian, Portuguese, Swedish, Norwegian,
+Danish, Finnish, Polish, Czech, Turkish, Dvorak, Colemak, Greek,
+Russian, Hebrew, Arabic, Persian, Urdu, Armenian, Georgian, Thai
+Kedmanee, Inscript for Hindi/Marathi, Bengali, Gujarati, Gurmukhi,
+Kannada, Malayalam, Odia, Tamil and Telugu, Amharic), each key's four
+levels and its Caps Lock behaviour (its xkb type, or xkb's rule for an
+untyped key: a case pair is a letter), dead keys (by their combining
+mark, so a dead key that makes nothing types its spacing form; Amharic's
+vowel dead keys, which have no mark, by their keysym), whether Right Alt
+is Level 3 (AltGr) on it, and 4668 Compose sequences of up to four keys
+making one character. 126,788 bytes, of which 93 KB are the Compose
+table. `keymap.Db` reads it (`Db.Writer` is the generator's writer, so
+the two cannot drift); the host tests check every key of every layout
+against the golden values the generator wrote from the same sources
+(`lib/testdata/keyboard-golden.txt`) and type on the real layouts:
+German, AZERTY, Dvorak, Russian, Hebrew, Hindi Inscript, Amharic, US
+International, the Compose key. Korean and Japanese need an input method
+and are not shipped (stage 2). keysvc takes the database as a file of
+the boot archive under its own tag (`layouts`), not from the assets
+view: the volume's passphrase is typed on a layout before any volume is
+open. (An updated database therefore arrives with a system update, not
+by the live reload localesvc has: noted below.)
+
+**Settings.** `conf/keyboard.msh`: `layouts` (xkb names, the first
+typing), `repeat_delay`, `repeat_interval`, `repeat`, `compose` (none,
+rmeta, menu, caps: off by default), `sticky_keys`, `slow_keys`,
+`bounce_keys`. keysvc parses the system's layer (the archive's copy) at
+start with the strict data parser, as dnsd does its zone: it is what the
+login screen and the volume's passphrase are typed with. A session's
+layer is read in the session (`sessionkeyboard`, keyboardcmds.zig: the
+top bar sends it at sign-in) and told to keysvc over its control
+endpoint, field by field (`KeyCtlReq`: `set_layouts` by database index,
+`set_repeat`, `set_compose`, `set_filters`, `select`, `revert`; `state`,
+`layout_at`, `available_at` to read). The control endpoint is a
+`keyboard_control` give (`control: true`), held by the session manager,
+which forwards it to each GUI session (its settings, its top bar) and
+tells keysvc to `revert` when a session ends, whatever the session did;
+the top bar reverts too as it exits. No application holds it.
+
+**Choosing a layout.** Control-Alt-Space cycles the session's list
+(the seat's own chord: no window sees it); the top bar's indicator shows
+the layout typing by its label (`EN`, `DE`, `РУ`, `עב`, `हि`), with
+sticky keys' latched and locked modifiers beside it, and its menu
+chooses one (`keyboard-select`). Each change reaches the compositor as
+an event of its own (`layout_changed`, which no window is told).
+The layout is the session's, not a window's.
+
+**The trusted path.** The login surface, `passform` and the unlock
+screen receive from the same seat: layout-applied text, never
+composition (stage 2's input methods run in the domain owning the
+field, and a trusted surface will not have one). Before sign-in the
+system's list applies. While a trusted surface has the keys, the secure
+strip shows the layout typing in a tab hanging from it at the right
+(`comp: secure strip shows EN`): the compositor's 8x16 face, so the
+label is the layout's own when it is ASCII and its xkb name in capitals
+otherwise (`RU`, `IN(DEVA)`). A surface cannot draw over it, so a field
+cannot claim a layout it is not typed on. Control-Alt-Space works there
+(it is the seat's, below the compositor).
+
+**Accessibility filters** (keymap, all timing on the injected clock and
+host-tested): sticky keys (a modifier tapped alone applies to the next
+key and is let go, tapped twice stays until tapped again; a modifier
+held as a chord is a chord; the Compose key is never a sticky
+modifier), slow keys (a key counts once held `slow_keys` ms; let go
+sooner, it never happened; its repeat starts from its acceptance),
+bounce keys (a key's press within `bounce_keys` ms of its last release
+is dropped, and its release with it), repeat delay, interval and off.
+
+**Failure.** keysvc not answering is the keyboard stopped: the
+compositor says so once (`comp: the keyboard service is not
+answering`), reads no driver itself, and goes on asking slowly; the top
+bar's indicator reads "Keyboard stopped". Nothing substitutes for it.
+
+**The drill** (`keys`, the terminal's kernel with profile `keys`, whose
+keysvc reads `conf/keyboard-drill.msh`: six layouts, sticky keys,
+Compose on Right Meta, repeat every 50 ms): the shell in the Terminal
+is typed into on US (Compose o e, sticky Shift then a: `us:helloœA`),
+a key held a second is counted (13 at 400/50), and each of German,
+AZERTY, Russian, Hebrew and Hindi Inscript is reached by
+Control-Alt-Space and typed on, the shell's `log` saying what arrived
+byte for byte (`de:zyüöäé`, `fr:azqéê`, `ru:привет`, `il:שלום`,
+`hi:कि`); Cmd on AZERTY's key printed Z is Undo and on Russian's key at
+US C is Copy (keysvc says each action with `debug=keysvc`); then the
+shell stops keysvc and the compositor says the keyboard stopped.
+
+**Sizes.** keysvc's image carries the data parser (mshl) for the
+system's layer; the database is 127 KB in the archive and mapped by
+keysvc alone. The toolkit's `Editor` is 256 bytes with eight undo steps:
+the same bytes as the 64-byte one with 32.
+
+**Board log lines** for what QEMU cannot show of real USB: `keysvc: the
+system's layouts: …`, `keysvc: repeat after … ms then every … ms; N
+layouts …`, `usbhid: a keyboard, in its boot protocol`, `usbhid: first
+key from keyboard N`, `keysvc: first key from the USB keyboards (code
+N)`, `usbhid: the lights were set (mask N)` (a few times a boot),
+`keysvc: lights N acknowledged by …`, `comp: the keyboard types …`.
+
+**Unknowns resolved.** QEMU's virtio keyboard sends no repeats of its
+own for a key QMP holds (the virtio drill holding a key saw one down
+and one up); a host's autorepeat reaching it as repeated downs is
+dropped by the seat (a down for a key it holds is not typed), so keysvc
+never doubles a repeat. Page Up/Down were 0x1e/0x1f, the same bytes as
+Ctrl-^ and Ctrl-_; in the word they are actions of their own and the
+legacy byte keeps the old value. QMP's qcodes for the international
+and language keys, sent to QEMU's USB keyboard by the usbhid drill
+(said, not required): `ro`, `yen`, `henkan` and `muhenkan` arrive at
+keysvc as evdev 89, 124, 92 and 94 (usages 0x87, 0x89, 0x8a, 0x8b,
+through `lib/usb.zig`'s table, which now runs to 0x91); `lang1` and
+`lang2` are accepted by QMP and never reach the guest (QEMU's USB
+keyboard has no usage for them), so Hangul/Hanja (0x90/0x91 → 122/123)
+are tested only by the table's host test.
+
+Lessons: a modifier latched by sticky keys must not be the Compose key
+(Right Meta as Compose first latched Meta, and Compose o became Cmd-O);
+a drill's pass that follows its last host step by a timer races the
+runner's wait for the line before it (the USB drill ends on the key's
+release, after the runner has read the repeat line).
 
 ## The kernel's object tables
 

@@ -20,6 +20,7 @@
     { tag: display, session: true }
     { tag: font, session: true }
     { tag: locale, session: true }
+    { tag: keyboard_control, session: true, optional: true }
     { tag: conf, session: true, optional: true }
     { tag: view, fs: "", ro: true }
     { tag: init, self: true }

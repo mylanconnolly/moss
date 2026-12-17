@@ -1,0 +1,13 @@
+# The keyboard drill's system settings (profile keys): six layouts to
+# cycle through with Control-Alt-Space, a slower repeat the drill can
+# count, sticky keys, and Right Meta as the Compose key.
+{
+  layouts:         [us, de, fr, ru, il, "in(deva)"]
+  repeat_delay:    400
+  repeat_interval: 50
+  repeat:          true
+  compose:         rmeta
+  sticky_keys:     true
+  slow_keys:       0
+  bounce_keys:     0
+}

@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab, noticetime, gfx, flipfake, flipstand, fliplate, trial };
+const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab, noticetime, gfx, flipfake, flipstand, fliplate, trial, keys };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -217,6 +217,11 @@ const specs = [_]Spec{
     .{ .name = "trial", .kind = .trial, .pass = "update-test: PASS", .append = "profile=trial unattended root=" ++ sysvol_root, .timeout_s = 180 },
     .{ .name = "gfx", .kind = .gfx, .pass = "guishell-test: PASS", .extra = "gfx: verify clean", .always_extra = "gfx: burst frames=", .extra2 = "topbar: exit note=logging out", .absent = "gfx: verify STALE", .append = "profile=guishell debug=gfx", .timeout_s = 300 },
     .{ .name = "terminal", .kind = .terminal, .pass = "terminal-test: PASS", .extra = "term: console up", .append = "profile=terminal debug=term", .timeout_s = 150 },
+    // The keyboard (the terminal's kernel, profile keys): typed into the
+    // Terminal on six layouts by Control-Alt-Space, with dead keys, the
+    // Compose key, sticky keys, repeat counted, a shortcut on AZERTY and
+    // on Russian, and the keyboard service stopped at the end.
+    .{ .name = "keys", .kind = .keys, .pass = "terminal-test: PASS", .extra = "comp: the keyboard service is not answering", .always_extra = "keysvc: now typing in(deva)", .append = "profile=keys debug=keysvc", .timeout_s = 150 },
     .{ .name = "locale", .kind = .blk, .pass = "locale-test: PASS", .extra = "loc de-DE: 1.234,56", .always_extra = "loc en-US: 1,234.56", .extra2 = "locale: CLDR 48.2.0 formatted", .extra3 = "zones: tzdata 2026f, 313 zones; Kolkata 19800 IST", .append = "profile=locale", .timeout_s = 120 },
     .{ .name = "localeupd", .kind = .localeupd, .pass = "localeupd-test: PASS", .extra = "localeupd: installed CLDR 48.2.0-upd", .append = "profile=localeupd", .timeout_s = 120 },
     .{ .name = "fontrescan", .kind = .blk, .pass = "fontrescan-test: PASS", .extra = "IBM Plex Serif' (fs)", .always_extra = "Source Code Pro' (fs)", .extra2 = "Source Code Pro ExtraLight' (fs)", .append = "profile=fontrescan", .timeout_s = 120 },
@@ -881,7 +886,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .noticefab) return runNoticeFab(spec, bin, polls);
 
     const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
-    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring or spec.kind == .notices or spec.kind == .noticeprefs or spec.kind == .noticehub or spec.kind == .noticetime or spec.kind == .gfx or spec.kind == .flipfake) try makeDisk(disk);
+    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .keys or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring or spec.kind == .notices or spec.kind == .noticeprefs or spec.kind == .noticehub or spec.kind == .noticetime or spec.kind == .gfx or spec.kind == .flipfake) try makeDisk(disk);
 
     if (spec.kind == .sysvol or spec.kind == .passform) try makeSysvolDisk(disk);
 
@@ -1137,7 +1142,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // The post-login GUI shell: like the front door, but the shell runs
         // on the pointer-capable compositor, so a tablet (input index 1,
         // after the keyboard) rides along for a working cursor.
-        .guishell, .guishellro, .display, .largetext, .power, .restart, .explorer, .terminal, .editor, .browser, .help, .notices, .noticeprefs, .noticehub, .noticetime, .gfx => {
+        .guishell, .guishellro, .display, .largetext, .power, .restart, .explorer, .terminal, .keys, .editor, .browser, .help, .notices, .noticeprefs, .noticehub, .noticetime, .gfx => {
             try args.appendSlice(gpa, &.{
                 "-device", gpuDevice(),
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
@@ -1331,6 +1336,9 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     }
     if (spec.kind == .terminal) {
         if (!try terminalDrive(spec, log_path, polls)) return false;
+    }
+    if (spec.kind == .keys) {
+        if (!try keysDrive(spec, log_path, polls)) return false;
     }
     if (spec.kind == .guishell) {
         if (!try guishellDrive(spec, log_path, polls)) return false;
@@ -4182,6 +4190,101 @@ const mixed_msh = "caf\\u{e9} \\u{d55c}\\u{ad6d} \\u{4e2d}\\u{6587} e\\u{301} \\
 /// and then `exit` — the shell only exits cleanly if the keystrokes reached
 /// it through the frame, so a clean shutdown asserts the whole
 /// keyboard→terminal→shell path, not merely that a window opened.
+/// The keyboard drill's host side (`keys`): the shell in the Terminal is
+/// typed into on the six layouts the drill's settings give the seat
+/// (us, de, fr, ru, il, in(deva)), each chosen by Control-Alt-Space from
+/// US and back, and the shell's `log` says what reached it, byte for
+/// byte: German's Y and Z, umlauts and a dead acute; AZERTY's letters, é
+/// and a dead circumflex; Russian, Hebrew and Hindi Inscript. On the way:
+/// the Compose key (Right Meta, o, e: œ), sticky keys (Shift tapped, then
+/// a: A), a held key's repeats counted at the drill's rate (400 ms, then
+/// every 50), Cmd on the key printed Z on AZERTY (Undo) and on the key at
+/// US C on Russian (Copy, by its Latin companion), as keysvc says with
+/// debug=keysvc. Then the keyboard service is stopped: the compositor
+/// says the keyboard stopped, and the shell's own line ends the boot.
+fn keysDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
+    if (!try waitLogN(log_path, "term: console up", 1, "the terminal never wired to a shell", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: ready", 1, "the terminal window never rendered", spec, polls)) return false;
+    if (!try waitLogN(log_path, "msh: up, serving the console", 1, "the shell never came up", spec, polls)) return false;
+    var q = qmpConnect(qmpPort()) catch {
+        reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
+        return false;
+    };
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    sleepMs(600);
+    const press = struct {
+        fn keys(qq: *Qmp, list: []const []const u8) bool {
+            for (list) |k| {
+                if (!qq.sendKey(k)) return false;
+                sleepMs(40);
+            }
+            return true;
+        }
+        fn hold(qq: *Qmp, k: []const u8, down: bool) bool {
+            const cmd = std.fmt.allocPrint(gpa, "{{\"execute\":\"input-send-event\",\"arguments\":{{\"events\":[{{\"type\":\"key\",\"data\":{{\"down\":{s},\"key\":{{\"type\":\"qcode\",\"data\":\"{s}\"}}}}}}]}}}}", .{ if (down) "true" else "false", k }) catch return false;
+            return qq.execute(cmd);
+        }
+    };
+    // US, the Compose key and sticky keys.
+    if (!q.typeText("log \"us:hello")) return sfail(spec, log_path, "type on US");
+    if (!press.keys(&q, &.{ "meta_r", "o", "e", "shift", "a" })) return sfail(spec, log_path, "Compose and sticky keys");
+    if (!q.typeText("\"\n")) return sfail(spec, log_path, "end the US line");
+    if (!try waitLogN(log_path, "us:hello\u{153}A", 1, "US, Compose (oe) or sticky Shift did not type hello\u{153}A", spec, polls)) return false;
+    // Repeat: x held a second.
+    if (!q.typeText("log \"r:")) return sfail(spec, log_path, "type the repeat line");
+    if (!press.hold(&q, "x", true)) return sfail(spec, log_path, "hold x");
+    sleepMs(1000);
+    if (!press.hold(&q, "x", false)) return sfail(spec, log_path, "let x go");
+    sleepMs(100);
+    if (!q.typeText("\"\n")) return sfail(spec, log_path, "end the repeat line");
+    if (!try waitLogN(log_path, "r:xx", 1, "a held key did not repeat", spec, polls)) return false;
+    {
+        const g = readLog(log_path);
+        const at = std.mem.indexOf(u8, g, "r:xx").? + 2;
+        var n: usize = 0;
+        while (at + n < g.len and g[at + n] == 'x') n += 1;
+        std.debug.print("keys: x held 1000 ms typed {d} times (delay 400, every 50: 14 expected)\n", .{n});
+        if (n < 8 or n > 22) return sfail(spec, log_path, "a key held a second did not repeat at the configured rate");
+    }
+    const KeyStep = struct { tag: []const u8, name: []const u8, at: usize, keys: []const []const u8, want: []const u8, chord: ?[]const u8 = null, action: []const u8 = "" };
+    const steps = [_]KeyStep{
+        .{ .tag = "de", .name = "de", .at = 1, .keys = &.{ "y", "z", "bracket_left", "semicolon", "apostrophe", "equal", "e" }, .want = "de:zy\u{fc}\u{f6}\u{e4}\u{e9}" },
+        .{ .tag = "fr", .name = "fr", .at = 2, .keys = &.{ "q", "w", "a", "2", "bracket_left", "e" }, .want = "fr:azq\u{e9}\u{ea}", .chord = "w", .action = "keysvc: key 17 made action 150" },
+        .{ .tag = "ru", .name = "ru", .at = 3, .keys = &.{ "g", "h", "b", "d", "t", "n" }, .want = "ru:\u{43f}\u{440}\u{438}\u{432}\u{435}\u{442}", .chord = "c", .action = "keysvc: key 46 made action 147" },
+        .{ .tag = "il", .name = "il", .at = 4, .keys = &.{ "a", "k", "u", "o" }, .want = "il:\u{5e9}\u{5dc}\u{5d5}\u{5dd}" },
+        .{ .tag = "hi", .name = "in(deva)", .at = 5, .keys = &.{ "k", "f" }, .want = "hi:\u{915}\u{93f}" },
+    };
+    for (steps) |st| {
+        var line: [32]u8 = undefined;
+        if (!q.typeText(std.fmt.bufPrint(&line, "log \"{s}:", .{st.tag}) catch unreachable)) return sfail(spec, log_path, "type a line's start");
+        for (0..st.at) |_| {
+            if (!q.chord2("ctrl", "alt", "spc")) return sfail(spec, log_path, "press Control-Alt-Space");
+            sleepMs(60);
+        }
+        var said: [64]u8 = undefined;
+        if (!try waitLogN(log_path, std.fmt.bufPrint(&said, "keysvc: now typing {s}", .{st.name}) catch unreachable, 1, "Control-Alt-Space did not reach the layout", spec, polls)) return false;
+        if (!press.keys(&q, st.keys)) return sfail(spec, log_path, "type on a layout");
+        if (st.chord) |k| {
+            if (!q.chord("meta_l", k)) return sfail(spec, log_path, "press a Command chord");
+            if (!try waitLogN(log_path, st.action, 1, "a shortcut did not match by its printed letter", spec, polls)) return false;
+        }
+        for (0..6 - st.at) |_| {
+            if (!q.chord2("ctrl", "alt", "spc")) return sfail(spec, log_path, "press Control-Alt-Space");
+            sleepMs(60);
+        }
+        sleepMs(150);
+        if (!q.typeText("\"\n")) return sfail(spec, log_path, "end a line");
+        if (!try waitLogN(log_path, st.want, 1, "what a layout typed did not reach the shell", spec, polls)) return false;
+    }
+    // The keyboard service stopped: the keyboard is stopped, and said to
+    // be (the shell's line goes on without it, and ends the boot).
+    if (!q.typeText("stop keysvc; sleep 2000; exit\n")) return sfail(spec, log_path, "stop the keyboard service");
+    if (!try waitLogN(log_path, "comp: the keyboard service is not answering", 1, "the compositor did not say the keyboard stopped", spec, polls)) return false;
+    return true;
+}
+
 fn terminalDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "term: console up", 1, "the terminal never wired to a shell", spec, polls)) return false;
     if (!try waitLogN(log_path, "gui: ready", 1, "the terminal window never rendered", spec, polls)) return false;
@@ -4765,6 +4868,20 @@ fn usbhidInject(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         return false;
     }
     if (!try waitLogN(log_path, "keysvc: the key a was typed", 1, "the typed key was not read", spec, polls)) return false;
+    // The international and language keys: what QMP takes and what
+    // QEMU's USB keyboard makes of them (said, not required: QEMU's
+    // coverage of these is its own).
+    for ([_][]const u8{ "ro", "yen", "henkan", "muhenkan", "lang1", "lang2" }) |k| {
+        if (!q.sendKey(k)) std.debug.print("usbhid: QMP refused the qcode {s}\n", .{k});
+        sleepMs(60);
+    }
+    sleepMs(300);
+    {
+        const g = readLog(log_path);
+        for ([_][2][]const u8{ .{ "ro", "keysvc: key 89 arrived" }, .{ "yen", "keysvc: key 124 arrived" }, .{ "henkan", "keysvc: key 92 arrived" }, .{ "muhenkan", "keysvc: key 94 arrived" }, .{ "lang1", "keysvc: key 122 arrived" }, .{ "lang2", "keysvc: key 123 arrived" } }) |k| {
+            std.debug.print("usbhid: qcode {s}: {s}\n", .{ k[0], if (std.mem.indexOf(u8, g, k[1]) != null) "arrived as its Linux code" else "did not arrive" });
+        }
+    }
     // Caps Lock: the seat's keyboard service lights the keyboard's light,
     // through the driver, by a SET_REPORT the keyboard takes.
     if (!q.sendKey("caps_lock")) {

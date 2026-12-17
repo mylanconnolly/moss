@@ -1633,9 +1633,19 @@ pub const CapTag = enum(u64) {
     /// keyboard service (keysvc) holds, one per driver (index 0 the
     /// virtio keyboard's, 1 the USB keyboards').
     raw = 60,
+    /// The keyboard layouts database (assets/keyboard/layouts.db, a file
+    /// of the archive under this tag): keysvc's, so the passphrase that
+    /// opens the system volume is typed on a layout before any volume
+    /// is open.
+    layouts = 61,
+    /// The seat keyboard service's control endpoint (`KeyCtlReq`, a
+    /// `control: true` give of keysvc): the session's layouts, repeat,
+    /// Compose key and accessibility filters, and which layout types.
+    /// The session's settings, top bar and shell hold it.
+    keyboard_control = 62,
 };
 
-pub const cap_tag_count = 61;
+pub const cap_tag_count = 63;
 
 /// The display controller's driver (user/hvsdrv.zig), asked by the
 /// compositor over a `flip` cap. Three words a message.
@@ -2887,11 +2897,62 @@ pub const KeyReq = union(enum(u64)) {
     /// The keyboard focus moved to another window: a pending dead key or
     /// Compose sequence is dropped, never finished there. -> ok.
     focus: void,
+    /// What the seat types with now, for the secure strip a trusted
+    /// surface wears: -> `state`.
+    state: void,
 };
 pub const KeyResp = union(enum(u64)) {
     ok: void,
     n: struct { n: u64 },
     key_err: struct { code: u64 },
+    /// `word`: the active layout's index in the list | the list's
+    /// length << 8 | `key_flags_*` << 16 | the latched and locked
+    /// modifiers (sticky keys, `Mods` bits) << 32 | the locked ones << 40.
+    /// `name`: the active layout's xkb name, up to 8 bytes (`strToWords`'s
+    /// first word); `label`: its label, up to 8 bytes.
+    state: struct { word: u64, name: u64, label: u64 },
+    /// One layout (`KeyCtlReq.layout_at`, `available_at`): its xkb name
+    /// in `a`/`b` (16 bytes, `strToWords`), its label in `label`.
+    layout: struct { a: u64, b: u64, label: u64 },
+};
+/// `KeyResp.state` flags.
+pub const key_flag_sticky: u64 = 1;
+pub const key_flag_slow: u64 = 2;
+pub const key_flag_bounce: u64 = 4;
+pub const key_flag_repeat_off: u64 = 8;
+
+/// The seat keyboard service's control endpoint (`keyboard_control`): the
+/// session's keyboard settings and which layout is typing. Held by the
+/// session's settings, its top bar and its shell, as unit files give it;
+/// never by an application. Every request is answered at once.
+pub const KeyCtlReq = union(enum(u64)) {
+    /// What the seat types with: -> `state` (as `KeyReq.state`).
+    state: void,
+    /// Layout `index` of the session's list: -> `layout`, or `key_err`.
+    layout_at: struct { index: u64 },
+    /// Layout `index` of every layout there is (the database's, in
+    /// its order): -> `layout`, or `key_err` past the last.
+    available_at: struct { index: u64 },
+    /// Type with layout `index` of the list from now on (the top bar's
+    /// menu). -> ok.
+    select: struct { index: u64 },
+    /// The session's layouts, by their index in the database: up to
+    /// eight, one byte each in `list` (the first the low byte; 0xff
+    /// ends it). The one typing stays when it is in the new list. -> ok,
+    /// or `key_err` 2 (an index past the database's).
+    set_layouts: struct { list: u64 },
+    /// Repeat: `delay` ms before, `interval` ms between, `on` 0 for
+    /// none. -> ok.
+    set_repeat: struct { delay: u64, interval: u64, on: u64 },
+    /// The Compose key: 0 none, else its evdev code (126 Right Meta,
+    /// 127 Menu, 58 Caps Lock). -> ok, or `key_err` 2 for any other.
+    set_compose: struct { code: u64 },
+    /// The accessibility filters: `sticky` 1 for sticky keys, `slow` ms
+    /// a key must be held to count (0: off), `bounce` ms a key's second
+    /// press is ignored within (0: off). -> ok.
+    set_filters: struct { sticky: u64, slow: u64, bounce: u64 },
+    /// Back to the system's settings (a session ended). -> ok.
+    revert: void,
 };
 
 /// The pointer service — inputsvc in pointer mode, driving a virtio-input
@@ -4096,7 +4157,7 @@ pub fn marcIter(blob: []const u8) MarcIter {
 /// `login` boots the multi-user system: a login prompt on every
 /// console; `session` is what a session's init starts (its units live in
 /// the user's home, else the archive's conf/session/ template).
-pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71, keptring = 72, notices = 73, noticeprefs = 74, noticehub = 75, noticefab = 76, noticefabtx = 77, noticetime = 78, flipfake = 79, trial = 80, flipbare = 81, flipstand = 82, flipstandfail = 83, fliplate = 84, fliplatelost = 85 };
+pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71, keptring = 72, notices = 73, noticeprefs = 74, noticehub = 75, noticefab = 76, noticefabtx = 77, noticetime = 78, flipfake = 79, trial = 80, flipbare = 81, flipstand = 82, flipstandfail = 83, fliplate = 84, fliplatelost = 85, keys = 86 };
 /// A session's unit template in the boot archive.
 pub const session_unit_dir = "conf/session/";
 /// The graphical session template: what a GUI session (a mode-3 init with

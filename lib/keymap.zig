@@ -195,6 +195,10 @@ pub const action = struct {
     /// Ctrl-_ also are: the collision the rich event ends).
     pub const page_up = 220;
     pub const page_down = 221;
+    /// The seat's layout changed (Control-Alt-Space, the top bar's
+    /// menu, a session's list): keysvc to the compositor alone, which
+    /// redraws the secure strip and tells no window.
+    pub const layout_changed = 222;
 };
 
 // ---------------------------------------------------------- layouts
@@ -337,6 +341,138 @@ pub const Compose = struct {
     }
 };
 
+// ---------------------------------------------------------- the database
+
+/// `assets/keyboard/layouts.db` (tools/kbdgen.zig writes it with
+/// `Writer`, from data credited in third_party/xkeyboard-config/,
+/// third_party/xorgproto/ and third_party/libX11/). Little-endian
+/// throughout:
+///
+///   0   "MKBD", u32 version (1), u32 layouts, u32 compose entries,
+///       u32 offset of the Compose table
+///   20  per layout, a u32 offset of its record
+///   record: name (16 bytes), label (12, UTF-8), companion (16), u8
+///       flags (bit 0 Level 3, bit 1 Latin), u8 input method, u16 keys,
+///       then per key: u8 code, u8 Caps, four u32 symbols (18 bytes)
+///   Compose: entries of `Compose.entry_bytes`, sorted by sequence
+pub const Db = struct {
+    bytes: []const u8,
+    n: usize,
+    compose: Compose,
+
+    pub const magic = "MKBD";
+    pub const version = 1;
+    const head = 20;
+    const fixed = name_bytes + label_bytes + name_bytes + 4;
+    const key_bytes = 18;
+
+    pub fn init(bytes: []const u8) error{BadDb}!Db {
+        if (bytes.len < head or !std.mem.eql(u8, bytes[0..4], magic)) return error.BadDb;
+        if (rd(bytes, 4) != version) return error.BadDb;
+        const n = rd(bytes, 8);
+        const nc = rd(bytes, 12);
+        const co = rd(bytes, 16);
+        if (n > 256 or head + n * 4 > bytes.len) return error.BadDb;
+        if (co > bytes.len or nc * Compose.entry_bytes > bytes.len - co) return error.BadDb;
+        for (0..n) |i| {
+            const off = rd(bytes, head + i * 4);
+            if (off + fixed > bytes.len) return error.BadDb;
+            const nk = std.mem.readInt(u16, bytes[off + fixed - 2 ..][0..2], .little);
+            if (off + fixed + nk * key_bytes > bytes.len) return error.BadDb;
+        }
+        return .{ .bytes = bytes, .n = n, .compose = .{ .bytes = bytes[co..][0 .. nc * Compose.entry_bytes] } };
+    }
+    fn rd(b: []const u8, at: usize) usize {
+        return std.mem.readInt(u32, b[at..][0..4], .little);
+    }
+    fn record(db: Db, i: usize) []const u8 {
+        return db.bytes[rd(db.bytes, head + i * 4)..];
+    }
+    fn str(b: []const u8) []const u8 {
+        return b[0 .. std.mem.indexOfScalar(u8, b, 0) orelse b.len];
+    }
+    pub fn name(db: Db, i: usize) []const u8 {
+        return str(db.record(i)[0..name_bytes]);
+    }
+    pub fn label(db: Db, i: usize) []const u8 {
+        return str(db.record(i)[name_bytes..][0..label_bytes]);
+    }
+    pub fn find(db: Db, want: []const u8) ?usize {
+        for (0..db.n) |i| if (std.mem.eql(u8, db.name(i), want)) return i;
+        return null;
+    }
+    /// Layout `i`, whole, into `l`.
+    pub fn load(db: Db, i: usize, l: *Layout) void {
+        const r = db.record(i);
+        l.* = .{};
+        Layout.set(&l.name, &l.name_len, str(r[0..name_bytes]));
+        Layout.set(&l.label, &l.label_len, str(r[name_bytes..][0..label_bytes]));
+        Layout.set(&l.companion, &l.companion_len, str(r[name_bytes + label_bytes ..][0..name_bytes]));
+        const flags = r[fixed - 4];
+        l.level3 = flags & 1 != 0;
+        l.latin = flags & 2 != 0;
+        l.im = @truncate(r[fixed - 3]);
+        const nk = std.mem.readInt(u16, r[fixed - 2 ..][0..2], .little);
+        for (0..nk) |k| {
+            const e = r[fixed + k * key_bytes ..][0..key_bytes];
+            const c = e[0];
+            var key: Key = .{ .caps = std.enums.fromInt(Caps, e[1]) orelse .none };
+            for (0..4) |s| key.syms[s] = std.mem.readInt(u32, e[2 + s * 4 ..][0..4], .little);
+            l.keys[c] = key;
+        }
+    }
+
+    /// The tool's side (host only: it allocates).
+    pub const Writer = struct {
+        gpa: std.mem.Allocator,
+        records: std.ArrayList(u8) = .empty,
+        offsets: std.ArrayList(u32) = .empty,
+        compose: []const Seq = &.{},
+
+        pub fn layout(w: *Writer, l: *const Layout) !void {
+            try w.offsets.append(w.gpa, @intCast(w.records.items.len));
+            var fixedb: [fixed]u8 = @splat(0);
+            @memcpy(fixedb[0..l.name_len], l.nameStr());
+            @memcpy(fixedb[name_bytes..][0..l.label_len], l.labelStr());
+            @memcpy(fixedb[name_bytes + label_bytes ..][0..l.companion_len], l.companion[0..l.companion_len]);
+            fixedb[fixed - 4] = @as(u8, @intFromBool(l.level3)) | @as(u8, @intFromBool(l.latin)) << 1;
+            fixedb[fixed - 3] = l.im;
+            var nk: u16 = 0;
+            for (l.keys) |k| {
+                if (k.syms[0] | k.syms[1] | k.syms[2] | k.syms[3] != 0) nk += 1;
+            }
+            std.mem.writeInt(u16, fixedb[fixed - 2 ..][0..2], nk, .little);
+            try w.records.appendSlice(w.gpa, &fixedb);
+            for (l.keys, 0..) |k, c| {
+                if (k.syms[0] | k.syms[1] | k.syms[2] | k.syms[3] == 0) continue;
+                var e: [key_bytes]u8 = undefined;
+                e[0] = @intCast(c);
+                e[1] = @intFromEnum(k.caps);
+                for (0..4) |s| std.mem.writeInt(u32, e[2 + s * 4 ..][0..4], k.syms[s], .little);
+                try w.records.appendSlice(w.gpa, &e);
+            }
+        }
+
+        pub fn finish(w: *Writer) ![]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            const n: u32 = @intCast(w.offsets.items.len);
+            const base: u32 = head + n * 4;
+            const co: u32 = base + @as(u32, @intCast(w.records.items.len));
+            try out.appendSlice(w.gpa, magic);
+            for ([_]u32{ version, n, @intCast(w.compose.len), co }) |v| try out.appendSlice(w.gpa, &std.mem.toBytes(std.mem.nativeToLittle(u32, v)));
+            for (w.offsets.items) |o| try out.appendSlice(w.gpa, &std.mem.toBytes(std.mem.nativeToLittle(u32, base + o)));
+            try out.appendSlice(w.gpa, w.records.items);
+            for (w.compose) |s| {
+                var e: [Compose.entry_bytes]u8 = undefined;
+                for (0..max_seq) |k| std.mem.writeInt(u32, e[k * 4 ..][0..4], s.keys[k], .little);
+                std.mem.writeInt(u32, e[16..20], s.out, .little);
+                try out.appendSlice(w.gpa, &e);
+            }
+            return out.items;
+        }
+    };
+};
+
 /// The spacing character a dead key types when what follows it makes
 /// nothing (dead acute then `q`: ´q), by its combining mark.
 pub fn spacing(mark: u21) u21 {
@@ -418,7 +554,19 @@ pub const Out = struct {
 pub const Changed = packed struct(u8) {
     leds: bool = false,
     layout: bool = false,
-    _: u6 = 0,
+    /// A modifier latched, locked or let go by sticky keys (the top
+    /// bar shows which).
+    sticky: bool = false,
+    _: u5 = 0,
+};
+
+/// The accessibility filters, all off by default: sticky keys; slow keys
+/// (ms a key is held before it counts); bounce keys (ms within which a
+/// key's second press is ignored).
+pub const Filters = struct {
+    sticky: bool = false,
+    slow: u64 = 0,
+    bounce: u64 = 0,
 };
 
 pub const max_layouts = 8;
@@ -458,6 +606,26 @@ pub const Seat = struct {
     rep_due: u64 = 0,
 
     changed: Changed = .{},
+
+    /// The accessibility filters (`setFilters`).
+    filters: Filters = .{},
+    /// Sticky keys: modifiers tapped once (they apply to the next key
+    /// and are let go) and twice (they stay until tapped again), as
+    /// `Mods` bits (Shift, Control, Alt, Meta, Level 3).
+    latched: u8 = 0,
+    locked: u8 = 0,
+    /// A modifier is down and no other key has gone down since: its
+    /// release is a tap.
+    tap_ok: bool = false,
+    /// Slow keys: the key held and not yet taken, and when it will be.
+    slow_code: u16 = 0,
+    slow_due: u64 = 0,
+    /// Bounce keys: when each key last came up, and the keys whose press
+    /// was a bounce (their release is dropped too).
+    up_at: [max_code]u64 = @splat(0),
+    bounced: std.bit_set.IntegerBitSet(max_code) = .initEmpty(),
+    /// Keys down that the filters let through (slow keys holds some back).
+    passed: std.bit_set.IntegerBitSet(max_code) = .initEmpty(),
 
     pub fn init(first: *const Layout) Seat {
         var s: Seat = .{};
@@ -516,15 +684,37 @@ pub const Seat = struct {
 
     pub fn mods(s: *const Seat) Mods {
         const l3 = s.layout().level3;
+        const st: Mods = @bitCast(s.latched | s.locked);
         return .{
-            .shift = s.held & 0b11 != 0,
-            .ctrl = s.held & 0b1100 != 0,
-            .alt = s.held & 0b1_0000 != 0 or (!l3 and s.held & 0b10_0000 != 0),
-            .meta = s.held & 0b1100_0000 != 0,
-            .level3 = l3 and s.held & 0b10_0000 != 0,
+            .shift = s.held & 0b11 != 0 or st.shift,
+            .ctrl = s.held & 0b1100 != 0 or st.ctrl,
+            .alt = s.held & 0b1_0000 != 0 or (!l3 and s.held & 0b10_0000 != 0) or st.alt,
+            .meta = s.held & 0b1100_0000 != 0 or st.meta,
+            .level3 = (l3 and s.held & 0b10_0000 != 0) or (l3 and st.level3),
             .caps = s.caps,
             .num = s.num,
         };
+    }
+
+    /// The `Mods` bit a modifier key is, for sticky keys.
+    fn modBit(s: *const Seat, c: u16) u8 {
+        const m: Mods = switch (c) {
+            code.lshift, code.rshift => .{ .shift = true },
+            code.lctrl, code.rctrl => .{ .ctrl = true },
+            code.lalt => .{ .alt = true },
+            code.ralt => if (s.layout().level3) .{ .level3 = true } else .{ .alt = true },
+            code.lmeta, code.rmeta => .{ .meta = true },
+            else => .{},
+        };
+        return @bitCast(m);
+    }
+
+    /// New filters: what they held back or latched is let go.
+    pub fn setFilters(s: *Seat, f: Filters) void {
+        s.filters = f;
+        s.latched = 0;
+        s.locked = 0;
+        s.slow_code = 0;
     }
 
     /// Focus moved: a half-typed dead key or Compose sequence is dropped,
@@ -539,13 +729,25 @@ pub const Seat = struct {
         while (it.next()) |c| s.feed(@intCast(c), false, now, out);
     }
 
-    /// When `tick` next has something to do (a repeat), or null.
+    /// When `tick` next has something to do (a repeat, a slow key's
+    /// acceptance), or null.
     pub fn nextDue(s: *const Seat) ?u64 {
-        if (s.rep_code != 0) return s.rep_due;
-        return null;
+        var due: ?u64 = null;
+        if (s.rep_code != 0) due = s.rep_due;
+        if (s.slow_code != 0) due = if (due) |d| @min(d, s.slow_due) else s.slow_due;
+        return due;
     }
 
     pub fn tick(s: *Seat, now: u64, out: *Out) void {
+        if (s.slow_code != 0 and now >= s.slow_due) {
+            // Held long enough: the key goes down now.
+            const c = s.slow_code;
+            s.slow_code = 0;
+            if (s.down.isSet(c)) {
+                s.passed.set(c);
+                s.sticky(c, true, now, out);
+            }
+        }
         if (s.rep_code == 0 or now < s.rep_due) return;
         const c = s.rep_code;
         if (!s.down.isSet(c)) {
@@ -571,7 +773,59 @@ pub const Seat = struct {
             if (!s.down.isSet(c)) return;
             s.down.unset(c);
         }
+        // Bounce keys: a press soon after the same key came up is the
+        // key bouncing, not a second press (and its release goes too).
+        if (is_down and s.filters.bounce != 0 and s.up_at[c] != 0 and now -| s.up_at[c] < s.filters.bounce) {
+            s.bounced.set(c);
+            return;
+        }
+        if (!is_down and s.bounced.isSet(c)) {
+            s.bounced.unset(c);
+            return;
+        }
+        if (!is_down) s.up_at[c] = now;
+        // Slow keys: a press counts once the key has been held that
+        // long; let go sooner, it never happened.
+        if (is_down and s.filters.slow != 0) {
+            s.slow_code = c;
+            s.slow_due = now + s.filters.slow;
+            return;
+        }
+        if (!is_down and !s.passed.isSet(c)) {
+            if (s.slow_code == c) s.slow_code = 0;
+            return;
+        }
+        if (is_down) s.passed.set(c) else s.passed.unset(c);
+        s.sticky(c, is_down, now, out);
+    }
+
+    /// Sticky keys, then the key: a modifier tapped alone latches (the
+    /// next key has it, then it is let go), tapped twice locks (until
+    /// tapped again).
+    fn sticky(s: *Seat, c: u16, is_down: bool, now: u64, out: *Out) void {
+        if (!s.filters.sticky or c == s.compose_key) return s.process(c, is_down, now, out);
+        const bit = s.modBit(c);
+        if (bit != 0) {
+            if (is_down) {
+                s.tap_ok = true;
+            } else if (s.tap_ok) {
+                s.tap_ok = false;
+                if (s.locked & bit != 0) {
+                    s.locked &= ~bit;
+                } else if (s.latched & bit != 0) {
+                    s.latched &= ~bit;
+                    s.locked |= bit;
+                } else s.latched |= bit;
+                s.changed.sticky = true;
+            }
+            return s.process(c, is_down, now, out);
+        }
+        if (is_down) s.tap_ok = false;
         s.process(c, is_down, now, out);
+        if (is_down and s.latched != 0) {
+            s.latched = 0;
+            s.changed.sticky = true;
+        }
     }
 
     fn process(s: *Seat, c: u16, is_down: bool, now: u64, out: *Out) void {
@@ -1247,4 +1501,98 @@ test "Control-Alt-Space cycles the layouts and types nothing" {
     try testing.expectEqual(@as(?u21, 'z'), r.text(21));
     r.s.setLayouts(&.{ &us, &de }, &.{ &us, &de }, "de");
     try testing.expectEqualStrings("de", r.s.layout().nameStr());
+}
+
+test "sticky keys: Shift tapped then a letter is a capital, once; twice locks" {
+    var r = Rig.init(&us);
+    r.s.setFilters(.{ .sticky = true });
+    _ = r.tap(42);
+    try testing.expect(r.s.mods().shift);
+    try testing.expectEqual(@as(?u21, 'A'), r.text(30));
+    try testing.expectEqual(@as(?u21, 'b'), r.text(48));
+    // Twice: locked until tapped again.
+    _ = r.tap(42);
+    _ = r.tap(42);
+    try testing.expectEqual(@as(?u21, 'A'), r.text(30));
+    try testing.expectEqual(@as(?u21, 'B'), r.text(48));
+    _ = r.tap(42);
+    try testing.expectEqual(@as(?u21, 'c'), r.text(46));
+    // A modifier held as a chord is a chord, not a latch.
+    _ = r.ev(29, true);
+    try testing.expectEqual(@as(u8, 3), r.tap(46));
+    _ = r.ev(29, false);
+    try testing.expectEqual(@as(u8, 0), r.s.latched);
+    try testing.expectEqual(@as(?u21, 'c'), r.text(46));
+    // Command latched then C: Copy.
+    _ = r.tap(125);
+    try testing.expectEqual(@as(u8, action.copy), r.tap(46));
+    // The Compose key is never a sticky modifier (Right Meta as Compose).
+    var buf: [200]u8 = undefined;
+    r.s.compose = testCompose(&buf);
+    r.s.compose_key = code.rmeta;
+    _ = r.tap(126);
+    _ = r.tap(24);
+    try testing.expectEqual(@as(?u21, 0x153), r.text(18));
+}
+
+test "slow keys: a key counts once held long enough; a brush is nothing" {
+    var r = Rig.init(&us);
+    r.s.setFilters(.{ .slow = 300 });
+    var o: Out = .{};
+    r.s.feed(30, true, 1000, &o);
+    try testing.expectEqual(@as(usize, 0), o.n);
+    try testing.expectEqual(@as(?u64, 1300), r.s.nextDue());
+    r.s.tick(1299, &o);
+    try testing.expectEqual(@as(usize, 0), o.n);
+    r.s.tick(1300, &o);
+    try testing.expectEqual(@as(usize, 1), o.n);
+    try testing.expectEqual(@as(?u21, 'a'), Event.unpack(o.words[0]).text());
+    // Repeat starts from the acceptance.
+    try testing.expectEqual(@as(?u64, 1700), r.s.nextDue());
+    o = .{};
+    r.s.feed(30, false, 1400, &o);
+    try testing.expectEqual(Phase.release, Event.unpack(o.words[0]).phase);
+    // A brush: down and up within the time, nothing at all.
+    o = .{};
+    r.s.feed(31, true, 2000, &o);
+    r.s.feed(31, false, 2100, &o);
+    r.s.tick(2400, &o);
+    try testing.expectEqual(@as(usize, 0), o.n);
+}
+
+test "bounce keys: a second press too soon after the first is dropped" {
+    var r = Rig.init(&us);
+    r.s.setFilters(.{ .bounce = 100 });
+    var o: Out = .{};
+    r.s.feed(30, true, 1000, &o);
+    r.s.feed(30, false, 1050, &o);
+    r.s.feed(30, true, 1080, &o); // bounce
+    r.s.feed(30, false, 1090, &o);
+    r.s.feed(30, true, 1300, &o); // a press
+    var presses: usize = 0;
+    for (o.events()) |w| {
+        if (Event.unpack(w).phase == .press) presses += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), presses);
+    // Another key is never held back by it.
+    o = .{};
+    r.s.feed(31, true, 1301, &o);
+    try testing.expectEqual(@as(usize, 1), o.n);
+}
+
+test "repeat delay, rate and off, as settings" {
+    var r = Rig.init(&us);
+    r.s.delay = 250;
+    r.s.interval = 50;
+    var o: Out = .{};
+    r.s.feed(30, true, 0, &o);
+    var n: usize = 0;
+    var t: u64 = 0;
+    while (t <= 1000) : (t += 5) {
+        o = .{};
+        r.s.tick(t, &o);
+        n += o.n;
+    }
+    // At 250, 300, ... 1000: 16 repeats in the second held.
+    try testing.expectEqual(@as(usize, 16), n);
 }

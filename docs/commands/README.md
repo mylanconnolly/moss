@@ -405,6 +405,17 @@ Numbers, dates and money written the way a locale writes them.
 | [`time-now`](time-now.md) | Tell the date and time in the session's time zone. |
 | [`timezones`](timezones.md) | List the time zones the system knows. |
 
+## Keyboard
+
+The session's keyboard layouts, repeat, Compose key and accessibility filters.
+
+| Command | What it does |
+|---|---|
+| [`keyboard-layouts`](keyboard-layouts.md) | Every keyboard layout the system has, by name and label. |
+| [`keyboard-select`](keyboard-select.md) | Type with another of the session's layouts. |
+| [`keyboard-state`](keyboard-state.md) | What the keyboard types with now. |
+| [`sessionkeyboard`](sessionkeyboard.md) | Set the session's keyboard: its layouts, repeat, Compose key and filters. |
+
 ## Notices
 
 Notices to the user, through the session's notice service: posting and waiting for an answer, the control end the top bar holds, and the preferences end Settings holds. [Notices](../notices.md) is the guide to them.

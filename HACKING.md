@@ -834,6 +834,18 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   say so in the commit. Matching a program's observable behaviour (an
   oracle's output) needs no licence, but name the project where it was
   the reference. `third_party/harfbuzz/` is the worked example.
+
+- **A window that reads the compositor's input itself reads words.**
+  `windowframe.useOrdinaryChannel` and `attachTrusted` ask for rich
+  keys (`GpuReq.rich_keys`), so a program that takes `GpuResp.input`
+  without `wf.nextInput` (the Terminal's reader thread) gets keys as
+  `kind` 8 and must turn them with `wf.keyEvent`, or it types nothing.
+  A key that types a character beyond ASCII has `ch` 0 and `cp` set:
+  a table keyed on `ch` alone drops it (pass both to
+  `textkeys.textCommand`). What a key *means* is keysvc's
+  (`lib/keymap.zig`): a new chord goes in `keymap.bound`, matched on
+  the letter it is printed with, never in a driver or the compositor.
+
 - **An intermittent drill failure is a bug until its log says
   otherwise.** Read the failing run's kernel log to the end before
   calling it a flake: a watchdog line ("core N has not ticked") or a

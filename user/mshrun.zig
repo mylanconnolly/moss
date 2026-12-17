@@ -16,6 +16,7 @@ const fsc = @import("fsclient.zig");
 const fscmds = @import("fscmds.zig");
 const netcmds = @import("netcmds.zig");
 const localecmds = @import("localecmds.zig");
+const keyboardcmds = @import("keyboardcmds.zig");
 const noticecmds = @import("noticecmds.zig");
 const confcmds = @import("confcmds.zig");
 const httpcmds = @import("httpcmds.zig");
@@ -204,6 +205,9 @@ fn hostSignature(_: *anyopaque, name: []const u8) ?mshl.Signature {
     if (localecmds.on()) {
         if (localecmds.signature(name)) |sig| return sig;
     }
+    if (keyboardcmds.on()) {
+        if (keyboardcmds.signature(name)) |sig| return sig;
+    }
     if (webcmds.signature(name)) |sig| return sig;
     if (webrender.signature(name)) |sig| return sig;
     if (jscmds.signature(name)) |sig| return sig;
@@ -240,6 +244,9 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
     }
     if (localecmds.on()) {
         if (try localecmds.call(it, name, args, input)) |v| return v;
+    }
+    if (keyboardcmds.on()) {
+        if (try keyboardcmds.call(it, name, args, input)) |v| return v;
     }
     if (try webcmds.call(it, name, args, input)) |v| return v;
     if (try webrender.call(it, name, args, input)) |v| return v;
@@ -396,6 +403,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
         n.control = setup.cap(.net_control);
     };
     if (setup.has(.locale)) localecmds.setup(setup.cap(.locale), log_h);
+    if (setup.has(.keyboard_control)) keyboardcmds.setup(setup.cap(.keyboard_control));
     // The session's notice service, as this unit, and its control end:
     // each command says so when it was not given.
     noticecmds.setup(setup.cap(.notices), setup.cap(.noticectl), setup.cap(.noticeprefs));

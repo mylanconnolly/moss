@@ -18,6 +18,8 @@
     { tag: docs, fs: boot/docs, ro: true, optional: true }
     { tag: display, unit: compositor-ptr }
     { tag: display_control, unit: compositor-ptr, control: true }
+    # The seat keyboard's control end: the session's layouts and filters.
+    { tag: keyboard_control, unit: keysvc, control: true }
     { tag: font, unit: fontsvc }
     { tag: locale, unit: localesvc }
     { tag: assets, fs: assets, ro: true }

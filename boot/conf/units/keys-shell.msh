@@ -1,0 +1,16 @@
+# The keyboard drill (profile keys): msh in the windowed terminal, as the
+# terminal drill has it, typed into on six layouts (the drill's system
+# settings, conf/keyboard-drill.msh, which keysvc reads under this
+# profile). Essential: its `exit` ends the boot.
+{
+  image:     shell
+  budget:    { user: 24mb }
+  grant:     [log, spawner]
+  profiles:  [keys]
+  essential: true
+  give: [
+    { tag: console, unit: gui-term }
+    { tag: view, fs: "", ro: false }
+    { tag: init, self: true }
+  ]
+}

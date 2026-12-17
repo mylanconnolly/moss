@@ -199,6 +199,13 @@ Open Font License), the CLDR and time zone data in `third_party/cldr/`,
 and HarfBuzz — the text shaper's oracle, and the source of a few
 shaping categories — in `third_party/harfbuzz/`.
 
+The keyboard layouts and Compose tables are not moss's own and keep
+their projects' licences, credited where they are kept:
+xkeyboard-config's layouts in `third_party/xkeyboard-config/`,
+xorgproto's keysym table in `third_party/xorgproto/`, and libX11's
+Compose tables in `third_party/libX11/` (all MIT/X11-style; the notices
+also ship in `assets/licenses/`).
+
 ### Web
 
 Launch **Web** from the graphical desktop, or boot the drill's desktop

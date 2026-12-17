@@ -7,6 +7,11 @@
   image:  keysvc
   budget: { user: 4mb }
   give: [
+    # The layouts and Compose table, from the archive (needed before
+    # any volume is open), and the system's keyboard settings.
+    { tag: layouts, file: assets/keyboard/layouts.db }
+    { tag: buf, shm: 1 }
+    { file: conf/keyboard.msh }
     { tag: raw, unit: usb-keys, index: 1 }
   ]
 }

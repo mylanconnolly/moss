@@ -1,0 +1,26 @@
+# The keyboard: the system's settings, which apply before anyone signs
+# in (the login screen, the volume's passphrase) and to every session
+# that says nothing of its own. A user's conf/keyboard.msh says the same
+# keys for their session; Settings' Keyboard page writes it.
+#
+# layouts: what Control-Alt-Space cycles through, first the one typing
+#   (xkb names: us, de, fr, ru, il, "in(deva)" ...; `keyboard-layouts`
+#   lists them all)
+# repeat_delay, repeat_interval: ms before a held key repeats, and between
+#   repeats; repeat: false for none
+# compose: the Compose key: none, rmeta (Right Meta), menu, or caps
+# sticky_keys: a modifier tapped applies to the next key, tapped twice
+#   stays until tapped again
+# slow_keys: ms a key must be held before it counts (0: off)
+# bounce_keys: ms after a key comes up within which it is not pressed
+#   again (0: off)
+{
+  layouts:         [us]
+  repeat_delay:    400
+  repeat_interval: 33
+  repeat:          true
+  compose:         none
+  sticky_keys:     false
+  slow_keys:       0
+  bounce_keys:     0
+}
