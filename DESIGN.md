@@ -15803,7 +15803,9 @@ version, made by `tools/shape-expect.sh`. The unit test shapes every run
 and counts **exact** agreement — glyph ids, clusters, offsets and
 advances all equal — and fails if a run falls below its count in
 `baseline.txt`; `zig build shapediff -- <run> [n]` prints the lines
-that differ. HarfBuzz 12.3.2 is the oracle; none of its code is used.
+that differ. HarfBuzz 12.3.2 is the oracle; none of its code is used,
+and the one place its data is (a dozen USE category overrides, below)
+is credited in `third_party/harfbuzz/` with its licence.
 
 | Run | Face | Exact |
 |---|---|---|
@@ -20265,7 +20267,11 @@ the six faces' 1.02 MB and the code).
   categories for Tibetan are not derivable from the Unicode properties
   (Microsoft's override data moves ི "below" and ུ "above"), and only
   its generated table says so. Reading the oracle's data beats
-  inferring it from outputs; the code here stays ours.
+  inferring it from outputs; the code here stays ours. What is read
+  from another project's source is credited where it lands: the values
+  are named in `third_party/harfbuzz/README.md` beside HarfBuzz's and
+  Microsoft's licences, and `use.additional` points there. That is the
+  rule for anything taken from anyone's source (HACKING.md).
 - A face's metrics are not its ink: Nastaliq's hhea descent is 0.6 em
   and its outlines reach 1.38 em. Everything that asks where text ink
   can be must ask one place.

@@ -150,6 +150,10 @@ fn bySide(s_: Side, pre: U, abv: U, blw: U, pst: U) U {
 /// i, e, o: Tibetan's combining classes 132 → 131 and 130 → 132) is the
 /// order the grammar wants; its a-chung is a consonant modifier; the
 /// rnam bcad (visarga) is no cluster's; head marks are bases.
+///
+/// These values were read from HarfBuzz 12.3.2's generated USE table
+/// (`src/hb-ot-shaper-use-table.hh`, built from Microsoft's USE data in
+/// `src/ms-use/`). Credit and both licences: `third_party/harfbuzz/`.
 fn additional(cp: u32) ?U {
     return switch (cp) {
         0x0F00, 0x0F01, 0x0F04...0x0F06 => .b,

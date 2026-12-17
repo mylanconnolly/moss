@@ -824,6 +824,16 @@ barriers in the virtio drivers, and `user/vmm.zig`.
 
 ## Conventions and invariants (the short list)
 
+- **What is taken from another project's source is credited.** Code,
+  tables, constants, test data: if it was read out of someone's source
+  tree and lands in moss, it gets a directory under `third_party/` with
+  that project's licence text verbatim and a README saying exactly what
+  was taken, from which file and release, and where it lives here; the
+  site in moss carries a comment pointing back; README's License
+  section names the project. Check the licence allows it first, and
+  say so in the commit. Matching a program's observable behaviour (an
+  oracle's output) needs no licence, but name the project where it was
+  the reference. `third_party/harfbuzz/` is the worked example.
 - **An intermittent drill failure is a bug until its log says
   otherwise.** Read the failing run's kernel log to the end before
   calling it a flake: a watchdog line ("core N has not ticked") or a

@@ -193,6 +193,12 @@ mshl formatter's, lint's and language server's tests and checks every
 
 MIT — see `LICENSE`.
 
+Work that is not moss's own keeps its own licence and is credited where
+it lives: the bundled fonts beside their files in `assets/fonts/` (SIL
+Open Font License), the CLDR and time zone data in `third_party/cldr/`,
+and HarfBuzz — the text shaper's oracle, and the source of a few
+shaping categories — in `third_party/harfbuzz/`.
+
 ### Web
 
 Launch **Web** from the graphical desktop, or boot the drill's desktop
