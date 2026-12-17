@@ -185,7 +185,14 @@ pub const source =
     \\    var IO = function IntersectionObserver(cb, o) { this._cb = cb; this.root = (o && o.root) || null; this.rootMargin = (o && o.rootMargin) || '0px'; this.thresholds = [0]; this._t = []; };
     \\    IO.prototype = { constructor: IO, observe: function (el) { if (this._t.indexOf(el) >= 0) return; this._t.push(el); var s = this; setTimeout(function () { if (s._t.indexOf(el) < 0) return; var r = el.getBoundingClientRect(); s._cb([{ target: el, isIntersecting: true, intersectionRatio: 1, time: performance.now(), boundingClientRect: r, intersectionRect: r, rootBounds: null }], s); }, 0); }, unobserve: function (el) { this._t = this._t.filter(function (x) { return x !== el; }); }, disconnect: function () { this._t = []; }, takeRecords: function () { return []; } };
     \\    def(g, 'IntersectionObserver', IO);
-    \\    def(g, 'IntersectionObserverEntry', function () {});
+    \\    var IOE = function IntersectionObserverEntry() {};
+    \\    // A site decides whether to load its polyfill by these names on the prototype.
+    \\    ['target', 'isIntersecting', 'intersectionRatio', 'time', 'boundingClientRect', 'intersectionRect', 'rootBounds'].forEach(function (k) { IOE.prototype[k] = k === 'isIntersecting' ? false : k === 'intersectionRatio' || k === 'time' ? 0 : null; });
+    \\    def(g, 'IntersectionObserverEntry', IOE);
+    \\  }
+    \\  // What kinds of script this engine runs (a module loader's polyfill asks before it takes over).
+    \\  if (g.HTMLScriptElement && !g.HTMLScriptElement.supports) {
+    \\    Object.defineProperty(g.HTMLScriptElement, 'supports', { value: function supports(t) { return t === 'classic' || t === 'module' || t === 'importmap'; }, writable: true, configurable: true });
     \\  }
     \\  if (miss('ResizeObserver')) {
     \\    var RO = function ResizeObserver(cb) { this._cb = cb; this._t = []; };

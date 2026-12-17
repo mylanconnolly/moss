@@ -10830,6 +10830,18 @@ test "script: a created element whose attributes were set by property is reclaim
     try std.testing.expectEqualStrings("", tp.host.lines.items);
 }
 
+test "script: what a polyfill loader asks before it loads: script kinds and the observer entry" {
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  console.log(HTMLScriptElement.supports('importmap'), HTMLScriptElement.supports('module'), HTMLScriptElement.supports('speculationrules'));
+        \\  console.log('IntersectionObserver' in window && 'IntersectionObserverEntry' in window && 'intersectionRatio' in IntersectionObserverEntry.prototype && 'isIntersecting' in IntersectionObserverEntry.prototype);
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    try std.testing.expectEqualStrings("log:true true false\nlog:true\n", tp.host.lines.items);
+}
+
 test "script: the wrappers survive a collection at every safe point" {
     const tp = try TestPage.open(
         \\<body><div id="d"><span>a</span><span>b</span></div>
