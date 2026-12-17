@@ -197,7 +197,11 @@ Work that is not moss's own keeps its own licence and is credited where
 it lives: the bundled fonts beside their files in `assets/fonts/` (SIL
 Open Font License), the CLDR and time zone data in `third_party/cldr/`,
 and HarfBuzz — the text shaper's oracle, and the source of a few
-shaping categories — in `third_party/harfbuzz/`.
+shaping categories — in `third_party/harfbuzz/`. The TodoMVC apps the
+web engine's host tests drive (TodoMVC's own code MIT; React, Preact,
+Vue, Svelte, Angular, jQuery, Backbone and their libraries MIT, RxJS
+Apache-2.0, Lit BSD-3-Clause, the TodoMVC stylesheets CC-BY-4.0) are in
+`third_party/todomvc/`, each licence beside them.
 
 The keyboard layouts and Compose tables are not moss's own and keep
 their projects' licences, credited where they are kept:
