@@ -2351,10 +2351,10 @@ not fix, each verified by reading:
      from the X keyboard data, Compose and dead keys, Control-Alt-Space
      and the top bar's indicator, the session push and revert, the
      secure strip's layout, sticky/slow/bounce keys and repeat settings;
-     a field takes a code point. Open from stage 1: a Keyboard page in
-     Settings (the session's layouts and order, repeat, Compose key, the
-     filters: today `conf/keyboard.msh` is written by hand and pushed by
-     the top bar at sign-in); web key events made real (keydown's `key`
+     a field takes a code point; Settings' Keyboard tab (the session's
+     layouts and order, repeat, Compose key, the filters; written to the
+     home and applied at once). Open from stage 1: web key events made
+     real (keydown's `key`
      and `code` from the word, real modifiers and `repeat`, keyup on the
      release, `beforeinput` and `input` as an InputEvent,
      `getModifierState`: the page host still synthesizes all three

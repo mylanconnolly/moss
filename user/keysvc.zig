@@ -469,10 +469,17 @@ fn control(chan_h: u64, token: u64, data: [4]u64) void {
         },
         .select => |q| blk: {
             lock();
-            defer unlock();
-            if (q.index >= seat.n_layouts) break :blk bad;
+            if (q.index >= seat.n_layouts) {
+                unlock();
+                break :blk bad;
+            }
             seat.select(q.index);
             noteLayout();
+            var name: [keymap.name_bytes]u8 = undefined;
+            const cur = seat.layout().nameStr();
+            @memcpy(name[0..cur.len], cur);
+            unlock();
+            say("keysvc: the session chose {s}", .{name[0..cur.len]});
             break :blk .ok;
         },
         .set_layouts => |q| blk: {
@@ -513,6 +520,12 @@ fn control(chan_h: u64, token: u64, data: [4]u64) void {
             seat.compose_key = session.compose;
             seat.cancel();
             unlock();
+            say("keysvc: the Compose key is {s}", .{switch (session.compose) {
+                0 => "none",
+                keymap.code.rmeta => "Right Meta",
+                keymap.code.menu => "Menu",
+                else => "Caps Lock",
+            }});
             break :blk .ok;
         },
         .set_filters => |q| blk: {

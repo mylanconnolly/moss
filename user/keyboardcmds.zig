@@ -167,6 +167,10 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, _: ?Value) 
             if (n == 0) return try it.mkResult(false, .{ .str = "no_layout" });
             const rep = ask(.{ .set_layouts = .{ .list = packed_list } }) orelse return it.fail("sessionkeyboard: the keyboard service did not answer", .{});
             if (rep != .ok) return try it.mkResult(false, .{ .str = "refused" });
+            // The first of a list types (keysvc keeps the one typing
+            // when it is still in the list, for a list it changes by
+            // itself; a list told by the session's settings is an order).
+            _ = ask(.{ .select = .{ .index = 0 } });
         };
         const delay = r.get("repeat_delay");
         const interval = r.get("repeat_interval");

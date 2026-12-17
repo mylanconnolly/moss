@@ -31,6 +31,11 @@
 #   Terminal's settings file (conf/terminal.msh in the home): how long
 #   a command must take before its end is told.
 #
+#   KEYBOARD: this user's layouts and their order, repeat, the Compose
+#   key and the accessibility filters, kept in conf/keyboard.msh in the
+#   home and put in force at each change through the seat keyboard's
+#   control end (`keyboard_control`), as the top bar does at sign-in.
+#
 # "Close" ends the window; the session lives on.
 
 def loc-sample [tag] {
@@ -261,6 +266,178 @@ def notify-event [state, ev] {
   }
 }
 
+# Keyboard: the session's layouts in order (the first types, and
+# Control-Alt-Space moves to the next), repeat, the Compose key and the
+# accessibility filters. Kept in this user's home (conf/keyboard.msh, which
+# the top bar applies at sign-in) and put in force at each change through
+# the seat keyboard's control end (`keyboard_control`), which the session
+# manager hands this app as it hands the top bar, and no application.
+def kb-defaults [] {
+  {
+    layouts:         (match (try { keyboard-state }) { ok $s => $s.layouts; _ => ["us"] })
+    repeat_delay:    400
+    repeat_interval: 33
+    repeat:          true
+    compose:         "none"
+    sticky_keys:     false
+    slow_keys:       0
+    bounce_keys:     0
+  }
+}
+def kb-conf [] {
+  let d = (kb-defaults)
+  match (cat "conf/keyboard.msh") {
+    ok $t => (match (try { $t | from-data }) { ok $r => ($d | merge $r); _ => $d })
+    _ => $d
+  }
+}
+def kb-label [all, name] {
+  match ($all | find (fn [l] { $l.name == $name })) {
+    nothing => $name
+    $l => $l.label
+  }
+}
+def kb-has [list, name] { ($list | any (fn [x] { $x == $name })) }
+# Does a layout's name begin with what was typed?
+def kb-starts [s, p] {
+  match $p {
+    "" => true
+    _ => ((($s | split $p) | first) == "")
+  }
+}
+def kb-index [list, name] {
+  match (range 0 (len $list) | find (fn [i] { ($list | get (str $i)) == $name })) {
+    nothing => -1
+    $i => $i
+  }
+}
+# The list with places i and j exchanged.
+def kb-swap [list, i, j] {
+  range 0 (len $list) | map {
+    if $it == $i { $list | get (str $j) } else if $it == $j { $list | get (str $i) } else { $list | get (str $it) }
+  }
+}
+def kb-ms [n] { match $n { 0 => "Off"; _ => ((str $n) + " ms") } }
+def kb-at [choices, n] {
+  match (range 0 (len $choices) | find (fn [i] { ($choices | get (str $i)) == $n })) {
+    nothing => -1
+    $i => $i
+  }
+}
+def kb-delays [] { [250, 400, 600, 800] }
+def kb-intervals [] { [20, 33, 50, 80] }
+def kb-slows [] { [0, 150, 300, 600] }
+def kb-bounces [] { [0, 100, 250, 500] }
+def kb-composes [] { ["none", "rmeta", "menu", "caps"] }
+
+def keyboard-page [state] {
+  let kb = $state.kb
+  let mine = $kb.layouts
+  let all = (match (try { keyboard-layouts }) { ok $l => $l; _ => [] })
+  let others = ($all | filter (fn [l] { (not (kb-has $mine $l.name)) and (kb-starts $l.name $state.kbphrase) }))
+  let at = (kb-index $mine $state.kbpick)
+  { kind: "column", gap: 12, grow: true, children: [
+      (match ((len $all) > 0) {
+          true => { kind: "label", wrap: true, muted: true, text: "The first of your layouts types; Control-Alt-Space moves to the next. Changes apply at once and are kept for your next sign-in." }
+          _ => { kind: "label", wrap: true, muted: true, text: "This session was given no keyboard control: changes are kept for your next sign-in only." }
+        })
+      { kind: "row", gap: 12, children: [
+          { kind: "column", gap: 8, flex: 1, children: [
+              { kind: "list", id: "kbmine", key: ("kbmine:" + ($mine | join " ")), h: 150, fit: true, selected: $state.kbpick, cols: [{ title: "Your layouts", w: 3 } { title: "", w: 1 }], rows: ($mine | map { { id: $it, cells: [$it, (kb-label $all $it)] } }) }
+              { kind: "row", gap: 8, children: [
+                  { kind: "button", id: "kbup", label: "Up", disabled: ($at < 1) }
+                  { kind: "button", id: "kbdown", label: "Down", disabled: (($at < 0) or ($at >= ((len $mine) - 1))) }
+                  { kind: "button", id: "kbremove", label: "Remove", disabled: (($at < 0) or ((len $mine) < 2)) }
+                ] }
+            ] }
+          { kind: "column", gap: 8, flex: 1, children: [
+              { kind: "field", id: ("kbfind-" + (str $state.kbgen)), value: $state.kbphrase, submit: "kbfind" }
+              { kind: "list", id: "kball", key: ("kball:" + $state.kbphrase + ":" + ($mine | join " ")), h: 150, fit: true, selected: $state.kbadd, empty: "No layout's name begins with that.", cols: [{ title: "Add a layout", w: 3 } { title: "", w: 1 }], rows: ($others | map { { id: $it.name, cells: [$it.name, $it.label] } }) }
+              { kind: "button", id: "kbaddbtn", label: "Add", disabled: (($state.kbadd == "") or ((len $mine) >= 8)) }
+            ] }
+        ] }
+      { kind: "toggle", id: "kbrepeat", label: "A held key repeats", on: $kb.repeat }
+      { kind: "row", gap: 8, children: [
+          { kind: "label", text: "Delay" }
+          { kind: "tabs", id: "kbdelay", items: ((kb-delays) | map { kb-ms $it }), selected: (kb-at (kb-delays) $kb.repeat_delay) }
+          { kind: "label", text: "Every" }
+          { kind: "tabs", id: "kbinterval", items: ((kb-intervals) | map { kb-ms $it }), selected: (kb-at (kb-intervals) $kb.repeat_interval) }
+        ] }
+      { kind: "row", gap: 8, children: [
+          { kind: "label", text: "Compose key" }
+          { kind: "tabs", id: "kbcompose", items: ["None", "Right Meta", "Menu", "Caps Lock"], selected: (kb-at (kb-composes) $kb.compose) }
+        ] }
+      { kind: "toggle", id: "kbsticky", label: "Sticky keys: a modifier tapped applies to the next key", on: $kb.sticky_keys }
+      { kind: "row", gap: 8, children: [
+          { kind: "label", text: "Slow keys" }
+          { kind: "tabs", id: "kbslow", items: ((kb-slows) | map { kb-ms $it }), selected: (kb-at (kb-slows) $kb.slow_keys) }
+          { kind: "label", text: "Bounce keys" }
+          { kind: "tabs", id: "kbbounce", items: ((kb-bounces) | map { kb-ms $it }), selected: (kb-at (kb-bounces) $kb.bounce_keys) }
+        ] }
+      { kind: "label", wrap: true, muted: true, text: $state.note }
+    ] }
+}
+
+# Keep the settings in the home and put the part that changed in force
+# (the push is only what changed: a new repeat does not choose the first
+# layout again). Said in the log, never what is typed.
+def kb-change [state, kb, push, what] {
+  let saved = (match (save "conf/keyboard.msh" (to-data $kb)) { ok _ => true; _ => false })
+  # (`try` passes the command's result through: an `err` is a refusal,
+  # or no keyboard control in this session.)
+  let said = (match (try { sessionkeyboard (to-data $push) }) {
+      ok _ => "applied"
+      err $e => ("not applied: " + $e)
+    })
+  log ("settings: keyboard " + $what + " " + $said + (match $saved { true => ""; _ => " (not saved)" }))
+  $state | merge { kb: $kb, note: (match $saved { true => ""; _ => "Applied, but your settings could not be saved." }) }
+}
+def kb-layouts [state, list] {
+  kb-change $state ($state.kb | merge { layouts: $list }) { layouts: $list } ("layouts " + ($list | join " "))
+}
+def kb-repeat [state, kb] {
+  kb-change $state $kb { repeat_delay: $kb.repeat_delay, repeat_interval: $kb.repeat_interval, repeat: $kb.repeat } ("repeat " + (str $kb.repeat_delay) + "/" + (str $kb.repeat_interval) + (match $kb.repeat { true => ""; _ => " off" }))
+}
+def kb-filters [state, kb] {
+  kb-change $state $kb { sticky_keys: $kb.sticky_keys, slow_keys: $kb.slow_keys, bounce_keys: $kb.bounce_keys } ("filters sticky " + (match $kb.sticky_keys { true => "on"; _ => "off" }) + " slow " + (str $kb.slow_keys) + " bounce " + (str $kb.bounce_keys))
+}
+def kb-pick [choices, col] { $choices | get (str $col) }
+
+def keyboard-event [state, ev] {
+  let kb = $state.kb
+  let mine = $kb.layouts
+  let at = (kb-index $mine $state.kbpick)
+  match $ev.id {
+    "kbfind" => ($state | merge { kbphrase: ($ev.fields | get ("kbfind-" + (str $state.kbgen))), kbadd: "" })
+    "kbmine" => (match ($ev.col >= 0) { true => $state; _ => ($state | merge { kbpick: $ev.row }) })
+    "kball" => (match ($ev.col >= 0) { true => $state; _ => ($state | merge { kbadd: $ev.row }) })
+    "kbaddbtn" => (match (($state.kbadd == "") or (kb-has $mine $state.kbadd)) {
+        true => $state
+        _ => ((kb-layouts $state ($mine + [$state.kbadd])) | merge { kbpick: $state.kbadd, kbadd: "" })
+      })
+    "kbup" => (match ($at >= 1) { true => (kb-layouts $state (kb-swap $mine $at ($at - 1))); _ => $state })
+    "kbdown" => (match (($at >= 0) and ($at < ((len $mine) - 1))) { true => (kb-layouts $state (kb-swap $mine $at ($at + 1))); _ => $state })
+    "kbremove" => (match (($at >= 0) and ((len $mine) > 1)) {
+        true => ((kb-layouts $state ($mine | filter (fn [x] { $x != $state.kbpick }))) | merge { kbpick: "" })
+        _ => $state
+      })
+    "kbrepeat" => (kb-repeat $state ($kb | merge { repeat: (not $kb.repeat) }))
+    "kbdelay" => (match ($ev.col >= 0) { true => (kb-repeat $state ($kb | merge { repeat_delay: (kb-pick (kb-delays) $ev.col) })); _ => $state })
+    "kbinterval" => (match ($ev.col >= 0) { true => (kb-repeat $state ($kb | merge { repeat_interval: (kb-pick (kb-intervals) $ev.col) })); _ => $state })
+    "kbcompose" => (match ($ev.col >= 0) {
+        true => {
+          let c = (kb-pick (kb-composes) $ev.col)
+          kb-change $state ($kb | merge { compose: $c }) { compose: $c } ("compose " + $c)
+        }
+        _ => $state
+      })
+    "kbsticky" => (kb-filters $state ($kb | merge { sticky_keys: (not $kb.sticky_keys) }))
+    "kbslow" => (match ($ev.col >= 0) { true => (kb-filters $state ($kb | merge { slow_keys: (kb-pick (kb-slows) $ev.col) })); _ => $state })
+    "kbbounce" => (match ($ev.col >= 0) { true => (kb-filters $state ($kb | merge { bounce_keys: (kb-pick (kb-bounces) $ev.col) })); _ => $state })
+    _ => $state
+  }
+}
+
 def displays-page [state] {
   let info = (display-info)
   { kind: "column", gap: 12, children: [
@@ -436,23 +613,28 @@ while $running {
     ok $l => $l
     _ => []
   }
+  # The keyboard's: what this user keeps (over the defaults). The seat's
+  # layouts are asked for when the tab is drawn, not kept in the state:
+  # the state is copied at every event.
+  let kbconf = (kb-conf)
   let r = (gui {
-      init:  { apps: $applist, zone: $myzone, syszone: $syszone, zpick: "", zphrase: "", zgen: 0, tab: $starttab, scale: ($cfg | get "scale"), theme: ($cfg | get "theme"), contrast: ($cfg | get "contrast"), colors: ($cfg | get "colors"), myloc: $myloc, sysloc: $sysloc, admin: $admin, choice: "", sel: "", mode: "dhcp", addr: "", gw: "", dns: "", note: $note, action: "", done: false }
+      init:  { kb: $kbconf, kbpick: "", kbadd: "", kbphrase: "", kbgen: 0, apps: $applist, zone: $myzone, syszone: $syszone, zpick: "", zphrase: "", zgen: 0, tab: $starttab, scale: ($cfg | get "scale"), theme: ($cfg | get "theme"), contrast: ($cfg | get "contrast"), colors: ($cfg | get "colors"), myloc: $myloc, sysloc: $sysloc, admin: $admin, choice: "", sel: "", mode: "dhcp", addr: "", gw: "", dns: "", note: $note, action: "", done: false }
       title: "Settings"
-      width: 760
+      width: 840
       view: (fn [state] {
           # The tabs are the window's header: in the title row beside the
           # window dots, where the title was (the top bar still names it).
-          # `bar: true`: when the five do not all fit there whole (1.5x
-          # text in 760 px), they are the tab bar under the title instead.
+          # `bar: true`: when the six do not all fit there whole (1.5x
+          # text in 840 px), they are the tab bar under the title instead.
           { kind: "column", gap: 12, menus: (settings-menus $state),
-            header: { kind: "tabs", id: "tabs", bar: true, items: ["Personal", "Displays", "Network", "Date & Time", "Notifications"], selected: $state.tab },
+            header: { kind: "tabs", id: "tabs", bar: true, items: ["Personal", "Displays", "Network", "Date & Time", "Notifications", "Keyboard"], selected: $state.tab },
             children: [
               (match $state.tab {
                   1 => (displays-page $state)
                   2 => (network-page $state)
                   3 => (time-page $state)
                   4 => (notify-page $state)
+                  5 => (keyboard-page $state)
                   _ => (personal-page $state)
                 })
               { kind: "button", id: "logout", label: "Close" }
@@ -512,6 +694,7 @@ while $running {
             "logout" => (act $state "logout")
             _ => (match $state.tab {
                 4 => (notify-event $state $ev)
+                5 => (keyboard-event $state $ev)
                 _ => $state
               })
           }

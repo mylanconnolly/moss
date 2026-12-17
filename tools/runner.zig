@@ -8111,6 +8111,48 @@ fn bobSettingsOpen(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bool
 /// here are their own drills (`display`, `largetext`): chained, the three
 /// ran 47s on an idle M3 against the kernel's 60s HANG watchdog and tripped
 /// it under load.
+/// Settings' Keyboard tab, for bob (no administrator: the keyboard is
+/// his session's, not the machine's): German found by its name and
+/// added, put first with Up, and Menu chosen as the Compose key. Each
+/// change is in force at once (keysvc says the session's list and the
+/// one typing) and kept in his home (`settings: keyboard … applied`, and
+/// not "(not saved)").
+fn keyboardPageDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bool {
+    const kb_tab = tabCenter(readLog(log_path), "tabs", 5) orelse return sfail(spec, log_path, "find the Keyboard tab");
+    if (!clickScanout(q, kb_tab[0], kb_tab[1])) return sfail(spec, log_path, "click the Keyboard tab");
+    _ = waitListGeom(spec, log_path, polls, "kball") orelse return sfail(spec, log_path, "the Keyboard tab's layouts were not laid out");
+    if (listCount(readLog(log_path), "kball") < 30) return sfail(spec, log_path, "the Keyboard tab does not list the seat's layouts");
+    const find = widgetCenter(readLog(log_path), "kbfind-0") orelse return sfail(spec, log_path, "no layout search field was logged");
+    if (!clickScanout(q, find[0], find[1])) return sfail(spec, log_path, "click the layout search field");
+    sleepMs(200);
+    if (!q.typeText("de") or !q.sendKey("ret")) return sfail(spec, log_path, "type the layout search");
+    if (!waitListCount(spec, log_path, polls, "kball", 1)) return sfail(spec, log_path, "a search for de did not leave one layout");
+    const all = parseListGeom(readLog(log_path), "kball") orelse return sfail(spec, log_path, "the found layout's row");
+    if (!clickScanout(q, all[0], all[1] + all[2] / 2)) return sfail(spec, log_path, "select German");
+    sleepMs(300);
+    const add = widgetCenter(readLog(log_path), "kbaddbtn") orelse return sfail(spec, log_path, "no Add button was logged");
+    if (!clickScanout(q, add[0], add[1])) return sfail(spec, log_path, "click Add");
+    if (!try waitLogN(log_path, "settings: keyboard layouts us de applied", 1, "Settings did not add German to bob's layouts", spec, polls)) return false;
+    if (!try waitLogN(log_path, "keysvc: the session's layouts: us de; typing us", 1, "the seat did not take bob's two layouts", spec, polls)) return false;
+    // German was selected in his list as it was added: Up puts it first,
+    // and the first types.
+    if (!waitListCount(spec, log_path, polls, "kbmine", 2)) return sfail(spec, log_path, "bob's list did not show two layouts");
+    sleepMs(300);
+    const up = widgetCenter(readLog(log_path), "kbup") orelse return sfail(spec, log_path, "no Up button was logged");
+    if (!clickScanout(q, up[0], up[1])) return sfail(spec, log_path, "click Up");
+    if (!try waitLogN(log_path, "settings: keyboard layouts de us applied", 1, "Up did not put German first", spec, polls)) return false;
+    if (!try waitLogN(log_path, "keysvc: the session chose de", 1, "the first of bob's layouts does not type", spec, polls)) return false;
+    sleepMs(300);
+    const menu = tabCenter(readLog(log_path), "kbcompose", 2) orelse return sfail(spec, log_path, "find the Compose key's Menu");
+    if (!clickScanout(q, menu[0], menu[1])) return sfail(spec, log_path, "click Menu for the Compose key");
+    if (!try waitLogN(log_path, "settings: keyboard compose menu applied", 1, "Settings did not choose Menu for the Compose key", spec, polls)) return false;
+    if (!try waitLogN(log_path, "keysvc: the Compose key is Menu", 1, "the seat did not take the Compose key", spec, polls)) return false;
+    if (countOccurrences(readLog(log_path), "(not saved)") != 0) return sfail(spec, log_path, "bob's keyboard settings were not kept in his home");
+    sleepMs(400);
+    _ = q.screendump(check_dir ++ "/settings-keyboard-bob.ppm");
+    return true;
+}
+
 fn guishellroDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     var q = qmpConnect(qmpPort()) catch {
         reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
@@ -8340,6 +8382,7 @@ fn guishellroDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "homefs: what was written is committed within 2 s of it", 1, "bob's home did not commit his choice on its own", spec, polls)) return false;
     sleepMs(500);
     _ = q.screendump(check_dir ++ "/settings-time-bob.ppm");
+    if (!try keyboardPageDrive(spec, log_path, polls, &q)) return false;
     const closed_before_net = countOccurrences(readLog(log_path), "gui: closed");
     if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Settings");
     if (!try waitLogN(log_path, "gui: closed", closed_before_net + 1, "Settings did not close for bob", spec, polls)) return false;

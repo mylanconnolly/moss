@@ -4482,6 +4482,41 @@ which forwards it to each GUI session (its settings, its top bar) and
 tells keysvc to `revert` when a session ends, whatever the session did;
 the top bar reverts too as it exits. No application holds it.
 
+**Settings' Keyboard tab** (as built 2026-12-17; `boot/scripts/gui-shell.msh`,
+`keyboard-page`): Settings is one of the session's three holders of
+`keyboard_control` (its unit file's `{ tag: keyboard_control, session:
+true, optional: true }`, from the session manager's give: no new
+authority). The tab lists the session's layouts in order with Up, Down
+and Remove, the seat's others (`keyboard-layouts`) filtered by the start
+of their name with Add (eight at most: `set_layouts` packs eight), the
+repeat delay and interval and a switch for none, the Compose key (none,
+Right Meta, Menu, Caps Lock), sticky keys, and slow and bounce keys.
+Each change saves the whole record to the home's `conf/keyboard.msh`
+(what the top bar pushes at the next sign-in) and pushes only its own
+part with `sessionkeyboard` (the list, or the repeat's three fields, or
+the Compose key, or the filters' three), so a new repeat rate does not
+choose the first layout again. A pushed list now selects its first
+(`sessionkeyboard` asks `select 0` after `set_layouts`: keysvc keeps the
+layout typing across a list it changes itself, but a list from settings
+is an order). keysvc says each in the log (`keysvc: the session's
+layouts: …`, `keysvc: the session chose de`, `keysvc: the Compose key is
+Menu`). The drill: `guishellro`, bob (no administrator: the keyboard is
+his session's) finds German by `de`, adds it, puts it first and picks
+Menu for Compose.
+
+Lesson: mshrun's line arena holds a whole `gui { }` program with its
+script's AST for as long as the window is open; Settings at 34 KB ran
+out of its 1 MiB three events into a window (`out of memory (line heap
+1017/1024 KB …)`), even with the seat's 36 layouts asked for at each
+draw of the tab rather than kept in the state (the state is copied at
+every event). The arena is 2 MiB now: lazy pages, touched as used. And
+six tabs did not fit 760 px at 1.5x (795 wanted): the window is 840.
+And msh's `try` passes a result through as it is: the top bar's
+sign-in push matched `ok $r` and then matched `$r` again as a result,
+so for a user with a `conf/keyboard.msh` of their own the bar would
+have stopped at sign-in with "no arm matches" (found when Settings'
+push did the same; no drill had a user with settings of their own).
+
 **Choosing a layout.** Control-Alt-Space cycles the session's list
 (the seat's own chord: no window sees it); the top bar's indicator shows
 the layout typing by its label (`EN`, `DE`, `РУ`, `עב`, `हि`), with

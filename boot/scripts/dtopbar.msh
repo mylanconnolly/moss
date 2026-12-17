@@ -68,14 +68,13 @@ match (sessionzone $zone) {
 # such command.)
 match (cat "conf/keyboard.msh") {
   ok $k => {
+    # (`try` passes a result through as it is: an `ok` is the layouts
+    # told, an `err` a refusal or no such command. Until 2026-12-17 this
+    # matched a result inside the `ok`, and a user with settings of their
+    # own had a top bar that stopped at sign-in.)
     match (try { sessionkeyboard $k }) {
-      ok $r => {
-        match $r {
-          ok $l => (log ("topbar: keyboard " + $l + " (mine)"))
-          err $e => (log ("topbar: keyboard refused: " + $e))
-        }
-      }
-      _ => null
+      ok $l => (log ("topbar: keyboard " + $l + " (mine)"))
+      err $e => (log ("topbar: keyboard not applied: " + $e))
     }
   }
   _ => null

@@ -51,6 +51,14 @@ system's come back when you sign out):
 
 `sessionkeyboard` applies such a record at once.
 
+**Settings' Keyboard tab** writes your copy and puts each change in
+force as you make it: your layouts in order (find one by the start of
+its name and Add it; Up and Down to reorder, Remove; the first types),
+the repeat delay and rate or none, the Compose key (None, Right Meta,
+Menu, Caps Lock), sticky keys, slow keys and bounce keys. Changing the
+list makes its first layout the one typing; changing anything else
+leaves the one typing alone.
+
 ## Accessibility
 
 - **Sticky keys**: tap Shift, Control, Alt or Cmd and it applies to the

@@ -104,8 +104,11 @@ var has_console = false;
 // evaluation, statement by statement) and a pool for what it binds.
 // The arena a top-level statement evaluates in — a whole `gui { … }`
 // program with its AST lives here for as long as its window is open;
-// 1 MiB held a 10 KB settings script and not a 19 KB one (2026-09-17).
-var heap_line: [1 << 20]u8 = undefined;
+// 1 MiB held a 10 KB settings script and not a 19 KB one (2026-09-17);
+// nor, on 2026-12-17, the 34 KB one with its Keyboard page (out of
+// memory three events into a window that had opened). 2 MiB: lazy
+// pages, touched only as a script uses them.
+var heap_line: [2 << 20]u8 = undefined;
 var line_fba: std.heap.FixedBufferAllocator = undefined;
 // 4096 chunks (1 MB): the browser's retained set — its spec, its state,
 // two turn snapshots (the tree is copied at every checkpoint, the old
