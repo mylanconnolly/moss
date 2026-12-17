@@ -27,8 +27,11 @@ def staging [] {
   (names) | filter (fn [n] { ($n | split ".saving-" | len) > 1 })
 }
 
+# Started at boot, it waits for a step the browser drill reaches late:
+# 225 s, under the drill's 240 s watchdog (150 s ran out under a full
+# gate's load once the drill grew a step, 2026-12-17).
 let n = 0
-while (not (present "dl-big.txt")) and $n < 600 {
+while (not (present "dl-big.txt")) and $n < 900 {
   sleep 250
   let n = ($n + 1)
 }
