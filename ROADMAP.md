@@ -2517,8 +2517,27 @@ not fix, each verified by reading:
     host in mixed scripts or with look-alike letters is shown in its
     punycode form; a URL carrying `user@` before the host is called
     out; the site button shows the certificate's subject and issuer.
-    A blocklist of known phishing sites needs somebody's service and
-    is a decision to bring to the owner, not assumed.
+  - *Known bad sites (direction chosen by the owner, 2026-12-17).*
+    Two layers. First, Quad9 as a resolver preset beside the present
+    one, and a refused name said as "blocked by the resolver", not as
+    a name that does not exist. Second, a list service: one domain
+    that downloads public lists on a schedule (URLhaus and a phishing
+    feed; each list's terms read and credited before it is used) and
+    answers "is this URL listed" over a channel; the browser's host
+    asks before a navigation and shows a warning page with a way on.
+    Lookups stay on the machine. They must not scan: the service
+    canonicalizes each entry when a list arrives (lowercased host, no
+    fragment, the host alone for a domain entry and host plus path for
+    a URL entry), hashes it to 64 bits and keeps one sorted array per
+    list generation, built off the lookup path and swapped whole. A
+    question is the URL's host suffixes times its path prefixes (at
+    most a few dozen keys, as Safe Browsing forms them), each a binary
+    search: half a million entries are 4 MB and nineteen probes. A hit
+    on the hash is confirmed against the entry's text, kept beside the
+    array, so a collision never blocks a site. Exit: a measured lookup
+    time at a million entries and a drill with a fixture list.
+    Safe Browsing's hash-prefix service is not planned: it needs a key
+    and its terms are a decision of their own.
   - *Suggestions as you type.* History and bookmarks first, then a
     search with the chosen engine; text that is not a URL searches.
   - *A search engine setting.* Presets (Kagi, DuckDuckGo, Google, Bing,
