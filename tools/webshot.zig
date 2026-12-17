@@ -238,11 +238,17 @@ fn decodePicture(bytes: []const u8, href: []const u8) ?web.layout.Bitmap {
         };
         return .{ .w = img.w, .h = img.h, .rgba = gpa.dupe(u8, img.rgba) catch return null, .density = zoom };
     }
-    const img = mosslib.image.decode(pa, bytes) catch |e| {
+    // In page mode the pixels kept fit the scratch beside the decoder's
+    // working set, reduced as the page reduces them (the page also
+    // bounds them by its picture store, which is not modelled here).
+    const budget: usize = if (picture_scratch) |ps| (ps.buffer.len - ps.end_index) -| (512 << 10) else std.math.maxInt(usize);
+    const fit = mosslib.image.decodeFit(pa, bytes, budget) catch |e| {
         std.debug.print("webshot: image not decoded ({s}): {s}\n", .{ @errorName(e), href });
         return null;
     };
-    return .{ .w = img.w, .h = img.h, .rgba = gpa.dupe(u8, img.rgba) catch return null };
+    const img = fit.img;
+    if (fit.scale > 1) std.debug.print("webshot: picture reduced 1:{d}: {s} is {d}x{d}, kept as {d}x{d}\n", .{ fit.scale, href, fit.src_w, fit.src_h, img.w, img.h });
+    return .{ .w = img.w, .h = img.h, .rgba = gpa.dupe(u8, img.rgba) catch return null, .density = @as(f64, @floatFromInt(img.w)) / @as(f64, @floatFromInt(fit.src_w)) };
 }
 
 pub fn main(init: std.process.Init) !u8 {

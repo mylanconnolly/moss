@@ -22771,6 +22771,47 @@ alternating runs: median 425 ms before, 435 after.
   frees its scratch below what it kept, every small allocation splits
   that hole. Cut from one remainder in turn, as from a top.
 
+### A picture larger than its scratch (as built, 2026-12-17)
+
+On the board, `webpage: image not decoded (OutOfMemory): … .png (684 KB
+of the 6144 KB picture scratch used, 683 KB of file)`. The PNG decoder
+gathered the IDAT chunks into a copy, inflated the whole image into one
+buffer (a filter byte and the samples of every row: for 8-bit RGBA,
+4·w·h + h) and then wrote a second, full RGBA frame (4·w·h) beside it,
+with the file already in the scratch: about eight bytes a pixel, so the
+6 MB scratch took nothing much past 800 by 800, and a photograph a site
+serves at 2000 by 1500 needed 24 MB. The page keeps every picture's
+pixels in a 6 MB store besides, so a full-size frame of that picture
+would not have been kept either.
+
+*As built.* `image.png.decodeScaled` streams: a reader walks the IDAT
+chunks where they lie in the file, the inflater writes one row at a
+time, the filter is undone against the row before, and the row's
+pixels go straight to the output — two rows of samples, a 4 KB input
+buffer and the 64 KB window beside the frame. It can reduce as it goes:
+every k by k box of pixels averaged, alpha-weighted, into one, with a
+row of sums (an interlaced picture reduced takes each box's first
+pixel; its passes spread over the whole image). `image.decodeFit` picks
+the smallest whole k that brings the pixels within a budget, from the
+header alone; a JPEG or GIF is decoded whole and reduced in place (its
+decoder's planes stay full-size). The page host's budget is the
+scratch's room less 512 KB of working set, and no more than the store
+has left; a reduced picture says so (`webpage: picture reduced 1:2: …
+is 2000x1600, kept as 1000x800 (… KB of pixels allowed: … KB of scratch
+free, … KB of store)`) and is drawn at its file's size through its
+density, so the page lays out as if it were whole. `webshot` in page
+mode reduces the same way. The test makes a 2400 by 1800 RGBA PNG (every
+filter, stored deflate blocks, 100 KB IDAT chunks): whole, it does not
+fit 6 MB; fitted to 3 MB it is 800 by 600 in the frame plus under
+200 KB, each pixel its box's mean.
+
+*Lessons.*
+- A decoder's peak is the sum of its stages' buffers. Streaming the
+  middle stage turns eight bytes a pixel into four, and reducing as the
+  rows arrive turns it into what the page will keep.
+- The pixels a page keeps are budgeted twice (the scratch that decodes,
+  the store that holds); one number sized from both is the honest one.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

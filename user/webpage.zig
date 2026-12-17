@@ -1044,6 +1044,10 @@ const max_pictures = 64;
 /// Decoded pixels a page keeps at most (RGBA bytes); past it, pictures
 /// stay placeholders.
 const max_picture_bytes: usize = 6 << 20;
+/// What a decoder holds beside the pixels it keeps: a PNG's inflate
+/// window (64 KB), its input buffer, two rows of samples and a row of
+/// sums (16 bytes a pixel for an 8,000-pixel-wide 16-bit picture).
+const picture_working: usize = 512 << 10;
 
 const Picture = struct { node: dom.NodeId, state: enum { loaded, failed }, bm: web.layout.Bitmap };
 
@@ -1620,11 +1624,24 @@ fn decodePicture(scratch: std.mem.Allocator, bytes: []const u8, href: []const u8
         };
         return .{ .w = img.w, .h = img.h, .rgba = img.rgba, .density = zoomScale() };
     }
-    const img = mosslib.image.decode(scratch, bytes) catch |e| {
-        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: image not decoded ({s}): {s} ({d} KB of the {d} KB picture scratch used, {d} KB of file)", .{ @errorName(e), href[0..@min(href.len, 120)], picture_scratch_fba.end_index / 1024, picture_scratch.len / 1024, bytes.len / 1024 }) catch "webpage: image not decoded");
+    // The pixels kept are at most what the scratch has left beside the
+    // decoder's working set and what the store has left: a bigger
+    // picture is reduced as it is decoded and drawn at its own size
+    // (its density). A 683 KB PNG did not decode in the 6 MB scratch on
+    // the board: the decoder held the whole inflated image beside the
+    // whole frame (2026-12-17).
+    const room = picture_scratch.len - picture_scratch_fba.end_index;
+    const store_room = max_picture_bytes -| page.picture_bytes;
+    const budget = @min(room -| picture_working, store_room);
+    const fit = mosslib.image.decodeFit(scratch, bytes, budget) catch |e| {
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: image not decoded ({s}): {s} ({d} KB of the {d} KB picture scratch used, {d} KB of file; the store has {d} KB left)", .{ @errorName(e), href[0..@min(href.len, 120)], picture_scratch_fba.end_index / 1024, picture_scratch.len / 1024, bytes.len / 1024, store_room / 1024 }) catch "webpage: image not decoded");
         return null;
     };
-    return .{ .w = img.w, .h = img.h, .rgba = img.rgba };
+    const img = fit.img;
+    if (fit.scale > 1) {
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: picture reduced 1:{d}: {s} is {d}x{d}, kept as {d}x{d} ({d} KB of pixels allowed: {d} KB of scratch free, {d} KB of store)", .{ fit.scale, href[0..@min(href.len, 120)], fit.src_w, fit.src_h, img.w, img.h, budget / 1024, room / 1024, store_room / 1024 }) catch "webpage: picture reduced");
+    }
+    return .{ .w = img.w, .h = img.h, .rgba = img.rgba, .density = @as(f64, @floatFromInt(img.w)) / @as(f64, @floatFromInt(fit.src_w)) };
 }
 
 /// Keep a decoded picture's pixels in the store, within its budget; a

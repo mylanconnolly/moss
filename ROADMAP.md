@@ -2593,7 +2593,12 @@ not fix, each verified by reading:
   bundle never compiles and a late compile can fail~~ — every block
   coalesces since 2026-12-17 (DESIGN, "A heap whose free bytes are one
   pool"); whether the chat bundle now fits on Reddit's page is to be
-  measured on the real fixture. A
+  measured on the real fixture. ~~A 683 KB PNG did not decode in the
+  6 MB picture scratch on the board~~ — a PNG decodes a row at a time
+  and a picture over its budget is reduced by a whole factor since
+  2026-12-17 (DESIGN, "A picture larger than its scratch"); a JPEG's
+  decoder still holds full-size planes, so a very large JPEG can still
+  miss the scratch (`webpage: image not decoded` says so). A
   closed shadow root's nodes still show in `composedPath()`; focus does
   not delegate into a shadow tree (`delegatesFocus` is recorded only);
   `::part`, `:host-context` across a closed root, manual slot assignment

@@ -7,6 +7,10 @@
 //! same `Image` — RGBA, eight bits a channel, rows top to bottom — or
 //! an error, never a partial picture; the host tests decode the corpus
 //! under tools/testdata/images against what ImageMagick made of each.
+//! A PNG is decoded a row at a time (the inflated image is never whole
+//! in memory), and `decodeFit` reduces a picture over a budget by a
+//! whole factor as it decodes, so a page's large picture costs what it
+//! keeps.
 //!
 //! Not built, said so: APNG and GIF animation (the first frame is the
 //! picture), 16-bit precision beyond the top byte, colour management
@@ -47,6 +51,76 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) Error!Image {
     };
 }
 
+/// A picture decoded to fit a budget: `scale` source pixels a side
+/// became each pixel kept (1: the picture as it is), and the size the
+/// file says it is.
+pub const Fitted = struct { img: Image, scale: u32, src_w: u32, src_h: u32 };
+
+/// Decode so the pixels kept take at most `max_bytes`: a picture over
+/// it is reduced by the smallest whole factor that fits, each box of
+/// pixels averaged (alpha-weighted) into one. A PNG is reduced as it
+/// is decoded, a row at a time, so its full size never exists in
+/// memory; a JPEG or GIF is decoded whole and reduced in place (its
+/// decoder's planes are the full size). The caller draws the result at
+/// `scale` times its pixels, so the picture's size on the page is the
+/// same.
+pub fn decodeFit(a: std.mem.Allocator, bytes: []const u8, max_bytes: usize) Error!Fitted {
+    const kind = sniff(bytes) orelse return Error.Unsupported;
+    if (kind == .png) {
+        const wh = try png.size(bytes);
+        const k = fitScale(wh[0], wh[1], max_bytes) orelse return Error.OutOfMemory;
+        return .{ .img = try png.decodeScaled(a, bytes, k), .scale = k, .src_w = wh[0], .src_h = wh[1] };
+    }
+    var img = try decode(a, bytes);
+    const w = img.w;
+    const h = img.h;
+    const k = fitScale(w, h, max_bytes) orelse return Error.OutOfMemory;
+    if (k > 1) img = reduceInPlace(img, k);
+    return .{ .img = img, .scale = k, .src_w = w, .src_h = h };
+}
+
+/// The smallest whole factor that brings a w×h picture's pixels within
+/// `max_bytes` (null: not even one pixel fits).
+pub fn fitScale(w: u32, h: u32, max_bytes: usize) ?u32 {
+    if (max_bytes < 4) return null;
+    var k: u64 = 1;
+    while (((w + k - 1) / k) * ((h + k - 1) / k) * 4 > max_bytes) k += 1;
+    return @intCast(k);
+}
+
+/// Each `k` by `k` box averaged into one pixel, in the picture's own
+/// buffer: an output pixel's index is never past its box's first
+/// pixel, so nothing is overwritten before it is read.
+fn reduceInPlace(img: Image, k: u32) Image {
+    const w: usize = img.w;
+    const ow: usize = (img.w + k - 1) / k;
+    const oh: usize = (img.h + k - 1) / k;
+    var by: usize = 0;
+    while (by < oh) : (by += 1) {
+        var bx: usize = 0;
+        while (bx < ow) : (bx += 1) {
+            var s: [4]u32 = .{ 0, 0, 0, 0 };
+            var n: u32 = 0;
+            var y = by * k;
+            while (y < @min(img.h, (by + 1) * k)) : (y += 1) {
+                var x = bx * k;
+                while (x < @min(w, (bx + 1) * k)) : (x += 1) {
+                    const px = img.rgba[(y * w + x) * 4 ..][0..4];
+                    const al: u32 = px[3];
+                    s[0] += px[0] * al;
+                    s[1] += px[1] * al;
+                    s[2] += px[2] * al;
+                    s[3] += al;
+                    n += 1;
+                }
+            }
+            const o = (by * ow + bx) * 4;
+            img.rgba[o..][0..4].* = if (s[3] == 0) .{ 0, 0, 0, 0 } else .{ @intCast(s[0] / s[3]), @intCast(s[1] / s[3]), @intCast(s[2] / s[3]), @intCast((s[3] + n / 2) / n) };
+        }
+    }
+    return .{ .w = @intCast(ow), .h = @intCast(oh), .rgba = img.rgba[0 .. ow * oh * 4] };
+}
+
 /// A picture this big is refused before a byte is allocated: pixels
 /// times four is the memory it would take.
 pub const max_pixels: u64 = 32 << 20;
@@ -76,20 +150,24 @@ pub const png = struct {
     }
 
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) Error!Image {
+        return decodeScaled(a, bytes, 1);
+    }
+
+    /// The header's facts and where the picture's data starts, read
+    /// without copying a byte.
+    const Parsed = struct { h: Header, plte: []const u8, trns: []const u8, idat: usize };
+
+    fn parse(bytes: []const u8) Error!Parsed {
         if (sniff(bytes) != .png) return Error.BadImage;
         var pos: usize = 8;
         var hdr: ?Header = null;
         var plte: []const u8 = &.{};
         var trns: []const u8 = &.{};
-        var idat: std.ArrayList(u8) = .empty;
-        defer idat.deinit(a);
         while (pos + 8 <= bytes.len) {
             const len = std.mem.readInt(u32, bytes[pos..][0..4], .big);
             const kind = bytes[pos + 4 .. pos + 8];
-            pos += 8;
-            if (len > bytes.len - pos) return Error.BadImage;
-            const data = bytes[pos .. pos + len];
-            pos += len + 4; // the CRC is not checked: a corrupt file fails as one
+            if (len > bytes.len - pos - 8) return Error.BadImage;
+            const data = bytes[pos + 8 .. pos + 8 + len];
             if (std.mem.eql(u8, kind, "IHDR")) {
                 if (data.len < 13) return Error.BadImage;
                 const h: Header = .{
@@ -114,61 +192,144 @@ pub const png = struct {
             } else if (std.mem.eql(u8, kind, "tRNS")) {
                 trns = data;
             } else if (std.mem.eql(u8, kind, "IDAT")) {
-                try idat.appendSlice(a, data);
+                // The palette and transparency come before the data.
+                const h = hdr orelse return Error.BadImage;
+                if (h.ctype == 3 and plte.len == 0) return Error.BadImage;
+                return .{ .h = h, .plte = plte, .trns = trns, .idat = pos };
             } else if (std.mem.eql(u8, kind, "IEND")) {
                 break;
             }
+            pos += 8 + len + 4; // the CRC is not checked: a corrupt file fails as one
         }
-        const h = hdr orelse return Error.BadImage;
-        if (h.ctype == 3 and plte.len == 0) return Error.BadImage;
+        return Error.BadImage;
+    }
+
+    /// The width and height a PNG says it has, from its header alone.
+    pub fn size(bytes: []const u8) Error![2]u32 {
+        const p = try parse(bytes);
+        return .{ p.h.w, p.h.h };
+    }
+
+    /// The IDAT chunks' data as one stream, read where it lies: the
+    /// compressed bytes are never gathered into a copy.
+    const IdatReader = struct {
+        bytes: []const u8,
+        /// The next chunk's header.
+        pos: usize,
+        /// What is left of the current IDAT chunk.
+        cur: []const u8 = &.{},
+        interface: std.Io.Reader,
+
+        fn init(bytes: []const u8, pos: usize, buffer: []u8) IdatReader {
+            return .{ .bytes = bytes, .pos = pos, .interface = .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 } };
+        }
+
+        fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *IdatReader = @fieldParentPtr("interface", r);
+            while (self.cur.len == 0) {
+                // IDAT chunks are consecutive; anything else ends the data.
+                const pos = self.pos;
+                if (pos + 8 > self.bytes.len or !std.mem.eql(u8, self.bytes[pos + 4 .. pos + 8], "IDAT")) return error.EndOfStream;
+                const len = std.mem.readInt(u32, self.bytes[pos..][0..4], .big);
+                if (len > self.bytes.len - pos - 8) return error.EndOfStream;
+                self.cur = self.bytes[pos + 8 .. pos + 8 + len];
+                self.pos = pos + 8 + len + 4;
+            }
+            const n = try w.write(self.cur[0..limit.minInt(self.cur.len)]);
+            self.cur = self.cur[n..];
+            return n;
+        }
+    };
+
+    /// Decode with every `k` by `k` box of pixels averaged into one (1:
+    /// the picture as it is), a row at a time: the working memory is
+    /// the inflate window, two rows of samples and a row of sums beside
+    /// the output — never the whole inflated image, which for a large
+    /// RGBA picture is as big as its pixels again. An interlaced picture
+    /// reduced takes each box's first pixel (its passes arrive spread
+    /// over the image, and a box's sums would be a whole frame of them).
+    pub fn decodeScaled(a: std.mem.Allocator, bytes: []const u8, k: u32) Error!Image {
+        if (k == 0) return Error.BadImage;
+        const p = try parse(bytes);
+        const h = p.h;
         const ch = try channels(h.ctype);
         const bits: usize = @as(usize, ch) * h.depth;
         const bpp: usize = @max(1, bits / 8);
-        // The inflated size: every pass's rows, each a filter byte and its samples.
-        var raw_len: usize = 0;
-        var pass: usize = 0;
-        const npasses: usize = if (h.interlace == 1) 7 else 1;
-        while (pass < npasses) : (pass += 1) {
-            const pw = passWidth(h, pass);
-            const ph = passHeight(h, pass);
-            if (pw == 0 or ph == 0) continue;
-            raw_len += ph * (1 + (pw * bits + 7) / 8);
-        }
-        const raw = try a.alloc(u8, raw_len);
-        defer a.free(raw);
-        {
-            var in = std.Io.Reader.fixed(idat.items);
-            const window = try a.alloc(u8, flate.max_window_len);
-            defer a.free(window);
-            var dc = flate.Decompress.init(&in, .zlib, window);
-            dc.reader.readSliceAll(raw) catch return Error.BadImage;
-        }
-        const out = try a.alloc(u8, @as(usize, h.w) * h.h * 4);
+        const ow: usize = (h.w + k - 1) / k;
+        const oh: usize = (h.h + k - 1) / k;
+        const out = try a.alloc(u8, ow * oh * 4);
         errdefer a.free(out);
-        var off: usize = 0;
-        pass = 0;
+        const max_stride = (@as(usize, h.w) * bits + 7) / 8;
+        const rows = try a.alloc(u8, 2 * (1 + max_stride));
+        defer a.free(rows);
+        const box = k > 1 and h.interlace == 0;
+        const sums = try a.alloc(u32, if (box) ow * 4 else 0);
+        defer a.free(sums);
+        const in_buf = try a.alloc(u8, 4096);
+        defer a.free(in_buf);
+        const window = try a.alloc(u8, flate.max_window_len);
+        defer a.free(window);
+        var idat = IdatReader.init(bytes, p.idat, in_buf);
+        var dc = flate.Decompress.init(&idat.interface, .zlib, window);
+        const npasses: usize = if (h.interlace == 1) 7 else 1;
+        var pass: usize = 0;
         while (pass < npasses) : (pass += 1) {
             const pw = passWidth(h, pass);
             const ph = passHeight(h, pass);
             if (pw == 0 or ph == 0) continue;
             const stride = (pw * bits + 7) / 8;
-            const rows = raw[off .. off + ph * (1 + stride)];
-            off += ph * (1 + stride);
-            try unfilter(rows, stride, bpp);
+            // This row and the one before it (zeros before the first).
+            var prev = rows[0 .. 1 + stride];
+            var cur = rows[1 + max_stride ..][0 .. 1 + stride];
+            @memset(prev, 0);
+            if (box) @memset(sums, 0);
             var y: usize = 0;
             while (y < ph) : (y += 1) {
-                const row = rows[y * (1 + stride) + 1 .. (y + 1) * (1 + stride)];
-                var x: usize = 0;
-                while (x < pw) : (x += 1) {
-                    const px = sample(row, x, h, plte, trns);
-                    const ox = if (h.interlace == 1) passX(pass, x) else x;
-                    const oy = if (h.interlace == 1) passY(pass, y) else y;
-                    const o = (oy * h.w + ox) * 4;
-                    out[o..][0..4].* = px;
+                dc.reader.readSliceAll(cur) catch return Error.BadImage;
+                try unfilterRow(cur[0], cur[1..], prev[1..], bpp);
+                const row = cur[1..];
+                const oy = if (h.interlace == 1) passY(pass, y) else y;
+                if (box) {
+                    var x: usize = 0;
+                    while (x < pw) : (x += 1) {
+                        const px = sample(row, x, h, p.plte, p.trns);
+                        const s = sums[(x / k) * 4 ..][0..4];
+                        const al: u32 = px[3];
+                        s[0] += px[0] * al;
+                        s[1] += px[1] * al;
+                        s[2] += px[2] * al;
+                        s[3] += al;
+                    }
+                    if (oy % k == k - 1 or oy == h.h - 1) {
+                        const by = oy / k;
+                        const rows_in: u32 = @intCast(oy - by * k + 1);
+                        var bx: usize = 0;
+                        while (bx < ow) : (bx += 1) {
+                            const cols: u32 = @intCast(@min(k, h.w - bx * k));
+                            const s = sums[bx * 4 ..][0..4];
+                            const o = (by * ow + bx) * 4;
+                            const n = cols * rows_in;
+                            if (s[3] == 0) {
+                                out[o..][0..4].* = .{ 0, 0, 0, 0 };
+                            } else {
+                                out[o..][0..4].* = .{ @intCast(s[0] / s[3]), @intCast(s[1] / s[3]), @intCast(s[2] / s[3]), @intCast((s[3] + n / 2) / n) };
+                            }
+                        }
+                        @memset(sums, 0);
+                    }
+                } else if (oy % k == 0) {
+                    var x: usize = 0;
+                    while (x < pw) : (x += 1) {
+                        const ox = if (h.interlace == 1) passX(pass, x) else x;
+                        if (ox % k != 0) continue;
+                        const o = ((oy / k) * ow + ox / k) * 4;
+                        out[o..][0..4].* = sample(row, x, h, p.plte, p.trns);
+                    }
                 }
+                std.mem.swap([]u8, &prev, &cur);
             }
         }
-        return .{ .w = h.w, .h = h.h, .rgba = out };
+        return .{ .w = @intCast(ow), .h = @intCast(oh), .rgba = out };
     }
 
     // Adam7: each pass's start and step along both axes.
@@ -191,29 +352,23 @@ pub const png = struct {
         return adam7[pass][1] + y * adam7[pass][3];
     }
 
-    /// The five filters, undone in place; row 0's "previous row" is zeros.
-    fn unfilter(rows: []u8, stride: usize, bpp: usize) Error!void {
-        const nrows = rows.len / (1 + stride);
-        var y: usize = 0;
-        while (y < nrows) : (y += 1) {
-            const base = y * (1 + stride);
-            const ftype = rows[base];
-            const cur = rows[base + 1 .. base + 1 + stride];
-            var i: usize = 0;
-            while (i < stride) : (i += 1) {
-                const left: u16 = if (i >= bpp) cur[i - bpp] else 0;
-                const up: u16 = if (y > 0) rows[base - stride + i] else 0;
-                const ul: u16 = if (y > 0 and i >= bpp) rows[base - stride + i - bpp] else 0;
-                const raw: u16 = cur[i];
-                cur[i] = @truncate(switch (ftype) {
-                    0 => raw,
-                    1 => raw + left,
-                    2 => raw + up,
-                    3 => raw + (left + up) / 2,
-                    4 => raw + paeth(left, up, ul),
-                    else => return Error.BadImage,
-                });
-            }
+    /// One row's filter undone in place against the row before it
+    /// (zeros before the first row).
+    fn unfilterRow(ftype: u8, cur: []u8, prev: []const u8, bpp: usize) Error!void {
+        if (ftype > 4) return Error.BadImage;
+        var i: usize = 0;
+        while (i < cur.len) : (i += 1) {
+            const left: u16 = if (i >= bpp) cur[i - bpp] else 0;
+            const up: u16 = prev[i];
+            const ul: u16 = if (i >= bpp) prev[i - bpp] else 0;
+            const raw: u16 = cur[i];
+            cur[i] = @truncate(switch (ftype) {
+                0 => raw,
+                1 => raw + left,
+                2 => raw + up,
+                3 => raw + (left + up) / 2,
+                else => raw + paeth(left, up, ul),
+            });
         }
     }
 
@@ -1181,4 +1336,154 @@ test "images: a truncated or foreign file is refused, never a partial picture" {
     try std.testing.expectError(Error.BadImage, decode(a, &trunc));
     try std.testing.expectError(Error.BadImage, decode(a, "GIF89a\x05\x00"));
     try std.testing.expectError(Error.BadImage, decode(a, "\xff\xd8\xff\xe0\x00\x04"));
+}
+
+/// A PNG made here for the tests: 8-bit RGBA, each row under one of the
+/// five filters in turn, the data in stored (uncompressed) deflate
+/// blocks — the decoder's memory does not depend on how well the file
+/// compressed, and no encoder is needed.
+fn testPng(a: std.mem.Allocator, w: u32, h: u32, pixel: *const fn (x: u32, y: u32) [4]u8) ![]u8 {
+    const stride: usize = @as(usize, w) * 4;
+    const raw = try a.alloc(u8, h * (1 + stride));
+    defer a.free(raw);
+    const prev = try a.alloc(u8, stride);
+    defer a.free(prev);
+    const cur = try a.alloc(u8, stride);
+    defer a.free(cur);
+    @memset(prev, 0);
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        var x: u32 = 0;
+        while (x < w) : (x += 1) cur[x * 4 ..][0..4].* = pixel(x, y);
+        const f: u8 = @intCast(y % 5);
+        const row = raw[y * (1 + stride) ..][0 .. 1 + stride];
+        row[0] = f;
+        for (cur, 0..) |v, i| {
+            const left: u16 = if (i >= 4) cur[i - 4] else 0;
+            const up: u16 = prev[i];
+            const ul: u16 = if (i >= 4) prev[i - 4] else 0;
+            const pred: u16 = switch (f) {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => (left + up) / 2,
+                else => png.paeth(left, up, ul),
+            };
+            row[1 + i] = v -% @as(u8, @truncate(pred));
+        }
+        @memcpy(prev, cur);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, &png_signature);
+    const chunk = struct {
+        fn put(o: *std.ArrayList(u8), al: std.mem.Allocator, kind: *const [4]u8, data: []const u8) !void {
+            var len: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len, @intCast(data.len), .big);
+            try o.appendSlice(al, &len);
+            try o.appendSlice(al, kind);
+            try o.appendSlice(al, data);
+            try o.appendSlice(al, &.{ 0, 0, 0, 0 }); // the CRC, unchecked
+        }
+    }.put;
+    var ihdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, ihdr[0..4], w, .big);
+    std.mem.writeInt(u32, ihdr[4..8], h, .big);
+    ihdr[8..13].* = .{ 8, 6, 0, 0, 0 };
+    try chunk(&out, a, "IHDR", &ihdr);
+    // The zlib stream, split over IDAT chunks of 100 KB.
+    var z: std.ArrayList(u8) = .empty;
+    defer z.deinit(a);
+    try z.appendSlice(a, &.{ 0x78, 0x01 });
+    var off: usize = 0;
+    while (off < raw.len) {
+        const n = @min(raw.len - off, 65535);
+        const last: u8 = if (off + n == raw.len) 1 else 0;
+        try z.appendSlice(a, &.{ last, @truncate(n), @truncate(n >> 8), @truncate(~n), @truncate(~n >> 8) });
+        try z.appendSlice(a, raw[off .. off + n]);
+        off += n;
+    }
+    var adler: [4]u8 = undefined;
+    std.mem.writeInt(u32, &adler, std.hash.Adler32.hash(raw), .big);
+    try z.appendSlice(a, &adler);
+    off = 0;
+    while (off < z.items.len) : (off += 100 << 10) try chunk(&out, a, "IDAT", z.items[off..@min(z.items.len, off + (100 << 10))]);
+    try chunk(&out, a, "IEND", "");
+    return out.toOwnedSlice(a);
+}
+
+fn gradient(x: u32, y: u32) [4]u8 {
+    return .{ @truncate(x), @truncate(y), @truncate(x ^ y), if ((x / 7 + y / 5) % 3 == 0) 0 else 255 };
+}
+
+test "images: a large PNG decodes within a bounded scratch, reduced to fit" {
+    const a = std.testing.allocator;
+    // 2400 by 1800: 17 MB of pixels, and the whole-image decoder needed
+    // as much again for the inflated rows.
+    const bytes = try testPng(a, 2400, 1800, gradient);
+    defer a.free(bytes);
+    const scratch = try a.alloc(u8, 6 << 20);
+    defer a.free(scratch);
+    var fba = std.heap.FixedBufferAllocator.init(scratch);
+    // Whole, it cannot fit the page's 6 MB picture scratch.
+    try std.testing.expectError(Error.OutOfMemory, decode(fba.allocator(), bytes));
+    fba.reset();
+    const fit = try decodeFit(fba.allocator(), bytes, 3 << 20);
+    // Three source pixels a side to one: 800 by 600, 1.9 MB.
+    try std.testing.expectEqual(@as(u32, 3), fit.scale);
+    try std.testing.expectEqual(@as(u32, 800), fit.img.w);
+    try std.testing.expectEqual(@as(u32, 600), fit.img.h);
+    // The frame and under 200 KB besides: the inflate window, two rows
+    // and a row of sums.
+    try std.testing.expect(fba.end_index < fit.img.rgba.len + (200 << 10));
+    // Each pixel is its box's alpha-weighted mean.
+    for ([_][2]u32{ .{ 0, 0 }, .{ 17, 3 }, .{ 799, 599 }, .{ 400, 300 }, .{ 123, 456 } }) |at| {
+        var s: [4]u32 = .{ 0, 0, 0, 0 };
+        for (0..3) |dy| for (0..3) |dx| {
+            const px = gradient(at[0] * 3 + @as(u32, @intCast(dx)), at[1] * 3 + @as(u32, @intCast(dy)));
+            for (0..3) |c| s[c] += @as(u32, px[c]) * px[3];
+            s[3] += px[3];
+        };
+        const want: [4]u8 = if (s[3] == 0) .{ 0, 0, 0, 0 } else .{ @intCast(s[0] / s[3]), @intCast(s[1] / s[3]), @intCast(s[2] / s[3]), @intCast((s[3] + 4) / 9) };
+        try std.testing.expectEqual(want, fit.img.at(at[0], at[1]));
+    }
+    // A picture under the budget comes back as it is, pixel for pixel.
+    const small = try testPng(a, 300, 200, gradient);
+    defer a.free(small);
+    fba.reset();
+    const whole = try decodeFit(fba.allocator(), small, 3 << 20);
+    try std.testing.expectEqual(@as(u32, 1), whole.scale);
+    for ([_][2]u32{ .{ 0, 0 }, .{ 299, 199 }, .{ 150, 77 } }) |at| try std.testing.expectEqual(gradient(at[0], at[1]), whole.img.at(at[0], at[1]));
+}
+
+test "images: a reduced interlaced PNG, JPEG or GIF keeps its size on the page" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dir = std.Io.Dir.cwd().openDir(io, "tools/testdata/images", .{}) catch return error.SkipZigTest;
+    defer dir.close(io);
+    for ([_][]const u8{ "rgba8i.png", "rgb8.png", "pal8a.png" }) |name| {
+        const bytes = try dir.readFileAlloc(io, name, a, .limited(1 << 22));
+        const full = try decode(a, bytes);
+        // A budget a quarter of the picture: reduced by two or more.
+        const fit = try decodeFit(a, bytes, full.rgba.len / 4);
+        try std.testing.expect(fit.scale >= 2);
+        try std.testing.expectEqual((full.w + fit.scale - 1) / fit.scale, fit.img.w);
+        try std.testing.expectEqual((full.h + fit.scale - 1) / fit.scale, fit.img.h);
+        try std.testing.expect(fit.img.rgba.len <= full.rgba.len / 4);
+    }
+    var it = (try std.Io.Dir.cwd().openDir(io, "tools/testdata/images", .{ .iterate = true })).iterate();
+    while (try it.next(io)) |entry| {
+        const ext = std.fs.path.extension(entry.name);
+        if (!std.mem.eql(u8, ext, ".jpg") and !std.mem.eql(u8, ext, ".gif")) continue;
+        const bytes = try dir.readFileAlloc(io, entry.name, a, .limited(1 << 22));
+        const full = decode(a, bytes) catch continue;
+        if (full.w < 4 or full.h < 4) continue;
+        const fit = try decodeFit(a, bytes, full.rgba.len / 4);
+        try std.testing.expectEqual((full.w + fit.scale - 1) / fit.scale, fit.img.w);
+        try std.testing.expect(fit.img.rgba.len <= full.rgba.len / 4);
+    }
+    // Not one pixel's worth: refused, not a partial picture.
+    try std.testing.expectError(Error.OutOfMemory, decodeFit(a, try dir.readFileAlloc(io, "rgb8.png", a, .limited(1 << 22)), 3));
 }
