@@ -24,6 +24,9 @@ name.
   picks one. The layout is the session's: every window types with it.
 - **Right Alt** is AltGr (the third level) on a layout that has one;
   elsewhere it is Alt. Left Alt is always Alt.
+- **The login screen** types with the system's layouts, and the strip
+  at the top of the screen shows which. The Compose key does nothing
+  there (a key set as Compose is its ordinary self); dead keys work.
 - **Shortcuts follow the letters on the keys.** On AZERTY, Cmd-Z is the
   key printed Z; on Dvorak, Cmd-C is the key printed C. On a layout
   that is not Latin (Russian, Hebrew, Hindi ...) shortcuts use the US

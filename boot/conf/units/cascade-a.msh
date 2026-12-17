@@ -3,12 +3,14 @@
 # compositor must cascade it off this one; the drill confirms the two land
 # at different origins (the bug was two apps opening dead-on top of each
 # other, reading as a single window). Non-essential: the boot follows B.
+# Also the third window ("Window") of the Alt-Tab drill (profile alttab),
+# beside the desktop drill's Alpha and Beta.
 {
   image:     mshrun
   script:    scripts/win-mid.msh
   grant:     [log, bootfs]
   budget:    { user: 24mb }
-  profiles:  [cascade]
+  profiles:  [cascade, alttab]
   essential: false
   give: [
     { tag: display, unit: compositor-ptr }

@@ -1,0 +1,14 @@
+# The sign-in drill's system settings (profile gsession): a German
+# system, so the passphrase is typed on a layout that is not US (its
+# hyphen is the key at US slash), and Caps Lock as the Compose key, which
+# a trusted surface never has: there Caps Lock is Caps Lock.
+{
+  layouts:         [de, us]
+  repeat_delay:    400
+  repeat_interval: 33
+  repeat:          true
+  compose:         caps
+  sticky_keys:     false
+  slow_keys:       0
+  bounce_keys:     0
+}

@@ -1,0 +1,13 @@
+# The browser drill's system settings (profile browser): US, which the
+# addresses are typed on, then German, which Control-Alt-Space moves to
+# for a page's field (its z where US has y, its dead acute).
+{
+  layouts:         [us, de]
+  repeat_delay:    400
+  repeat_interval: 33
+  repeat:          true
+  compose:         none
+  sticky_keys:     false
+  slow_keys:       0
+  bounce_keys:     0
+}

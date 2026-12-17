@@ -4425,7 +4425,13 @@ the window it ended on become the most recent (`walkStep`,
 `commitWalk`; `comp: walk committed on …`). The compositor consumes the
 Alt release that ends a walk. When the focus is on no window (the bar,
 a window just minimized) the first step goes to the most recent one. A
-switcher drawn over the screen can be built on this walk.
+switcher drawn over the screen can be built on this walk. The `alttab`
+drill (the desktop's kernel, three windows) holds Alt as a person does
+and reads the compositor's lines: one Tab goes to the most recently used
+other window and nothing is committed until Alt is let go; a second
+Alt-Tab goes back (recency, not round the ring); two Tabs reach the
+third; Tab, Tab, Shift-Tab steps back, and the walk ends where Alt was
+let go.
 
 **Failure.** keysvc not answering is the keyboard stopped: the
 compositor says so once (`comp: the keyboard service is not answering`),
@@ -4541,7 +4547,18 @@ strip shows the layout typing in a tab hanging from it at the right
 label is the layout's own when it is ASCII and its xkb name in capitals
 otherwise (`RU`, `IN(DEVA)`). A surface cannot draw over it, so a field
 cannot claim a layout it is not typed on. Control-Alt-Space works there
-(it is the seat's, below the compositor).
+(it is the seat's, below the compositor). And no Compose key there (as
+built 2026-12-17): the compositor tells keysvc with each move of the
+focus whether the window is a trusted surface (`KeyReq.focus
+{ trusted }`, and again when it takes a new keysvc), and while it is
+the seat's Compose key is the key it is printed as (`Seat.compose_off`;
+`keysvc: a trusted surface has the keys: no Compose key`). Dead keys
+are the layout's and still apply. The `gsession` drill signs in on a
+German system (`conf/keyboard-signin.msh` for that profile: German then
+US, Caps Lock as the Compose key): the strip shows `DE`, Caps Lock then
+o and e type "OE" in the name field (with Compose they would be œ, and
+the two Backspaces after them would take the name's e), and alice-pass
+is typed with German's hyphen, the key at US slash.
 
 **Accessibility filters** (keymap, all timing on the injected clock and
 host-tested): sticky keys (a modifier tapped alone applies to the next
@@ -4661,10 +4678,10 @@ field is the page's own and gets the same events. A window with no word
 (a legacy client) still gets the old synthesized three. The host test
 (`script: a key event word is …`) types a letter, Shift and a letter,
 a dead acute then e, an arrow, a held key's two repeats, a prevented
-keydown and a prevented beforeinput; the browser drill types all but
-the dead key (its session types US) on `boot/web/keys.html`, whose
-console says each event, through the whole path from QMP to the page,
-and a letter in its password field.
+keydown and a prevented beforeinput; the browser drill types the same
+on `boot/web/keys.html`, whose console says each event, through the
+whole path from QMP to the page (the dead key on German, below), and a
+letter in its password field.
 
 **Sizes.** keysvc's image carries the data parser (mshl) for the
 system's layer; the database is 127 KB in the archive and mapped by
@@ -4692,6 +4709,25 @@ through `lib/usb.zig`'s table, which now runs to 0x91); `lang1` and
 `lang2` are accepted by QMP and never reach the guest (QEMU's USB
 keyboard has no usage for them), so Hangul/Hanja (0x90/0x91 → 122/123)
 are tested only by the table's host test.
+
+**Typing on other layouts, by drill** (as built 2026-12-17). A toolkit
+field: in `guishellro`, once bob's Settings has made German his first
+layout, the zone search is typed with the keys a US keyboard has at Y,
+U, R, I, C, H, and finds Zurich (German's Y key is printed Z), which
+the locale service then takes. A page's field: the `browser` drill's
+system types US then German (`conf/keyboard-browser.msh`, that
+profile's: its addresses are typed on US, and the drill need not open
+Settings beside its pages), and in
+`keys.html` Control-Alt-Space moves to German: the key at US Y is
+`keydown z KeyY`, the dead acute is `Dead` down and up, e is é with its
+keypress, beforeinput and input. A sign-in: `gsession`, above (the
+trusted path). Alt-Tab's recency: `alttab`, above.
+
+Lesson: the seat starts on its built-in US, and `applySettings` keeps
+the layout typing when the new list has it, so a German system whose
+list also had US typed US at its login screen (`keysvc: the system's
+layouts: de us; typing us`); the system's first is now selected at the
+start and at `revert`.
 
 Lessons: a modifier latched by sticky keys must not be the Compose key
 (Right Meta as Compose first latched Meta, and Compose o became Cmd-O);

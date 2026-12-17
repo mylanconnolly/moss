@@ -593,6 +593,12 @@ pub const Seat = struct {
     /// The Compose key (0: none): Right Meta (126), Menu (127) or Caps
     /// Lock (58), which then locks nothing.
     compose_key: u16 = 0,
+    /// The focus is on a trusted surface (the login, `passform`, the
+    /// unlock screen): they get layout-applied text and never
+    /// composition, so the Compose key is the key it is printed as
+    /// (Right Meta, Menu, Caps Lock) while this is set. Dead keys are
+    /// the layout's own and still apply.
+    compose_off: bool = false,
     compose: Compose = .{},
     seq: [max_seq]Sym = .{ 0, 0, 0, 0 },
     seq_len: usize = 0,
@@ -802,8 +808,14 @@ pub const Seat = struct {
     /// Sticky keys, then the key: a modifier tapped alone latches (the
     /// next key has it, then it is let go), tapped twice locks (until
     /// tapped again).
+    /// The Compose key in force: none while a trusted surface has the
+    /// keys (`compose_off`).
+    fn composeKey(s: *const Seat) u16 {
+        return if (s.compose_off) 0 else s.compose_key;
+    }
+
     fn sticky(s: *Seat, c: u16, is_down: bool, now: u64, out: *Out) void {
-        if (!s.filters.sticky or c == s.compose_key) return s.process(c, is_down, now, out);
+        if (!s.filters.sticky or c == s.composeKey()) return s.process(c, is_down, now, out);
         const bit = s.modBit(c);
         if (bit != 0) {
             if (is_down) {
@@ -830,7 +842,7 @@ pub const Seat = struct {
 
     fn process(s: *Seat, c: u16, is_down: bool, now: u64, out: *Out) void {
         const im = s.layout().im;
-        if (c == s.compose_key and s.compose_key != 0) {
+        if (c == s.composeKey() and s.composeKey() != 0) {
             // The Compose key: a sequence begins (or a second press
             // abandons one); its release is an ordinary release.
             if (is_down) {
@@ -980,7 +992,7 @@ pub const Seat = struct {
         const k = s.layout().keys[c];
         var shift = m.shift;
         const l3 = m.level3 and (k.syms[2] != 0 or k.syms[3] != 0);
-        if (s.caps and s.compose_key != code.caps) {
+        if (s.caps and s.composeKey() != code.caps) {
             if (k.caps == .four or (k.caps == .two and !l3)) shift = !shift;
         }
         const base: usize = if (l3) 2 else 0;
@@ -1450,6 +1462,15 @@ test "the Compose key: a sequence, a non-sequence swallowed, off by default" {
     try testing.expect(!r.s.caps);
     _ = r.tap(31);
     try testing.expectEqual(@as(?u21, 0xdf), r.text(31));
+    // On a trusted surface there is no Compose: Caps Lock locks, and
+    // o then e are o and e (upper case), never œ.
+    r.s.compose_off = true;
+    _ = r.tap(58);
+    try testing.expect(r.s.caps);
+    try testing.expectEqual(@as(?u21, 'O'), r.text(24));
+    try testing.expectEqual(@as(?u21, 'E'), r.text(18));
+    _ = r.tap(58);
+    r.s.compose_off = false;
 }
 
 test "shortcuts by letter: a Latin layout's own, a non-Latin one's companion" {

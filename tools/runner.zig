@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab, noticetime, gfx, flipfake, flipstand, fliplate, trial, keys };
+const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab, noticetime, gfx, flipfake, flipstand, fliplate, trial, keys, alttab };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -130,6 +130,7 @@ const specs = [_]Spec{
     .{ .name = "console", .kind = .console, .pass = "console-test: PASS", .extra = "console: filter 'fontsvc'", .always_extra = "console: paused", .extra2 = "console: closed", .append = "profile=console", .timeout_s = 120 },
     .{ .name = "nodes", .kind = .nodes, .pass = "nodes-test: PASS", .extra = "fab: remote node=1 ok=true", .always_extra = "nodes: members=2 up=2", .extra2 = "nodes: closed", .append = "profile=nodes", .timeout_s = 180 },
     .{ .name = "nodevm", .kind = .nodevm, .pass = "nodevm-test: PASS", .extra = "fab: remote node=2 ok=true", .always_extra = "init: stopped by request: vmnode", .extra2 = "nodes: closed", .append = "profile=nodevm", .timeout_s = 240 },
+    .{ .name = "alttab", .kind = .alttab, .pass = "desktop-test: PASS", .extra = "comp: walk committed on", .append = "profile=alttab", .timeout_s = 120 },
     .{ .name = "desktop", .kind = .desktop, .pass = "desktop-test: PASS", .extra = "gui: Alpha moved to", .always_extra = "comp: surface raised", .extra2 = "win-beta: closed", .append = "profile=desktop", .timeout_s = 120 },
     .{ .name = "topbar", .kind = .topbar, .pass = "topbar-test: PASS", .extra = "topbar: exit note=logging out", .always_extra = "topbar: popup at", .append = "profile=topbar", .timeout_s = 120 },
     .{ .name = "dock", .kind = .dock, .pass = "dock-test: PASS", .extra = "dock: activate win-alpha", .always_extra = "win-alpha: closed", .append = "profile=dock", .timeout_s = 120 },
@@ -1082,7 +1083,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         }),
         // The compositor pointer drill and the mshl GUI click drill: a
         // display, keyboard + tablet, QMP.
-        .pointer, .guiclick, .desktop, .topbar, .dock, .listdemo, .cascade, .activity, .console => try args.appendSlice(gpa, &.{
+        .pointer, .guiclick, .desktop, .alttab, .topbar, .dock, .listdemo, .cascade, .activity, .console => try args.appendSlice(gpa, &.{
             "-device", gpuDevice(),
             "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
             "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
@@ -1257,6 +1258,9 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     }
     if (spec.kind == .desktop) {
         if (!try desktopDrive(spec, log_path, polls)) return false;
+    }
+    if (spec.kind == .alttab) {
+        if (!try alttabDrive(spec, log_path, polls)) return false;
     }
     if (spec.kind == .topbar) {
         if (!try topbarDrive(spec, log_path, polls)) return false;
@@ -2206,6 +2210,53 @@ fn webKeysDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, field: [
     return true;
 }
 
+/// A web field on German. The browser drill's system types US then
+/// German (conf/keyboard-browser.msh: the addresses are typed on US,
+/// and the drill need not open Settings). Back in the keys page's text field,
+/// Control-Alt-Space moves to German: the key at US Y is z there (its
+/// `code` still KeyY), and the dead acute then e is é (the dead key's
+/// own keydown and keyup say "Dead", then é is keydown, keypress,
+/// beforeinput, input). Control-Alt-Space again goes back to US.
+fn webGermanDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bool {
+    // Back in the page, its text field, and German.
+    const r = pageRect(readLog(log_path), "t2") orelse return sfail(spec, log_path, "the keys page's rect");
+    const focused = countOccurrences(readLog(log_path), "webpage: focus k at");
+    if (!clickScanout(q, r[0] + r[2] / 2, r[1] + r[3] - 20)) return sfail(spec, log_path, "click into the keys page again");
+    sleepMs(200);
+    if (!q.sendKey("tab")) return false;
+    if (!try waitLogN(log_path, "webpage: focus k at", focused + 1, "Tab did not focus the keys page's text field again", spec, polls)) return false;
+    const des = countOccurrences(readLog(log_path), "comp: the keyboard types DE");
+    if (!q.chord2("ctrl", "alt", "spc")) return sfail(spec, log_path, "press Control-Alt-Space");
+    if (!try waitLogN(log_path, "comp: the keyboard types DE", des + 1, "Control-Alt-Space did not move to German", spec, polls)) return false;
+    sleepMs(200);
+    const from = readLog(log_path).len;
+    for ([_][]const u8{ "y", "equal", "e" }) |k| {
+        if (!q.sendKey(k)) return sfail(spec, log_path, "type on German in the page");
+        sleepMs(60);
+    }
+    if (!waitInOrder(spec, log_path, polls, from, &.{
+        "keys: keydown z KeyY 89 loc=0 mods=- @k",
+        "keys: keypress z KeyY 89 loc=0 mods=- char=122 @k",
+        "keys: beforeinput z insertText composing=false @k",
+        "keys: input z insertText composing=false value=",
+        "keys: keyup z KeyY 89 loc=0 mods=- @k",
+        "keys: keydown Dead Equal 187 loc=0 mods=- @k",
+        "keys: keyup Dead Equal 187 loc=0 mods=- @k",
+        "keys: keydown \u{e9} KeyE 69 loc=0 mods=- @k",
+        "keys: keypress \u{e9} KeyE 69 loc=0 mods=- char=233 @k",
+        "keys: beforeinput \u{e9} insertText composing=false @k",
+        "keys: input \u{e9} insertText composing=false value=",
+        "keys: keyup \u{e9} KeyE 69 loc=0 mods=- @k",
+    }, "German's z and a dead-key \u{e9} were not their events in the page")) return false;
+    if (std.mem.indexOfPos(u8, readLog(log_path), from, "keys: keypress Dead") != null) return sfail(spec, log_path, "a dead key had a keypress");
+    const ens = countOccurrences(readLog(log_path), "comp: the keyboard types EN");
+    if (!q.chord2("ctrl", "alt", "spc")) return sfail(spec, log_path, "press Control-Alt-Space back");
+    if (!try waitLogN(log_path, "comp: the keyboard types EN", ens + 1, "Control-Alt-Space did not go back to US", spec, polls)) return false;
+    sleepMs(300);
+    _ = q.screendump(check_dir ++ "/browser-keys-de.ppm");
+    return true;
+}
+
 fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     var q = qmpConnect(qmpPort()) catch {
         reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
@@ -2557,6 +2608,7 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         }
     }
     if (!try webKeysDrive(spec, log_path, polls, &q, field)) return false;
+    if (!try webGermanDrive(spec, log_path, polls, &q)) return false;
     // A download: the page reports a resource it will not show, and the
     // window offers it in its own chrome. Nothing is fetched and no
     // dialog opens until Save… there is pressed; then the Save dialog
@@ -4704,6 +4756,121 @@ fn gridFail(spec: Spec, log_path: []const u8) bool {
     return false;
 }
 
+/// The titles of the windows Alt-Tab switched to after `from`, in order
+/// (`comp: switch to X`), into `out`.
+fn switchesAfter(content: []const u8, from: usize, out: [][]const u8) usize {
+    const key = "comp: switch to ";
+    var n: usize = 0;
+    var at = from;
+    while (std.mem.indexOfPos(u8, content, at, key)) |i| {
+        const s = i + key.len;
+        var e = std.mem.indexOfScalarPos(u8, content, s, '\n') orelse break;
+        if (e > s and content[e - 1] == '\r') e -= 1;
+        const title = content[s..e];
+        if (n < out.len) {
+            out[n] = if (std.mem.endsWith(u8, title, " (restored)")) title[0 .. title.len - 11] else title;
+            n += 1;
+        }
+        at = e;
+    }
+    return n;
+}
+
+/// The Alt-Tab drill (`alttab`, the desktop's kernel with three windows:
+/// Alpha, Beta and a third titled Window). Alt is held and Tab pressed
+/// as a person does, and the compositor's lines are read: the first
+/// Tab goes to the most recently used other window, and Alt let go
+/// commits the walk (its line comes only then); a second Alt-Tab goes
+/// back (most recent first, not round the ring); two Tabs reach the
+/// third; Shift-Tab steps back, and the walk ends where Alt is let go.
+fn alttabDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
+    if (!try waitLogN(log_path, "gui: ready", 3, "the three windows never came up", spec, polls)) return false;
+    var q = qmpConnect(qmpPort()) catch {
+        reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
+        return false;
+    };
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    sleepMs(800);
+    const K = struct {
+        fn key(qq: *Qmp, name: []const u8, down: bool) bool {
+            const cmd = std.fmt.allocPrint(gpa, "{{\"execute\":\"input-send-event\",\"arguments\":{{\"events\":[{{\"type\":\"key\",\"data\":{{\"down\":{s},\"key\":{{\"type\":\"qcode\",\"data\":\"{s}\"}}}}}}]}}}}", .{ if (down) "true" else "false", name }) catch return false;
+            return qq.execute(cmd);
+        }
+        /// Alt held, a Tab (Shift-Tab where `back`) for each step, Alt
+        /// let go; false if a walk was committed before Alt went up.
+        fn walk(qq: *Qmp, path: []const u8, steps: []const bool) ?bool {
+            const before = countOccurrences(readLog(path), "comp: walk committed on");
+            if (!key(qq, "alt", true)) return null;
+            sleepMs(80);
+            for (steps) |back| {
+                if (back and !key(qq, "shift", true)) return null;
+                if (!key(qq, "tab", true) or !key(qq, "tab", false)) return null;
+                if (back and !key(qq, "shift", false)) return null;
+                sleepMs(250);
+            }
+            sleepMs(250);
+            const held = countOccurrences(readLog(path), "comp: walk committed on") == before;
+            if (!key(qq, "alt", false)) return null;
+            return held;
+        }
+    };
+    var names: [8][]const u8 = undefined;
+    var commit: [64]u8 = undefined;
+    // 1. One Alt-Tab: the most recent other window.
+    var mark = readLog(log_path).len;
+    var held = K.walk(&q, log_path, &.{false}) orelse return sfail(spec, log_path, "press Alt-Tab");
+    if (!held) return sfail(spec, log_path, "the walk was committed before Alt was let go");
+    if (!try waitLogN(log_path, "comp: walk committed on", 1, "letting Alt go did not commit the walk", spec, polls)) return false;
+    if (switchesAfter(readLog(log_path), mark, &names) != 1) return sfail(spec, log_path, "one Tab was not one switch");
+    const w1 = try gpa.dupe(u8, names[0]);
+    // 2. Again: back to the window it came from (most recent first).
+    mark = readLog(log_path).len;
+    held = K.walk(&q, log_path, &.{false}) orelse return sfail(spec, log_path, "press Alt-Tab again");
+    if (!held) return sfail(spec, log_path, "the second walk was committed before Alt was let go");
+    if (!try waitLogN(log_path, "comp: walk committed on", 2, "the second walk was not committed", spec, polls)) return false;
+    if (switchesAfter(readLog(log_path), mark, &names) != 1) return sfail(spec, log_path, "the second Alt-Tab was not one switch");
+    const w0 = try gpa.dupe(u8, names[0]);
+    if (std.mem.eql(u8, w0, w1)) return sfail(spec, log_path, "Alt-Tab twice did not go back to the first window");
+    // 3. Two Tabs: the window last used, then the third (never used).
+    mark = readLog(log_path).len;
+    held = K.walk(&q, log_path, &.{ false, false }) orelse return sfail(spec, log_path, "press Alt-Tab-Tab");
+    if (!held) return sfail(spec, log_path, "a two-step walk was committed before Alt was let go");
+    if (!try waitLogN(log_path, "comp: walk committed on", 3, "the two-step walk was not committed", spec, polls)) return false;
+    if (switchesAfter(readLog(log_path), mark, &names) != 2) return sfail(spec, log_path, "two Tabs were not two switches");
+    if (!std.mem.eql(u8, names[0], w1)) return sfail(spec, log_path, "the first Tab did not go to the most recent other window");
+    const w2 = try gpa.dupe(u8, names[1]);
+    if (std.mem.eql(u8, w2, w0) or std.mem.eql(u8, w2, w1)) return sfail(spec, log_path, "the second Tab did not reach the third window");
+    if (!try waitLogN(log_path, std.fmt.bufPrint(&commit, "comp: walk committed on {s}", .{w2}) catch unreachable, 1, "the walk was not committed where it ended", spec, polls)) return false;
+    // 4. Recency now w2, w0, w1: Tab, Tab, Shift-Tab is w0, w1, w0, and
+    // the walk ends on w0.
+    mark = readLog(log_path).len;
+    held = K.walk(&q, log_path, &.{ false, false, true }) orelse return sfail(spec, log_path, "press Alt-Tab-Tab-Shift-Tab");
+    if (!held) return sfail(spec, log_path, "a walk with Shift was committed before Alt was let go");
+    if (!try waitLogN(log_path, "comp: walk committed on", 4, "the walk with Shift was not committed", spec, polls)) return false;
+    if (switchesAfter(readLog(log_path), mark, &names) != 3) return sfail(spec, log_path, "Tab, Tab, Shift-Tab were not three switches");
+    if (!std.mem.eql(u8, names[0], w0) or !std.mem.eql(u8, names[1], w1) or !std.mem.eql(u8, names[2], w0)) {
+        std.debug.print("[FAIL] {s}: walked {s}, {s}, {s}; recency said {s}, {s}, {s}\n", .{ spec.name, names[0], names[1], names[2], w0, w1, w0 });
+        return sfail(spec, log_path, "the walk did not follow recency, or Shift did not step back");
+    }
+    {
+        const c = readLog(log_path);
+        const last = std.mem.lastIndexOf(u8, c, "comp: walk committed on ").?;
+        const want = std.fmt.bufPrint(&commit, "comp: walk committed on {s}", .{w0}) catch unreachable;
+        if (!std.mem.startsWith(u8, c[last..], want)) return sfail(spec, log_path, "the walk with Shift was not committed where it ended");
+    }
+    std.debug.print("alttab: recency {s}, {s}, {s}; walks as expected\n", .{ w0, w1, w2 });
+    // Close the focused window, and the rest the same way, until the boot
+    // ends (Alpha and Beta are essential).
+    for (0..3) |_| {
+        if (countOccurrences(readLog(log_path), "desktop-test: PASS") != 0) break;
+        if (!q.chord("meta_l", "w")) break;
+        sleepMs(1500);
+    }
+    return true;
+}
+
 /// The desktop-shell drill: two movable windows share one compositor.
 /// Raise window A by clicking its titlebar (it opened beneath B), drag it
 /// by the titlebar (the runtime asks the compositor to move its surface),
@@ -5924,16 +6091,31 @@ fn gsessionDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     defer q.close();
     fail_qmp = &q;
     defer fail_qmp = null;
+    // The system types German here (conf/keyboard-signin.msh): the
+    // secure strip says so, and the login surface has no Compose key
+    // (Caps Lock is the system's Compose key; on the login it locks).
+    if (!try waitLogN(log_path, "comp: secure strip shows DE", 1, "the secure strip did not show the system's German layout", spec, polls)) return false;
+    if (!try waitLogN(log_path, "keysvc: a trusted surface has the keys: no Compose key", 1, "keysvc was not told the login has the keys", spec, polls)) return false;
     if (!q.typeText("alice")) {
         reportFailure(spec.name, "QMP could not type the username", log_path);
         return false;
     }
+    // Caps Lock, o, e: with Compose it would be œ (and two Backspaces
+    // would take the name's e too); on the login it is "OE", taken back.
+    for ([_][]const u8{ "caps_lock", "o", "e", "backspace", "backspace", "caps_lock" }) |k| {
+        if (!q.sendKey(k)) return sfail(spec, log_path, "type Caps Lock, o, e and take them back");
+        sleepMs(60);
+    }
     sleepMs(100);
     _ = q.sendKey("tab");
     sleepMs(100);
-    if (!q.typeText("alice-pass")) {
-        reportFailure(spec.name, "QMP could not type the passphrase", log_path);
-        return false;
+    // alice-pass on German: its hyphen is the key at US slash.
+    for ([_][]const u8{ "a", "l", "i", "c", "e", "slash", "p", "a", "s", "s" }) |k| {
+        if (!q.sendKey(k)) {
+            reportFailure(spec.name, "QMP could not type the passphrase", log_path);
+            return false;
+        }
+        sleepMs(40);
     }
     sleepMs(100);
     _ = q.sendKey("tab");
@@ -8242,14 +8424,6 @@ fn bobSettingsOpen(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bool
     return true;
 }
 
-/// The non-admin composed-desktop drill (`guishellro`): the same desktop, but
-/// the host signs in as bob (no `admin: true`). The dock launches settings,
-/// which must report admin=false and a read-only system pane — the admin gate
-/// on the composed desktop — then a font-scale round trip, then the top bar
-/// logs bob out. The display and large-text exercises that once followed
-/// here are their own drills (`display`, `largetext`): chained, the three
-/// ran 47s on an idle M3 against the kernel's 60s HANG watchdog and tripped
-/// it under load.
 /// Settings' Keyboard tab, for bob (no administrator: the keyboard is
 /// his session's, not the machine's): German found by its name and
 /// added, put first with Up, and Menu chosen as the Compose key. Each
@@ -8269,6 +8443,8 @@ fn keyboardPageDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bo
     const all = parseListGeom(readLog(log_path), "kball") orelse return sfail(spec, log_path, "the found layout's row");
     if (!clickScanout(q, all[0], all[1] + all[2] / 2)) return sfail(spec, log_path, "select German");
     sleepMs(300);
+    // Add is drawn (and logged) once a layout is selected.
+    if (!try waitLogN(log_path, "gui: widget kbaddbtn at", 1, "selecting German did not offer Add", spec, polls)) return false;
     const add = widgetCenter(readLog(log_path), "kbaddbtn") orelse return sfail(spec, log_path, "no Add button was logged");
     if (!clickScanout(q, add[0], add[1])) return sfail(spec, log_path, "click Add");
     if (!try waitLogN(log_path, "settings: keyboard layouts us de applied", 1, "Settings did not add German to bob's layouts", spec, polls)) return false;
@@ -8277,6 +8453,7 @@ fn keyboardPageDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bo
     // and the first types.
     if (!waitListCount(spec, log_path, polls, "kbmine", 2)) return sfail(spec, log_path, "bob's list did not show two layouts");
     sleepMs(300);
+    if (!try waitLogN(log_path, "gui: widget kbup at", 1, "German, selected, was not offered Up", spec, polls)) return false;
     const up = widgetCenter(readLog(log_path), "kbup") orelse return sfail(spec, log_path, "no Up button was logged");
     if (!clickScanout(q, up[0], up[1])) return sfail(spec, log_path, "click Up");
     if (!try waitLogN(log_path, "settings: keyboard layouts de us applied", 1, "Up did not put German first", spec, polls)) return false;
@@ -8289,9 +8466,47 @@ fn keyboardPageDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bo
     if (countOccurrences(readLog(log_path), "(not saved)") != 0) return sfail(spec, log_path, "bob's keyboard settings were not kept in his home");
     sleepMs(400);
     _ = q.screendump(check_dir ++ "/settings-keyboard-bob.ppm");
+    // A toolkit field on German: the zone search, typed with the keys a
+    // US keyboard has at Y, U, R, I, C, H. German's Y key is printed Z,
+    // so it finds Zurich (on US it would be "yurich", and nothing).
+    const time_tab = tabCenter(readLog(log_path), "tabs", 3) orelse return sfail(spec, log_path, "find the Date & Time tab again");
+    if (!clickScanout(q, time_tab[0], time_tab[1])) return sfail(spec, log_path, "click the Date & Time tab again");
+    _ = waitListGeom(spec, log_path, polls, "zones") orelse return sfail(spec, log_path, "the zone list was not laid out again");
+    const zf = widgetCenter(readLog(log_path), "zfind-0") orelse return sfail(spec, log_path, "no zone search field was logged again");
+    if (!clickScanout(q, zf[0], zf[1])) return sfail(spec, log_path, "click the zone search field again");
+    sleepMs(200);
+    // Cmd-A: Select All by the key printed A (German's is where US has it).
+    if (!q.chord("meta_l", "a")) return sfail(spec, log_path, "select the search's text");
+    sleepMs(100);
+    // (The list's line is logged when its geometry changes: one zone
+    // found, as Kolkata was, logs nothing new. The search is done when
+    // its action is.)
+    const finds = countOccurrences(readLog(log_path), "gui: action zfind");
+    for ([_][]const u8{ "y", "u", "r", "i", "c", "h", "ret" }) |k| {
+        if (!q.sendKey(k)) return sfail(spec, log_path, "type on German");
+        sleepMs(40);
+    }
+    if (!try waitLogN(log_path, "gui: action zfind", finds + 1, "the zone search typed on German was not submitted", spec, polls)) return false;
+    sleepMs(500);
+    if (!waitListCount(spec, log_path, polls, "zones", 1)) return sfail(spec, log_path, "typed on German, the zone search did not find one zone");
+    // The one found is Zurich: used, the locale service says so.
+    const zr = parseListGeom(readLog(log_path), "zones") orelse return sfail(spec, log_path, "the found zone's row");
+    if (!clickScanout(q, zr[0], zr[1] + zr[2] / 2)) return sfail(spec, log_path, "select the found zone");
+    sleepMs(300);
+    const use = widgetCenter(readLog(log_path), "zuse") orelse return sfail(spec, log_path, "no Use button was logged again");
+    if (!clickScanout(q, use[0], use[1])) return sfail(spec, log_path, "click Use this zone again");
+    if (!try waitLogN(log_path, "locale: zone Europe/Zurich", 1, "typed on German, the search did not find Zurich (the layout did not reach the toolkit's field)", spec, polls)) return false;
     return true;
 }
 
+/// The non-admin composed-desktop drill (`guishellro`): the same desktop, but
+/// the host signs in as bob (no `admin: true`). The dock launches settings,
+/// which must report admin=false and a read-only system pane — the admin gate
+/// on the composed desktop — then a font-scale round trip, then the top bar
+/// logs bob out. The display and large-text exercises that once followed
+/// here are their own drills (`display`, `largetext`): chained, the three
+/// ran 47s on an idle M3 against the kernel's 60s HANG watchdog and tripped
+/// it under load.
 fn guishellroDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     var q = qmpConnect(qmpPort()) catch {
         reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);

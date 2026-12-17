@@ -16,9 +16,13 @@
     # any volume is open), and the system's keyboard settings.
     { tag: layouts, file: assets/keyboard/layouts.db }
     { tag: buf, shm: 1 }
-    { file: conf/keyboard.msh, except: [keys] }
+    { file: conf/keyboard.msh, except: [keys, gsession, browser] }
     # The keyboard drill's: six layouts, sticky keys, a Compose key.
     { file: conf/keyboard-drill.msh, profiles: [keys] }
+    # The sign-in drill's: German first, Caps Lock as Compose.
+    { file: conf/keyboard-signin.msh, profiles: [gsession] }
+    # The browser drill's: US then German.
+    { file: conf/keyboard-browser.msh, profiles: [browser] }
     { tag: raw, unit: kbd }
   ]
 }

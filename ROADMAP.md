@@ -2358,7 +2358,10 @@ not fix, each verified by reading:
      notices when the keyboard stops and comes back; a web page's key
      events from the word (keydown and its repeats, keypress for a
      character, keyup on the release, `beforeinput` and `input` as
-     InputEvents, `code`, `location`, `getModifierState`). Open from
+     InputEvents, `code`, `location`, `getModifierState`); no Compose
+     key on a trusted surface; drills typing German into a toolkit
+     field and a page's, signing in on a German system, and Alt-Tab's
+     recency with three windows. Open from
      stage 1: in pages, `beforeinput`/`input` for an edit that is not a
      typed character (Backspace, Delete, a paste: a plain `input` as
      before), and a keyup's `key` that is its keydown's (Chrome names
@@ -2371,10 +2374,7 @@ not fix, each verified by reading:
      handed on by the session manager, would bring them back); a drill
      where keysvc faults rather than is stopped; the database reloaded live
      from the assets view (it comes from the archive, so a new one
-     arrives with a system update); the drill on a non-US *system*
-     layout at the login screen (the secure strip's layout is logged,
-     `comp: secure strip shows EN`, and the chord works there, but no
-     drill types a password on another system layout yet); the Pi's
+     arrives with a system update); the Pi's
      USB path on hardware (LEDs, the LANG keys in boot protocol, repeat
      timing: the board log lines are in DESIGN). **Stage 2**:
      composition as a library in the field's domain (Korean Hangul from

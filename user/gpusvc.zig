@@ -3097,8 +3097,15 @@ fn noteFocus() void {
     if (focused == focus_seen) return;
     focus_seen = focused;
     if (!walking) mruTouch(focused);
-    if (keys_chan != 0) _ = usys.callTyped(shared.KeyReq, shared.KeyResp, @atomicLoad(u64, &keys_chan, .acquire), .focus, 0);
+    // A trusted surface (the login) gets no Compose key: keysvc is told
+    // with the focus, and again when a new instance is taken.
+    const trusted = if (findSurface(focused)) |sf| sf.trusted else false;
+    @atomicStore(bool, &focus_trusted, trusted, .release);
+    if (keys_chan != 0) _ = usys.callTyped(shared.KeyReq, shared.KeyResp, @atomicLoad(u64, &keys_chan, .acquire), .{ .focus = .{ .trusted = @intFromBool(trusted) } }, 0);
 }
+
+/// Whether the focus is on a trusted surface, as keysvc was last told.
+var focus_trusted = false;
 
 fn mruTouch(id: u64) void {
     const sf = findSurface(id) orelse return;
@@ -3269,6 +3276,7 @@ fn reattachKeys() bool {
     }
     @atomicStore(u64, &keys_chan, cap, .release);
     _ = @atomicRmw(u64, &keys_attached, .Add, 1, .acq_rel);
+    _ = usys.callTyped(shared.KeyReq, shared.KeyResp, cap, .{ .focus = .{ .trusted = @intFromBool(@atomicLoad(bool, &focus_trusted, .acquire)) } }, 0);
     return true;
 }
 

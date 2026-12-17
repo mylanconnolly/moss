@@ -8,7 +8,7 @@
   script:    scripts/win-alpha.msh
   grant:     [log, bootfs]
   budget:    { user: 24mb }
-  profiles:  [desktop, activity]
+  profiles:  [desktop, activity, alttab]
   essential: false
   give: [
     { tag: display, unit: compositor-ptr }

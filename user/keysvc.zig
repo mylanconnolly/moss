@@ -414,10 +414,14 @@ fn serve(chan_h: u64) noreturn {
                 key_wait = .{ .token = r.token, .max = q.max };
                 answerWaiting(chan_h);
             },
-            .focus => {
+            .focus => |f| {
                 lock();
                 seat.cancel();
+                // A trusted surface: no Compose until the focus leaves.
+                const was = seat.compose_off;
+                seat.compose_off = f.trusted != 0;
                 unlock();
+                if (was != (f.trusted != 0)) say("keysvc: {s}", .{if (f.trusted != 0) "a trusted surface has the keys: no Compose key" else "the Compose key is back"});
                 _ = usys.replyTypedTo(shared.KeyResp, chan_h, .ok, 0, r.token);
             },
             .state => _ = usys.replyTypedTo(shared.KeyResp, chan_h, state(), 0, r.token),
@@ -542,6 +546,8 @@ fn control(chan_h: u64, token: u64, data: [4]u64) void {
             session = system;
             lock();
             applySettings(system);
+            // The system's first types again (the login screen's).
+            seat.select(0);
             noteLayout();
             unlock();
             sayLayouts("the system's");
@@ -633,6 +639,10 @@ export fn umain(log: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     if (conf.len != 0) system = parseSettings(conf, system);
     session = system;
     applySettings(system);
+    // The first of the system's list types (the seat starts on US, which
+    // a list that has it would otherwise keep: 2026-12-17, a German system
+    // typed US at its login screen).
+    seat.select(0);
     seat.changed.layout = false;
     sayLayouts("the system's");
     const b = usys.notifyCreate();
