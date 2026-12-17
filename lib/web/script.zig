@@ -1847,6 +1847,14 @@ pub const Page = struct {
             }
         }
         if (p.current_script) |id| if (p.current_script_doc == 0) p.markRoot(id);
+        // A script prepared and waiting for its turn runs even when it
+        // was removed and nothing else holds it (HTML §4.12.1.1), and a
+        // frame or picture waiting for its load hears it: their nodes
+        // stay. Swept, the id went to the next node made, and the queue
+        // skipped the script or ran another element (WPT
+        // execution-timing/077, found under GC stress).
+        for (p.pending_scripts.items) |ps| if (ps.doc == 0) p.markRoot(ps.id);
+        for (p.pending_loads.items) |pl| if (pl.doc == 0) p.markRoot(pl.id);
         for (p.observers.items) |ob| if (ob.doc == 0) p.markRoot(ob.target);
         if (p.host.roots) |f| f(p.host.ctx, p);
         const freed = d.sweep(bits, p.host.ctx, p.host.swept);
@@ -11877,6 +11885,24 @@ test "script: a range answers for a point in another document, takes an unsigned
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualStrings("false,false,-1,0,1,WrongDocumentError,IndexSizeError", out);
     try std.testing.expect(tp.page.ranges.items.len < 10);
+}
+
+test "script: a removed script waiting for its turn survives a reclaim and runs" {
+    // WPT execution-timing/077.html under GC stress: the reclaim swept
+    // the removed script's node, and the queue skipped it.
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  (function () { var s = document.createElement('script'); s.src = '/classic.js'; document.body.appendChild(s); s.remove(); })();
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    tp.vm.heap.collect();
+    _ = tp.page.reclaim();
+    _ = tp.page.runDue(tp.page.now());
+    const out = tp.page.evalText("typeof fromClassic", std.testing.allocator).?;
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("string", out);
 }
 
 test "script: role and the aria properties reflect their attributes" {
