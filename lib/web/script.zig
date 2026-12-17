@@ -302,6 +302,9 @@ pub const interfaces = [_]Iface{
         .{ .name = "innerHTML", .get = getInnerHTML, .set = setInnerHTML },
         .{ .name = "activeElement", .get = getActiveElement },
         .{ .name = "adoptedStyleSheets", .get = getAdoptedSheets, .set = setAdoptedSheets },
+    }, .methods = &.{
+        .{ .name = "getHTML", .f = getHTMLNative },
+        .{ .name = "setHTMLUnsafe", .len = 1, .f = setHTMLUnsafeNative },
     } },
     .{ .name = "DocumentType", .parent = "Node", .attrs = &.{
         .{ .name = "name", .get = getNodeName },
@@ -441,6 +444,8 @@ pub const interfaces = [_]Iface{
         .{ .name = "after", .f = insertAfterSelf },
         .{ .name = "replaceWith", .f = replaceWith },
         .{ .name = "insertAdjacentHTML", .len = 2, .f = insertAdjacentHTML },
+        .{ .name = "getHTML", .f = getHTMLNative },
+        .{ .name = "setHTMLUnsafe", .len = 1, .f = setHTMLUnsafeNative },
         .{ .name = "insertAdjacentElement", .len = 2, .f = insertAdjacentElement },
         .{ .name = "insertAdjacentText", .len = 2, .f = insertAdjacentText },
     } },
@@ -1521,6 +1526,7 @@ pub const Page = struct {
         _ = try vm.defineNative(g, "__perfNow", 0, perfNowNative);
         _ = try vm.defineNative(g, "__postTask", 1, postTaskNative);
         _ = try vm.defineNative(g, "__currentScript", 0, currentScriptNative);
+        _ = try vm.defineNative(g, "__parseHTMLUnsafe", 1, parseHTMLUnsafeNative);
         p.runSource(@import("script_prelude.zig").source, "the web APIs prelude");
         if (frame_owner == null) p.stamp(3);
         if (frame_owner == null) p.scripts_run = 0; // the page's own count starts at its scripts
@@ -4096,6 +4102,10 @@ fn cloneSubtree(p: *Page, id: NodeId, deep: bool) Error!NodeId {
 /// Parse markup as a fragment in the context of `ctx` and adopt its
 /// nodes into the page's document; returns a fragment node.
 fn parseInto(p: *Page, markup: []const u8, ctx: NodeId) Error!NodeId {
+    return parseIntoWith(p, markup, ctx, false);
+}
+
+fn parseIntoWith(p: *Page, markup: []const u8, ctx: NodeId, declarative_shadow: bool) Error!NodeId {
     const doc = p.doc;
     const cn = doc.get(ctx);
     const name: []const u8 = if (cn.kind == .element) cn.name else "body";
@@ -4106,7 +4116,7 @@ fn parseInto(p: *Page, markup: []const u8, ctx: NodeId) Error!NodeId {
     // by copy into the document's arena.
     var scratch = std.heap.ArenaAllocator.init(p.a);
     defer scratch.deinit();
-    const frag_doc = try html.parseFragment(scratch.allocator(), markup, name, ns, .{ .scripting = true });
+    const frag_doc = try html.parseFragment(scratch.allocator(), markup, name, ns, .{ .scripting = true, .declarative_shadow = declarative_shadow });
     const frag = try doc.createFragment();
     // The fragment parser's output: the children of its root (the
     // synthetic `html` element's context child), adopted by copy.
@@ -4126,7 +4136,7 @@ fn parseInto(p: *Page, markup: []const u8, ctx: NodeId) Error!NodeId {
     }
     // HTML §8.5's fragment parsing: its scripts are marked already
     // started, so inserting them never runs them.
-    var sw = doc.walk(frag);
+    var sw = ShadowWalk.init(doc, frag);
     while (sw.next()) |id| if (doc.isHtml(id, "script")) {
         doc.node(id).flags.script_started = true;
     };
@@ -4160,6 +4170,14 @@ fn adopt(p: *Page, from: *const dom.Document, id: NodeId) Error!NodeId {
         const tcopy = try adopt(p, from, tc);
         doc.node(copy).template_contents = tcopy;
     }
+    // A host's shadow tree comes with it (a declarative one a parse made).
+    if (n.kind == .element) if (n.shadow) |sr| {
+        const rn = from.get(sr);
+        const root = try doc.attachShadow(copy, rn.flags.shadow_closed);
+        doc.node(root).shadow_init = rn.shadow_init;
+        var sc = rn.first_child;
+        while (sc) |cid| : (sc = from.get(cid).next) doc.appendChild(root, try adopt(p, from, cid));
+    };
     return copy;
 }
 
@@ -4665,24 +4683,31 @@ fn attachShadow(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value
     const mode = try strArg(vm, mode_v, sc.a());
     const closed = std.mem.eql(u8, mode, "closed");
     if (!closed and !std.mem.eql(u8, mode, "open")) return vm.throwTypeError("attachShadow: mode must be 'open' or 'closed'");
+    var si: dom.ShadowInit = .{};
+    si.delegates_focus = vm.toBoolean(try vm.get(io, .{ .atom = try vm.atom("delegatesFocus") }, init));
+    si.clonable = vm.toBoolean(try vm.get(io, .{ .atom = try vm.atom("clonable") }, init));
+    si.serializable = vm.toBoolean(try vm.get(io, .{ .atom = try vm.atom("serializable") }, init));
+    const sa = try vm.get(io, .{ .atom = try vm.atom("slotAssignment") }, init);
+    if (!sa.isUndefined()) {
+        const sav = try strArg(vm, sa, sc.a());
+        if (std.mem.eql(u8, sav, "manual")) si.manual = true else if (!std.mem.eql(u8, sav, "named")) return vm.throwTypeError("attachShadow: slotAssignment must be 'named' or 'manual'");
+    }
     const n = p.doc.get(id);
     if (!dom.validShadowHost(n)) return throwDom(vm, .NotSupportedError, "attachShadow: this element cannot host a shadow root");
-    if (n.shadow != null) return throwDom(vm, .NotSupportedError, "attachShadow: the element already has a shadow root");
-    const root = try p.doc.attachShadow(id, closed);
-    const w = try p.wrap(root);
-    const mark = vm.heap.tempMark();
-    defer vm.heap.tempRelease(mark);
-    vm.heap.tempPush(w.cell());
-    for ([_][]const u8{ "delegatesFocus", "clonable", "serializable" }) |k| {
-        const v = try vm.get(io, .{ .atom = try vm.atom(k) }, init);
-        const key = try std.fmt.allocPrint(sc.a(), "__{s}", .{k});
-        try vm.defineValue(w, key, Value.fromBool(vm.toBoolean(v)), .hidden);
+    if (n.shadow) |existing| {
+        // DOM §4.2.14 step 5: a declarative root of the same mode is
+        // taken over — emptied, and no longer declarative.
+        const en = p.doc.get(existing);
+        if (!en.shadow_init.declarative or en.flags.shadow_closed != closed) return throwDom(vm, .NotSupportedError, "attachShadow: the element already has a shadow root");
+        while (p.doc.get(existing).first_child) |c| p.detachNode(c);
+        p.doc.node(existing).shadow_init.declarative = false;
+        return p.wrapValue(existing);
     }
-    const sa = try vm.get(io, .{ .atom = try vm.atom("slotAssignment") }, init);
-    try vm.defineValue(w, "__slotAssignment", if (sa.isUndefined()) try vm.str("named") else try vm.toStringValue(sa), .hidden);
+    const root = try p.doc.attachShadow(id, closed);
+    p.doc.node(root).shadow_init = si;
     p.touch();
     p.slotsChanged();
-    return w.asValue();
+    return p.wrapValue(root);
 }
 
 fn getShadowRoot(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
@@ -4710,23 +4735,88 @@ fn shadowHost(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     return p.wrapValue(p.doc.get(id).shadow);
 }
 
-fn shadowFlag(vm: *Vm, this: Value, key: []const u8, default: Value) Error!Value {
-    _ = try thisShadowRoot(vm, this);
-    const o = Vm.asObject(this);
-    if (try vm.objects.getOwn(o, .{ .atom = try vm.atom(key) })) |own| return own.val;
-    return default;
+fn shadowInitOf(vm: *Vm, this: Value) Error!dom.ShadowInit {
+    const id = try thisShadowRoot(vm, this);
+    return pageOf(vm).doc.get(id).shadow_init;
 }
 fn shadowDelegatesFocus(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
-    return shadowFlag(vm, this, "__delegatesFocus", Value.false_);
+    return Value.fromBool((try shadowInitOf(vm, this)).delegates_focus);
 }
 fn shadowClonable(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
-    return shadowFlag(vm, this, "__clonable", Value.false_);
+    return Value.fromBool((try shadowInitOf(vm, this)).clonable);
 }
 fn shadowSerializable(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
-    return shadowFlag(vm, this, "__serializable", Value.false_);
+    return Value.fromBool((try shadowInitOf(vm, this)).serializable);
 }
 fn shadowSlotAssignment(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
-    return shadowFlag(vm, this, "__slotAssignment", try vm.str("named"));
+    return jsStr(vm, if ((try shadowInitOf(vm, this)).manual) "manual" else "named");
+}
+
+/// `getHTML({ serializableShadowRoots, shadowRoots })` on an element or
+/// a shadow root (HTML §8.5.1): the inner markup, with the shadow roots
+/// the options name written as declarative templates.
+fn getHTMLNative(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisNode(vm, this);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    var opts: html.SerializeOptions = .{};
+    var roots: std.ArrayList(NodeId) = .empty;
+    const o = arg(args, 0);
+    if (o.isObject()) {
+        const oo = Vm.asObject(o);
+        opts.serializable_shadow_roots = vm.toBoolean(try vm.get(oo, .{ .atom = try vm.atom("serializableShadowRoots") }, o));
+        const list = try vm.get(oo, .{ .atom = try vm.atom("shadowRoots") }, o);
+        if (list.isObject()) {
+            const lo = Vm.asObject(list);
+            const n: usize = @intFromFloat(@max(0, @min(1 << 16, try vm.toNumber(try vm.get(lo, .{ .atom = vm.atoms.length }, list)))));
+            for (0..n) |i| {
+                const v = try vm.get(lo, .{ .index = @intCast(i) }, list);
+                if (!v.isObject()) return vm.throwTypeError("getHTML: shadowRoots holds a non-ShadowRoot");
+                const vo = Vm.asObject(v);
+                if (vo.class != .dom or vo.internal(Slot).kind != slot_node or vo.internal(Slot).doc != p.cur or !p.doc.isShadowRoot(vo.internal(Slot).id)) return vm.throwTypeError("getHTML: shadowRoots holds a non-ShadowRoot");
+                try roots.append(sc.a(), vo.internal(Slot).id);
+            }
+        }
+        opts.shadow_roots = roots.items;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    try html.serializeWith(sc.a(), p.doc, id, opts, &out);
+    return jsStr(vm, out.items);
+}
+
+/// `setHTMLUnsafe(html)` on an element or a shadow root: its children
+/// replaced by the markup, parsed as `innerHTML` is but with declarative
+/// shadow roots made.
+fn setHTMLUnsafeNative(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisNode(vm, this);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const markup = try strArg(vm, arg(args, 0), sc.a());
+    const ctx = if (p.doc.isShadowRoot(id)) p.doc.get(id).shadow.? else id;
+    const target = if (p.doc.get(id).template_contents) |tc| tc else id;
+    const frag = try parseIntoWith(p, markup, ctx, true);
+    while (p.doc.get(target).first_child) |c| p.detachNode(c);
+    try insertNode(p, target, frag, null);
+    return Value.undefined_;
+}
+
+/// `Document.parseHTMLUnsafe(html)`: a new HTML document from the
+/// markup, declarative shadow roots included, its scripts never run.
+fn parseHTMLUnsafeNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const markup = try strArg(vm, arg(args, 0), sc.a());
+    const di = try p.newDocument(markup, true, null, "about:blank");
+    p.docs.items[di].scripts_off = true;
+    p.switchTo(di);
+    var w = p.doc.walk(dom.document_id);
+    while (w.next()) |n| if (p.doc.isHtml(n, "script")) {
+        p.doc.node(n).flags.script_started = true;
+    };
+    return p.wrapValue(dom.document_id);
 }
 
 fn getSlotAttr(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
@@ -11292,6 +11382,35 @@ test "script: new Text, new Comment, new DocumentFragment and the null-namespace
     const out = tp.page.evalText("result", std.testing.allocator).?;
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualStrings("a,b,2,true,0,true,v,true,,NotSupportedError,,q", out);
+}
+
+test "script: declarative shadow roots from setHTMLUnsafe and parseHTMLUnsafe, getHTML writes them back" {
+    // WPT shadow-dom/declarative/gethtml.html and -attachment.html (7,500
+    // subtests): getHTML, setHTMLUnsafe and parseHTMLUnsafe were missing,
+    // and a shadow root's init lived on its wrapper, which a collection
+    // drops while the host lives (a detached host's root came back
+    // 'named', not clonable).
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  var d = document.createElement('div');
+        \\  d.setHTMLUnsafe('<p><template shadowrootmode=open shadowrootserializable><b>in</b><slot></slot></template>light</p>');
+        \\  var doc = Document.parseHTMLUnsafe('<div><template shadowrootmode=closed>x</template><script>window.ran = 1<\/script></div>');
+        \\  var h = document.createElement('span');
+        \\  h.attachShadow({ mode: 'open', slotAssignment: 'manual', clonable: true });
+        \\  var dsd = document.createElement('div');
+        \\  dsd.setHTMLUnsafe('<span><template shadowrootmode=open>old</template></span>');
+        \\  var host = dsd.firstChild;
+        \\  var taken = host.attachShadow({ mode: 'open' });
+        \\  var again = ''; try { host.attachShadow({ mode: 'open' }); } catch (e) { again = e.name; }
+        \\  window.result = [d.getHTML({ serializableShadowRoots: true }), d.innerHTML, doc.body.getHTML(), typeof ran, taken.childNodes.length, again].join('|');
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    tp.vm.heap.collect();
+    const out = tp.page.evalText("result + '|' + h.shadowRoot.slotAssignment + ':' + h.shadowRoot.clonable + ':' + h.getHTML({ shadowRoots: [h.shadowRoot] })", std.testing.allocator).?;
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("<p><template shadowrootmode=\"open\" shadowrootserializable=\"\"><b>in</b><slot></slot></template>light</p>|<p>light</p>|<div><script>window.ran = 1</script></div>|undefined|0|NotSupportedError|manual:true:<template shadowrootmode=\"open\" shadowrootclonable=\"\"></template>", out);
 }
 
 test "script: a module graph that failed to load fails again for the next graph sharing a module" {

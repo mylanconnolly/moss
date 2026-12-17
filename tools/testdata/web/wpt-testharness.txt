@@ -12,10 +12,10 @@ dom/ranges                                          140     0
 dom/collections                                     15      0
 dom/lists                                           164     0
 custom-elements                                     2614    0
-shadow-dom                                          767     0
+shadow-dom                                          8250    0
 html/semantics/scripting-1/the-script-element       359     0
-html/semantics/scripting-1/the-template-element     289     0
+html/semantics/scripting-1/the-template-element     290     0
 html/webappapis/timers                              15      0
 html/webappapis/microtask-queuing                   7       0
 html/dom/elements/global-attributes                 72      0
-domparsing                                          215     0
+domparsing                                          216     0

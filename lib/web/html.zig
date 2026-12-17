@@ -70,6 +70,9 @@ const Place = struct { parent: NodeId, before: ?NodeId = null };
 
 pub const Options = struct {
     scripting: bool = false,
+    /// A fragment parse that makes declarative shadow roots
+    /// (`setHTMLUnsafe`, `parseHTMLUnsafe`); `innerHTML` makes none.
+    declarative_shadow: bool = false,
 };
 
 pub const Parser = struct {
@@ -84,6 +87,7 @@ pub const Parser = struct {
     head: ?NodeId = null,
     form: ?NodeId = null,
     scripting: bool,
+    declarative_shadow: bool = false,
     frameset_ok: bool = true,
     foster: bool = false,
     pending_table_text: std.ArrayList(u8) = .empty,
@@ -365,11 +369,15 @@ pub const Parser = struct {
     /// template's contents — what follows parses into the shadow tree.
     /// Not in a fragment parse (`innerHTML`), as the standard has it.
     fn declarativeShadowRoot(p: *Parser, t: Tag) Error!bool {
-        if (p.context != null) return false;
+        if (p.context != null and !p.declarative_shadow) return false;
         var mode: ?[]const u8 = null;
-        for (t.attrs) |at| if (eq(at.name, "shadowrootmode")) {
-            mode = at.value;
-        };
+        var init: dom.ShadowInit = .{ .declarative = true };
+        for (t.attrs) |at| {
+            if (eq(at.name, "shadowrootmode")) mode = at.value;
+            if (eq(at.name, "shadowrootdelegatesfocus")) init.delegates_focus = true;
+            if (eq(at.name, "shadowrootclonable")) init.clonable = true;
+            if (eq(at.name, "shadowrootserializable")) init.serializable = true;
+        }
         const m = mode orelse return false;
         const closed = std.ascii.eqlIgnoreCase(m, "closed");
         if (!closed and !std.ascii.eqlIgnoreCase(m, "open")) return false;
@@ -379,6 +387,7 @@ pub const Parser = struct {
         if (hn.kind != .element or hn.shadow != null or !dom.validShadowHost(hn)) return false;
         const id = try p.createElementFor(t, .html);
         const root = try p.doc.attachShadow(host, closed);
+        p.doc.node(root).shadow_init = init;
         p.doc.node(id).template_contents = root;
         try p.open.append(p.a, id);
         return true;
@@ -2020,7 +2029,7 @@ fn cloneChildren(doc: *Document, from: NodeId, to: NodeId) Error!void {
 pub fn parseFragment(a: std.mem.Allocator, input: []const u8, context_name: []const u8, context_ns: dom.Namespace, opts: Options) Error!*Document {
     const doc = try a.create(Document);
     doc.* = try Document.init(a);
-    var p: Parser = .{ .a = a, .doc = doc, .tok = try tokenizer.Tokenizer.init(a, input), .scripting = opts.scripting };
+    var p: Parser = .{ .a = a, .doc = doc, .tok = try tokenizer.Tokenizer.init(a, input), .scripting = opts.scripting, .declarative_shadow = opts.declarative_shadow };
     const context = try doc.createElement(context_ns, context_name);
     if (context_ns == .html and eq(context_name, "template")) {
         const frag = try doc.createFragment();
@@ -2246,19 +2255,49 @@ fn nameIn(name: []const u8, list: []const []const u8) bool {
 /// `&`, `"` and no-break spaces. What a page domain hands its host
 /// when asked for the document, and what the host parses back.
 pub fn serialize(a: std.mem.Allocator, doc: *const Document, root: NodeId, out: *std.ArrayList(u8)) Error!void {
+    return serializeWith(a, doc, root, .{}, out);
+}
+
+/// Which shadow roots a serialization writes out as declarative
+/// `<template shadowrootmode>`s (HTML §13.3, `getHTML`'s options): the
+/// serializable ones, and those listed. None, by default.
+pub const SerializeOptions = struct {
+    serializable_shadow_roots: bool = false,
+    shadow_roots: []const NodeId = &.{},
+};
+
+pub fn serializeWith(a: std.mem.Allocator, doc: *const Document, root: NodeId, opts: SerializeOptions, out: *std.ArrayList(u8)) Error!void {
     // A template's markup is its contents' (HTML §13.3's fragment
-    // serializing algorithm).
+    // serializing algorithm); a host's begins with its shadow root.
+    if (doc.get(root).kind == .element) try serializeShadow(a, doc, root, opts, out);
     var c = doc.get(doc.get(root).template_contents orelse root).first_child;
-    while (c) |cid| : (c = doc.get(cid).next) try serializeNode(a, doc, cid, out);
+    while (c) |cid| : (c = doc.get(cid).next) try serializeNode(a, doc, cid, opts, out);
 }
 
 /// An element with its own tags: its outer markup (an inline `<svg>`
 /// handed to the SVG renderer as a document of its own).
 pub fn serializeOuter(a: std.mem.Allocator, doc: *const Document, id: NodeId, out: *std.ArrayList(u8)) Error!void {
-    try serializeNode(a, doc, id, out);
+    try serializeNode(a, doc, id, .{}, out);
 }
 
-fn serializeNode(a: std.mem.Allocator, doc: *const Document, id: NodeId, out: *std.ArrayList(u8)) Error!void {
+/// A host's shadow root, when the options ask for it, as the template
+/// the parser would make it from.
+fn serializeShadow(a: std.mem.Allocator, doc: *const Document, host: NodeId, opts: SerializeOptions, out: *std.ArrayList(u8)) Error!void {
+    const root = doc.get(host).shadow orelse return;
+    const rn = doc.get(root);
+    const listed = std.mem.indexOfScalar(NodeId, opts.shadow_roots, root) != null;
+    if (!listed and !(opts.serializable_shadow_roots and rn.shadow_init.serializable)) return;
+    try out.appendSlice(a, if (rn.flags.shadow_closed) "<template shadowrootmode=\"closed\"" else "<template shadowrootmode=\"open\"");
+    if (rn.shadow_init.delegates_focus) try out.appendSlice(a, " shadowrootdelegatesfocus=\"\"");
+    if (rn.shadow_init.serializable) try out.appendSlice(a, " shadowrootserializable=\"\"");
+    if (rn.shadow_init.clonable) try out.appendSlice(a, " shadowrootclonable=\"\"");
+    try out.append(a, '>');
+    var c = rn.first_child;
+    while (c) |cid| : (c = doc.get(cid).next) try serializeNode(a, doc, cid, opts, out);
+    try out.appendSlice(a, "</template>");
+}
+
+fn serializeNode(a: std.mem.Allocator, doc: *const Document, id: NodeId, opts: SerializeOptions, out: *std.ArrayList(u8)) Error!void {
     const n = doc.get(id);
     switch (n.kind) {
         .doctype => {
@@ -2293,9 +2332,10 @@ fn serializeNode(a: std.mem.Allocator, doc: *const Document, id: NodeId, out: *s
             }
             try out.append(a, '>');
             if (n.namespace == .html and nameIn(n.name, &void_elements)) return;
+            try serializeShadow(a, doc, id, opts, out);
             const contents = if (n.template_contents) |tc| tc else id;
             var c = doc.get(contents).first_child;
-            while (c) |cid| : (c = doc.get(cid).next) try serializeNode(a, doc, cid, out);
+            while (c) |cid| : (c = doc.get(cid).next) try serializeNode(a, doc, cid, opts, out);
             try out.appendSlice(a, "</");
             try out.appendSlice(a, n.name);
             try out.append(a, '>');

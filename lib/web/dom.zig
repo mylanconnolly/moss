@@ -121,7 +121,14 @@ pub const Node = struct {
     /// (a fragment that is a shadow root): DOM §4.8. A shadow root is not
     /// one of its host's children; its children are the shadow tree.
     shadow: ?NodeId = null,
+    /// A shadow root's init (DOM §4.8): kept on the node, not on its
+    /// wrapper, which a collection may drop while the host lives.
+    shadow_init: ShadowInit = .{},
 };
+
+/// `attachShadow`'s dictionary, and whether the parser made the root
+/// (`<template shadowrootmode>`, which `attachShadow` may take over).
+pub const ShadowInit = packed struct(u8) { delegates_focus: bool = false, clonable: bool = false, serializable: bool = false, manual: bool = false, declarative: bool = false, _: u3 = 0 };
 
 pub const Document = struct {
     a: std.mem.Allocator,
