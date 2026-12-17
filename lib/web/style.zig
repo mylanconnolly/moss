@@ -713,7 +713,21 @@ pub const Sheet = struct {
     /// The sheet's own URL when it was fetched (a `<link>` or an
     /// `@import`); null for a `<style>` block, whose base is the page.
     base: ?[]const u8 = null,
+    /// The shadow roots whose trees the sheet styles, ascending (CSS
+    /// Scoping §3: a `<style>` in a shadow tree, a constructed sheet a
+    /// shadow root adopted); empty for the document's own sheets.
+    scopes: []const NodeId = &.{},
 };
+
+/// Whether a sheet styles the tree rooted at `root` (0: the document).
+fn sheetStyles(sh: *const Sheet, root: NodeId) bool {
+    if (root == dom.document_id) return sh.scopes.len == 0;
+    return std.sort.binarySearch(NodeId, sh.scopes, root, struct {
+        fn order(k: NodeId, x: NodeId) std.math.Order {
+            return std.math.order(k, x);
+        }
+    }.order) != null;
+}
 
 pub const Keyframe = struct { offset: f64, declarations: []const Declaration };
 pub const Keyframes = struct { name: []const u8, frames: []const Keyframe };
@@ -779,7 +793,7 @@ pub fn cloneSheet(a: std.mem.Allocator, sheet: Sheet) Error!Sheet {
         }
         kfs[i] = .{ .name = try a.dupe(u8, k.name), .frames = frames };
     }
-    return .{ .origin = sheet.origin, .rules = rules, .imports = imports, .font_faces = faces, .keyframes = kfs, .interactive = sheet.interactive, .base = if (sheet.base) |b| try a.dupe(u8, b) else null };
+    return .{ .origin = sheet.origin, .rules = rules, .imports = imports, .font_faces = faces, .keyframes = kfs, .interactive = sheet.interactive, .base = if (sheet.base) |b| try a.dupe(u8, b) else null, .scopes = try a.dupe(NodeId, sheet.scopes) };
 }
 
 test "style: a cloned sheet outlives the arena it was parsed in" {
@@ -888,7 +902,7 @@ const DocKeys = struct {
 
     fn of(a: std.mem.Allocator, doc: *const Document) Error!DocKeys {
         var k: DocKeys = .{ .fold = doc.quirks == .quirks };
-        var w = doc.walk(dom.document_id);
+        var w = doc.shadowWalk(dom.document_id);
         while (w.next()) |id| {
             const n = doc.get(id);
             if (n.kind != .element) continue;
@@ -3383,15 +3397,21 @@ const Candidate = struct {
     /// relative to it.
     base: ?[]const u8 = null,
     layer: u8 = unlayered,
+    /// From a shadow tree's sheet onto its host (`:host`) or a slotted
+    /// element (`::slotted`): the inner context (CSS Cascade 5 §6.1's
+    /// "context": the outer wins for normal declarations, the inner for
+    /// important ones).
+    inner: bool = false,
 
-    /// Higher wins: importance and origin first, then specificity, then
-    /// order.
+    /// Higher wins: importance and origin first, then the context, then
+    /// specificity, then order.
     /// Layers sit between origin and specificity: later layers win,
     /// unlayered rules above them all — reversed for `!important`.
     fn rank(c: Candidate) u128 {
         const tier: u128 = if (c.decl.important) (if (c.origin == .user_agent) 3 else 2) else (if (c.origin == .author) 1 else 0);
+        const ctx: u128 = @intFromBool(if (c.decl.important) c.inner else !c.inner);
         const layer: u128 = if (c.decl.important) unlayered - c.layer else c.layer;
-        return (tier << 72) | (layer << 64) | (@as(u128, c.specificity) << 32) | c.order;
+        return (tier << 74) | (ctx << 72) | (layer << 64) | (@as(u128, c.specificity) << 32) | c.order;
     }
 };
 
@@ -3431,10 +3451,23 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
     var pe_rules: [2]std.ArrayList(u32) = .{ .empty, .empty };
     var pseudo: std.AutoHashMapUnmanaged(NodeId, [2]?*const Computed) = .empty;
     var contents: std.ArrayList([]const ContentItem) = .empty;
-    var w = doc.walk(dom.document_id);
+    // With shadow trees: the tree each element is in (its root: 0 for
+    // the document's), for the sheets' scopes. The walk is the flat
+    // tree's, so a node's parent there — a host for its shadow tree's
+    // top, a slot for what it was assigned — is whom it inherits from.
+    const scoped = doc.shadow_roots > 0;
+    const tree = try a.alloc(NodeId, if (scoped) doc.nodes.len else 0);
+    defer selectors.match_host = null;
+    var w = doc.flatWalk(dom.document_id);
     while (w.next()) |id| {
-        const parent_id = doc.get(id).parent orelse dom.document_id;
+        const parent_id = doc.flatParent(id) orelse dom.document_id;
         if (id == dom.document_id) continue;
+        var my_tree: NodeId = dom.document_id;
+        if (scoped) {
+            const dp = doc.get(id).parent orelse dom.document_id;
+            my_tree = if (dp == dom.document_id) dom.document_id else if (doc.isShadowRoot(dp)) dp else tree[dp];
+            tree[id] = my_tree;
+        }
         const parent = computed[parent_id];
         @memset(&winners, null);
         custom_winners.clearRetainingCapacity();
@@ -3450,15 +3483,40 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
             if (@reduce(.Or, need & ~have) != 0) continue;
             const sheet = sheets[index.sheet_of[gi]];
             const rule = sheet.rules[index.rule_of[gi]];
+            // Which tree's sheet may match it, and how (CSS Scoping §3):
+            // its own tree's; its shadow tree's `:host` rules; the
+            // `::slotted()` rules of the tree of the slot it is in.
+            var inner = false;
+            selectors.match_host = null;
+            if (scoped and sheet.origin != .user_agent) {
+                if (selectors.isSlotted(rule.selector)) {
+                    const slot = doc.assignedSlot(id) orelse continue;
+                    const slot_tree = tree[slot];
+                    if (slot_tree == dom.document_id or !sheetStyles(&sheet, slot_tree)) continue;
+                    selectors.match_host = doc.get(slot_tree).shadow;
+                    if (!selectors.matchesSlotted(doc, id, slot, rule.selector)) continue;
+                    inner = true;
+                } else if (selectors.isHostSubject(rule.selector)) {
+                    const root = doc.get(id).shadow orelse continue;
+                    if (!sheetStyles(&sheet, root)) continue;
+                    selectors.match_host = id;
+                    inner = true;
+                } else {
+                    if (!sheetStyles(&sheet, my_tree)) continue;
+                    if (my_tree != dom.document_id) selectors.match_host = doc.get(my_tree).shadow;
+                }
+            } else if (selectors.isSlotted(rule.selector) or selectors.isHostSubject(rule.selector)) continue;
             if (index.pe_of[gi] != 0) {
                 const pe: selectors.PseudoElement = @enumFromInt(index.pe_of[gi] - 1);
                 if (selectors.Selector.matchesOneAs(doc, id, rule.selector, pe)) try pe_rules[@intFromEnum(pe)].append(a, gi);
                 continue;
             }
-            if (!selectors.Selector.matchesOne(doc, id, rule.selector)) continue;
+            if (!inner or !selectors.isSlotted(rule.selector)) {
+                if (!selectors.Selector.matchesOne(doc, id, rule.selector)) continue;
+            }
             for (rule.declarations) |d| {
                 order += 1;
-                const cand: Candidate = .{ .decl = d, .origin = sheet.origin, .specificity = rule.specificity, .order = order, .base = sheet.base, .layer = rule.layer };
+                const cand: Candidate = .{ .decl = d, .origin = sheet.origin, .specificity = rule.specificity, .order = order, .base = sheet.base, .layer = rule.layer, .inner = inner };
                 if (d.name.len > 0 and d.value != .pending) {
                     try customCandidate(a, &custom_winners, cand);
                     continue;
@@ -3740,6 +3798,14 @@ const RuleIndex = struct {
             ix.rule_of[gi] = @intCast(ri);
             ix.pe_of[gi] = if (selectors.pseudoElementOf(r.selector)) |pe| @as(u8, @intFromEnum(pe)) + 1 else 0;
             const comps = r.selector.compounds;
+            // A `::slotted()` rule's subject is not the element its
+            // compound names (that is the slot): every element is asked.
+            if (selectors.isSlotted(r.selector)) {
+                ix.need_of[gi] = @splat(0);
+                try ix.universal.append(a, gi);
+                gi += 1;
+                continue;
+            }
             // A compound whose own combinator (the one to its right) is
             // child or descendant sits at an ancestor of the subject —
             // siblings share ancestors, so `A B ~ C` puts A above C, but
@@ -5164,6 +5230,7 @@ pub const quirks_sheet =
 pub const ua_sheet =
     \\html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, dl, dt, dd, pre, blockquote, address, article, aside, footer, header, hgroup, main, nav, section, figure, figcaption, form, fieldset, legend, details, summary, dialog, hr, center, dir, menu, search, listing, xmp, plaintext, optgroup { display: block }
     \\head, link, meta, script, style, title, base, template, area, param, datalist, noframes, rp, [hidden] { display: none }
+    \\slot { display: contents }
     \\body { margin: 8px }
     \\h1 { font-size: 2em; margin: 0.67em 0; font-weight: bold }
     \\h2 { font-size: 1.5em; margin: 0.83em 0; font-weight: bold }
@@ -5328,11 +5395,26 @@ pub fn collectDocumentSheetsWatched(a: std.mem.Allocator, doc: *const Document, 
         const q = try parseSheet(a, quirks_sheet, .user_agent, env);
         try sheets.append(list_a, if (keep) |k| try k.keep(k.ctx, q) else q);
     }
-    var w = doc.walk(dom.document_id);
+    // Shadow trees' `<style>`s and links too, each sheet scoped to its
+    // tree (CSS Scoping §3); then the constructed sheets adopted.
+    var w = doc.shadowWalk(dom.document_id);
     while (w.next()) |id| {
         const is_style = doc.isHtml(id, "style");
         const is_link = doc.isHtml(id, "link");
         if (!is_style and !is_link) continue;
+        const first = sheets.items.len;
+        defer if (doc.shadow_roots > 0) {
+            const root = doc.treeRoot(id);
+            if (doc.isShadowRoot(root)) {
+                const one = list_a.alloc(NodeId, 1) catch null;
+                if (one) |o| {
+                    o[0] = root;
+                    for (sheets.items[first..]) |*sh| sh.scopes = o;
+                }
+            }
+        };
+        // Only what is in the document or one of its shadow trees.
+        if (doc.shadow_roots > 0 and !doc.isConnected(id)) continue;
         if (is_link) {
             if (!linkIsStylesheet(doc.getAttr(id, "rel") orelse continue)) continue;
             if (doc.getAttr(id, "disabled") != null) continue;
@@ -5359,6 +5441,30 @@ pub fn collectDocumentSheetsWatched(a: std.mem.Allocator, doc: *const Document, 
             const ld = loader orelse continue;
             const got = ld.fetch(ld.ctx, href, null) orelse continue;
             try appendSheetText(a, &sheets, got.text, env, got.url, loader, keep);
+        }
+    }
+    // Constructed sheets (`new CSSStyleSheet()`, `replaceSync`), each
+    // parsed once for every tree that adopted it: the document's first,
+    // then the shadow roots', ascending.
+    for (doc.constructed.items, 0..) |text_opt, k| {
+        const text = text_opt orelse continue;
+        var scopes: std.ArrayList(NodeId) = .empty;
+        var document_too = false;
+        for (doc.adopted.items) |ad| if (ad.sheet == k) {
+            if (ad.scope == dom.document_id) {
+                document_too = true;
+            } else if (doc.isConnected(ad.scope)) try scopes.append(list_a, ad.scope);
+        };
+        std.mem.sort(NodeId, scopes.items, {}, std.sort.asc(NodeId));
+        if (document_too) {
+            const first = sheets.items.len;
+            try appendSheetText(a, &sheets, text, env, null, null, keep);
+            for (sheets.items[first..]) |*sh| sh.scopes = &.{};
+        }
+        if (scopes.items.len > 0) {
+            const first = sheets.items.len;
+            try appendSheetText(a, &sheets, text, env, null, null, keep);
+            for (sheets.items[first..]) |*sh| sh.scopes = scopes.items;
         }
     }
     return sheets.items;

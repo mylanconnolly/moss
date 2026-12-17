@@ -75,7 +75,24 @@ pub const Pseudo = union(enum) {
     /// `:defined` (Selectors 4 §14.3, HTML §4.13): not a custom element
     /// waiting for its definition (`dom.isDefined`).
     defined,
+    /// CSS Scoping §3.2: `:host` (null) and `:host(<compound>)` match the
+    /// shadow host from its own shadow tree's style (`match_host`);
+    /// `:host-context(<compound>)` the host when it or an ancestor
+    /// across shadow boundaries matches.
+    host: ?[]const Complex,
+    host_context: []const Complex,
+    /// `::slotted(<compound>)` (§3.3): an element assigned to a slot of
+    /// the sheet's shadow tree; the rest of its compound, and those to
+    /// its left, are matched against the slot (`matchesSlotted`).
+    slotted: []const Complex,
 };
+
+/// The shadow host whose tree's style is being matched (null for a
+/// document's sheets): `:host` matches it, a combinator climbs from the
+/// top of its shadow tree to it, and as the host it is featureless —
+/// only `:host` and its kin can match it (CSS Scoping §3.1). Set by the
+/// cascade around each match.
+pub var match_host: ?NodeId = null;
 
 pub const Simple = union(enum) {
     universal,
@@ -134,6 +151,9 @@ fn cloneSimple(a: std.mem.Allocator, sm: Simple) std.mem.Allocator.Error!Simple 
             .where => |l| .{ .where = try cloneComplexes(a, l) },
             .has => |l| .{ .has = try cloneComplexes(a, l) },
             .lang => |t| .{ .lang = try a.dupe(u8, t) },
+            .host => |l| .{ .host = if (l) |x| try cloneComplexes(a, x) else null },
+            .host_context => |l| .{ .host_context = try cloneComplexes(a, l) },
+            .slotted => |l| .{ .slotted = try cloneComplexes(a, l) },
             else => ps,
         } },
     };
@@ -220,7 +240,7 @@ fn matchFromAs(doc: *const Document, id: NodeId, c: Complex, index: usize, ancho
     const comp = c.compounds[index];
     if (as_pseudo) {
         for (comp.simples) |sm| {
-            if (sm == .pseudo and (sm.pseudo == .before or sm.pseudo == .after)) continue;
+            if (sm == .pseudo and (sm.pseudo == .before or sm.pseudo == .after or sm.pseudo == .slotted)) continue;
             if (!matchSimple(doc, id, sm)) return false;
         }
     } else if (!matchCompound(doc, id, comp.simples)) return false;
@@ -242,8 +262,8 @@ fn matchFromAs(doc: *const Document, id: NodeId, c: Complex, index: usize, ancho
     }
     switch (comp.combinator.?) {
         .descendant => {
-            var p = doc.get(id).parent;
-            while (p) |pid| : (p = doc.get(pid).parent) {
+            var p = scopedParent(doc, id);
+            while (p) |pid| : (p = scopedParent(doc, pid)) {
                 if (doc.get(pid).kind != .element) break;
                 if (anchor != null and pid == anchor.? and c.relative == .descendant) {
                     // An anchor is never part of its own relative match.
@@ -254,7 +274,7 @@ fn matchFromAs(doc: *const Document, id: NodeId, c: Complex, index: usize, ancho
             return false;
         },
         .child => {
-            const p = doc.get(id).parent orelse return false;
+            const p = scopedParent(doc, id) orelse return false;
             if (doc.get(p).kind != .element) return false;
             return matchFrom(doc, p, c, index - 1, anchor);
         },
@@ -268,6 +288,15 @@ fn matchFromAs(doc: *const Document, id: NodeId, c: Complex, index: usize, ancho
             return false;
         },
     }
+}
+
+/// The parent a combinator climbs to: the node tree's, and from the top
+/// of the matched shadow tree its host (featureless there).
+fn scopedParent(doc: *const Document, id: NodeId) ?NodeId {
+    const p = doc.get(id).parent orelse return null;
+    const pn = doc.get(p);
+    if (pn.kind == .fragment) if (pn.shadow) |host| if (match_host != null and match_host.? == host) return host;
+    return p;
 }
 
 fn isAncestor(doc: *const Document, anc: NodeId, id: NodeId) bool {
@@ -289,8 +318,61 @@ fn nextElement(doc: *const Document, id: NodeId) ?NodeId {
 }
 
 fn matchCompound(doc: *const Document, id: NodeId, simples: []const Simple) bool {
+    // The host, from its own tree's style, is featureless: only `:host`
+    // (and kin) can match it, and a compound must name one.
+    if (match_host != null and match_host.? == id) {
+        var named = false;
+        for (simples) |s| {
+            if (s != .pseudo) return false;
+            switch (s.pseudo) {
+                .host, .host_context => named = true,
+                .is, .where, .not => {},
+                else => return false,
+            }
+        }
+        if (!named) return false;
+    }
     for (simples) |s| if (!matchSimple(doc, id, s)) return false;
     return true;
+}
+
+/// `::slotted()` (CSS Scoping §3.3): does this complex selector, from
+/// the sheet of the shadow tree whose host is `match_host`, select
+/// `id`, assigned to `slot`? The argument is matched against the
+/// element (as an element of its own tree), the rest against the slot.
+pub fn matchesSlotted(doc: *const Document, id: NodeId, slot: NodeId, c: Complex) bool {
+    if (c.compounds.len == 0) return false;
+    const last = c.compounds[c.compounds.len - 1];
+    var arg: ?[]const Complex = null;
+    for (last.simples) |sm| if (sm == .pseudo and sm.pseudo == .slotted) {
+        arg = sm.pseudo.slotted;
+    };
+    const list = arg orelse return false;
+    const saved = match_host;
+    match_host = null;
+    const hit = for (list) |inner| {
+        if (matchComplex(doc, id, inner, null)) break true;
+    } else false;
+    match_host = saved;
+    if (!hit) return false;
+    return matchFromAs(doc, slot, c, c.compounds.len - 1, null, true);
+}
+
+/// Whether a complex selector's subject is `::slotted()`.
+pub fn isSlotted(c: Complex) bool {
+    if (c.compounds.len == 0) return false;
+    for (c.compounds[c.compounds.len - 1].simples) |sm| if (sm == .pseudo and sm.pseudo == .slotted) return true;
+    return false;
+}
+
+/// Whether a complex selector's subject is the host (`:host…`).
+pub fn isHostSubject(c: Complex) bool {
+    if (c.compounds.len == 0) return false;
+    for (c.compounds[c.compounds.len - 1].simples) |sm| if (sm == .pseudo) switch (sm.pseudo) {
+        .host, .host_context => return true,
+        else => {},
+    };
+    return false;
 }
 
 fn matchSimple(doc: *const Document, id: NodeId, s: Simple) bool {
@@ -411,6 +493,29 @@ fn matchPseudo(doc: *const Document, id: NodeId, ps: Pseudo) bool {
         .read_only => return !isEditable(doc, id),
         .placeholder_shown => return isEditable(doc, id) and attrValue(doc, id, "placeholder") != null and (attrValue(doc, id, "value") orelse @as([]const u8, "")).len == 0,
         .defined => return dom.isDefined(doc, id),
+        .host => |arg| {
+            const h = match_host orelse return false;
+            if (h != id) return false;
+            const list = arg orelse return true;
+            // The argument sees the host as an element of its own tree.
+            match_host = null;
+            defer match_host = h;
+            for (list) |c| if (matchComplex(doc, id, c, null)) return true;
+            return false;
+        },
+        .host_context => |list| {
+            const h = match_host orelse return false;
+            if (h != id) return false;
+            match_host = null;
+            defer match_host = h;
+            var q: ?NodeId = id;
+            while (q) |qid| : (q = doc.shadowParent(qid)) {
+                if (doc.get(qid).kind != .element) continue;
+                for (list) |c| if (matchComplex(doc, qid, c, null)) return true;
+            }
+            return false;
+        },
+        .slotted => return false,
         .lang => |want| {
             // The nearest `lang` up the tree, matched as a range.
             var q: ?NodeId = id;
@@ -497,7 +602,8 @@ pub fn isInteractive(c: Complex) bool {
         if (sm != .pseudo) continue;
         switch (sm.pseudo) {
             .hover, .active, .focus, .focus_within => return true,
-            .not, .is, .where, .has => |list| for (list) |inner| if (isInteractive(inner)) return true,
+            .not, .is, .where, .has, .host_context, .slotted => |list| for (list) |inner| if (isInteractive(inner)) return true,
+            .host => |l| if (l) |list| for (list) |inner| if (isInteractive(inner)) return true,
             else => {},
         }
     };
@@ -612,6 +718,21 @@ pub fn specificity(c: Complex) u32 {
             .where => {},
             // A pseudo-element counts as a type (Selectors 4 §17).
             .before, .after => types += 1,
+            // CSS Scoping: a pseudo-class (element) plus its argument.
+            .host, .host_context, .slotted => {
+                if (ps == .slotted) types += 1 else classes += 1;
+                const list: []const Complex = switch (ps) {
+                    .host => |l| l orelse &.{},
+                    .host_context => |l| l,
+                    .slotted => |l| l,
+                    else => unreachable,
+                };
+                var best: u32 = 0;
+                for (list) |inner| best = @max(best, specificity(inner));
+                ids += best >> 20;
+                classes += (best >> 10) & 0x3ff;
+                types += best & 0x3ff;
+            },
             else => classes += 1,
         },
     };
@@ -850,6 +971,16 @@ const Parser = struct {
             known = true;
         };
         if (!known) return error.Invalid;
+        if (std.ascii.eqlIgnoreCase(name, "slotted")) {
+            if (p.peek() != '(') return error.Invalid;
+            p.pos += 1;
+            p.skipWs();
+            const list = try p.parseList(false);
+            p.skipWs();
+            if (p.peek() != ')') return error.Invalid;
+            p.pos += 1;
+            return .{ .slotted = list };
+        }
         if (p.peek() == '(') try p.skipParens();
         if (std.ascii.eqlIgnoreCase(name, "before")) return .before;
         if (std.ascii.eqlIgnoreCase(name, "after")) return .after;
@@ -886,7 +1017,16 @@ const Parser = struct {
             p.pos += 1;
             return .{ .lang = want };
         }
-        if (p.peek() == '(' and (eq(name, "dir") or eq(name, "state") or eq(name, "host") or eq(name, "host-context"))) {
+        if (p.peek() == '(' and (eq(name, "host") or eq(name, "host-context"))) {
+            p.pos += 1;
+            p.skipWs();
+            const list = try p.parseList(false);
+            p.skipWs();
+            if (p.peek() != ')') return error.Invalid;
+            p.pos += 1;
+            return if (eq(name, "host")) .{ .host = list } else .{ .host_context = list };
+        }
+        if (p.peek() == '(' and (eq(name, "dir") or eq(name, "state"))) {
             try p.skipParens();
             return .never;
         }
@@ -938,8 +1078,9 @@ const Parser = struct {
         if (eq(name, "focus") or eq(name, "focus-visible")) return .focus;
         if (eq(name, "focus-within")) return .focus_within;
         if (eq(name, "defined")) return .defined;
+        if (eq(name, "host")) return .{ .host = null };
         // History and other states: valid, never matched here.
-        const states = [_][]const u8{ "visited", "target", "target-within", "default", "indeterminate", "valid", "invalid", "in-range", "out-of-range", "user-invalid", "user-valid", "autofill", "fullscreen", "modal", "open", "closed", "popover-open", "playing", "paused", "scope", "host", "blank", "current", "past", "future", "local-link" };
+        const states = [_][]const u8{ "visited", "target", "target-within", "default", "indeterminate", "valid", "invalid", "in-range", "out-of-range", "user-invalid", "user-valid", "autofill", "fullscreen", "modal", "open", "closed", "popover-open", "playing", "paused", "scope", "blank", "current", "past", "future", "local-link" };
         for (states) |st| if (eq(name, st)) return .never;
         return error.Invalid;
     }

@@ -160,6 +160,11 @@ const ev_dispatching: u32 = 1 << 3;
 const ev_bubbles: u32 = 1 << 4;
 const ev_cancelable: u32 = 1 << 5;
 const ev_trusted: u32 = 1 << 6;
+/// The event crosses shadow boundaries (DOM §2.2 "composed flag").
+const ev_composed: u32 = 1 << 7;
+/// A constructed CSSStyleSheet: the slot's `id` is its index in the
+/// document's `constructed` list, not an element.
+const sheet_constructed: u32 = 1 << 31;
 
 const Method = struct { name: []const u8, len: u32 = 0, f: NativeFn };
 const Attr = struct { name: []const u8, get: NativeFn, set: ?NativeFn = null };
@@ -260,6 +265,7 @@ pub const interfaces = [_]Iface{
         .{ .name = "links", .get = getLinks },
         .{ .name = "scripts", .get = getScripts },
         .{ .name = "styleSheets", .get = getStyleSheets },
+        .{ .name = "adoptedStyleSheets", .get = getAdoptedSheets, .set = setAdoptedSheets },
     }, .methods = &parent_methods ++ [_]Method{
         .{ .name = "getElementById", .len = 1, .f = getElementById },
         .{ .name = "createElement", .len = 1, .f = createElement },
@@ -282,6 +288,17 @@ pub const interfaces = [_]Iface{
     .{ .name = "DocumentFragment", .parent = "Node", .attrs = &parent_attrs, .methods = &parent_methods ++ [_]Method{
         .{ .name = "getElementById", .len = 1, .f = getElementById },
     } },
+    .{ .name = "ShadowRoot", .parent = "DocumentFragment", .attrs = &.{
+        .{ .name = "mode", .get = shadowMode },
+        .{ .name = "host", .get = shadowHost },
+        .{ .name = "delegatesFocus", .get = shadowDelegatesFocus },
+        .{ .name = "slotAssignment", .get = shadowSlotAssignment },
+        .{ .name = "clonable", .get = shadowClonable },
+        .{ .name = "serializable", .get = shadowSerializable },
+        .{ .name = "innerHTML", .get = getInnerHTML, .set = setInnerHTML },
+        .{ .name = "activeElement", .get = getNull },
+        .{ .name = "adoptedStyleSheets", .get = getAdoptedSheets, .set = setAdoptedSheets },
+    } },
     .{ .name = "DocumentType", .parent = "Node", .attrs = &.{
         .{ .name = "name", .get = getNodeName },
         .{ .name = "publicId", .get = getPublicId },
@@ -303,6 +320,7 @@ pub const interfaces = [_]Iface{
     } },
     .{ .name = "Text", .parent = "CharacterData", .attrs = &.{
         .{ .name = "wholeText", .get = getNodeValue },
+        .{ .name = "assignedSlot", .get = getAssignedSlot },
     }, .methods = &.{
         .{ .name = "splitText", .len = 1, .f = textSplit },
     } },
@@ -390,7 +408,14 @@ pub const interfaces = [_]Iface{
         .{ .name = "scrollLeft", .get = getZero, .set = setIgnored },
         .{ .name = "scrollWidth", .get = getClientWidth },
         .{ .name = "scrollHeight", .get = getClientHeight },
+        .{ .name = "shadowRoot", .get = getShadowRoot },
+        .{ .name = "slot", .get = getSlotAttr, .set = setSlotAttr },
+        .{ .name = "assignedSlot", .get = getAssignedSlot },
     }, .methods = &parent_methods ++ [_]Method{
+        .{ .name = "attachShadow", .len = 1, .f = attachShadow },
+        .{ .name = "scroll", .f = elementScrollTo },
+        .{ .name = "scrollTo", .f = elementScrollTo },
+        .{ .name = "scrollBy", .f = elementScrollBy },
         .{ .name = "getBoundingClientRect", .f = getBoundingClientRect },
         .{ .name = "getClientRects", .f = getClientRects },
         .{ .name = "scrollIntoView", .f = scrollIntoView },
@@ -503,6 +528,12 @@ pub const interfaces = [_]Iface{
         .{ .name = "getNumberOfChars", .f = svgNumberOfChars },
         .{ .name = "getComputedTextLength", .f = svgComputedTextLength },
     } },
+    .{ .name = "HTMLSlotElement", .parent = "HTMLElement", .attrs = &.{
+        .{ .name = "name", .get = getNameAttr, .set = setNameAttr },
+    }, .methods = &.{
+        .{ .name = "assignedNodes", .f = slotAssignedNodes },
+        .{ .name = "assignedElements", .f = slotAssignedElements },
+    } },
     .{ .name = "HTMLTemplateElement", .parent = "HTMLElement", .attrs = &.{
         .{ .name = "content", .get = templateContent },
     } },
@@ -601,7 +632,7 @@ pub const interfaces = [_]Iface{
         .{ .name = "composedPath", .f = eventComposedPath },
     } },
     .{ .name = "CustomEvent", .parent = "Event", .constructible = true },
-    .{ .name = "CSSStyleSheet", .attrs = &.{
+    .{ .name = "CSSStyleSheet", .constructible = true, .attrs = &.{
         .{ .name = "href", .get = sheetHref },
         .{ .name = "ownerNode", .get = sheetOwnerNode },
         .{ .name = "type", .get = sheetType },
@@ -613,6 +644,8 @@ pub const interfaces = [_]Iface{
     }, .methods = &.{
         .{ .name = "insertRule", .len = 1, .f = sheetInsertRule },
         .{ .name = "deleteRule", .len = 1, .f = sheetDeleteRule },
+        .{ .name = "replace", .len = 1, .f = sheetReplace },
+        .{ .name = "replaceSync", .len = 1, .f = sheetReplaceSync },
     } },
     .{ .name = "MutationObserver", .constructible = true, .methods = &.{
         .{ .name = "observe", .len = 1, .f = moObserve },
@@ -766,6 +799,8 @@ const I = struct {
     const xhr = ifaceIndex("XMLHttpRequest");
     const storage = ifaceIndex("Storage");
     const sheet = ifaceIndex("CSSStyleSheet");
+    const shadow_root = ifaceIndex("ShadowRoot");
+    const slot = ifaceIndex("HTMLSlotElement");
     const mutation_observer = ifaceIndex("MutationObserver");
     const node_iterator = ifaceIndex("NodeIterator");
     const tree_walker = ifaceIndex("TreeWalker");
@@ -785,6 +820,10 @@ const Timer = struct {
     argc: u8,
     /// An animation frame: the callback takes the time.
     raf: bool,
+    /// HTML §8.6's timer nesting level: a timeout set from a timer's
+    /// callback nests one deeper, and past five levels waits at least
+    /// 4 ms.
+    nesting: u8 = 0,
 };
 
 pub const ReadyState = enum { loading, interactive, complete };
@@ -867,6 +906,9 @@ pub const Page = struct {
     dom_exception_proto: Value = Value.undefined_,
     timers: std.ArrayList(Timer) = .empty,
     next_timer: u32 = 1,
+    /// The nesting level of the timer whose callback is running (0 when
+    /// none is).
+    timer_nesting: u8 = 0,
     /// Every script's text, kept: the engine holds slices of it.
     url_owned: bool = false,
     /// The DOM changed since the embedder last asked.
@@ -930,6 +972,12 @@ pub const Page = struct {
     ce_reactions: std.ArrayList(CeReaction) = .empty,
     ce_waiting: std.ArrayList(CeWait) = .empty,
     ce_defining: bool = false,
+    /// `slotchange` (DOM §4.2.2.5): what each slot was last assigned (a
+    /// hash of the nodes), and whether a change may have moved any — the
+    /// check runs as a microtask, once.
+    slot_seen: std.AutoHashMapUnmanaged(NodeId, u64) = .empty,
+    slots_queued: bool = false,
+    slot_fn: Value = Value.undefined_,
 
     /// Install the bindings into `vm` for `doc`. The VM's `host_data`
     /// becomes this page and its embedder roots this page's tables.
@@ -985,6 +1033,7 @@ pub const Page = struct {
         p.iterators.deinit(p.a);
         p.pending_loads.deinit(p.a);
         p.pending_scripts.deinit(p.a);
+        p.slot_seen.deinit(p.a);
         ceDeinit(p);
         if (p.import_map) |*m| {
             for (m.items) |e| {
@@ -1032,6 +1081,7 @@ pub const Page = struct {
             m.markValue(r.record);
         }
         m.markValue(p.deliver_fn);
+        m.markValue(p.slot_fn);
         for (p.docs.items) |d| m.markValue(d.view);
         for (p.ranges.items) |r| m.markValue(r);
         for (p.iterators.items) |r| m.markValue(r);
@@ -1375,6 +1425,7 @@ pub const Page = struct {
         session.internal(Slot).* = .{ .kind = slot_storage, .id = 0, .flags = storage_session };
         try vm.defineValue(g, "sessionStorage", session.asValue(), .hidden);
         if (frame_owner == null) p.deliver_fn = (try vm.newNative("deliverMutations", 0, deliverMutations, Value.undefined_)).asValue();
+        if (frame_owner == null) p.slot_fn = (try vm.newNative("signalSlotChanges", 0, signalSlotChanges, Value.undefined_)).asValue();
         // Named access (`localStorage.foo`) through a Proxy over each store,
         // made by the engine's own Proxy: the bindings have no exotic
         // objects, the language has.
@@ -1611,9 +1662,8 @@ pub const Page = struct {
     fn inMainTree(p: *const Page, id: NodeId) bool {
         const d = p.main_doc;
         if (id >= d.nodes.len) return false;
-        var cur: NodeId = id;
-        while (d.get(cur).parent) |par| cur = par;
-        return cur == dom.document_id;
+        // A shadow tree is in the tree its host is in.
+        return d.isConnected(id);
     }
 
     /// A `.dom` object the collector freed: its wrapper entry goes, so a
@@ -1688,7 +1738,7 @@ pub const Page = struct {
         const n = p.doc.get(id);
         const k: usize = switch (n.kind) {
             .document => I.document,
-            .fragment => I.fragment,
+            .fragment => if (n.shadow != null) I.shadow_root else I.fragment,
             .doctype => I.doctype,
             .text => I.text,
             .comment => I.comment,
@@ -1714,6 +1764,7 @@ pub const Page = struct {
         if (eq(u8, name, "script")) return I.script_el;
         if (eq(u8, name, "link")) return I.link;
         if (eq(u8, name, "template")) return I.template;
+        if (eq(u8, name, "slot")) return I.slot;
         if (eq(u8, name, "meta")) return I.meta;
         return I.html_element;
     }
@@ -2231,6 +2282,7 @@ pub const Page = struct {
     fn clickHere(p: *Page, id: NodeId) bool {
         const target = p.wrapValue(id) catch return true;
         const ev = p.newEvent(I.mouse_event, "click", true, true, true) catch return true;
+        ev.internal(Slot).flags |= ev_composed;
         p.setEventProp(ev, "button", Value.fromInt(0)) catch {};
         p.setEventProp(ev, "buttons", Value.fromInt(0)) catch {};
         p.setEventProp(ev, "detail", Value.fromInt(1)) catch {};
@@ -2354,6 +2406,7 @@ pub const Page = struct {
     fn fireKeyEvent(p: *Page, target: Value, name: []const u8, k: KeyInfo, cancelable: bool) bool {
         const vm = p.vm;
         const ev = p.newEvent(I.keyboard_event, name, true, cancelable, true) catch return true;
+        ev.internal(Slot).flags |= ev_composed;
         const props = [_]struct { n: []const u8, v: Value }{
             .{ .n = "key", .v = vm.str(k.key) catch return true },
             .{ .n = "code", .v = vm.str(k.code) catch return true },
@@ -2401,36 +2454,91 @@ pub const Page = struct {
         defer vm.heap.tempRelease(mark);
         vm.heap.tempPush(ev.cell());
         try p.setEventProp(ev, "target", target);
-        // The path: the target, its ancestors' wrappers, the window.
-        var path: std.ArrayList(Value) = .empty;
+        // The path (DOM §2.9): the target, then each node's parent as an
+        // event sees it — a slotted node's slot, a shadow root's host
+        // (for a composed event, or one that did not start in that
+        // shadow tree) — then the window. Each entry carries the target
+        // its listeners see, retargeted out of the shadow trees they
+        // are not in.
+        const Entry = struct { v: Value, target: Value, at_target: bool };
+        var path: std.ArrayList(Entry) = .empty;
         defer path.deinit(p.a);
-        try path.append(p.a, target);
-        if (p.nodeOfValue(target)) |id| {
-            var cur = p.doc.get(id).parent;
-            while (cur) |c| : (cur = p.doc.get(c).parent) if (p.wrappers.get(p.key(c))) |o| try path.append(p.a, o.asValue());
-            if (p.cur == 0) try path.append(p.a, vm.global.asValue());
+        var clear_target = false;
+        if (p.nodeOfValue(target)) |tid| {
+            const composed = slot.flags & ev_composed != 0;
+            const doc = p.doc;
+            const tree_root = doc.treeRoot(tid);
+            var cur: NodeId = tid;
+            var reached_document = tid == dom.document_id;
+            var first = true;
+            while (true) {
+                const is_target = first;
+                first = false;
+                {
+                    // Every node is on the path (`composedPath()` lists
+                    // them), wrapped: an ancestor's wrapper costs little
+                    // and lives with its node.
+                    const seen = retargetNode(doc, tid, cur);
+                    const sv = if (seen == tid) target else try p.wrapValue(seen);
+                    try path.append(p.a, .{ .v = if (is_target) target else (try p.wrap(cur)).asValue(), .target = sv, .at_target = seen == cur });
+                }
+                const next: ?NodeId = blk: {
+                    if (doc.assignedSlot(cur)) |sl| break :blk sl;
+                    const n = doc.get(cur);
+                    if (n.parent) |par| break :blk par;
+                    if (n.kind == .fragment) if (n.shadow) |host| {
+                        if (!composed and cur == tree_root) break :blk null;
+                        break :blk host;
+                    };
+                    break :blk null;
+                };
+                cur = next orelse break;
+                if (cur == dom.document_id) reached_document = true;
+            }
+            if (p.cur == 0 and reached_document) {
+                const seen = retargetNode(doc, tid, dom.document_id);
+                try path.append(p.a, .{ .v = vm.global.asValue(), .target = if (seen == tid) target else try p.wrapValue(seen), .at_target = false });
+            }
+            clear_target = doc.isShadowRoot(tree_root);
+        } else try path.append(p.a, .{ .v = target, .target = target, .at_target = true });
+        // composedPath() reads the path while the event is dispatched.
+        {
+            const arr = try vm.newArray(0);
+            vm.heap.tempPush(arr.cell());
+            for (path.items) |e| try vm.arrayPush(arr, e.v);
+            _ = try vm.objects.defineOwn(ev, .{ .symbol = p.sym_slot }, arr.asValue(), .hidden);
         }
+        defer _ = vm.objects.defineOwn(ev, .{ .symbol = p.sym_slot }, Value.undefined_, .hidden) catch {};
         const bubbles = slot.flags & ev_bubbles != 0;
         // Capture: from the window down to the target's parent.
         var i: usize = path.items.len;
         while (i > 1) : (i -= 1) {
             if (slot.flags & ev_stop != 0) break;
-            try p.setEventProp(ev, "eventPhase", Value.fromInt(1));
-            try p.invokeListeners(path.items[i - 1], ev, true);
+            const e = path.items[i - 1];
+            try p.setEventProp(ev, "target", e.target);
+            try p.setEventProp(ev, "eventPhase", Value.fromInt(if (e.at_target) 2 else 1));
+            try p.invokeListeners(e.v, ev, true);
         }
         if (slot.flags & ev_stop == 0) {
+            try p.setEventProp(ev, "target", path.items[0].target);
             try p.setEventProp(ev, "eventPhase", Value.fromInt(2));
-            try p.invokeListeners(target, ev, true);
-            if (slot.flags & ev_stop == 0) try p.invokeListeners(target, ev, false);
+            try p.invokeListeners(path.items[0].v, ev, true);
+            if (slot.flags & ev_stop == 0) try p.invokeListeners(path.items[0].v, ev, false);
         }
-        if (bubbles) {
-            i = 1;
-            while (i < path.items.len) : (i += 1) {
-                if (slot.flags & ev_stop != 0) break;
-                try p.setEventProp(ev, "eventPhase", Value.fromInt(3));
-                try p.invokeListeners(path.items[i], ev, false);
-            }
+        // Bubble; a host the event was retargeted to hears it at its
+        // target phase even when it does not bubble.
+        i = 1;
+        while (i < path.items.len) : (i += 1) {
+            if (slot.flags & ev_stop != 0) break;
+            const e = path.items[i];
+            if (!bubbles and !e.at_target) continue;
+            try p.setEventProp(ev, "target", e.target);
+            try p.setEventProp(ev, "eventPhase", Value.fromInt(if (e.at_target) 2 else 3));
+            try p.invokeListeners(e.v, ev, false);
         }
+        // An event that started in a shadow tree does not show its
+        // target once dispatched (DOM §2.9 step 24's clearTargets).
+        try p.setEventProp(ev, "target", if (clear_target) Value.null_ else target);
         return slot.flags & ev_canceled == 0;
     }
 
@@ -2664,11 +2772,16 @@ pub const Page = struct {
             p.runJobs();
             p.resetDoc();
         }
+        // The timers that exist now: one a callback sets runs on a later
+        // turn even when it is due at once (an animation frame asked for
+        // in an animation frame is the next frame's; a page that polls
+        // with a zero timeout gives the loop back between polls).
+        const limit_id = p.next_timer;
         while (true) {
             // The earliest due timer, by (when, id).
             var best: ?usize = null;
             for (p.timers.items, 0..) |t, k| {
-                if (t.when > now_ms) continue;
+                if (t.when > now_ms or t.id >= limit_id) continue;
                 if (best == null or t.when < p.timers.items[best.?].when or (t.when == p.timers.items[best.?].when and t.id < p.timers.items[best.?].id)) best = k;
             }
             const k = best orelse break;
@@ -2688,7 +2801,9 @@ pub const Page = struct {
                 t.argc = 1;
             }
             p.resetDoc();
+            p.timer_nesting = t.nesting;
             _ = vm.callRooted(t.func, vm.global.asValue(), t.args[0..t.argc]) catch |e| p.reportError(e, if (t.raf) "an animation frame" else "a timer");
+            p.timer_nesting = 0;
             p.runJobs();
         }
         return ran;
@@ -2708,8 +2823,13 @@ pub const Page = struct {
         return p.timers.items.len;
     }
 
-    fn addTimer(p: *Page, func: Value, args: []const Value, delay: f64, interval: bool, raf: bool) Error!Value {
-        var t: Timer = .{ .id = p.next_timer, .when = p.now() + @max(0, delay), .interval = if (interval) @max(4, delay) else null, .func = func, .args = @splat(Value.undefined_), .argc = 0, .raf = raf };
+    fn addTimer(p: *Page, func: Value, args: []const Value, delay_in: f64, interval: bool, raf: bool) Error!Value {
+        // HTML §8.6 "timer initialization steps": nested more than five
+        // deep, a timeout of under 4 ms is 4 ms (a page polling with
+        // setTimeout(f, 0) from f moves the clock along).
+        const level = p.timer_nesting;
+        const delay = if (!raf and level > 5 and delay_in < 4) 4 else delay_in;
+        var t: Timer = .{ .id = p.next_timer, .when = p.now() + @max(0, delay), .interval = if (interval) @max(4, delay) else null, .func = func, .args = @splat(Value.undefined_), .argc = 0, .raf = raf, .nesting = level +| 1 };
         p.next_timer += 1;
         for (args, 0..) |a, k| if (k < 4) {
             t.args[k] = a;
@@ -2975,6 +3095,27 @@ pub const Page = struct {
         }
     }
 
+    /// A change that may move slotted nodes: the slots are compared
+    /// with what they last had at the next microtask.
+    fn slotsChanged(p: *Page) void {
+        if (p.cur != 0 or p.doc.shadow_roots == 0 or p.slots_queued or !p.slot_fn.isObject()) return;
+        p.slots_queued = true;
+        p.vm.jobs.append(p.vm.meta, .{ .func = p.slot_fn, .args = .{ Value.undefined_, Value.undefined_, Value.undefined_ }, .argc = 0 }) catch {
+            p.slots_queued = false;
+        };
+    }
+
+    /// Whether a change at `id` (its children or its attribute) can
+    /// change a slot's assigned nodes: a host's child list or a child's
+    /// `slot`, a slot in a shadow tree, anything in a shadow tree.
+    fn touchesSlots(p: *Page, id: NodeId) bool {
+        if (p.doc.shadow_roots == 0) return false;
+        const n = p.doc.get(id);
+        if (n.kind == .element and n.shadow != null) return true;
+        if (n.parent) |par| if (p.doc.get(par).shadow != null and p.doc.get(par).kind == .element) return true;
+        return p.doc.isShadowRoot(p.doc.treeRoot(id));
+    }
+
     /// The DOM primitives, with the observers told.
     fn setAttr(p: *Page, id: NodeId, name: []const u8, value: []const u8) Error!void {
         if (p.doc.isHtml(id, "link") or p.doc.isHtml(id, "style")) p.markSheets();
@@ -2990,6 +3131,7 @@ pub const Page = struct {
         p.touch();
         p.notify(.attributes, id, name, &.{}, &.{});
         if (watched) ceEnqueueCallback(p, id, .attribute_changed, name, old, value, false);
+        if ((std.mem.eql(u8, name, "slot") or std.mem.eql(u8, name, "name")) and p.touchesSlots(id)) p.slotsChanged();
     }
 
     fn removeAttr(p: *Page, id: NodeId, name: []const u8) void {
@@ -3003,12 +3145,14 @@ pub const Page = struct {
         p.touch();
         p.notify(.attributes, id, name, &.{}, &.{});
         if (watched) ceEnqueueCallback(p, id, .attribute_changed, name, old, null, false);
+        if ((std.mem.eql(u8, name, "slot") or std.mem.eql(u8, name, "name")) and p.touchesSlots(id)) p.slotsChanged();
     }
 
     fn detachNode(p: *Page, id: NodeId) void {
         const parent = p.doc.get(id).parent orelse return;
         if (p.touchesSheets(id)) p.markSheets();
         const was_connected = isConnected(p.doc, id);
+        if (p.touchesSlots(parent)) p.slotsChanged();
         p.rangesOnRemove(id, parent);
         p.doc.detach(id);
         p.touch();
@@ -3042,6 +3186,39 @@ fn deliverMutations(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
         const cb = try vm.get(Vm.asObject(observer), .{ .atom = try vm.atom("__callback") }, observer);
         if (cb.isCell()) vm.heap.tempPush(cb.asCell());
         if (vm.isCallable(cb)) _ = vm.callRooted(cb, observer, &.{ records, observer }) catch |e| p.reportError(e, "a MutationObserver callback");
+    }
+    return Value.undefined_;
+}
+
+/// The slot-change microtask: every slot in a shadow tree whose assigned
+/// nodes differ from what it last had hears `slotchange` (it bubbles,
+/// and stays in its shadow tree).
+fn signalSlotChanges(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    p.slots_queued = false;
+    p.switchTo(0);
+    const doc = p.doc;
+    var changed: std.ArrayList(NodeId) = .empty;
+    defer changed.deinit(p.a);
+    var w = doc.shadowWalk(dom.document_id);
+    while (w.next()) |id| {
+        if (!doc.isHtml(id, "slot")) continue;
+        const root = doc.treeRoot(id);
+        if (!doc.isShadowRoot(root)) continue;
+        const host = doc.get(root).shadow.?;
+        var h = std.hash.Wyhash.init(0);
+        var c = doc.get(host).first_child;
+        while (c) |cid| : (c = doc.get(cid).next) if (doc.assignedSlot(cid) == id) h.update(std.mem.asBytes(&cid));
+        const sig = h.final();
+        const e = try p.slot_seen.getOrPut(p.a, id);
+        var empty = std.hash.Wyhash.init(0);
+        const before: u64 = if (e.found_existing) e.value_ptr.* else empty.final();
+        e.value_ptr.* = sig;
+        if (sig != before) try changed.append(p.a, id);
+    }
+    for (changed.items) |id| {
+        const target = try p.wrapValue(id);
+        _ = p.fireSimple(target, "slotchange", true, false);
     }
     return Value.undefined_;
 }
@@ -3436,6 +3613,7 @@ fn insertNode(p: *Page, parent: NodeId, child: NodeId, before: ?NodeId) Error!vo
     const at_index: usize = if (before) |b| childIndex(doc, b) else doc.childCount(parent);
     const count: usize = if (doc.get(child).kind == .fragment) doc.childCount(child) else 1;
     p.rangesOnInsert(parent, at_index, count);
+    if (p.touchesSlots(parent)) p.slotsChanged();
     if (p.touchesSheets(child) or doc.isHtml(parent, "style")) p.markSheets();
     p.scheduleLoads(child);
     if (doc.get(child).kind == .fragment) {
@@ -3608,20 +3786,33 @@ fn construct(vm: *Vm, this: Value, args: []const Value, new_target: Value) Error
     // HTMLElement and its kin, from a custom element's `super()`.
     if (!interfaces[idx].constructible and isHtmlElementIface(idx)) return htmlElementConstruct(p, new_target, idx);
     if (!interfaces[idx].constructible) return vm.throwTypeError("Illegal constructor");
+    // A subclass's instance gets the subclass's prototype (WebIDL's
+    // "internally create a new object implementing the interface" with
+    // NewTarget): `class Router extends EventTarget` reached its own
+    // methods through it (Reddit's navigation controller, 2026-12-17).
+    const proto = try protoFromNewTarget(p, new_target, idx);
     if (idx == I.event_target) {
-        const o = try vm.objects.create(p.protosOf()[idx].asValue(), .ordinary, 0);
+        const o = try vm.objects.create(proto, .ordinary, 0);
         return o.asValue();
     }
     if (idx == I.range) return newRange(vm);
+    if (idx == I.sheet) {
+        // A constructed stylesheet (CSSOM §6.1.2): empty until
+        // `replace`d, styling the trees that adopt it.
+        try p.doc.constructed.append(p.doc.a, null);
+        const o = try vm.objects.create(proto, .dom, @sizeOf(Slot));
+        o.internal(Slot).* = .{ .kind = slot_sheet, .id = @intCast(p.doc.constructed.items.len - 1), .flags = sheet_constructed, .doc = p.cur };
+        return o.asValue();
+    }
     if (idx == I.mutation_observer) {
         const cb = arg(args, 0);
         if (!vm.isCallable(cb)) return vm.throwTypeError("MutationObserver needs a callback");
-        const o = try vm.objects.create(p.protosOf()[idx].asValue(), .ordinary, 0);
+        const o = try vm.objects.create(proto, .ordinary, 0);
         try vm.defineValue(o, "__callback", cb, .hidden);
         return o.asValue();
     }
     if (idx == I.xhr) {
-        const o = try vm.objects.create(p.protosOf()[idx].asValue(), .ordinary, 0);
+        const o = try vm.objects.create(proto, .ordinary, 0);
         try xhrReset(vm, o, 0);
         try vm.defineValue(o, "responseType", try vm.str(""), .default);
         try vm.defineValue(o, "timeout", Value.fromInt(0), .default);
@@ -3638,22 +3829,34 @@ fn construct(vm: *Vm, this: Value, args: []const Value, new_target: Value) Error
     const type_name = try strArg(vm, arg(args, 0), sc.a());
     var bubbles = false;
     var cancelable = false;
+    var composed = false;
     var detail = Value.null_;
     const init = arg(args, 1);
     if (init.isObject()) {
         const io = Vm.asObject(init);
         bubbles = vm.toBoolean(try vm.get(io, .{ .atom = try vm.atom("bubbles") }, init));
         cancelable = vm.toBoolean(try vm.get(io, .{ .atom = try vm.atom("cancelable") }, init));
+        composed = vm.toBoolean(try vm.get(io, .{ .atom = try vm.atom("composed") }, init));
         detail = try vm.get(io, .{ .atom = try vm.atom("detail") }, init);
     }
     const ev = try p.newEvent(idx, type_name, bubbles, cancelable, false);
+    if (composed) ev.internal(Slot).flags |= ev_composed;
     if (idx == I.custom_event) try p.setEventProp(ev, "detail", detail);
     // The prototype a subclass asked for.
+    if (!proto.eqlBits(p.protosOf()[idx].asValue())) _ = try vm.setPrototypeOf(ev, proto);
+    return ev.asValue();
+}
+
+/// The prototype a constructor call's NewTarget names (WebIDL §3.7.6's
+/// "get prototype from constructor"): its `prototype` when that is an
+/// object, else the interface's own.
+fn protoFromNewTarget(p: *Page, new_target: Value, idx: usize) Error!Value {
+    const vm = p.vm;
     if (new_target.isObject() and Vm.asObject(new_target) != p.ctorsOf()[idx]) {
         const proto = try vm.get(Vm.asObject(new_target), .{ .atom = try vm.atom("prototype") }, new_target);
-        if (proto.isObject()) _ = try vm.setPrototypeOf(ev, proto);
+        if (proto.isObject()) return proto;
     }
-    return ev.asValue();
+    return p.protosOf()[idx].asValue();
 }
 
 /// Whether an interface is HTMLElement or one of its descendants.
@@ -4003,11 +4206,266 @@ fn compareDocumentPosition(vm: *Vm, this: Value, args: []const Value, _: Value) 
     return Value.fromInt(1 | 32);
 }
 
-fn getRootNode(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+/// DOM §4.4 `getRootNode({ composed })`: the root of the node's tree —
+/// a shadow root for a node in a shadow tree — or, composed, its
+/// shadow-including root.
+fn getRootNode(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     var cur = try thisNode(vm, this);
-    while (p.doc.get(cur).parent) |par| cur = par;
+    var composed = false;
+    const opts = arg(args, 0);
+    if (opts.isObject()) composed = vm.toBoolean(try vm.get(Vm.asObject(opts), .{ .atom = try vm.atom("composed") }, opts));
+    if (composed) {
+        while (p.doc.shadowParent(cur)) |par| cur = par;
+    } else while (p.doc.get(cur).parent) |par| cur = par;
     return p.wrapValue(cur);
+}
+
+// ----------------------------------------------------------- shadow DOM
+
+/// DOM §4.2.2.4's retargeting: `a` seen from `b` — while `a` is in a
+/// shadow tree `b` is not inside, its host.
+fn retargetNode(doc: *const dom.Document, a0: NodeId, b: NodeId) NodeId {
+    var a = a0;
+    while (true) {
+        const r = doc.treeRoot(a);
+        if (!doc.isShadowRoot(r)) return a;
+        var c: ?NodeId = b;
+        while (c) |x| : (c = doc.shadowParent(x)) if (x == r) return a;
+        a = doc.get(r).shadow.?;
+    }
+}
+
+/// `attachShadow({ mode, delegatesFocus, slotAssignment, clonable,
+/// serializable })` (DOM §4.9).
+fn attachShadow(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    const init = arg(args, 0);
+    if (!init.isObject()) return vm.throwTypeError("attachShadow: the init dictionary is required");
+    const io = Vm.asObject(init);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const mode_v = try vm.get(io, .{ .atom = try vm.atom("mode") }, init);
+    const mode = try strArg(vm, mode_v, sc.a());
+    const closed = std.mem.eql(u8, mode, "closed");
+    if (!closed and !std.mem.eql(u8, mode, "open")) return vm.throwTypeError("attachShadow: mode must be 'open' or 'closed'");
+    const n = p.doc.get(id);
+    if (!dom.validShadowHost(n)) return throwDom(vm, .NotSupportedError, "attachShadow: this element cannot host a shadow root");
+    if (n.shadow != null) return throwDom(vm, .NotSupportedError, "attachShadow: the element already has a shadow root");
+    const root = try p.doc.attachShadow(id, closed);
+    const w = try p.wrap(root);
+    const mark = vm.heap.tempMark();
+    defer vm.heap.tempRelease(mark);
+    vm.heap.tempPush(w.cell());
+    for ([_][]const u8{ "delegatesFocus", "clonable", "serializable" }) |k| {
+        const v = try vm.get(io, .{ .atom = try vm.atom(k) }, init);
+        const key = try std.fmt.allocPrint(sc.a(), "__{s}", .{k});
+        try vm.defineValue(w, key, Value.fromBool(vm.toBoolean(v)), .hidden);
+    }
+    const sa = try vm.get(io, .{ .atom = try vm.atom("slotAssignment") }, init);
+    try vm.defineValue(w, "__slotAssignment", if (sa.isUndefined()) try vm.str("named") else try vm.toStringValue(sa), .hidden);
+    p.touch();
+    p.slotsChanged();
+    return w.asValue();
+}
+
+fn getShadowRoot(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    const root = p.doc.get(id).shadow orelse return Value.null_;
+    if (p.doc.get(root).flags.shadow_closed) return Value.null_;
+    return p.wrapValue(root);
+}
+
+fn thisShadowRoot(vm: *Vm, this: Value) Error!NodeId {
+    const id = try thisNode(vm, this);
+    if (!pageOf(vm).doc.isShadowRoot(id)) return vm.throwTypeError("Illegal invocation (not a ShadowRoot)");
+    return id;
+}
+
+fn shadowMode(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const id = try thisShadowRoot(vm, this);
+    return jsStr(vm, if (pageOf(vm).doc.get(id).flags.shadow_closed) "closed" else "open");
+}
+
+fn shadowHost(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisShadowRoot(vm, this);
+    return p.wrapValue(p.doc.get(id).shadow);
+}
+
+fn shadowFlag(vm: *Vm, this: Value, key: []const u8, default: Value) Error!Value {
+    _ = try thisShadowRoot(vm, this);
+    const o = Vm.asObject(this);
+    if (try vm.objects.getOwn(o, .{ .atom = try vm.atom(key) })) |own| return own.val;
+    return default;
+}
+fn shadowDelegatesFocus(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    return shadowFlag(vm, this, "__delegatesFocus", Value.false_);
+}
+fn shadowClonable(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    return shadowFlag(vm, this, "__clonable", Value.false_);
+}
+fn shadowSerializable(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    return shadowFlag(vm, this, "__serializable", Value.false_);
+}
+fn shadowSlotAssignment(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    return shadowFlag(vm, this, "__slotAssignment", try vm.str("named"));
+}
+
+fn getSlotAttr(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    return attrGetter(vm, this, "slot");
+}
+fn setSlotAttr(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    return attrSetter(vm, this, "slot", arg(args, 0));
+}
+
+/// `assignedSlot`: the slot a node is assigned to, when that slot's
+/// shadow root is open (DOM §4.2.9).
+fn getAssignedSlot(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisNode(vm, this);
+    const s = p.doc.assignedSlot(id) orelse return Value.null_;
+    if (p.doc.get(p.doc.treeRoot(s)).flags.shadow_closed) return Value.null_;
+    return p.wrapValue(s);
+}
+
+/// A slot's assigned nodes (DOM §4.2.2.3), or with `flatten` its
+/// flattened ones: slots among them replaced by theirs, and a slot with
+/// none by its own children.
+fn slotNodes(p: *Page, slot: NodeId, flatten: bool, elements_only: bool, a: std.mem.Allocator, out: *std.ArrayList(NodeId)) Error!void {
+    const doc = p.doc;
+    var assigned: std.ArrayList(NodeId) = .empty;
+    const root = doc.treeRoot(slot);
+    if (doc.isShadowRoot(root)) {
+        const host = doc.get(root).shadow.?;
+        var c = doc.get(host).first_child;
+        while (c) |cid| : (c = doc.get(cid).next) if (doc.assignedSlot(cid) == slot) try assigned.append(a, cid);
+    }
+    if (flatten and assigned.items.len == 0) {
+        var c = doc.get(slot).first_child;
+        while (c) |cid| : (c = doc.get(cid).next) try assigned.append(a, cid);
+    }
+    for (assigned.items) |n| {
+        if (flatten and doc.isHtml(n, "slot") and doc.isShadowRoot(doc.treeRoot(n))) {
+            try slotNodes(p, n, true, elements_only, a, out);
+            continue;
+        }
+        if (elements_only and doc.get(n).kind != .element) continue;
+        try out.append(a, n);
+    }
+}
+
+fn slotListNative(vm: *Vm, this: Value, args: []const Value, elements_only: bool) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    var flatten = false;
+    const opts = arg(args, 0);
+    if (opts.isObject()) flatten = vm.toBoolean(try vm.get(Vm.asObject(opts), .{ .atom = try vm.atom("flatten") }, opts));
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    var ids: std.ArrayList(NodeId) = .empty;
+    try slotNodes(p, id, flatten, elements_only, sc.a(), &ids);
+    return nodeList(vm, ids.items);
+}
+fn slotAssignedNodes(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    return slotListNative(vm, this, args, false);
+}
+fn slotAssignedElements(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    return slotListNative(vm, this, args, true);
+}
+
+/// `adoptedStyleSheets` of a document or a shadow root (CSSOM §6.1.3):
+/// the array the script set (kept on the wrapper), and what the
+/// cascade reads — the document's `adopted` list for this tree.
+fn adoptedScope(vm: *Vm, this: Value) Error!NodeId {
+    const p = pageOf(vm);
+    const id = try thisNode(vm, this);
+    if (id != dom.document_id and !p.doc.isShadowRoot(id)) return vm.throwTypeError("Illegal invocation (adoptedStyleSheets)");
+    return id;
+}
+
+fn getAdoptedSheets(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    _ = try adoptedScope(vm, this);
+    const o = Vm.asObject(this);
+    if (try vm.objects.getOwn(o, .{ .atom = try vm.atom("__adopted") })) |own| if (own.val.isObject()) return own.val;
+    const arr = try vm.newArray(0);
+    try vm.defineValue(o, "__adopted", arr.asValue(), .hidden);
+    return arr.asValue();
+}
+
+fn setAdoptedSheets(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const scope = try adoptedScope(vm, this);
+    const v = arg(args, 0);
+    if (!v.isObject()) return vm.throwTypeError("adoptedStyleSheets: not an array");
+    var list: std.ArrayList(Value) = .empty;
+    defer list.deinit(p.a);
+    try vm.iterableToList(v, &list);
+    var idx: std.ArrayList(u32) = .empty;
+    defer idx.deinit(p.a);
+    for (list.items) |sv| {
+        if (!sv.isObject() or Vm.asObject(sv).class != .dom) return vm.throwTypeError("adoptedStyleSheets: not a CSSStyleSheet");
+        const s = Vm.asObject(sv).internal(Slot);
+        if (s.kind != slot_sheet or s.flags & sheet_constructed == 0) return throwDom(vm, .NotAllowedError, "adoptedStyleSheets: only constructed sheets can be adopted");
+        try idx.append(p.a, s.id);
+    }
+    const doc = p.doc;
+    var i: usize = 0;
+    while (i < doc.adopted.items.len) {
+        if (doc.adopted.items[i].scope == scope) _ = doc.adopted.orderedRemove(i) else i += 1;
+    }
+    for (idx.items) |k| try doc.adopted.append(doc.a, .{ .scope = scope, .sheet = k });
+    // The getter answers with an array of the same sheets.
+    const arr = try vm.arrayFromList(list.items);
+    try vm.defineValue(Vm.asObject(this), "__adopted", arr.asValue(), .hidden);
+    p.markSheets();
+    p.touch();
+    return Value.undefined_;
+}
+
+fn constructedText(p: *Page, id: NodeId) ?[]const u8 {
+    if (id >= p.doc.constructed.items.len) return null;
+    return p.doc.constructed.items[id] orelse "";
+}
+
+/// `replaceSync(text)` / `replace(text)` on a constructed sheet: its
+/// text is the new one (`@import` rules are dropped, as CSSOM says).
+fn sheetSetConstructed(vm: *Vm, this: Value, text_v: Value) Error!void {
+    const p = pageOf(vm);
+    const o = Vm.asObject(this);
+    const s = o.internal(Slot);
+    if (s.flags & sheet_constructed == 0) return throwDom(vm, .NotAllowedError, "replace: only a constructed sheet can be replaced");
+    p.switchTo(s.doc);
+    const doc = p.doc;
+    if (s.id >= doc.constructed.items.len) return vm.throwTypeError("replace: not a sheet");
+    const text = try strArg(vm, text_v, doc.a);
+    if (doc.constructed.items[s.id]) |old| doc.a.free(old);
+    doc.constructed.items[s.id] = text;
+    p.markSheets();
+    p.touch();
+}
+
+fn sheetReplaceSync(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    _ = try thisSheet(vm, this);
+    try sheetSetConstructed(vm, this, arg(args, 0));
+    return Value.undefined_;
+}
+
+fn sheetReplace(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    _ = try thisSheet(vm, this);
+    sheetSetConstructed(vm, this, arg(args, 0)) catch |e| switch (e) {
+        error.Exception => {
+            const ex = vm.exception;
+            vm.exception = Value.undefined_;
+            const cap = try js.builtins.promise.newCapability(vm, vm.intrinsics.promise_ctor.asValue());
+            _ = try vm.call(cap.reject, Value.undefined_, &.{ex});
+            return cap.promise;
+        },
+        else => return e,
+    };
+    return js.realm.promiseResolve(vm, this);
 }
 
 // ------------------------------------------------------------- Document
@@ -5263,8 +5721,13 @@ fn setInnerHTML(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value
     const v = arg(args, 0);
     const markup = if (v.isNullish()) "" else try strArg(vm, v, sc.a());
     const frag = try parseInto(p, markup, id);
-    while (p.doc.get(id).first_child) |c| p.detachNode(c);
-    try insertNode(p, id, frag, null);
+    // A template's markup goes to its contents (HTML §8.4's innerHTML
+    // setter: "if context is a template, its template contents"): Lit
+    // builds every component's template this way.
+    if (p.doc.isHtml(id, "template") and p.doc.get(id).template_contents == null) p.doc.node(id).template_contents = try p.doc.createFragment();
+    const target = p.doc.get(id).template_contents orelse id;
+    while (p.doc.get(target).first_child) |c| p.detachNode(c);
+    try insertNode(p, target, frag, null);
     return Value.undefined_;
 }
 
@@ -5583,8 +6046,8 @@ fn eventIsTrusted(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value 
     return Value.fromBool(ev.internal(Slot).flags & ev_trusted != 0);
 }
 fn eventComposed(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
-    _ = try thisEvent(vm, this);
-    return Value.false_;
+    const ev = try thisEvent(vm, this);
+    return Value.fromBool(ev.internal(Slot).flags & ev_composed != 0);
 }
 /// `KeyboardEvent.getModifierState(name)`: the modifiers held and the
 /// locks on when the event was made (UI Events' modifier key names).
@@ -5614,22 +6077,21 @@ fn eventStopImmediate(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Va
     ev.internal(Slot).flags |= ev_stop | ev_stop_immediate;
     return Value.undefined_;
 }
+/// The event's path as dispatch built it (DOM §2.9: through slots and
+/// across shadow roots for a composed event), kept on the event while
+/// it is dispatched; empty after.
 fn eventComposedPath(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const ev = try thisEvent(vm, this);
-    const arr = try vm.newArray(0);
-    if (ev.internal(Slot).flags & ev_dispatching == 0) return arr.asValue();
-    const mark = vm.heap.tempMark();
-    defer vm.heap.tempRelease(mark);
-    vm.heap.tempPush(arr.cell());
-    const target = try vm.get(ev, .{ .atom = try vm.atom("target") }, ev.asValue());
-    try vm.arrayPush(arr, target);
-    if (p.nodeOfValue(target)) |id| {
-        var cur = p.doc.get(id).parent;
-        while (cur) |c| : (cur = p.doc.get(c).parent) try vm.arrayPush(arr, (try p.wrap(c)).asValue());
-        try vm.arrayPush(arr, vm.global.asValue());
-    }
-    return arr.asValue();
+    if (ev.internal(Slot).flags & ev_dispatching == 0) return (try vm.newArray(0)).asValue();
+    if (try vm.objects.getOwn(ev, .{ .symbol = p.sym_slot })) |own| if (own.val.isObject()) {
+        // A copy: the script may change what it gets.
+        var list: std.ArrayList(Value) = .empty;
+        defer list.deinit(p.a);
+        try vm.listFromArrayLike(own.val, &list);
+        return (try vm.arrayFromList(list.items)).asValue();
+    };
+    return (try vm.newArray(0)).asValue();
 }
 
 // --------------------------------------------------------------- Window
@@ -6139,6 +6601,7 @@ fn ceRunOne(p: *Page, r: CeReaction) void {
     }
     if (r.def >= p.ce_defs.items.len) return;
     if (r.kind == .upgrade) {
+        if (p.verbose) p.logf(.log, "script: upgrade <{s}>", .{p.doc.get(r.id).name});
         ceUpgradeElement(p, r.id, r.def) catch |e| {
             // The element's queue goes with the failure.
             var i: usize = 0;
@@ -6155,6 +6618,7 @@ fn ceRunOne(p: *Page, r: CeReaction) void {
     }
     const cb = p.ce_defs.items[r.def].callbacks[@intFromEnum(r.kind)];
     if (!vm.isCallable(cb)) return;
+    if (p.verbose) p.logf(.log, "script: {s} {s} <{s}>", .{ p.ce_defs.items[r.def].name, @tagName(r.kind), p.doc.get(r.id).name });
     const this = p.wrapValue(r.id) catch return;
     var args: [4]Value = .{ Value.undefined_, Value.null_, Value.null_, Value.null_ };
     var argc: usize = 0;
@@ -6340,6 +6804,13 @@ fn ceDefine(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
         if (ceLookup(p, n.name, p.doc.getAttr(id, "is")) != di) continue;
         ceEnqueue(p, .{ .doc = 0, .id = id, .def = di, .kind = .upgrade });
     }
+    if (p.verbose) {
+        var queued: usize = 0;
+        for (p.ce_reactions.items) |r| if (r.def == di and r.kind == .upgrade) {
+            queued += 1;
+        };
+        p.logf(.log, "script: customElements.define {s}: {d} upgrades queued, {d} reactions pending", .{ name, queued, p.ce_reactions.items.len });
+    }
     // whenDefined's promises for the name.
     var i: usize = 0;
     while (i < p.ce_waiting.items.len) {
@@ -6398,19 +6869,7 @@ fn ceUpgradeNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value
 
 /// Whether `id` is connected: its shadow-including root is the document.
 fn isConnected(doc: *const dom.Document, id: NodeId) bool {
-    var cur: NodeId = id;
-    while (true) {
-        const n = doc.get(cur);
-        if (n.parent) |par| {
-            cur = par;
-            continue;
-        }
-        if (n.kind == .fragment) if (n.shadow) |host| {
-            cur = host;
-            continue;
-        };
-        return cur == dom.document_id;
-    }
+    return doc.isConnected(id);
 }
 
 /// Shadow-including tree order under a root (the root first): a host's
@@ -7331,6 +7790,39 @@ fn setScrollTop(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value
     return Value.undefined_;
 }
 
+/// CSSOM View §7 `element.scroll(x, y)` / `scroll({ left, top,
+/// behavior })` and `scrollTo`, `scrollBy`: the block direction moves
+/// the element's own scroll offset (the host's, which has no
+/// horizontal one); `behavior` is taken as instant.
+fn elementScrollArgs(vm: *Vm, args: []const Value) Error!?f64 {
+    const a0 = arg(args, 0);
+    if (a0.isObject()) {
+        const top = try vm.get(Vm.asObject(a0), .{ .atom = try vm.atom("top") }, a0);
+        if (top.isUndefined()) return null;
+        const t = try vm.toNumber(top);
+        return if (std.math.isNan(t)) 0 else t;
+    }
+    if (args.len < 2) return null;
+    const t = try vm.toNumber(args[1]);
+    return if (std.math.isNan(t)) 0 else t;
+}
+
+fn elementScrollTo(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    const f = p.host.element_scroll orelse return Value.undefined_;
+    if (try elementScrollArgs(vm, args)) |top| _ = f(p.host.ctx, id, top);
+    return Value.undefined_;
+}
+
+fn elementScrollBy(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    const f = p.host.element_scroll orelse return Value.undefined_;
+    if (try elementScrollArgs(vm, args)) |dy| _ = f(p.host.ctx, id, f(p.host.ctx, id, null) + dy);
+    return Value.undefined_;
+}
+
 fn getClientHeight(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
@@ -7620,9 +8112,15 @@ fn thisSheet(vm: *Vm, this: Value) Error!NodeId {
     return vm.throwTypeError("Illegal invocation (wrong receiver for thisSheet)");
 }
 
+/// Whether the sheet `this` names is a constructed one (no element).
+fn isConstructedSheet(this: Value) bool {
+    return Vm.asObject(this).internal(Slot).flags & sheet_constructed != 0;
+}
+
 fn sheetHref(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisSheet(vm, this);
+    if (isConstructedSheet(this)) return Value.null_;
     if (!p.doc.isHtml(id, "link")) return Value.null_;
     const raw = p.doc.getAttr(id, "href") orelse return Value.null_;
     var sc = Scratch.init(vm);
@@ -7634,7 +8132,9 @@ fn sheetHref(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
 
 fn sheetOwnerNode(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
-    return p.wrapValue(try thisSheet(vm, this));
+    const id = try thisSheet(vm, this);
+    if (isConstructedSheet(this)) return Value.null_;
+    return p.wrapValue(id);
 }
 
 fn sheetType(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
@@ -7645,12 +8145,14 @@ fn sheetType(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
 fn sheetMedia(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisSheet(vm, this);
+    if (isConstructedSheet(this)) return jsStr(vm, "");
     return jsStr(vm, p.doc.getAttr(id, "media") orelse "");
 }
 
 fn sheetTitle(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisSheet(vm, this);
+    if (isConstructedSheet(this)) return Value.null_;
     if (p.doc.getAttr(id, "title")) |t| return jsStr(vm, t);
     return Value.null_;
 }
@@ -7658,18 +8160,22 @@ fn sheetTitle(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
 fn sheetDisabled(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisSheet(vm, this);
+    if (isConstructedSheet(this)) return Value.false_;
     return Value.fromBool(p.doc.hasAttr(id, "disabled"));
 }
 
 fn sheetSetDisabled(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisSheet(vm, this);
+    if (isConstructedSheet(this)) return Value.undefined_;
     if (vm.toBoolean(arg(args, 0))) try p.setAttr(id, "disabled", "") else p.removeAttr(id, "disabled");
     return Value.undefined_;
 }
 
-/// A `<style>`'s text (a `<link>`'s is the page's, not here).
+/// A `<style>`'s text (a `<link>`'s is the page's, not here), or a
+/// constructed sheet's.
 fn sheetText(p: *Page, id: NodeId, a: std.mem.Allocator) Error![]const u8 {
+    if (id & sheet_constructed != 0) return constructedText(p, id & ~sheet_constructed) orelse "";
     if (!p.doc.isHtml(id, "style")) return "";
     return p.doc.textContent(id, a);
 }
@@ -7713,7 +8219,8 @@ fn rulesOf(vm: *Vm, text: []const u8, a: std.mem.Allocator) Error!Value {
 
 fn sheetRules(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
-    const id = try thisSheet(vm, this);
+    var id = try thisSheet(vm, this);
+    if (isConstructedSheet(this)) id |= sheet_constructed;
     var sc = Scratch.init(vm);
     defer sc.deinit();
     return rulesOf(vm, try sheetText(p, id, sc.a()), sc.a());
@@ -7723,7 +8230,7 @@ fn sheetRules(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
 /// `index` (or a rule taken out): a `<style>`'s content rewritten.
 fn rewriteSheet(vm: *Vm, id: NodeId, insert: ?[]const u8, index: usize, remove: bool) Error!void {
     const p = pageOf(vm);
-    if (!p.doc.isHtml(id, "style")) return vm.throwError(.TypeError, "NotAllowedError: only a <style> sheet can be changed here");
+    if (id & sheet_constructed == 0 and !p.doc.isHtml(id, "style")) return vm.throwError(.TypeError, "NotAllowedError: only a <style> sheet can be changed here");
     var sc = Scratch.init(vm);
     defer sc.deinit();
     const a = sc.a();
@@ -7750,6 +8257,15 @@ fn rewriteSheet(vm: *Vm, id: NodeId, insert: ?[]const u8, index: usize, remove: 
         try out.appendSlice(a, t);
         try out.append(a, '\n');
     }
+    if (id & sheet_constructed != 0) {
+        const k = id & ~sheet_constructed;
+        if (k >= p.doc.constructed.items.len) return;
+        if (p.doc.constructed.items[k]) |old| p.doc.a.free(old);
+        p.doc.constructed.items[k] = try p.doc.a.dupe(u8, out.items);
+        p.touch();
+        p.markSheets();
+        return;
+    }
     // The element's one text node takes the new text in place: a rule
     // inserted a thousand times over (a CSS-in-JS library's habit) costs
     // the sheet's size once, not a new node and text each time.
@@ -7767,7 +8283,8 @@ fn rewriteSheet(vm: *Vm, id: NodeId, insert: ?[]const u8, index: usize, remove: 
 }
 
 fn sheetInsertRule(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
-    const id = try thisSheet(vm, this);
+    var id = try thisSheet(vm, this);
+    if (isConstructedSheet(this)) id |= sheet_constructed;
     var sc = Scratch.init(vm);
     defer sc.deinit();
     const text = try strArg(vm, arg(args, 0), sc.a());
@@ -7778,7 +8295,8 @@ fn sheetInsertRule(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Va
 }
 
 fn sheetDeleteRule(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
-    const id = try thisSheet(vm, this);
+    var id = try thisSheet(vm, this);
+    if (isConstructedSheet(this)) id |= sheet_constructed;
     const idx = try vm.toIntegerOrInfinity(arg(args, 0));
     if (idx < 0 or idx > 1e6) return vm.throwError(.RangeError, "IndexSizeError: the index is past the rules");
     try rewriteSheet(vm, id, null, @intFromFloat(idx), true);
@@ -10390,4 +10908,108 @@ test "script: scripts a script inserts run, a src or a module on the next turn, 
     tp.page.runSource("report()", "check");
     const at = std.mem.indexOf(u8, tp.host.lines.items, "log:") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("inline:true after-inline queued:undefined data:42 load:classic module-load error\n", tp.host.lines.items[at + 4 ..]);
+}
+
+test "script: what a component library leans on: a template's innerHTML, subclassed platform classes, polling timers" {
+    // A template's markup is its content (Lit builds every component's
+    // template so); `class X extends EventTarget` gets X's prototype;
+    // element.scroll exists; a zero timeout set from a timer waits for
+    // the next turn, and nested past five deep waits 4 ms (HTML §8.6).
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  var out = [];
+        \\  var t = document.createElement('template');
+        \\  t.innerHTML = '<slot></slot><b>x</b>';
+        \\  out.push('template:' + t.content.childNodes.length + ':' + t.childNodes.length + ':' + t.innerHTML);
+        \\  class Bus extends EventTarget { hi() { return 'hi'; } }
+        \\  var b = new Bus();
+        \\  out.push('subclass:' + (b instanceof Bus) + ':' + b.hi());
+        \\  out.push('scroll:' + typeof document.body.scroll + ':' + typeof document.body.scrollTo);
+        \\  var n = 0, at = [];
+        \\  function poll() { n++; at.push(performance.now()); if (n < 8) setTimeout(poll, 0); }
+        \\  setTimeout(poll, 0);
+        \\  window.report = function () { out.push('polls:' + n); console.log(out.join(' ')); };
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    // One turn at time 0 runs only the first poll.
+    _ = tp.page.runDue(0);
+    tp.page.runSource("report()", "check");
+    try std.testing.expect(std.mem.indexOf(u8, tp.host.lines.items, "log:template:2:0:<slot></slot><b>x</b> subclass:true:hi scroll:function:function polls:1") != null);
+    // The rest, on later turns: the clock moves 4 ms a poll past five.
+    var turns: usize = 0;
+    while (tp.page.nextDue()) |due| : (turns += 1) {
+        if (turns > 100) break;
+        tp.page.fake_now = due;
+        _ = tp.page.runDue(due);
+    }
+    tp.page.runSource("report()", "check");
+    try std.testing.expect(std.mem.indexOf(u8, tp.host.lines.items, "polls:8") != null);
+    try std.testing.expect(tp.page.fake_now >= 8);
+}
+
+test "script: shadow trees: slots, retargeted events, scoped and adopted styles, declarative roots" {
+    // DOM §4.2.2 and §4.8, CSS Scoping: a custom element's shadow root,
+    // its slots taking the host's children by name, events leaving the
+    // shadow tree retargeted to the host, `:host`, `::slotted` and a
+    // shadow tree's own rules (from a constructed sheet it adopted) that
+    // neither leak out nor let the page's rules in; and a
+    // `<template shadowrootmode>` the parser turned into a shadow root.
+    const tp = try TestPage.open(
+        \\<body><style>p { color: rgb(0, 0, 255) } x-card { display: block; padding-left: 1px } .outer { margin-left: 3px }</style>
+        \\<x-card id=card><span id=t slot=title class=outer>Title</span><p id=body>Body text</p></x-card>
+        \\<div id=dsd><template shadowrootmode=open><style>:host { border-top: 2px solid } p { color: rgb(255, 0, 0) }</style><p id=inner>inner</p><slot></slot></template><p id=light>light</p></div>
+        \\<div id=shut></div>
+        \\<script>
+        \\  var out = [];
+        \\  var log = function (s) { out.push(s); };
+        \\  class Card extends HTMLElement {
+        \\    constructor() {
+        \\      super();
+        \\      var r = this.attachShadow({ mode: 'open' });
+        \\      var sheet = new CSSStyleSheet();
+        \\      sheet.replaceSync(':host { padding-left: 7px } ::slotted(span) { color: rgb(0, 128, 0) } h2 { color: rgb(1, 2, 3) } p { color: rgb(9, 9, 9) }');
+        \\      r.adoptedStyleSheets = [sheet];
+        \\      r.innerHTML = '<div class=wrap><h2 id=h><slot name=title>Untitled</slot></h2><slot id=main></slot><slot name=empty><b id=fb>fallback</b></slot></div>';
+        \\      r.querySelector('#main').addEventListener('slotchange', function (e) { log('slotchange:' + e.target.id + ':' + e.target.assignedNodes().length); });
+        \\    }
+        \\  }
+        \\  customElements.define('x-card', Card);
+        \\  var card = document.getElementById('card'), r = card.shadowRoot;
+        \\  log('root:' + r.mode + ':' + (r.host === card) + ':' + (r instanceof ShadowRoot) + ':' + (r instanceof DocumentFragment));
+        \\  var h = r.querySelector('#h');
+        \\  log('scoped:' + (document.getElementById('h') === null) + ':' + (r.getElementById('h') === h) + ':' + document.querySelectorAll('slot').length);
+        \\  var t = document.getElementById('t');
+        \\  var titleSlot = r.querySelector('slot[name=title]');
+        \\  log('slot:' + (t.assignedSlot === titleSlot) + ':' + titleSlot.assignedNodes().length + ':' + r.querySelector('#main').assignedElements()[0].id + ':' + r.querySelector('slot[name=empty]').assignedNodes().length + ':' + r.querySelector('slot[name=empty]').assignedNodes({ flatten: true })[0].id);
+        \\  log('root-node:' + (h.getRootNode() === r) + ':' + (h.getRootNode({ composed: true }) === document) + ':' + h.isConnected + ':' + (h.parentNode.parentNode === r) + ':' + (r.parentNode === null));
+        \\  var dsd = document.getElementById('dsd');
+        \\  log('declarative:' + (dsd.shadowRoot !== null) + ':' + dsd.shadowRoot.querySelector('#inner').textContent + ':' + (dsd.querySelector('template') === null));
+        \\  var shut = document.getElementById('shut').attachShadow({ mode: 'closed' });
+        \\  log('closed:' + (document.getElementById('shut').shadowRoot === null) + ':' + shut.mode);
+        \\  try { document.createElement('a').attachShadow({ mode: 'open' }); } catch (e) { log('host:' + e.name); }
+        \\  card.addEventListener('click', function (e) { log('card-sees:' + e.target.id + ':' + e.composedPath().length); });
+        \\  r.addEventListener('click', function (e) { log('root-sees:' + e.target.id); });
+        \\  document.addEventListener('click', function (e) { log('doc-sees:' + e.target.id); });
+        \\  document.addEventListener('ping', function () { log('ping-escaped'); });
+        \\  r.addEventListener('ping', function (e) { log('ping:' + e.target.id + ':' + e.composed); });
+        \\  h.click();
+        \\  h.dispatchEvent(new CustomEvent('ping', { bubbles: true }));
+        \\  card.appendChild(document.createElement('i'));
+        \\  window.report = function () {
+        \\    var c = function (el, p) { return getComputedStyle(el).getPropertyValue(p); };
+        \\    log('style:' + c(h, 'color') + '|' + c(document.getElementById('body'), 'color') + '|' + c(t, 'color') + '|' + c(t, 'margin-left') + '|' + c(card, 'padding-left') + '|' + c(dsd.shadowRoot.querySelector('#inner'), 'color') + '|' + c(document.getElementById('light'), 'color') + '|' + c(dsd, 'border-top-width'));
+        \\    console.log(out.join(' '));
+        \\  };
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    tp.page.runSource("report()", "check");
+    const at = std.mem.indexOf(u8, tp.host.lines.items, "log:") orelse {
+        std.debug.print("{s}\n", .{tp.host.lines.items});
+        return error.TestUnexpectedResult;
+    };
+    try std.testing.expectEqualStrings("root:open:true:true:true scoped:true:true:0 slot:true:1:body:0:fb root-node:true:true:true:true:true declarative:true:inner:true closed:true:closed host:NotSupportedError root-sees:h card-sees:card:8 doc-sees:card slotchange:main:1 ping:h:false slotchange:main:2 style:rgb(1, 2, 3)|rgb(0, 0, 255)|rgb(0, 128, 0)|3px|1px|rgb(255, 0, 0)|rgb(0, 0, 255)|2px\n", tp.host.lines.items[at + 4 ..]);
 }

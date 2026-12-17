@@ -555,10 +555,13 @@ fn buildBoxes(l: *Layout, parent: BoxId, id: NodeId) Error!void {
     if (st.display == .none) return;
     // Columns size nothing yet (their widths are not read): no boxes.
     if (st.display == .table_column or st.display == .table_column_group) return;
+    // Children in the flat tree (CSS Scoping §2.2): a shadow host's are
+    // its shadow tree's, a slot's what is assigned to it — the node
+    // tree's own when the document has no shadow root.
     if (st.display == .contents) {
         try buildGenerated(l, parent, id, .before);
-        var c = n.first_child;
-        while (c) |cid| : (c = doc.get(cid).next) try buildBoxes(l, parent, cid);
+        var c = doc.flatFirst(id);
+        while (c) |cid| : (c = doc.flatNext(cid)) try buildBoxes(l, parent, cid);
         try buildGenerated(l, parent, id, .after);
         return;
     }
@@ -576,8 +579,8 @@ fn buildBoxes(l: *Layout, parent: BoxId, id: NodeId) Error!void {
     if (kind == .br or replaced) return;
     if (st.display == .list_item) l.box(bid).marker_text = try markerText(l, id, st);
     try buildGenerated(l, bid, id, .before);
-    var c = n.first_child;
-    while (c) |cid| : (c = doc.get(cid).next) try buildBoxes(l, bid, cid);
+    var c = doc.flatFirst(id);
+    while (c) |cid| : (c = doc.flatNext(cid)) try buildBoxes(l, bid, cid);
     try buildGenerated(l, bid, id, .after);
     try finishContainer(l, bid);
 }
@@ -961,7 +964,7 @@ pub fn hoistedRect(l: *const Layout, id: BoxId) ?[4]f64 {
         const inside = while (n) |nid| {
             if (nid == node) break true;
             if (stop != null and nid == stop.?) break false;
-            n = l.doc.get(nid).parent;
+            n = l.doc.flatParent(nid);
         } else false;
         if (!inside) continue;
         const x0 = if (have) @min(r[0], cb.x) else cb.x;
@@ -4726,9 +4729,9 @@ fn splitAncestorOffset(l: *const Layout, id: BoxId, cb_w: f64) [2]f64 {
     const cnode = cb.node;
     const cb_h: f64 = if (cb.style.height == .px) cb.style.height.px else 0;
     const definite = cb.style.height != .auto;
-    var cur = l.doc.get(node).parent;
+    var cur = l.doc.flatParent(node);
     var depth: usize = 0;
-    while (cur) |n| : (cur = l.doc.get(n).parent) {
+    while (cur) |n| : (cur = l.doc.flatParent(n)) {
         if (cnode != null and n == cnode.?) break;
         depth += 1;
         if (depth > 32) break;

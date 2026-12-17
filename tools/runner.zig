@@ -2566,6 +2566,37 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     // find the array map holds (it did not: a fault at 0x12).
     if (!try waitLogN(log_path, "page t2: title \"moss fixture: churned ok\"", 1, "the landed page's timer did not survive its collections (or the page domain died)", spec, polls)) return false;
     if (std.mem.indexOf(u8, readLog(log_path), "page t2: crashed") != null) return sfail(spec, log_path, "the page domain died after a script's form submit");
+    // A page built of web components (2026-12-17): a loader inserts a
+    // module script; the module imports its style on demand, defines a
+    // custom element that renders into a shadow root styled by an
+    // adopted constructed sheet, slots the host's children, and sees a
+    // click from inside its shadow tree retargeted to the host; a
+    // declarative shadow root paints its host. The title says what the
+    // script saw; the green host and the blue declarative block are
+    // counted in the page's pixels.
+    if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the components page");
+    sleepMs(200);
+    if (!q.chord("meta_l", "a")) return false;
+    const comp_done = countOccurrences(readLog(log_path), "page t2: load done") + 1;
+    if (!q.typeText("http://www.moss.test:8080/components.html") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "page t2: title \"moss fixture: components upgraded changes=1 slotted=1 fallback=1 retarget=card declared=yes loader=load\"", 1, "the components page's script did not see its element upgrade, its slots fill and its event retargeted", spec, polls)) return false;
+    if (!try waitLogN(log_path, "page t2: load done", comp_done, "the components page never finished loading", spec, polls)) return false;
+    var comp_green: usize = 0;
+    var comp_blue: usize = 0;
+    for (0..40) |_| {
+        sleepMs(250);
+        _ = q.screendump(check_dir ++ "/browser-components.ppm");
+        const shot = readPpm(check_dir ++ "/browser-components.ppm") orelse return sfail(spec, log_path, "read the components screendump");
+        const rc = pageRect(readLog(log_path), "t2") orelse return false;
+        comp_green = countRgbIn(shot, rc, 34, 170, 68);
+        comp_blue = countRgbIn(shot, rc, 17, 102, 238);
+        if (comp_green >= 20000 and comp_blue >= 7000) break;
+    }
+    if (comp_green < 20000 or comp_blue < 7000) {
+        var b: [112]u8 = undefined;
+        reportFailure(spec.name, std.fmt.bufPrint(&b, "the shadow trees did not paint (host green {d} of ~40000, declarative blue {d} of 8000)", .{ comp_green, comp_blue }) catch "no shadow trees", log_path);
+        return false;
+    }
     // A page's own history is not a load: app.html's script pushes
     // `?step=1` and goes back, and the page reports both URLs. Until
     // 2026-12-14 the window loaded each reported URL it had not seen

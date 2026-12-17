@@ -22132,6 +22132,90 @@ the caller's buffer, and a host's loader may lend the fetched body
 (`Loaded.release`), which the page's does — the 4.5 MB chat bundle had
 been held three times over.
 
+**Shadow trees (DOM §4.8, CSS Scoping).** A shadow root is a fragment
+node whose `dom.Node.shadow` names its host, and the host's `shadow`
+names it; it is not a child, so every walk of the node tree stays in its
+tree as the specification says (`querySelector` does not see into a
+component, `getElementById` of the document does not find its parts).
+`dom.Document` gained what the rest reads: `isShadowRoot`, `treeRoot`,
+`shadowParent`, `isConnected` (the shadow-including root is the
+document), `shadowWalk` (shadow-including tree order: the shadow tree
+right after its host, before the host's children), and **the flat
+tree**: `flatParent`, `flatFirst`, `flatNext`, `assignedSlot` and
+`flatWalk`. With no shadow root in the document (`shadow_roots == 0`)
+they answer from the node links, so nothing changes for the pages that
+were; with one, they answer from tables built in one pass when the tree
+changed (`tree_epoch`, bumped by every link change and by a `slot` or a
+slot's `name`): slot assignment first (DOM §4.2.2.3's named mode: each
+host child — an element by its `slot`, text and the rest to the unnamed
+slot — goes to the first slot of that name in tree order), then each
+parent's flat children (a host's are its shadow root's; a slot's are
+its assigned nodes, or its own children when it has none; a host child
+no slot takes is not rendered). Style and layout walk the flat tree —
+`style.compute` over `flatWalk`, `layout.buildBoxes` over
+`flatFirst`/`flatNext`, the animation engine likewise — so a shadow
+tree's top inherits from its host and a slotted node from its slot (and
+custom properties cross with it), and the page host's hit-test walks
+(the link under the pointer, focus, the scroll container, the `:hover`
+chain) climb the flat tree. `slot { display: contents }` is in the
+user-agent sheet.
+
+*Style scoping.* A `Sheet` carries the shadow roots it styles (`scopes`,
+ascending; empty for the document's): a `<style>` or link in a shadow
+tree is scoped to it (the collection walks shadow-including), and a
+constructed sheet is parsed once for every tree that adopted it. The
+cascade asks, per candidate rule, which tree it may match: its own
+tree's rules; for a host, its shadow tree's `:host` rules; for a slotted
+element, the `::slotted()` rules of its slot's tree. The selector
+matcher learned `:host`, `:host()`, `:host-context()` and
+`::slotted()` (`selectors.match_host`: the host whose tree is being
+matched — featureless there, reached by a combinator climbing out of
+the top of its tree, and matched by nothing but `:host` and kin), and
+the cascade's rank gained the *context* (CSS Cascade 5 §6.1): a host's
+or slotted element's rule from the inner tree loses to the page's for a
+normal declaration and wins for an important one — so a page's
+`x-card { padding: 1px }` beats the component's `:host { padding: 7px }`,
+as in every browser. `::slotted` rules go to the index's universal list
+(their compound names the slot, not the subject).
+
+*Scripts.* `attachShadow` (open or closed; the hosts the specification
+allows), `shadowRoot`, the `ShadowRoot` interface (`mode`, `host`,
+`innerHTML`, `adoptedStyleSheets`, the query methods), `slot` and
+`assignedSlot`, `HTMLSlotElement` (`name`, `assignedNodes`,
+`assignedElements`, `{ flatten }`), `getRootNode({ composed })`,
+`slotchange` (a microtask compares every slot's assigned nodes with
+what it had), and event dispatch over the composed path: a slotted
+node's parent is its slot, a shadow root's its host when the event is
+composed or did not start in that tree, each listener sees the target
+retargeted out of the shadow trees it is not in (DOM §4.2.2.4), a host
+hears a non-bubbling event at its target phase, `composedPath()` lists
+the path, a click and keys are composed, and after the dispatch an
+event that started in a shadow tree shows no target. `new
+CSSStyleSheet()`, `replaceSync`, `replace` and `adoptedStyleSheets` keep
+a constructed sheet's text in the document (`dom.Document.constructed`,
+`adopted`), where the cascade reads it; that is what Lit uses when it
+finds them, and it finds them now. The HTML parser makes a declarative
+shadow root of `<template shadowrootmode>` (HTML §13.2.6.4.4: the
+template goes on the stack of open elements only, and its contents are
+the new shadow root), outside a fragment parse.
+
+*Found on the way, each a page-wide failure until fixed.* A template's
+`innerHTML` went to the template's children, not its contents — every
+Lit component rendered an empty shadow root, `<!---->`, and the page
+went blank (the setter now writes `content`, made on first use, and the
+serializer reads it). `class Router extends EventTarget` got a plain
+EventTarget without its own prototype, so its methods were not there
+("is not a function": the constructors now take the prototype from
+NewTarget, WebIDL's rule). `RegExp.prototype[Symbol.replace]` kept its
+match objects in a list on the bookkeeping heap across calls into a
+replacer function, which could collect them (a panic on a freed
+string); they are temporary roots now. A page that polls with
+`setTimeout(f, 0)` from `f` — and an animation frame asked for in one —
+ran for ever inside one turn of a fake clock; a turn now runs only the
+timers that existed when it began, and timeouts nested past five levels
+wait 4 ms (HTML §8.6). `Element.scroll`, `scrollTo`, `scrollBy` were
+missing.
+
 
 ## Distribution: the fabric
 

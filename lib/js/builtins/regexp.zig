@@ -625,9 +625,19 @@ fn symbolReplace(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Valu
     }
     var results: std.ArrayList(Value) = .empty;
     defer results.deinit(vm.meta);
+    // The match objects, captures and replacements live in lists on the
+    // bookkeeping heap, which the collector does not read, across calls
+    // into a replacer function that may collect: each is a temporary
+    // root until the replace returns (Reddit's bundle, 2026-12-17: a
+    // later match's object was freed under the loop).
+    const mark = vm.heap.tempMark();
+    defer vm.heap.tempRelease(mark);
+    vm.heap.tempPush(&s.header);
+    if (replace_v.isCell()) vm.heap.tempPush(replace_v.asCell());
     while (true) {
         const result = try regExpExec(vm, rx, s);
         if (result.isNull()) break;
+        if (result.isCell()) vm.heap.tempPush(result.asCell());
         try results.append(vm.meta, result);
         if (!global) break;
         const match_str = try vm.toString(try vm.get(asObject(result), .{ .index = 0 }, result));
@@ -648,13 +658,18 @@ fn symbolReplace(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Valu
         const position: usize = @intFromFloat(@max(0, @min(pos_v, @as(f64, @floatFromInt(s.len)))));
         var captures: std.ArrayList(Value) = .empty;
         defer captures.deinit(vm.meta);
+        const item_mark = vm.heap.tempMark();
+        defer vm.heap.tempRelease(item_mark);
+        vm.heap.tempPush(&matched.header);
         var k: u32 = 1;
         while (k <= n_captures) : (k += 1) {
             var cap = try vm.get(ro, .{ .index = k }, result);
             if (!cap.isUndefined()) cap = strValue(try vm.toString(cap));
+            if (cap.isCell()) vm.heap.tempPush(cap.asCell());
             try captures.append(vm.meta, cap);
         }
         var named = try vm.get(ro, .{ .atom = vm.atoms.groups }, result);
+        if (named.isCell()) vm.heap.tempPush(named.asCell());
         var replacement: *String = undefined;
         if (functional) {
             var call_args: std.ArrayList(Value) = .empty;
@@ -666,6 +681,7 @@ fn symbolReplace(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Valu
             if (!named.isUndefined()) try call_args.append(vm.meta, named);
             const rv = try vm.call(replace_v, Value.undefined_, call_args.items);
             replacement = try vm.toString(rv);
+            vm.heap.tempPush(&replacement.header);
         } else {
             if (!named.isUndefined()) named = (try vm.toObject(named)).asValue();
             var rep: std.ArrayList(u16) = .empty;

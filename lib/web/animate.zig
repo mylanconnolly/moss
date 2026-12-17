@@ -88,7 +88,7 @@ pub const Engine = struct {
         e.n_snap = 0;
         // The tree, not the node ids: an element a script made and never
         // inserted has no computed style (its slot is undefined).
-        var w = doc.walk(dom.document_id);
+        var w = doc.flatWalk(dom.document_id);
         while (w.next()) |id| {
             if (id >= styles.computed.len or doc.get(id).kind != .element) continue;
             const c = styles.get(id);
@@ -115,7 +115,7 @@ pub const Engine = struct {
     /// start transitions for what changed, and animations for what names
     /// keyframes. The snapshot is consumed.
     pub fn onRestyle(e: *Engine, a: std.mem.Allocator, doc: *const dom.Document, sheets: []const style.Sheet, styles: *const style.Styles, now_ms: f64) void {
-        var w = doc.walk(dom.document_id);
+        var w = doc.flatWalk(dom.document_id);
         while (w.next()) |id| {
             if (id >= styles.computed.len or doc.get(id).kind != .element) continue;
             const c = styles.get(id);
@@ -295,7 +295,7 @@ pub const Engine = struct {
                 continue;
             }
             // The two keyframes around p, their values over the base.
-            const parent_id = doc.get(an.node).parent;
+            const parent_id = doc.flatParent(an.node);
             const parent: *const Computed = if (parent_id) |pid| (if (pid < styles.computed.len) styles.get(pid) else &an.base) else &an.base;
             var lo: ?style.Keyframe = null;
             var hi: ?style.Keyframe = null;
@@ -330,9 +330,8 @@ pub const Engine = struct {
 /// document node): only those have a computed style.
 fn attached(doc: *const dom.Document, id: NodeId) bool {
     if (id >= doc.nodes.len) return false;
-    var cur: ?NodeId = id;
-    while (cur) |c| : (cur = doc.get(c).parent) if (c == dom.document_id) return true;
-    return false;
+    // In a shadow tree too: the walk that styled it is the flat tree's.
+    return doc.isConnected(id);
 }
 
 /// Whether a transitionable property reads the same on two styles: by
@@ -377,7 +376,7 @@ test "animate: a transition interpolates a width over its duration" {
     const doc = try html.parse(a, "<style>.b { width: 100px; transition: width 1s linear; } .b.wide { width: 300px; }</style><div class='b wide'></div>", .{});
     const sheets = try style.collectDocumentSheets(a, doc, env);
     var div: NodeId = 0;
-    var w = doc.walk(dom.document_id);
+    var w = doc.flatWalk(dom.document_id);
     while (w.next()) |id| if (doc.isHtml(id, "div")) {
         div = id;
     };
@@ -411,7 +410,7 @@ test "animate: keyframes drive an animation through its frames" {
     try std.testing.expectEqual(@as(usize, 3), style.keyframesNamed(sheets, "grow").?.frames.len);
     var styles = try style.compute(a, doc, sheets, env);
     var div: NodeId = 0;
-    var w = doc.walk(dom.document_id);
+    var w = doc.flatWalk(dom.document_id);
     while (w.next()) |id| if (doc.isHtml(id, "div")) {
         div = id;
     };
@@ -451,7 +450,7 @@ test "animate: a restyle in a reused arena starts nothing for a transform that d
     try std.testing.expect(!e.running());
     var link: NodeId = 0;
     var arrow: NodeId = 0;
-    var w = doc.walk(dom.document_id);
+    var w = doc.flatWalk(dom.document_id);
     while (w.next()) |id| {
         if (doc.isHtml(id, "a")) link = id;
         if (doc.isHtml(id, "i")) arrow = id;
@@ -484,7 +483,7 @@ test "animate: a transform from none turns through the angles between" {
     var e: Engine = .{};
     var arrow: NodeId = 0;
     var body: NodeId = 0;
-    var w = doc.walk(dom.document_id);
+    var w = doc.flatWalk(dom.document_id);
     while (w.next()) |id| {
         if (doc.isHtml(id, "i")) arrow = id;
         if (doc.isHtml(id, "body")) body = id;

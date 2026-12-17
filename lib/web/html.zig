@@ -358,6 +358,32 @@ pub const Parser = struct {
         return id;
     }
 
+    /// HTML §13.2.6.4.4's `template` start tag with `shadowrootmode`
+    /// (declarative shadow DOM): when the adjusted current node may host
+    /// one and has none, the template goes on the stack of open elements
+    /// only, a shadow root is attached to that node, and the root is the
+    /// template's contents — what follows parses into the shadow tree.
+    /// Not in a fragment parse (`innerHTML`), as the standard has it.
+    fn declarativeShadowRoot(p: *Parser, t: Tag) Error!bool {
+        if (p.context != null) return false;
+        var mode: ?[]const u8 = null;
+        for (t.attrs) |at| if (eq(at.name, "shadowrootmode")) {
+            mode = at.value;
+        };
+        const m = mode orelse return false;
+        const closed = std.ascii.eqlIgnoreCase(m, "closed");
+        if (!closed and !std.ascii.eqlIgnoreCase(m, "open")) return false;
+        const host = p.adjustedCurrentNode() orelse return false;
+        if (p.open.items.len > 0 and host == p.open.items[0]) return false;
+        const hn = p.doc.get(host);
+        if (hn.kind != .element or hn.shadow != null or !dom.validShadowHost(hn)) return false;
+        const id = try p.createElementFor(t, .html);
+        const root = try p.doc.attachShadow(host, closed);
+        p.doc.node(id).template_contents = root;
+        try p.open.append(p.a, id);
+        return true;
+    }
+
     fn insertHtmlElement(p: *Parser, t: Tag) Error!NodeId {
         return p.insertElement(t, .html);
     }
@@ -730,7 +756,7 @@ pub const Parser = struct {
                     return;
                 }
                 if (eq(n, "template")) {
-                    _ = try p.insertHtmlElement(s);
+                    if (!try p.declarativeShadowRoot(s)) _ = try p.insertHtmlElement(s);
                     try p.pushMarker();
                     p.frameset_ok = false;
                     p.mode = .in_template;
@@ -2220,7 +2246,9 @@ fn nameIn(name: []const u8, list: []const []const u8) bool {
 /// `&`, `"` and no-break spaces. What a page domain hands its host
 /// when asked for the document, and what the host parses back.
 pub fn serialize(a: std.mem.Allocator, doc: *const Document, root: NodeId, out: *std.ArrayList(u8)) Error!void {
-    var c = doc.get(root).first_child;
+    // A template's markup is its contents' (HTML §13.3's fragment
+    // serializing algorithm).
+    var c = doc.get(doc.get(root).template_contents orelse root).first_child;
     while (c) |cid| : (c = doc.get(cid).next) try serializeNode(a, doc, cid, out);
 }
 

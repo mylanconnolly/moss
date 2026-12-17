@@ -2518,6 +2518,22 @@ not fix, each verified by reading:
   scripts alike. Reddit's entry page also draws its logo wrong (an SVG
   with `fill: url(#gradient) fallback` and radial gradients): look at
   it with `tools/webshot` once the site itself loads.
+- **Web components, what Reddit's front page still lacks (2026-12-17;
+  DESIGN, "A site built of web components").** The 32 MB bookkeeping
+  heap: the page's scripts leave 22 MB live with the heap's top at its
+  end and ~10 MB free in 2–4 KB blocks the allocator cannot join
+  (`lib/heapalloc` coalesces only blocks over 4 KB), so the 4.6 MB chat
+  bundle never compiles and a late compile can fail; the fix is in the
+  allocator (or in what churns those classes), not a bigger budget. A
+  closed shadow root's nodes still show in `composedPath()`; focus does
+  not delegate into a shadow tree (`delegatesFocus` is recorded only);
+  `::part`, `:host-context` across a closed root, manual slot assignment
+  (`assign()`), `slotchange` from a slot's own fallback change, and
+  `adoptedStyleSheets` changed in place (`push`) are not built; a
+  detached custom element's wrapper lives for the page (its node too).
+  A page's `Date.now` is not the wall clock (the page domain's counts
+  from boot, webshot's fake one from the epoch), so Reddit's "time ago"
+  reads "58 years".
 - **Fidelity against Chrome, measured (2026-12-15; DESIGN, "A
   reference browser was on the machine all day" and "Fidelity against
   Chrome, the first list worked down").** `tools/webref` compares
@@ -6825,6 +6841,29 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **Web components: custom elements, inserted scripts, shadow trees
+  (2026-12-17).** Reddit's front page, saved by the owner and rendered
+  from webshot's cache, goes from its grey server skeleton to its
+  feed, header, tabs, vote bars and right rail as its own components
+  draw them. Custom elements are native (definitions, upgrades in
+  shadow-including order, the HTML element constructor, `:defined`, and
+  the reactions run when the DOM operation's native returns — one engine
+  hook, `Vm.host_reactions`); scripts a script inserts run (inline at
+  once, `src` and modules on the next turn, then `load` or `error`;
+  `data:` modules import); shadow DOM is in the DOM, the cascade, layout
+  and events (`attachShadow`, slots and the flat tree, `:host`,
+  `::slotted`, retargeting and `composedPath`, constructed sheets and
+  `adoptedStyleSheets`, declarative roots in the parser). The browser
+  drill loads `components.html` (a loader-inserted module, a dynamic
+  import, a slotted, styled shadow tree, a retargeted click, a
+  declarative root) and counts its pixels. Bugs the site found: a
+  compiler rule that compiled every module factory eagerly (15 MB of
+  scratch for a 345 KB module, now 64 KB), a template's `innerHTML` that
+  missed its content (every Lit component empty), `extends EventTarget`
+  without its prototype, a replace that let the collector free its
+  matches, and timers that a zero-timeout poll kept in one turn for
+  ever (DESIGN, "A site built of web components").
 
 - ✅ **The world's scripts: the last five, and Nastaliq by language
   (2026-12-16).** Tibetan and Dzongkha, Syriac, Thaana (Dhivehi), Syloti

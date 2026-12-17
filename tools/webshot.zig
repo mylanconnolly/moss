@@ -103,6 +103,8 @@ fn fetch(url_text: []const u8) ?Fetched {
 /// is served from the cache or not at all.
 fn mayFetch(url_text: []const u8) bool {
     const u = web.url.parse(gpa, url_text, null) catch return false;
+    // A local file is never the network's.
+    if (std.mem.eql(u8, u.scheme, "file")) return true;
     const host = u.hostname(gpa) catch return false;
     if (std.c.getenv("WEBSHOT_OFFLINE_HOSTS")) |z| {
         var it = std.mem.splitScalar(u8, std.mem.span(z), ',');
@@ -901,6 +903,7 @@ fn ownerSlot(ptr: usize) *Owner {
     return &meta_owners[i];
 }
 var oom_sites_shown = false;
+var meta_refusals: usize = 0;
 
 /// The `n` allocation sites holding the most of the bookkeeping heap,
 /// each named by its frames; the census goes on counting after.
@@ -928,7 +931,10 @@ fn metaAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize)
     b.live_count += 1;
     b.live_bytes += len;
     const p = js_meta.allocator().rawAlloc(len, alignment, ra) orelse {
-        std.debug.print("webshot: scripts: meta refused {d} bytes (live {d} KB, top {d} KB of {d})\n", .{ len, js_meta.live / 1024, js_meta.top / 1024, js_meta_buf.len / 1024 });
+        // The compile's arena asks again with smaller chunks: said for
+        // the first few refusals, then counted.
+        meta_refusals += 1;
+        if (meta_refusals <= 4 or std.math.isPowerOfTwo(meta_refusals)) std.debug.print("webshot: scripts: meta refused {d} bytes (refusal {d}; live {d} KB, top {d} KB of {d})\n", .{ len, meta_refusals, js_meta.live / 1024, js_meta.top / 1024, js_meta_buf.len / 1024 });
         // WEBSHOT_OOMSITES=1: who holds the heap at the first refusal.
         if (std.c.getenv("WEBSHOT_OOMSITES") != null and !oom_sites_shown) {
             oom_sites_shown = true;
@@ -1035,6 +1041,9 @@ const ScriptCtx = struct {
             c.layout = l;
             c.layouts += 1;
             c.layout_ms += @intCast(@divTrunc(t1.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms));
+            // A page that reads its layout after every change pays a
+            // layout for each: said as it goes, so a long run is legible.
+            if (c.layouts % 50 == 0) std.debug.print("webshot: scripts: {d} layouts for script reads so far ({d} ms; page time {d} ms)\n", .{ c.layouts, c.layout_ms, @as(u64, @intFromFloat(fake_now)) });
         }
     }
 };

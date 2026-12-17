@@ -32,6 +32,9 @@ let pages = [
   { path: "/app.html", file: "app.html" }
   { path: "/visits.html", file: "visits.html" }
   { path: "/entry.html", file: "entry.html" }
+  { path: "/components.html", file: "components.html" }
+  { path: "/components.js", file: "components.js" }
+  { path: "/components-style.js", file: "components-style.js" }
   { path: "/landed.html", file: "landed.html" }
   { path: "/keys.html", file: "keys.html" }
   { path: "/scroll.html", file: "scroll.html" }

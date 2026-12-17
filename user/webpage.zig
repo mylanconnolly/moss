@@ -2065,7 +2065,7 @@ fn stateMatters(doc: *const dom.Document, was: ?dom.NodeId, now: ?dom.NodeId) bo
     var n: usize = 0;
     for ([_]?dom.NodeId{ was, now }) |start| {
         var q = start;
-        while (q) |id| : (q = doc.get(id).parent) {
+        while (q) |id| : (q = doc.flatParent(id)) {
             if (n == chain.len) return true;
             chain[n] = id;
             n += 1;
@@ -2085,7 +2085,7 @@ fn scrollWheel(dy: f64) void {
     if (page.layout) |l| if (!over_scroller) {} else if (hitNode(page.ptr_x, page.ptr_y)) |hit| {
         const doc = page.doc.?;
         var cur: ?dom.NodeId = hit;
-        while (cur) |n| : (cur = doc.get(n).parent) {
+        while (cur) |n| : (cur = doc.flatParent(n)) {
             const bid = boxOfNode(l, n) orelse continue;
             const b = l.get(bid);
             if (!web.layout.isScrollContainer(b)) continue;
@@ -2419,7 +2419,9 @@ fn linkOf(start: dom.NodeId) ?[]const u8 {
             const u = web.url.resolve(arena(), href, base) catch return null;
             return u.href(arena()) catch outOfMemory();
         };
-        id = doc.get(id).parent orelse return null;
+        // Up the flat tree: a link in a shadow tree wraps what a slot
+        // shows there.
+        id = doc.flatParent(id) orelse return null;
     }
 }
 
@@ -3267,7 +3269,7 @@ fn pointer(kind: wire.PointerKind, x: u64, y: u64) void {
             }
             // A click: focus what takes focus, then act on it.
             var target: ?dom.NodeId = now;
-            while (target) |t| : (target = doc.get(t).parent) if (isFocusable(doc, t)) break;
+            while (target) |t| : (target = doc.flatParent(t)) if (isFocusable(doc, t)) break;
             if (target) |t| {
                 if (page.focus != t) setFocus(t, false);
                 activate(t, false);

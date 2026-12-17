@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>moss fixture: components (loading)</title>
+<style>
+  body { margin: 8px; font-family: sans-serif }
+  /* Outside the shadow tree: neither rule reaches into it. */
+  .label { color: rgb(255, 0, 0) }
+  x-card:not(:defined) { display: none }
+</style>
+<script>
+  // A site built of web components loads its classes the way a small
+  // module loader does: an inserted <script type=module src>, its
+  // onload, then the module's own dynamic import.
+  window.addEventListener("DOMContentLoaded", function () {
+    var s = document.createElement("script");
+    s.type = "module";
+    s.src = "components.js";
+    s.onload = function () { window.loaderSaw = "load"; };
+    document.head.appendChild(s);
+  });
+</script>
+</head>
+<body>
+<h1>Components</h1>
+<x-card id="card">
+  <span slot="title" class="label">A slotted title</span>
+  <p>The card's body, slotted into its default slot.</p>
+</x-card>
+<div id="declared"><template shadowrootmode="open"><style>:host { display: block; width: 200px; height: 40px; background: rgb(17, 102, 238) }</style><slot></slot></template></div>
+</body>
+</html>
