@@ -1,0 +1,21 @@
+# The floors `zig build wpt` asserts (tools/wpt.zig): for each directory
+# of WPT's testharness tests (fetched by `tools/fetch-wpt.sh testharness`
+# at its pin into tools/testdata/wpt-th, never vendored), the subtests
+# that must pass and the files that may crash or hang. A whole,
+# unfiltered run of the directory checks them; a drop fails the run.
+# Raise a floor with the number the run prints when a fix lands.
+#
+# directory                                         passed  crashed+hung
+dom/nodes                                           2544    0
+dom/events                                          760     0
+dom/ranges                                          140     0
+dom/collections                                     15      0
+dom/lists                                           164     0
+custom-elements                                     2614    0
+shadow-dom                                          767     0
+html/semantics/scripting-1/the-script-element       359     0
+html/semantics/scripting-1/the-template-element     289     0
+html/webappapis/timers                              15      0
+html/webappapis/microtask-queuing                   7       0
+html/dom/elements/global-attributes                 72      0
+domparsing                                          215     0

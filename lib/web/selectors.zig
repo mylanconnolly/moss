@@ -780,9 +780,16 @@ const Parser = struct {
         while (p.peek()) |c| {
             if (c == '\\') {
                 p.pos += 1;
-                const next = p.peek() orelse return error.Invalid;
+                // CSS Syntax §4.3.7: a backslash at the end of the input
+                // is U+FFFD; one before a newline is no escape.
+                const next = p.peek() orelse {
+                    try out.appendSlice(p.a, "\u{fffd}");
+                    break;
+                };
+                if (next == '\n' or next == '\r' or next == 0x0c) return error.Invalid;
                 if (std.ascii.isHex(next)) {
-                    var cp: u21 = 0;
+                    // Six hex digits reach 0xFFFFFF: wider than a code point.
+                    var cp: u32 = 0;
                     var digits: usize = 0;
                     while (p.peek()) |h| {
                         if (digits == 6 or !std.ascii.isHex(h)) break;
@@ -790,9 +797,18 @@ const Parser = struct {
                         digits += 1;
                         p.pos += 1;
                     }
-                    if (p.peek() == ' ') p.pos += 1;
+                    if (p.peek()) |ws| switch (ws) {
+                        ' ', '\t', '\n', 0x0c => p.pos += 1,
+                        '\r' => {
+                            p.pos += 1;
+                            if (p.peek() == '\n') p.pos += 1;
+                        },
+                        else => {},
+                    };
+                    // Zero, a surrogate or past the last code point: U+FFFD.
+                    const ok = cp != 0 and cp <= 0x10ffff and !(cp >= 0xd800 and cp <= 0xdfff);
                     var buf: [4]u8 = undefined;
-                    const n = std.unicode.utf8Encode(if (cp == 0 or cp > 0x10ffff) 0xfffd else cp, &buf) catch 1;
+                    const n = std.unicode.utf8Encode(if (ok) @intCast(cp) else 0xfffd, &buf) catch unreachable;
                     try out.appendSlice(p.a, buf[0..n]);
                 } else {
                     try out.append(p.a, next);
@@ -1121,6 +1137,22 @@ fn count(a: std.mem.Allocator, doc: *const Document, sel_text: []const u8) !usiz
     var out: std.ArrayList(NodeId) = .empty;
     try sel.queryAll(doc, dom.document_id, a, &out);
     return out.items.len;
+}
+
+test "selectors: hex escapes past the last code point, surrogates and a trailing backslash are U+FFFD" {
+    // WPT dom/nodes/ParentNode-querySelector-escapes.html: `#\FFFFFF`
+    // overflowed the code point it was summed into (a panic).
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const doc = try html.parse(a, "<p id=\"&#xfffd;\"></p><p id=\"&#x10ffff;\"></p><p id=\"a&#xfffd;\"></p><p id=\"b c\"></p>", .{});
+    try std.testing.expectEqual(@as(usize, 1), try count(a, doc, "#\\FFFFFF"));
+    try std.testing.expectEqual(@as(usize, 1), try count(a, doc, "#\\110000"));
+    try std.testing.expectEqual(@as(usize, 1), try count(a, doc, "#\\D800"));
+    try std.testing.expectEqual(@as(usize, 1), try count(a, doc, "#\\0"));
+    try std.testing.expectEqual(@as(usize, 1), try count(a, doc, "#\\10FFFF"));
+    try std.testing.expectEqual(@as(usize, 1), try count(a, doc, "#a\\"));
+    try std.testing.expectEqual(@as(usize, 1), try count(a, doc, "#b\\20\tc"));
 }
 
 test "selectors: simple, attribute, structural, combinators" {

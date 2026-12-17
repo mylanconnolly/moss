@@ -249,7 +249,7 @@ pub const interfaces = [_]Iface{
         .{ .name = "isEqualNode", .len = 1, .f = isEqualNode },
         .{ .name = "normalize", .f = normalizeNode },
     } },
-    .{ .name = "Document", .parent = "Node", .attrs = &parent_attrs ++ [_]Attr{
+    .{ .name = "Document", .parent = "Node", .constructible = true, .attrs = &parent_attrs ++ [_]Attr{
         .{ .name = "documentElement", .get = getDocumentElement },
         .{ .name = "head", .get = getHead },
         .{ .name = "body", .get = getBody },
@@ -289,7 +289,7 @@ pub const interfaces = [_]Iface{
         .{ .name = "open", .f = documentOpen },
         .{ .name = "close", .f = documentClose },
     } },
-    .{ .name = "DocumentFragment", .parent = "Node", .attrs = &parent_attrs, .methods = &parent_methods ++ [_]Method{
+    .{ .name = "DocumentFragment", .parent = "Node", .constructible = true, .attrs = &parent_attrs, .methods = &parent_methods ++ [_]Method{
         .{ .name = "getElementById", .len = 1, .f = getElementById },
     } },
     .{ .name = "ShadowRoot", .parent = "DocumentFragment", .attrs = &.{
@@ -322,7 +322,7 @@ pub const interfaces = [_]Iface{
         .{ .name = "deleteData", .len = 2, .f = cdDeleteData },
         .{ .name = "replaceData", .len = 3, .f = cdReplaceData },
     } },
-    .{ .name = "Text", .parent = "CharacterData", .attrs = &.{
+    .{ .name = "Text", .parent = "CharacterData", .constructible = true, .attrs = &.{
         .{ .name = "wholeText", .get = getNodeValue },
         .{ .name = "assignedSlot", .get = getAssignedSlot },
     }, .methods = &.{
@@ -389,7 +389,7 @@ pub const interfaces = [_]Iface{
         .{ .name = "intersectsNode", .len = 1, .f = rangeIntersectsNode },
         .{ .name = "createContextualFragment", .len = 1, .f = rangeCreateContextualFragment },
     } },
-    .{ .name = "Comment", .parent = "CharacterData" },
+    .{ .name = "Comment", .parent = "CharacterData", .constructible = true },
     .{ .name = "Element", .parent = "Node", .attrs = &parent_attrs ++ [_]Attr{
         .{ .name = "tagName", .get = getTagName },
         .{ .name = "localName", .get = getLocalName },
@@ -427,6 +427,10 @@ pub const interfaces = [_]Iface{
         .{ .name = "setAttribute", .len = 2, .f = setAttribute },
         .{ .name = "removeAttribute", .len = 1, .f = removeAttribute },
         .{ .name = "hasAttribute", .len = 1, .f = hasAttribute },
+        .{ .name = "getAttributeNS", .len = 2, .f = getAttributeNS },
+        .{ .name = "setAttributeNS", .len = 3, .f = setAttributeNS },
+        .{ .name = "removeAttributeNS", .len = 2, .f = removeAttributeNS },
+        .{ .name = "hasAttributeNS", .len = 2, .f = hasAttributeNS },
         .{ .name = "hasAttributes", .f = hasAttributes },
         .{ .name = "toggleAttribute", .len = 1, .f = toggleAttribute },
         .{ .name = "getAttributeNames", .f = getAttributeNames },
@@ -840,7 +844,27 @@ pub const ReadyState = enum { loading, interactive, complete };
 
 const HistoryEntry = struct { url: []u8, state: Value };
 const SessionItem = struct { key: []u8, value: []u8 };
-const Observation = struct { observer: Value, doc: u32, target: NodeId, child_list: bool, attributes: bool, character_data: bool, subtree: bool };
+const Observation = struct {
+    observer: Value,
+    doc: u32,
+    target: NodeId,
+    child_list: bool,
+    attributes: bool,
+    character_data: bool,
+    subtree: bool,
+    attribute_old_value: bool = false,
+    character_data_old_value: bool = false,
+    /// `attributeFilter`: the names (the page's copies), or null for all.
+    filter: ?[][]u8 = null,
+
+    fn free(ob: *Observation, a: std.mem.Allocator) void {
+        if (ob.filter) |f| {
+            for (f) |n| a.free(n);
+            a.free(f);
+        }
+        ob.filter = null;
+    }
+};
 const PendingRecord = struct { observer: Value, record: Value };
 const MutationKind = enum { child_list, attributes, character_data };
 const session_quota: usize = 256 << 10;
@@ -943,6 +967,8 @@ pub const Page = struct {
     /// The parser-inserted script running now: `document.write` puts
     /// its markup right after it, as the parser would have.
     current_script: ?NodeId = null,
+    /// Which of the page's documents `current_script` is in.
+    current_script_doc: u32 = 0,
     /// Live ranges and node iterators: the DOM's mutations move them.
     ranges: std.ArrayList(Value) = .empty,
     iterators: std.ArrayList(Value) = .empty,
@@ -1052,6 +1078,7 @@ pub const Page = struct {
         p.session_items.deinit(p.a);
         p.focus_value.deinit(p.a);
         p.posted.deinit(p.a);
+        for (p.observers.items) |*ob| ob.free(p.a);
         p.observers.deinit(p.a);
         p.mutation_records.deinit(p.a);
         p.ranges.deinit(p.a);
@@ -1204,6 +1231,14 @@ pub const Page = struct {
     }
 
     /// A new document of the page's, in an arena of its own.
+    /// The document of the realm running now (HTML's "current global
+    /// object's associated Document"): a frame's for its realm, else
+    /// the page's.
+    fn realmDocument(p: *Page) u32 {
+        for (p.docs.items, 0..) |d, i| if (d.realm) |r| if (r == p.vm.realm) return @intCast(i);
+        return 0;
+    }
+
     fn newDocument(p: *Page, markup: ?[]const u8, is_html: bool, owner: ?struct { doc: u32, id: NodeId }, url_text: []const u8) Error!u32 {
         const ar = try p.a.create(std.heap.ArenaAllocator);
         ar.* = std.heap.ArenaAllocator.init(p.a);
@@ -1778,7 +1813,7 @@ pub const Page = struct {
                 else => {},
             }
         }
-        if (p.current_script) |id| p.markRoot(id);
+        if (p.current_script) |id| if (p.current_script_doc == 0) p.markRoot(id);
         for (p.observers.items) |ob| if (ob.doc == 0) p.markRoot(ob.target);
         if (p.host.roots) |f| f(p.host.ctx, p);
         const freed = d.sweep(bits, p.host.ctx, p.host.swept);
@@ -1919,8 +1954,16 @@ pub const Page = struct {
         const doc = p.doc;
         const module = isModuleScript(p, id);
         // A module script is not `currentScript` (HTML §3.1.5).
+        // The script it interrupts (one inserted and run at once) is
+        // current again after it.
+        const saved_script = p.current_script;
+        const saved_script_doc = p.current_script_doc;
         p.current_script = if (module) null else id;
-        defer p.current_script = null;
+        p.current_script_doc = p.cur;
+        defer {
+            p.current_script = saved_script;
+            p.current_script_doc = saved_script_doc;
+        }
         if (!p.runnableScript(id)) return .skipped;
         if (doc.getAttr(id, "src")) |src| {
             const fetch = p.host.fetch orelse {
@@ -3200,12 +3243,27 @@ pub const Page = struct {
     /// `subtree`, an ancestor) for this kind gets a record, and the
     /// delivery microtask is queued once.
     fn notify(p: *Page, kind: MutationKind, node: NodeId, attr: ?[]const u8, added: []const NodeId, removed: []const NodeId) void {
-        if (p.observers.items.len == 0) return;
-        p.notifyInner(kind, node, attr, added, removed) catch {};
+        p.notifyWith(kind, node, attr, added, removed, .{});
     }
 
-    fn notifyInner(p: *Page, kind: MutationKind, node: NodeId, attr: ?[]const u8, added: []const NodeId, removed: []const NodeId) Error!void {
+    /// What a record says beyond its kind and nodes: the value before
+    /// (an attribute's, a text's) and the siblings around a child-list
+    /// change.
+    const MutationExtra = struct { old: ?[]const u8 = null, prev: ?NodeId = null, next: ?NodeId = null };
+
+    fn notifyWith(p: *Page, kind: MutationKind, node: NodeId, attr: ?[]const u8, added: []const NodeId, removed: []const NodeId, extra: MutationExtra) void {
+        if (p.observers.items.len == 0) return;
+        p.notifyInner(kind, node, attr, added, removed, extra) catch {};
+    }
+
+    /// DOM §4.3.2 "queue a mutation record": the interested observers —
+    /// a registration on the node or, with `subtree`, on an ancestor,
+    /// for this kind (an attribute in its `attributeFilter`) — each get
+    /// one record, with the old value if any of its registrations asks.
+    fn notifyInner(p: *Page, kind: MutationKind, node: NodeId, attr: ?[]const u8, added: []const NodeId, removed: []const NodeId, extra: MutationExtra) Error!void {
         const vm = p.vm;
+        var interested: std.ArrayList(struct { observer: Value, old: bool }) = .empty;
+        defer interested.deinit(p.a);
         for (p.observers.items) |ob| {
             const wants = switch (kind) {
                 .child_list => ob.child_list,
@@ -3215,6 +3273,27 @@ pub const Page = struct {
             if (!wants) continue;
             if (ob.doc != p.cur) continue;
             if (ob.target != node and !(ob.subtree and isAncestor(p.doc, ob.target, node))) continue;
+            if (kind == .attributes) if (ob.filter) |f| {
+                const name = attr orelse continue;
+                var listed = false;
+                for (f) |n| if (std.mem.eql(u8, n, name)) {
+                    listed = true;
+                };
+                if (!listed) continue;
+            };
+            const old = switch (kind) {
+                .attributes => ob.attribute_old_value,
+                .character_data => ob.character_data_old_value,
+                .child_list => false,
+            };
+            var found = false;
+            for (interested.items) |*it| if (vm.isStrictlyEqual(it.observer, ob.observer)) {
+                it.old = it.old or old;
+                found = true;
+            };
+            if (!found) try interested.append(p.a, .{ .observer = ob.observer, .old = old });
+        }
+        for (interested.items) |it| {
             const rec = try vm.newObject();
             const mark = vm.heap.tempMark();
             defer vm.heap.tempRelease(mark);
@@ -3229,10 +3308,10 @@ pub const Page = struct {
             try vm.defineValue(rec, "removedNodes", try nodeList(vm, removed), .default);
             try vm.defineValue(rec, "attributeName", if (attr) |a| try vm.str(a) else Value.null_, .default);
             try vm.defineValue(rec, "attributeNamespace", Value.null_, .default);
-            try vm.defineValue(rec, "oldValue", Value.null_, .default);
-            try vm.defineValue(rec, "previousSibling", Value.null_, .default);
-            try vm.defineValue(rec, "nextSibling", Value.null_, .default);
-            try p.mutation_records.append(p.a, .{ .observer = ob.observer, .record = rec.asValue() });
+            try vm.defineValue(rec, "oldValue", if (it.old and extra.old != null) try vm.str(extra.old.?) else Value.null_, .default);
+            try vm.defineValue(rec, "previousSibling", try p.wrapValue(extra.prev), .default);
+            try vm.defineValue(rec, "nextSibling", try p.wrapValue(extra.next), .default);
+            try p.mutation_records.append(p.a, .{ .observer = it.observer, .record = rec.asValue() });
         }
         if (p.mutation_records.items.len > 0 and !p.delivery_queued and p.deliver_fn.isObject()) {
             p.delivery_queued = true;
@@ -3400,12 +3479,12 @@ pub const Page = struct {
         var old: ?[]u8 = null;
         defer if (old) |o| p.a.free(o);
         const watched = ceObserves(p, id, name);
-        if (watched) if (p.doc.getAttr(id, name)) |o| {
+        if (watched or p.observers.items.len > 0) if (p.doc.getAttr(id, name)) |o| {
             old = try p.a.dupe(u8, o);
         };
         try p.doc.setAttr(id, name, value);
         p.touch();
-        p.notify(.attributes, id, name, &.{}, &.{});
+        p.notifyWith(.attributes, id, name, &.{}, &.{}, .{ .old = old });
         if (watched) ceEnqueueCallback(p, id, .attribute_changed, name, old, value, false);
         if ((std.mem.eql(u8, name, "slot") or std.mem.eql(u8, name, "name")) and p.touchesSlots(id)) p.slotsChanged();
     }
@@ -3416,10 +3495,10 @@ pub const Page = struct {
         var old: ?[]u8 = null;
         defer if (old) |o| p.a.free(o);
         const watched = ceObserves(p, id, name);
-        if (watched) old = p.a.dupe(u8, p.doc.getAttr(id, name).?) catch null;
+        if (watched or p.observers.items.len > 0) old = p.a.dupe(u8, p.doc.getAttr(id, name).?) catch null;
         p.doc.removeAttr(id, name);
         p.touch();
-        p.notify(.attributes, id, name, &.{}, &.{});
+        p.notifyWith(.attributes, id, name, &.{}, &.{}, .{ .old = old });
         if (watched) ceEnqueueCallback(p, id, .attribute_changed, name, old, null, false);
         if ((std.mem.eql(u8, name, "slot") or std.mem.eql(u8, name, "name")) and p.touchesSlots(id)) p.slotsChanged();
     }
@@ -3430,9 +3509,11 @@ pub const Page = struct {
         const was_connected = isConnected(p.doc, id);
         if (p.touchesSlots(parent)) p.slotsChanged();
         p.rangesOnRemove(id, parent);
+        const prev = p.doc.get(id).prev;
+        const next = p.doc.get(id).next;
         p.doc.detach(id);
         p.touch();
-        p.notify(.child_list, parent, null, &.{}, &.{id});
+        p.notifyWith(.child_list, parent, null, &.{}, &.{id}, .{ .prev = prev, .next = next });
         if (was_connected) ceDisconnected(p, id);
     }
 
@@ -3441,10 +3522,13 @@ pub const Page = struct {
         if (n.parent) |par| if (p.doc.isHtml(par, "style")) {
             p.markSheets();
         };
+        var old: ?[]u8 = null;
+        defer if (old) |o| p.a.free(o);
+        if (p.observers.items.len > 0) old = try p.a.dupe(u8, n.text.items);
         n.text.clearRetainingCapacity();
         try n.text.appendSlice(p.doc.a, text);
         p.touch();
-        p.notify(.character_data, id, null, &.{}, &.{});
+        p.notifyWith(.character_data, id, null, &.{}, &.{}, .{ .old = old });
     }
 };
 
@@ -3513,16 +3597,49 @@ fn moObserve(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const target = p.nodeSwitching(arg(args, 0)) orelse return vm.throwTypeError("observe needs a node");
     var ob: Observation = .{ .observer = o.asValue(), .doc = p.cur, .target = target, .child_list = false, .attributes = false, .character_data = false, .subtree = false };
     const opts = arg(args, 1);
+    var filter_v = Value.undefined_;
     if (opts.isObject()) {
+        // DOM §4.3.3 observe(): an option given implies its kind; a kind
+        // turned off with its option on is a TypeError.
         const oo = Vm.asObject(opts);
         ob.child_list = vm.toBoolean(try vm.get(oo, .{ .atom = try vm.atom("childList") }, opts));
-        ob.attributes = vm.toBoolean(try vm.get(oo, .{ .atom = try vm.atom("attributes") }, opts)) or !(try vm.get(oo, .{ .atom = try vm.atom("attributeFilter") }, opts)).isUndefined() or !(try vm.get(oo, .{ .atom = try vm.atom("attributeOldValue") }, opts)).isUndefined();
-        ob.character_data = vm.toBoolean(try vm.get(oo, .{ .atom = try vm.atom("characterData") }, opts)) or !(try vm.get(oo, .{ .atom = try vm.atom("characterDataOldValue") }, opts)).isUndefined();
+        const attrs_v = try vm.get(oo, .{ .atom = try vm.atom("attributes") }, opts);
+        const cd_v = try vm.get(oo, .{ .atom = try vm.atom("characterData") }, opts);
         ob.subtree = vm.toBoolean(try vm.get(oo, .{ .atom = try vm.atom("subtree") }, opts));
+        const aov_v = try vm.get(oo, .{ .atom = try vm.atom("attributeOldValue") }, opts);
+        const cdov_v = try vm.get(oo, .{ .atom = try vm.atom("characterDataOldValue") }, opts);
+        filter_v = try vm.get(oo, .{ .atom = try vm.atom("attributeFilter") }, opts);
+        ob.attributes = if (attrs_v.isUndefined()) !aov_v.isUndefined() or !filter_v.isUndefined() else vm.toBoolean(attrs_v);
+        ob.character_data = if (cd_v.isUndefined()) !cdov_v.isUndefined() else vm.toBoolean(cd_v);
+        ob.attribute_old_value = vm.toBoolean(aov_v);
+        ob.character_data_old_value = vm.toBoolean(cdov_v);
+        if (ob.attribute_old_value and !ob.attributes) return vm.throwTypeError("attributeOldValue needs attributes");
+        if (!filter_v.isUndefined() and !ob.attributes) return vm.throwTypeError("attributeFilter needs attributes");
+        if (ob.character_data_old_value and !ob.character_data) return vm.throwTypeError("characterDataOldValue needs characterData");
     }
     if (!ob.child_list and !ob.attributes and !ob.character_data) return vm.throwTypeError("observe needs childList, attributes or characterData");
+    if (!filter_v.isUndefined()) {
+        // A sequence of names: iterated as an array-like, each a string.
+        if (!filter_v.isObject()) return vm.throwTypeError("attributeFilter must be a sequence");
+        const fo = Vm.asObject(filter_v);
+        const n_v = try vm.get(fo, .{ .atom = vm.atoms.length }, filter_v);
+        const n: usize = @intFromFloat(@max(0, @min(1 << 16, try vm.toNumber(n_v))));
+        var sc = Scratch.init(vm);
+        defer sc.deinit();
+        var names: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (names.items) |x| p.a.free(x);
+            names.deinit(p.a);
+        }
+        for (0..n) |i| {
+            const v = try vm.get(fo, .{ .index = @intCast(i) }, filter_v);
+            try names.append(p.a, try p.a.dupe(u8, try strArg(vm, v, sc.a())));
+        }
+        ob.filter = try names.toOwnedSlice(p.a);
+    }
     // One observation per (observer, target): the newer options win.
     for (p.observers.items) |*x| if (vm.isStrictlyEqual(x.observer, ob.observer) and x.target == target and x.doc == ob.doc) {
+        x.free(p.a);
         x.* = ob;
         return Value.undefined_;
     };
@@ -3535,7 +3652,11 @@ fn moDisconnect(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const o = try thisObserver(vm, this);
     var i: usize = 0;
     while (i < p.observers.items.len) {
-        if (vm.isStrictlyEqual(p.observers.items[i].observer, o.asValue())) _ = p.observers.swapRemove(i) else i += 1;
+        if (vm.isStrictlyEqual(p.observers.items[i].observer, o.asValue())) {
+            p.observers.items[i].free(p.a);
+            // In order: records go to observers in registration order.
+            _ = p.observers.orderedRemove(i);
+        } else i += 1;
     }
     _ = try p.takeRecordsFor(o.asValue());
     return Value.undefined_;
@@ -3856,9 +3977,12 @@ fn isAncestor(doc: *const dom.Document, anc: NodeId, id: NodeId) bool {
 }
 
 /// Insert `child` (a node; a fragment's children) before `before` under `parent`.
-fn insertNode(p: *Page, parent: NodeId, child: NodeId, before: ?NodeId) Error!void {
+fn insertNode(p: *Page, parent: NodeId, child: NodeId, before_in: ?NodeId) Error!void {
     const vm = p.vm;
     const doc = p.doc;
+    // DOM §4.2.3 pre-insert step 3: a node inserted before itself goes
+    // before its next sibling (inserted before itself, it made a cycle).
+    const before = if (before_in != null and before_in.? == child) doc.get(child).next else before_in;
     if (child == parent or isAncestor(doc, child, parent)) return throwDom(vm, .HierarchyRequestError, "the new child is an ancestor of the parent");
     const pk = doc.get(parent).kind;
     if (pk != .element and pk != .document and pk != .fragment) return throwDom(vm, .HierarchyRequestError, "this node cannot have children");
@@ -3904,7 +4028,7 @@ fn insertNode(p: *Page, parent: NodeId, child: NodeId, before: ?NodeId) Error!vo
             c = next;
         }
         p.touch();
-        p.notify(.child_list, parent, null, added.items, &.{});
+        if (added.items.len > 0) p.notifyWith(.child_list, parent, null, added.items, &.{}, .{ .prev = doc.get(added.items[0]).prev, .next = before });
         if (isConnected(doc, parent)) for (added.items) |n| {
             ceConnected(p, n);
             p.prepareScripts(n);
@@ -3913,7 +4037,7 @@ fn insertNode(p: *Page, parent: NodeId, child: NodeId, before: ?NodeId) Error!vo
         p.detachNode(child);
         doc.insertBefore(parent, child, before);
         p.touch();
-        p.notify(.child_list, parent, null, &.{child}, &.{});
+        p.notifyWith(.child_list, parent, null, &.{child}, &.{}, .{ .prev = doc.get(child).prev, .next = before });
         if (isConnected(doc, parent)) {
             ceConnected(p, child);
             p.prepareScripts(child);
@@ -4072,6 +4196,21 @@ fn construct(vm: *Vm, this: Value, args: []const Value, new_target: Value) Error
         return o.asValue();
     }
     if (idx == I.range) return newRange(vm);
+    if (idx == I.text or idx == I.comment or idx == I.fragment or idx == I.document) {
+        // DOM §4.7, §4.11, §4.14: `new Text(data)`, `new Comment(data)`,
+        // `new DocumentFragment()` make a node of the current global's
+        // document; `new Document()` a new XML document, empty.
+        const di: u32 = if (idx == I.document) try p.newDocument(null, false, null, "about:blank") else p.realmDocument();
+        p.switchTo(di);
+        const id: NodeId = if (idx == I.document) dom.document_id else if (idx == I.fragment) try p.doc.createFragment() else blk: {
+            const data = arg(args, 0);
+            const text = if (data.isUndefined()) "" else try docStr(vm, data);
+            break :blk if (idx == I.text) try p.doc.createText(text) else try p.doc.createComment(text);
+        };
+        const o = try p.wrap(id);
+        if (!proto.eqlBits(p.protosOf()[idx].asValue())) _ = try vm.setPrototypeOf(o, proto);
+        return o.asValue();
+    }
     if (idx == I.sheet) {
         // A constructed stylesheet (CSSOM §6.1.2): empty until
         // `replace`d, styling the trees that adopt it.
@@ -4840,12 +4979,27 @@ fn documentWriteText(vm: *Vm, args: []const Value, newline: bool) Error!Value {
     // A document opened by script gathers what is written until close.
     if (p.docs.items[p.cur].open) {
         try p.docs.items[p.cur].write_buf.appendSlice(p.a, text.items);
+        try reparseOpened(p);
         return Value.undefined_;
     }
+    // A script writing into another document (a frame's, one it
+    // made) has no parser there: HTML §8.4.3 opens that document first,
+    // and what is written is parsed when it is closed.
+    if (p.current_script == null or p.current_script_doc != p.cur) if (p.cur != 0) {
+        p.docs.items[p.cur].open = true;
+        p.docs.items[p.cur].write_buf.clearRetainingCapacity();
+        try p.docs.items[p.cur].write_buf.appendSlice(p.a, text.items);
+        try reparseOpened(p);
+        return Value.undefined_;
+    };
     const script = p.current_script orelse {
         p.log(.warn, "script: document.write outside a parser-inserted script is ignored");
         return Value.undefined_;
     };
+    if (p.current_script_doc != p.cur) {
+        p.log(.warn, "script: document.write from another document's script is ignored");
+        return Value.undefined_;
+    }
     const parent = p.doc.get(script).parent orelse return Value.undefined_;
     const frag = try parseInto(p, text.items, parent);
     try insertNode(p, parent, frag, p.doc.get(script).next);
@@ -4874,10 +5028,26 @@ fn documentClose(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const entry = &p.docs.items[p.cur];
     if (!entry.open) return Value.undefined_;
     entry.open = false;
+    // The end of the input: an empty write is still a document.
+    try reparseOpened(p);
+    entry.write_buf.clearRetainingCapacity();
+    return Value.undefined_;
+}
+
+/// What has been written into an opened document so far, parsed whole
+/// in place of its children: a script sees what it wrote at once, as
+/// with the parser HTML's `document.open` makes, though a later write
+/// makes the nodes again. Scripts written in are started (this parser
+/// runs none): moved into another document, they do not run there.
+fn reparseOpened(p: *Page) Error!void {
+    while (p.doc.get(dom.document_id).first_child) |c| p.detachNode(c);
     var scratch = std.heap.ArenaAllocator.init(p.a);
     defer scratch.deinit();
-    const parsed = try html.parse(scratch.allocator(), entry.write_buf.items, .{ .scripting = true });
-    entry.write_buf.clearRetainingCapacity();
+    const parsed = try html.parse(scratch.allocator(), p.docs.items[p.cur].write_buf.items, .{ .scripting = true });
+    var w = parsed.walk(dom.document_id);
+    while (w.next()) |id| if (parsed.isHtml(id, "script")) {
+        parsed.node(id).flags.script_started = true;
+    };
     var c = parsed.get(dom.document_id).first_child;
     while (c) |cid| : (c = parsed.get(cid).next) {
         const copy = try adopt(p, parsed, cid);
@@ -4885,7 +5055,6 @@ fn documentClose(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     }
     p.doc.quirks = parsed.quirks;
     p.touch();
-    return Value.undefined_;
 }
 
 fn getPublicId(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
@@ -5260,10 +5429,10 @@ fn createElementNS(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Va
     if (prefix != null and eq(u8, prefix.?, "xml") and !eq(u8, ns_text, "http://www.w3.org/XML/1998/namespace")) return throwDom(vm, .NamespaceError, "the xml prefix has its own namespace");
     const is_xmlns = eq(u8, name, "xmlns") or (prefix != null and eq(u8, prefix.?, "xmlns"));
     if (is_xmlns != eq(u8, ns_text, xmlns_ns)) return throwDom(vm, .NamespaceError, "xmlns and its namespace go together");
-    const ns: dom.Namespace = if (eq(u8, ns_text, "http://www.w3.org/2000/svg")) .svg else if (eq(u8, ns_text, "http://www.w3.org/1998/Math/MathML")) .mathml else if (ns_text.len == 0 or eq(u8, ns_text, "http://www.w3.org/1999/xhtml")) .html else .other;
+    const ns: dom.Namespace = if (eq(u8, ns_text, "http://www.w3.org/2000/svg")) .svg else if (eq(u8, ns_text, "http://www.w3.org/1998/Math/MathML")) .mathml else if (eq(u8, ns_text, "http://www.w3.org/1999/xhtml")) .html else .other;
     // The qualified name stays as given (`prefix:local` is the tagName).
     const id = try p.doc.createElement(ns, name);
-    if (ns == .other) p.doc.node(id).ns_uri = try p.doc.a.dupe(u8, ns_text);
+    if (ns == .other and ns_text.len > 0) p.doc.node(id).ns_uri = try p.doc.a.dupe(u8, ns_text);
     p.doc.node(id).flags.owns_strings = true; // the name and the URI are this node's copies
     return p.wrapValue(id);
 }
@@ -5450,15 +5619,16 @@ fn getChildElementCount(vm: *Vm, this: Value, _: []const Value, _: Value) Error!
 fn appendNodes(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const parent = try thisNode(vm, this);
-    for (args) |a| try insertNode(p, parent, try nodeOrText(vm, a), null);
+    const node = try nodesIntoNode(vm, args);
+    try insertNode(p, parent, node, null);
     return Value.undefined_;
 }
 
 fn prependNodes(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const parent = try thisNode(vm, this);
-    const first = p.doc.get(parent).first_child;
-    for (args) |a| try insertNode(p, parent, try nodeOrText(vm, a), first);
+    const node = try nodesIntoNode(vm, args);
+    try insertNode(p, parent, node, p.doc.get(parent).first_child);
     return Value.undefined_;
 }
 
@@ -5485,11 +5655,45 @@ fn removeSelf(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     return Value.undefined_;
 }
 
+/// Whether `id` is one of the node arguments (DOM §4.2.6's "not in
+/// nodes"), by its wrapper in the current document.
+fn inNodeArgs(p: *Page, args: []const Value, id: NodeId) bool {
+    for (args) |v| {
+        if (!v.isObject()) continue;
+        const o = Vm.asObject(v);
+        if (o.class != .dom) continue;
+        const s = o.internal(Slot);
+        if (s.kind == slot_node and s.doc == p.cur and s.id == id) return true;
+    }
+    return false;
+}
+
+/// DOM §4.2.6 "convert nodes into a node": the one node (a string as a
+/// text node), or a fragment holding them all in order — so a node
+/// that is both an argument and the reference cannot be inserted
+/// before itself.
+fn nodesIntoNode(vm: *Vm, args: []const Value) Error!NodeId {
+    const p = pageOf(vm);
+    if (args.len == 1) return nodeOrText(vm, args[0]);
+    const doc_at = p.cur;
+    const frag = try p.doc.createFragment();
+    for (args) |a| {
+        const n = try nodeOrText(vm, a);
+        p.switchTo(doc_at);
+        try insertNode(p, frag, n, null);
+    }
+    return frag;
+}
+
 fn insertBeforeSelf(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisNode(vm, this);
     const parent = p.doc.get(id).parent orelse return Value.undefined_;
-    for (args) |a| try insertNode(p, parent, try nodeOrText(vm, a), id);
+    var prev = p.doc.get(id).prev;
+    while (prev) |v| : (prev = p.doc.get(v).prev) if (!inNodeArgs(p, args, v)) break;
+    const node = try nodesIntoNode(vm, args);
+    const before = if (prev) |v| p.doc.get(v).next else p.doc.get(parent).first_child;
+    try insertNode(p, parent, node, before);
     return Value.undefined_;
 }
 
@@ -5497,8 +5701,10 @@ fn insertAfterSelf(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Va
     const p = pageOf(vm);
     const id = try thisNode(vm, this);
     const parent = p.doc.get(id).parent orelse return Value.undefined_;
-    const next = p.doc.get(id).next;
-    for (args) |a| try insertNode(p, parent, try nodeOrText(vm, a), next);
+    var next = p.doc.get(id).next;
+    while (next) |v| : (next = p.doc.get(v).next) if (!inNodeArgs(p, args, v)) break;
+    const node = try nodesIntoNode(vm, args);
+    try insertNode(p, parent, node, next);
     return Value.undefined_;
 }
 
@@ -5506,12 +5712,15 @@ fn replaceWith(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value 
     const p = pageOf(vm);
     const id = try thisNode(vm, this);
     const parent = p.doc.get(id).parent orelse return Value.undefined_;
-    const next = p.doc.get(id).next;
-    p.detachNode(id);
-    for (args) |a| {
-        const n = try nodeOrText(vm, a);
-        try insertNode(p, parent, n, if (next == n) null else next);
-    }
+    var next = p.doc.get(id).next;
+    while (next) |v| : (next = p.doc.get(v).next) if (!inNodeArgs(p, args, v)) break;
+    const node = try nodesIntoNode(vm, args);
+    // Still a child (no argument took it away): it is replaced in place.
+    if (node == id) return Value.undefined_;
+    if (p.doc.get(id).parent == parent) {
+        try insertNode(p, parent, node, id);
+        p.detachNode(id);
+    } else try insertNode(p, parent, node, next);
     p.touch();
     return Value.undefined_;
 }
@@ -5545,7 +5754,8 @@ fn getNamespaceURI(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value
         .html => "http://www.w3.org/1999/xhtml",
         .svg => "http://www.w3.org/2000/svg",
         .mathml => "http://www.w3.org/1998/Math/MathML",
-        .other => n.ns_uri orelse "",
+        // No URI: an element in no namespace (createElementNS(null, …)).
+        .other => n.ns_uri orelse return Value.null_,
     });
 }
 
@@ -6106,6 +6316,90 @@ fn setAttribute(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value
     const name = try attrKey(vm, arg(args, 0), p.doc.a);
     if (name.len == 0) return vm.throwError(.TypeError, "InvalidCharacterError: an empty attribute name");
     const value = try docStr(vm, arg(args, 1));
+    try p.setAttr(id, name, value);
+    dropUnkeptName(p, id, name);
+    return Value.undefined_;
+}
+
+/// The namespace argument of a `*AttributeNS` method: null for no
+/// namespace (null or ""), else the prefix the parser keeps for the
+/// foreign attributes' namespaces (xlink, xml, xmlns) — the only
+/// namespaced attributes a node holds; any other namespace is one this
+/// engine does not store, which `setAttributeNS` refuses outright.
+const AttrNs = union(enum) { none, prefix: []const u8, unsupported };
+
+fn attrNamespace(vm: *Vm, v: Value, a: std.mem.Allocator) Error!AttrNs {
+    if (v.isNullish()) return .none;
+    const ns = try strArg(vm, v, a);
+    if (ns.len == 0) return .none;
+    if (std.mem.eql(u8, ns, "http://www.w3.org/1999/xlink")) return .{ .prefix = "xlink" };
+    if (std.mem.eql(u8, ns, "http://www.w3.org/XML/1998/namespace")) return .{ .prefix = "xml" };
+    if (std.mem.eql(u8, ns, "http://www.w3.org/2000/xmlns/")) return .{ .prefix = "xmlns" };
+    return .unsupported;
+}
+
+/// The attribute in namespace `ns` with local name `local`.
+fn findAttrNs(p: *Page, id: NodeId, ns: AttrNs, local: []const u8) ?usize {
+    for (p.doc.get(id).attrs.items, 0..) |at, i| {
+        if (!std.mem.eql(u8, at.name, local)) continue;
+        switch (ns) {
+            .none => if (at.prefix == null) return i,
+            .prefix => |want| if (at.prefix) |have| if (std.mem.eql(u8, have, want)) return i,
+            .unsupported => {},
+        }
+    }
+    return null;
+}
+
+fn getAttributeNS(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const ns = try attrNamespace(vm, arg(args, 0), sc.a());
+    const local = try strArg(vm, arg(args, 1), sc.a());
+    const i = findAttrNs(p, id, ns, local) orelse return Value.null_;
+    return jsStr(vm, p.doc.get(id).attrs.items[i].value);
+}
+
+fn hasAttributeNS(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const ns = try attrNamespace(vm, arg(args, 0), sc.a());
+    const local = try strArg(vm, arg(args, 1), sc.a());
+    return Value.fromBool(findAttrNs(p, id, ns, local) != null);
+}
+
+fn removeAttributeNS(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const ns = try attrNamespace(vm, arg(args, 0), sc.a());
+    const local = try strArg(vm, arg(args, 1), sc.a());
+    // Without a namespace it is the attribute of that exact name.
+    if (ns == .none) if (findAttrNs(p, id, ns, local) != null) p.removeAttr(id, local);
+    return Value.undefined_;
+}
+
+/// `setAttributeNS(null, name, value)`: the attribute of that exact name
+/// (no lowercasing, no prefix). A namespace is refused with
+/// NotSupportedError: nodes here keep no namespace of their own for an
+/// attribute a script makes.
+fn setAttributeNS(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const ns = try attrNamespace(vm, arg(args, 0), sc.a());
+    if (ns != .none) return throwDom(vm, .NotSupportedError, "setAttributeNS: attributes in a namespace are not supported");
+    const checked = try strArg(vm, arg(args, 1), sc.a());
+    try checkName(vm, checked, true);
+    if (std.mem.indexOfScalar(u8, checked, ':') != null) return throwDom(vm, .NamespaceError, "a prefix needs a namespace");
+    const value = try docStr(vm, arg(args, 2));
+    const name = try p.doc.a.dupe(u8, checked);
     try p.setAttr(id, name, value);
     dropUnkeptName(p, id, name);
     return Value.undefined_;
@@ -8948,8 +9242,12 @@ fn perfNowNative(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
     return Value.fromF64(pageOf(vm).now());
 }
 
-fn currentScriptNative(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
+fn currentScriptNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
+    // The document asked (the getter's receiver): another document's
+    // script is not its `currentScript`.
+    if (args.len > 0 and args[0].isObject()) _ = try thisNode(vm, args[0]);
+    if (p.current_script_doc != p.cur) return Value.null_;
     return p.wrapValue(p.current_script);
 }
 
@@ -10459,6 +10757,7 @@ const TestHost = struct {
         if (std.mem.endsWith(u8, abs_url, "/lib/greet.js")) return "import { name } from './name.js'; export function greet() { return 'hi ' + name; } export default 42;";
         if (std.mem.endsWith(u8, abs_url, "/lib/name.js")) return "export const name = 'moss';";
         if (std.mem.endsWith(u8, abs_url, "/late.js")) return "export const late = 'late';";
+        if (std.mem.endsWith(u8, abs_url, "/hole/b.js")) return "import './gone.js'; export const b = 1;";
         if (std.mem.endsWith(u8, abs_url, "/classic.js")) return "var fromClassic = 'classic';";
         if (std.mem.endsWith(u8, abs_url, "/frame.html")) return "<html><body><p id='fp'>in the frame</p><script>parent.got = (typeof top.marker) + ':' + (Array === parent.Array ? 'same' : 'own') + ':' + (frameElement.tagName) + ':' + document.getElementById('fp').textContent; parent.count = (parent.count || 0) + 1; window.fromFrame = 7;</script></body></html>";
         return null;
@@ -10894,6 +11193,123 @@ test "script: fetch and XMLHttpRequest go through the host, same-origin only" {
         \\log:cors:cors from http://example.test:8080 end:1,4 f1:true:200:http://example.test:8080/api/data.json:application/json f2:false:404:Not Found json:7 post:POST http://example.test:8080/post a=1 refused:fetch: policy text:no such page xcors:true xhr:200:GET http://example.test:8080/thing?q=1 :text/plain; charset=utf-8:true yjson:7 zerr:true:0
         \\
     , tp.host.lines.items[last..]);
+}
+
+test "script: document.write into a document a script made opens it, parses at once and runs nothing" {
+    // WPT execution-timing/120.html and template-for-*.html: a write into
+    // another document took the running script's node id for one of that
+    // document's (an index out of range: a panic). And a script inserted
+    // and run inside another leaves the outer one `currentScript` after.
+    const tp = try TestPage.open(
+        \\<body><script id=outer>
+        \\  var doc = document.implementation.createHTMLDocument('');
+        \\  doc.write('<p id=w>written</p><script>window.ran = 1<\/script>');
+        \\  var got = doc.getElementById('w').textContent;
+        \\  document.body.appendChild(doc.querySelector('script'));
+        \\  var inner = document.createElement('script');
+        \\  inner.textContent = 'window.innerCurrent = document.currentScript.id + ":" + doc.currentScript;';
+        \\  inner.id = 'inner';
+        \\  document.body.appendChild(inner);
+        \\  window.result = [got, typeof ran, innerCurrent, document.currentScript.id].join();
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    const out = tp.page.evalText("result", std.testing.allocator).?;
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("written,undefined,inner:null,outer", out);
+}
+
+test "script: after, before and replaceWith with the node's own siblings convert the nodes first" {
+    // WPT dom/nodes/ChildNode-after.html: `child.after(x, y, z)` with x,
+    // y, z its next siblings inserted x before itself — a cycle in the
+    // sibling list, and the next walk of it never ended.
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  var out = [];
+        \\  function run(f) { var p = document.createElement('div'); var c = document.createElement('c'); var x = document.createElement('x'); var y = document.createElement('y'); f(p, c, x, y); out.push(p.innerHTML); }
+        \\  run(function (p, c, x, y) { p.append(c, x, y); c.after(x, y); });
+        \\  run(function (p, c, x, y) { p.append(x, y, c); c.before(x, y); });
+        \\  run(function (p, c, x, y) { p.append(c, x, y); c.after(y, x); });
+        \\  run(function (p, c, x, y) { p.append(c, x); c.replaceWith(x, c); });
+        \\  run(function (p, c, x, y) { p.append(c); c.replaceWith(c); });
+        \\  run(function (p, c, x, y) { p.append(x, c); p.prepend(c, 't'); });
+        \\  run(function (p, c, x, y) { p.append(c); p.insertBefore(c, c); });
+        \\  window.result = out.join('|');
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    const out = tp.page.evalText("result", std.testing.allocator).?;
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("<c></c><x></x><y></y>|<x></x><y></y><c></c>|<c></c><y></y><x></x>|<x></x><c></c>|<c></c>|<c></c>t<x></x>|<c></c>", out);
+}
+
+test "script: MutationObserver honours attributeFilter and gives old values and siblings" {
+    // WPT shadow-dom/slotchange-event.html: an observer filtered to `id`
+    // that sets `title` heard its own change for ever (no filter).
+    const tp = try TestPage.open(
+        \\<body><div id=t title=a>x</div><script>
+        \\  var log = [];
+        \\  var t = document.getElementById('t');
+        \\  new MutationObserver(function (rs) { rs.forEach(function (r) { log.push(r.type + ':' + (r.attributeName || '') + ':' + r.oldValue + ':' + (r.previousSibling && r.previousSibling.nodeName) + ':' + (r.nextSibling && r.nextSibling.nodeName)); }); t.setAttribute('class', 'z'); })
+        \\    .observe(t, { attributeFilter: ['title'], attributeOldValue: true, childList: true, characterData: true, characterDataOldValue: true, subtree: true });
+        \\  t.title = 'b';
+        \\  t.setAttribute('class', 'y');
+        \\  t.firstChild.data = 'w';
+        \\  var e = document.createElement('i');
+        \\  t.appendChild(e);
+        \\  t.removeChild(e);
+        \\  var threw = '';
+        \\  try { new MutationObserver(function () {}).observe(t, { attributes: false, attributeOldValue: true }); } catch (x) { threw = x.name; }
+        \\  window.threw = threw;
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    const out = tp.page.evalText("log.join('|') + '/' + threw", std.testing.allocator).?;
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("attributes:title:a:null:null|characterData::x:null:null|childList::null:#text:null|childList::null:#text:null/TypeError", out);
+}
+
+test "script: new Text, new Comment, new DocumentFragment and the null-namespace attribute methods" {
+    // WPT dom/nodes/Text-constructor.html, Comment-constructor.html and
+    // custom-elements' helpers (getAttributeNS in attributeChangedCallback).
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  var t = new Text('a'), c = new Comment('b'), f = new DocumentFragment(), d = new Document();
+        \\  f.append(t, c);
+        \\  var e = document.createElement('p');
+        \\  e.setAttributeNS(null, 'Mixed', 'v');
+        \\  var ns = '';
+        \\  try { e.setAttributeNS('urn:x', 'a:b', 'v'); } catch (x) { ns = x.name; }
+        \\  var nul = document.createElementNS(null, 'q');
+        \\  window.result = [t.data, c.data, f.childNodes.length, t.ownerDocument === document, d.childNodes.length, d instanceof Document, e.getAttributeNS(null, 'Mixed'), e.hasAttributeNS('', 'Mixed'), e.getAttributeNS(null, 'mixed'), ns, nul.namespaceURI, nul.tagName].join();
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    const out = tp.page.evalText("result", std.testing.allocator).?;
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("a,b,2,true,0,true,v,true,,NotSupportedError,,q", out);
+}
+
+test "script: a module graph that failed to load fails again for the next graph sharing a module" {
+    // WPT module/nested-imports.html: the second graph reached the first
+    // one's half-loaded module, linked past its missing request and
+    // dereferenced the hole while evaluating (a panic).
+    const tp = try TestPage.open(
+        \\<body>
+        \\<script type="module">import { b } from '/hole/b.js'; window.first = b;</script>
+        \\<script type="module">import '/hole/b.js'; window.second = 1;</script>
+        \\<script>window.classic = 1;</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    const out = tp.page.evalText("[typeof first, typeof second, classic].join()", std.testing.allocator).?;
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("undefined,undefined,1", out);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, tp.host.lines.items, "Cannot find module './gone.js'"));
 }
 
 test "script: module scripts run deferred through the loader, location and history move the page" {

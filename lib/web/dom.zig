@@ -45,7 +45,12 @@ pub fn validCustomName(name: []const u8) bool {
     for (name) |c| {
         if (c == '-') hyphen = true;
         if (c >= 'A' and c <= 'Z') return false;
-        if (c < 0x80 and !(std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_')) return false;
+        // HTML's valid element local name (whatwg/html#7991): after an
+        // ASCII letter, anything but NUL, whitespace, `/` and `>`.
+        switch (c) {
+            0, '\t', '\n', 0x0c, '\r', ' ', '/', '>' => return false,
+            else => {},
+        }
     }
     if (!hyphen) return false;
     const reserved = [_][]const u8{ "annotation-xml", "color-profile", "font-face", "font-face-src", "font-face-uri", "font-face-format", "font-face-name", "missing-glyph" };
@@ -726,6 +731,23 @@ pub const Document = struct {
         return .{ .d = d, .root = root, .cur = root };
     }
 };
+
+test "dom: a valid custom element name takes any code point but NUL, whitespace, / and > after its letter" {
+    // WPT custom-elements/registries/valid-custom-element-names.html
+    // (whatwg/html#7991 widened the names from PCENChar).
+    try std.testing.expect(validCustomName("a-\x01"));
+    try std.testing.expect(validCustomName("a\x02-element"));
+    try std.testing.expect(validCustomName("a-$"));
+    try std.testing.expect(validCustomName("annotation-xml-custom"));
+    try std.testing.expect(validCustomName("a-\u{1F171}"));
+    try std.testing.expect(!validCustomName("a- "));
+    try std.testing.expect(!validCustomName("a-/"));
+    try std.testing.expect(!validCustomName("a->"));
+    try std.testing.expect(!validCustomName("a-\x00"));
+    try std.testing.expect(!validCustomName("a-B"));
+    try std.testing.expect(!validCustomName("1-a"));
+    try std.testing.expect(!validCustomName("font-face"));
+}
 
 test "dom: the flat tree puts a host's children in its slots" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

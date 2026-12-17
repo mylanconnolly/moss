@@ -276,19 +276,33 @@ fn collectEntries(vm: *Vm, m: *Module, prog: *ast.Node) Error!void {
 }
 
 /// Load the graph below `m` through the host (HostLoadImportedModule).
+/// Every module still `new` below it is walked, not only those loaded
+/// now: a graph that failed to load leaves its modules behind with a
+/// request unresolved, and a later graph that shares one must meet that
+/// request again (2026-12-17, WPT's module/nested-imports.html: a second
+/// entry linked past a hole and its evaluation dereferenced it).
 fn loadTree(vm: *Vm, m: *Module) Error!void {
+    var seen: std.ArrayList(*Module) = .empty;
+    defer seen.deinit(vm.meta);
+    try loadTreeSeen(vm, m, &seen);
+}
+
+fn loadTreeSeen(vm: *Vm, m: *Module, seen: *std.ArrayList(*Module)) Error!void {
+    for (seen.items) |x| if (x == m) return;
+    try seen.append(vm.meta, m);
     for (m.requests.items, 0..) |spec, i| {
-        if (m.resolved.items[i] != null) continue;
-        const host = vm.host_load orelse return vm.throwSyntaxError("no module loader");
-        const loaded = (try host(vm, m.name, spec)) orelse {
-            var buf: [256]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "Cannot find module '{s}'", .{spec}) catch "Cannot find module";
-            return vm.throwSyntaxError(msg);
-        };
-        defer loaded.free(vm);
-        const dep = try createTyped(vm, loaded.name, loaded.source, m.request_types.items[i]);
-        m.resolved.items[i] = dep;
-        if (dep.status == .new) try loadTree(vm, dep);
+        if (m.resolved.items[i] == null) {
+            const host = vm.host_load orelse return vm.throwSyntaxError("no module loader");
+            const loaded = (try host(vm, m.name, spec)) orelse {
+                var buf: [256]u8 = undefined;
+                const msg = std.fmt.bufPrint(&buf, "Cannot find module '{s}'", .{spec}) catch "Cannot find module";
+                return vm.throwSyntaxError(msg);
+            };
+            defer loaded.free(vm);
+            m.resolved.items[i] = try createTyped(vm, loaded.name, loaded.source, m.request_types.items[i]);
+        }
+        const dep = m.resolved.items[i].?;
+        if (dep.status == .new) try loadTreeSeen(vm, dep, seen);
     }
 }
 

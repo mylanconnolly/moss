@@ -1929,6 +1929,23 @@ pub fn build(b: *std.Build) void {
         b.step("test262", "Run the JavaScript engine over test262 (fetch it first with tools/fetch-test262.sh)").dependOn(&trun.step);
     }
 
+    // wpt: the page engine against WPT's testharness tests (the DOM,
+    // events, custom elements, shadow trees, the script element) at the
+    // pin tools/fetch-wpt.sh fetches; not part of `check`, like test262:
+    // `zig build wpt -- [dom/nodes ...]`, floors in
+    // tools/testdata/web/wpt-testharness.txt.
+    {
+        const wlib = b.createModule(.{ .root_source_file = b.path("lib/lib.zig"), .target = host_target, .optimize = .ReleaseSafe });
+        const wmod = b.createModule(.{ .root_source_file = b.path("tools/wpt.zig"), .target = host_target, .optimize = .ReleaseSafe, .link_libc = true });
+        wmod.addImport("mosslib", wlib);
+        const wexe = b.addExecutable(.{ .name = "wpt", .root_module = wmod });
+        const winstall = b.addInstallArtifact(wexe, .{});
+        const wrun = b.addRunArtifact(wexe);
+        wrun.step.dependOn(&winstall.step);
+        if (b.args) |args| wrun.addArgs(args);
+        b.step("wpt", "Run the page engine over WPT's testharness tests (fetch them first with tools/fetch-wpt.sh testharness)").dependOn(&wrun.step);
+    }
+
     // ucdgen: distill the Unicode Character Database (tools/fetch-ucd.sh)
     // into lib/js/unicode.bin, the vendored tables the engine reads;
     // `zig build ucdgen -- bidi` writes lib/bidi_tables.zig (the
