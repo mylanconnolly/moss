@@ -1708,9 +1708,16 @@ pub const Page = struct {
         }
         p.switchTo(di);
         p.ready_state = .interactive;
+        // A microtask checkpoint after each: an async listener's
+        // continuation runs now, not at the next timer (a page with no
+        // timer would wait for ever — a site's entry page that awaits,
+        // then submits a form).
         _ = p.fireSimple(p.document_obj.asValue(), "DOMContentLoaded", true, false);
+        p.runJobs();
+        p.switchTo(di);
         p.ready_state = .complete;
         _ = p.fireSimple(p.vm.global.asValue(), "load", false, false);
+        p.runJobs();
     }
 
     fn isModuleScript(p: *Page, id: NodeId) bool {
@@ -4592,27 +4599,11 @@ fn getTabIndex(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
 fn setTabIndex(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     return attrSetter(vm, this, "tabindex", try vm.toStringValue(arg(args, 0)));
 }
-/// A control's value as a script sees it: what the script set (the
-/// "dirty" value, kept on the wrapper and never an attribute) over the
-/// `value` attribute; the page's own typing writes the attribute.
-pub fn controlValue(p: *Page, id: NodeId, buf: []u8) ?[]const u8 {
-    const vm = p.vm;
-    if (p.wrappers.get(p.key(id))) |w| {
-        const dirty = vm.objects.getOwn(w, .{ .atom = vm.atom("__value") catch return null }) catch return null;
-        if (dirty) |own| if (own.val.isString()) return js.builtins.utf8Buf(vm, Vm.asString(own.val), buf) catch null;
-    }
-    return p.doc.getAttr(id, "value");
-}
-
 fn getValueAttr(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
     // A textarea's value is its text; a select's is its selected option's.
     if (p.doc.isHtml(id, "textarea")) return getTextContent(vm, this, &.{}, Value.undefined_);
-    if (p.doc.isHtml(id, "input")) {
-        const w = Vm.asObject(this);
-        if (try vm.objects.getOwn(w, .{ .atom = try vm.atom("__value") })) |own| return own.val;
-    }
     if (p.doc.isHtml(id, "select")) {
         var first: ?NodeId = null;
         var w = p.doc.walk(id);
@@ -4636,12 +4627,10 @@ fn setValueAttr(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
     if (p.doc.isHtml(id, "textarea")) return setTextContent(vm, this, args, Value.undefined_);
-    if (p.doc.isHtml(id, "input")) {
-        // The dirty value: on the wrapper, not in the markup.
-        const w = Vm.asObject(this);
-        _ = try vm.objects.defineOwn(w, .{ .atom = try vm.atom("__value") }, try vm.toStringValue(arg(args, 0)), .hidden);
-        return Value.undefined_;
-    }
+    // One live value, where the page's own typing keeps it: what a
+    // script sets is what paints and what the form submits (a value
+    // kept apart on the wrapper was neither shown nor sent — a site's
+    // entry page that fills a hidden field and submits sent it empty).
     return attrSetter(vm, this, "value", arg(args, 0));
 }
 
@@ -8937,6 +8926,31 @@ test "script: module scripts run deferred through the loader, location and histo
     try std.testing.expect(!try tp.page.traverse(3));
     try std.testing.expectEqualStrings("url(traverse 1)=http://example.test:8080/dir/page.html?q=1#sec;", tp.host.changes.items);
     try std.testing.expectEqualStrings("http://example.test:8080/next.html?q;http://example.test:8080/abs;", tp.host.navigated.items);
+}
+
+test "script: a page that fills a hidden form on DOMContentLoaded and submits it" {
+    // The shape of a site's entry page: an async listener taken once,
+    // `onsubmit` as a property, a control found by name, requestSubmit.
+    const tp = try TestPage.open(
+        \\<head><script>
+        \\document.addEventListener("DOMContentLoaded",async function(){var e=document.forms[0],n=(e.onsubmit=function(t){return new URLSearchParams(document.location.search).forEach((e,n)=>t.target.appendChild(Object.assign(document.createElement("input"),{name:n,type:"hidden",value:e}))),!0},await(async e=>e+e)("ab"));e.elements.namedItem("solution").value=n,e.requestSubmit()},{once:!0});
+        \\</script></head><body><main>x</main>
+        \\<form hidden method="GET" action="/"><input type="hidden" name="solution" /><input type="hidden" name="k" value="1"/></form></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    try std.testing.expect(tp.host.submitted != null);
+    // What the script set is what the form sends: the page host reads
+    // the control's value where typing keeps it.
+    var found = false;
+    var w = tp.doc.walk(dom.document_id);
+    while (w.next()) |id| if (tp.doc.isHtml(id, "input")) {
+        if (std.mem.eql(u8, tp.doc.getAttr(id, "name") orelse "", "solution")) {
+            found = true;
+            try std.testing.expectEqualStrings("abab", tp.doc.getAttr(id, "value") orelse "");
+        }
+    };
+    try std.testing.expect(found);
 }
 
 test "script: forms fire submit, input and change, and a script can submit or reset one" {

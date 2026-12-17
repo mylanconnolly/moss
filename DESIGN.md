@@ -21776,6 +21776,50 @@ whole, unfiltered run below it exits 1. Numbers: test/language
 22,950/23,726 (96.7%), test/built-ins 18,489/23,821 (77.6%), annexB
 768/1,086.
 
+### A site's entry page that awaits, fills a form and submits (as built, 2026-12-17)
+
+Reddit answers a first visit with an 8 KB page: a logo, a hidden GET
+form, and one script that waits for `DOMContentLoaded` in an async
+listener, awaits a value, writes it into the form's `solution` field
+(`form.elements.namedItem`), and calls `requestSubmit()`. On moss the
+logo sat there for ever, with nothing in the log. Three faults, each
+enough alone, found by running the page's own script as a host test
+(`script: a page that fills a hidden form on DOMContentLoaded and
+submits it`):
+
+- *No microtask checkpoint after `DOMContentLoaded` and `load`.*
+  Promise jobs ran after a script, a timer, a click and a key, but not
+  after the two events `runScripts` fires itself. A listener's
+  continuation past its first `await` waited for the next timer, and
+  this page has none. `runScripts` drains the queue after each.
+- *Collections had no `item` or `namedItem`.* A NodeList or
+  HTMLCollection is an array here, with names as hidden properties
+  (`form.elements.q`), so the two methods were simply absent. They are
+  on the array's prototype now, not enumerable.
+- *What a script set as an input's value was neither shown nor sent.*
+  `input.value = x` went to a property on the wrapper ("the dirty
+  value"), which only `input.value` read back: paint and the page
+  host's form submission read the `value` attribute, where the page's
+  own typing writes. The form went out with `solution=` empty. There
+  is one live value now, the attribute, for both writers and every
+  reader.
+
+*Residuals.* `defaultValue` and `getAttribute('value')` follow the live
+value (they did already for typed text), so `form.reset()` cannot
+restore the markup's value after a script or the user changed it. A
+promise rejected with nobody listening is still silent: the second
+fault threw a TypeError inside the async listener and no line said so.
+
+*Lessons.*
+- A site that shows only its logo is running a script that stopped.
+  Run the page's own script in a host test with a `console.log`
+  between each step before reading any engine code: two of the three
+  faults were named by the first two runs.
+- A value with two homes has two bugs. The "dirty value on the
+  wrapper" looked faithful to the specification and was invisible to
+  everything outside the script engine.
+
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

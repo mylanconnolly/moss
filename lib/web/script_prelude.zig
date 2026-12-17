@@ -294,6 +294,9 @@ pub const source =
     \\  // Collections are arrays here; the names still resolve and match.
     \\  if (miss('NodeList')) { var NL = function NodeList() {}; NL.prototype = Array.prototype; def(g, 'NodeList', NL); }
     \\  if (miss('HTMLCollection')) { var HC = function HTMLCollection() {}; HC.prototype = Array.prototype; def(g, 'HTMLCollection', HC); }
+    \\  // Collections are arrays here, so their `item` and `namedItem` live on the array's prototype (not enumerable).
+    \\  if (!('item' in Array.prototype)) def(Array.prototype, 'item', function (i) { i = i >>> 0; return i < this.length ? this[i] : null; });
+    \\  if (!('namedItem' in Array.prototype)) def(Array.prototype, 'namedItem', function (n) { n = String(n); if (!n) return null; for (var i = 0; i < this.length; i++) { var e = this[i]; if (e && e.getAttribute && (e.id === n || e.getAttribute('name') === n)) return e; } return null; });
     \\  if (miss('DOMStringMap')) def(g, 'DOMStringMap', function DOMStringMap() {});
     \\  // Element interfaces the table does not name: each an alias of the
     \\  // nearest it does (a button is an input here; the rest HTMLElement),
