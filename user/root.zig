@@ -129,8 +129,13 @@ fn spawnInit(log_h: u64, arg: u64) u64 {
         // guest RAM) beside the desktop; 320MB could not hold a session
         // whose browser keeps two 108MB pages (2026-09-28). The hypervisor flag is honoured
         // only when root holds the cap (the kernel checks), so a boot
-        // without one simply has no VMM to start.
-        usys.kbLimits(12 << 10, 392 << 10),
+        // without one simply has no VMM to start. 392MB was 9MB short on
+        // 2026-12-17: the browser drill's desktop (two pages, the save
+        // dialog, five fixture servers) left the slow server no room for
+        // a third 12MB worker once the page domain had grown by 3MB, and
+        // a download's connection was refused. 448MB: these are limits,
+        // not reservations of the machine's memory.
+        usys.kbLimits(12 << 10, 448 << 10),
     );
     _ = usys.capDrop(ch.data[0]);
     if (r.err != .ok) {

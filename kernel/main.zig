@@ -1431,11 +1431,12 @@ fn guiRunWorker(_: u64) void {
         .grant_windows = true,
         .grant_entropy = true,
         .kobj_limit = 48 << 20,
-        // 400 MB: room for init (392) and under it a guest node's VMM
+        // 456 MB: room for init (448) and under it a guest node's VMM
         // with 128 MB of guest RAM beside the desktop (the desktop's
         // session grew to 192 MB on 2026-09-18 for page domains that
-        // hold a real site's pictures).
-        .user_limit = 400 << 20,
+        // hold a real site's pictures; init's slice from 392 to 448 on
+        // 2026-12-17, see user/root.zig).
+        .user_limit = 456 << 20,
         // The hypervisor: root passes it to init, init to a `vmm` unit
         // whose file says `grant: [hypervisor]` — a guest node started
         // from the desktop.
@@ -1476,11 +1477,12 @@ fn systemDrillWithin(comptime name: []const u8, comptime hang_seconds: u64) void
         .grant_windows = true,
         .grant_entropy = true,
         .kobj_limit = 48 << 20,
-        // 400 MB: room for init (392) and under it a guest node's VMM
+        // 456 MB: room for init (448) and under it a guest node's VMM
         // with 128 MB of guest RAM beside the desktop (the desktop's
         // session grew to 192 MB on 2026-09-18 for page domains that
-        // hold a real site's pictures).
-        .user_limit = 400 << 20,
+        // hold a real site's pictures; init's slice from 392 to 448 on
+        // 2026-12-17, see user/root.zig).
+        .user_limit = 456 << 20,
         // The hypervisor: root passes it to init, init to a `vmm` unit
         // whose file says `grant: [hypervisor]` — a guest node started
         // from the desktop.
