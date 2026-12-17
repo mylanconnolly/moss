@@ -11,11 +11,13 @@
 //! `/resources/…` and relative URLs served from the fetched tree (no
 //! network), our own `testharnessreport.js` (below) reporting every
 //! subtest, and the event loop driven on a fake clock — promise jobs
-//! after each task, the clock jumped to the next timer when idle — until
-//! the harness completes. The harness's own timeout (10 s of page time)
-//! is what a test that waits for ever meets; a file still running after
+//! after each task, the clock jumped to the next timer when idle and
+//! moved a microsecond by every read (`childNow`) — until the harness
+//! completes. The harness's own timeout (10 s of page time) is what a
+//! test that waits for ever meets; a file still running after
 //! WPT_TIMEOUT seconds of wall time (60, five times that under stress)
-//! is killed and counted as a hang.
+//! gets SIGALRM, prints the scripts' frames and is counted as a hang.
+//! WPT_STEPS bounds a file's script steps (millions; 1,000).
 //!
 //! `.html` files that load testharness.js are tests (a reftest or a
 //! support page is not); `.any.js` and `.window.js` run in the window
@@ -31,16 +33,19 @@
 //! crashed and hung. The floors (tools/testdata/web/wpt-testharness.txt,
 //! like test262's) are the passes a directory may not drop below and the
 //! crashes and hangs it may not exceed; a whole, unfiltered run of a
-//! directory checks them.
+//! directory checks them (under GC stress only a crash fails a run).
 //!
 //! WPT_VERBOSE=1 prints every failing subtest and why (=2 also each
-//! file's script errors); WPT_FILTER=s runs only paths containing `s`;
+//! skip and each file's script errors); WPT_FILTER=s runs only paths
+//! containing `s`;
 //! WPT_JOBS=n runs n files at once (the cores by default);
 //! WPT_GC_STRESS=1 collects at every allocation and collects and
 //! reclaims the document (`Page.reclaim`) between every two tasks —
 //! slow; a missing root or a bad free shows up as a crash.
 //! `wpt --one PATH` runs one file in this process and prints what the
-//! harness said (the child's side; handy under a debugger).
+//! harness said (the child's side; handy under a debugger), its console
+//! too with WPT_CHILD_VERBOSE=1. A page under tools/testdata/wpt-th/
+//! scratch/ is served like any test: the quickest way to ask a question.
 const std = @import("std");
 const mosslib = @import("mosslib");
 const web = mosslib.web;
@@ -734,9 +739,15 @@ pub fn main(init: std.process.Init) !u8 {
     }
     std.debug.print("wpt: total: {d} files, {d}/{d} subtests passed; {d} skipped, {d} crashed, {d} hung ({d} ms{s})\n", .{ total.files, total.pass, total.pass + total.fail + total.timeout + total.notrun, total.skipped, total.crashed, total.hung, secs, if (stress) ", under GC stress" else "" });
     // The floors: a directory run whole may not pass fewer subtests nor
-    // crash or hang in more files than recorded.
+    // crash or hang in more files than recorded. Under GC stress the
+    // biggest files outlast their bound, so only crashes count there.
     var below = false;
-    if (filter == null) {
+    if (stress) {
+        if (total.crashed > 0) {
+            std.debug.print("wpt: {d} files crashed under GC stress\n", .{total.crashed});
+            below = true;
+        }
+    } else if (filter == null) {
         const floors = try readFloors(gpa);
         for (dirs.items, tallies) |d, ty| for (floors) |f| if (std.mem.eql(u8, f.dir, d)) {
             const bad = ty.crashed + ty.hung;

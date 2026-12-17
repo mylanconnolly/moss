@@ -61,3 +61,16 @@ canvas with the Ahem face built into the test fonts, skips scripted and
 `reftest-wait` tests, and prints `wpt/<module>: N/M agree` — a number
 the stage reports, never asserts. To widen the measurement, add tests
 to the list and re-run the script (it refetches when the list changes).
+
+## WPT testharness tests
+
+Fetched, not vendored: `tools/fetch-wpt.sh testharness` takes a sparse,
+shallow checkout of WPT at the same pin into `wpt-th/` — `resources/`,
+`common/`, the DOM (nodes, events, ranges, collections, lists), custom
+elements, shadow DOM, the script and template elements, timers,
+microtask queuing, global attributes and DOM parsing, plus the four
+support files those load from elsewhere. `zig build wpt`
+(`tools/wpt.zig`) runs them in the page engine and asserts the floors
+in `web/wpt-testharness.txt`: per directory, the subtests that must pass
+and the files that may crash or hang. Only that file and the curated
+reftest list are committed; neither holds WPT's text.

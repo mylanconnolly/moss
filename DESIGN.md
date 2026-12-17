@@ -22419,6 +22419,179 @@ in-page coordinates to type into.
 - Drive through the host's own order, not the engine's API: every
   driver step here mirrors a line of `user/webpage.zig`, so the corpus
   tests the page host's contract too.
+### WPT's script tests on the host: the DOM-and-script layer gets a number (as built, 2026-12-17)
+
+The language had test262's floors and layout 110 WPT reftests; the
+layer between them — the DOM, events, custom elements, shadow trees,
+the script element, `innerHTML` — had only hand-written tests, and the
+week's faults in it were found on the Pi. Now WPT's testharness tests
+run against it on the host, with floors like test262's.
+
+**The runner** (`tools/wpt.zig`, `zig build wpt -- [dirs]`). The tree is
+a sparse, shallow, blobless checkout at the reftests' pin
+(`tools/fetch-wpt.sh testharness`: 3,001 files, 15 MB, never vendored)
+of `resources/`, `common/`, thirteen directories and the four support
+files they load from outside them. A test is an `.html` that loads
+`testharness.js`, or an `.any.js`/`.window.js` given the window wrapper
+WPT's server would make (its `META: script=`s, each `variant` a run of
+its own, a `global=` without the window not run). Each runs in a child
+process of the tool: the document parsed into a `lib/heapalloc` heap
+(64 MB) as on the board — an arena takes any free in silence, which is
+how this week's bad free hid — the engine over a 48 MB cell heap and a
+64 MB bookkeeping heap, every URL of the test origin served from the
+tree through the page host's `fetch` and `request` hooks (no network;
+another origin is refused), `/resources/testharnessreport.js` replaced
+by our own few lines that print each subtest's status, name and message
+as a console line the child forwards. The loop is the page domain's:
+scripts, `DOMContentLoaded`, `load`, then `runDue` turn by turn with
+promise jobs after each task, until the harness reports. The clock is
+fake and deterministic — it jumps to the next timer when idle and every
+read moves it a microsecond, so a test that spins until time passes
+ends — and the harness's own 10 s timeout is what a test that waits for
+ever meets. A file still running after 60 s of wall time gets SIGALRM;
+its handler prints the scripts' frames before the signal ends it, and
+the parent counts a hang (any other death is a crash). What needs a
+server files cannot be (`.sub.` substitution, a `.py` handler — also
+when only a helper script names one — `pipe=`, WebSockets, another host,
+`https`), WebDriver (`testdriver.js`) or an XML parser (`.xhtml`) is
+skipped and counted. Per directory it prints files, subtests passed,
+failed, timed out and not run, harness errors and timeouts, files
+incomplete (the harness never reported: a heap ran out), skipped,
+crashed and hung; `tools/testdata/web/wpt-testharness.txt` holds each
+directory's floor (passes, and crashes+hangs allowed, all zero), and a
+whole run fails below one. Like test262 it is a step of its own, not
+part of `check` or `zig build test`: the corpus is fetched, and the
+engine's own suite carries a unit test for every fix. Two runs agree
+exactly; the whole run takes ~15 s on the Framework (16 jobs).
+`WPT_GC_STRESS=1` collects at every allocation and reclaims the
+document (`Page.reclaim`) between every two tasks; custom elements,
+shadow DOM, events, the script and template elements and DOM parsing
+take ~8.5 minutes that way and only a crash fails it.
+
+**The numbers** (subtests passed; the first run, then after this
+round's fixes):
+
+| directory | first run | now |
+|---|---|---|
+| dom/nodes | 2,237 (1 crash, 1 hang) | 5,314 of 8,947 |
+| dom/events | 235 (1 hang) | 1,659 of 1,994 |
+| dom/ranges | 140 | 24,380 of 29,758 |
+| dom/collections | 15 | 15 of 55 |
+| dom/lists | 152 | 164 of 189 |
+| custom-elements | 2,430 | 2,725 of 3,841 |
+| shadow-dom | 163 (1 hang) | 8,360 of 8,829 |
+| the script element | 357 (3 crashes) | 656 of 925 |
+| the template element | 16 (5 crashes) | 293 of 808 |
+| timers | 15 | 15 of 23 |
+| microtask queuing | 7 | 7 of 8 |
+| global attributes | 72 | 72 of 224 |
+| domparsing | 215 | 228 of 1,543 |
+| total | 6,054 of 19,701; 9 crashed, 3 hung | 43,888 of 57,144; none |
+
+The denominators grew: once a test's setup stopped throwing, its
+subtests existed (dom/ranges' fixtures need CDATA sections), and the
+four support files the first fetch lacked (`html/resources/common.js`
+above all) let dozens of shadow-dom files run at all. 477 files are
+skipped: 211 need WebDriver, 213 a server (`.py` 103, `pipe=` 53,
+`.sub.` 49, `https` 6, manual 2), 53 are XML documents.
+
+**What it found.** Every crash and hang of the first run:
+- `#\FFFFFF` overflowed the 21-bit code point a selector escape was
+  summed into (a panic); escapes past U+10FFFF, surrogates and a lone
+  trailing backslash are U+FFFD now, as CSS Syntax §4.3.7 says.
+- `document.write` into another document (a frame's, one a script made)
+  used the running script's node id in that document: an index past its
+  store. Such a write opens the document and parses at once; written
+  scripts are started, so moved elsewhere they do not run. The running
+  script is restored after one inserted and run inside it, and is no
+  other document's `currentScript`.
+- A module graph that failed to load left its modules half-loaded; a
+  second graph sharing one linked past the hole and dereferenced it.
+- `child.after(x, y)` with x and y its own next siblings inserted x
+  before itself — a cycle in the sibling list that the next walk never
+  left. ChildNode and ParentNode methods convert their nodes into one
+  first (DOM §4.2.6); pre-insert skips a reference that is the node.
+- A MutationObserver filtered to `id` that set `title` heard its own
+  change for ever: `attributeFilter` was not implemented. Observers now
+  filter, give old values and siblings, validate, and get one record per
+  change however many registrations match.
+- A test spinning until the clock moved: the clock above.
+
+Under GC stress, with the document on a heapalloc heap, custom elements,
+shadow DOM, events, the script and template elements and DOM parsing ran
+without a crash (8.5 minutes; the three biggest files outlast the 300 s
+bound): the week's roots and frees hold. Stress found one difference in
+outcome, which is how a missing root shows when nothing faults: a `src`
+script inserted and removed before its turn was swept by the reclaim
+between tasks (nothing held its wrapper), so the queue skipped it — and
+its id went to the next node made, which the queue could have run
+instead. The page's pending scripts and loads are reclaim roots now.
+
+The failures it fixed, by area:
+- *Reporting.* An uncaught exception was only logged; it is an error
+  event at the window first (`onerror` with five arguments, true to
+  cancel), as HTML §8.1.4.6 says. testharness learns of an exception
+  outside a test that way, so a failing assertion in an event listener
+  had been passing (custom elements' harness errors went from 3 to 25:
+  exceptions they had thrown all along). `reportError()` does the same.
+- *Shadow DOM.* `getHTML`, `setHTMLUnsafe`, `Document.parseHTMLUnsafe`;
+  the declarative attributes; `attachShadow` taking over a declarative
+  root; a root's init on its node rather than its wrapper, which a
+  collection drops while a detached host lives (7,500 subtests).
+- *Script loading.* The sixteen JavaScript MIME types, whole and without
+  parameters; `language` unstripped; `nomodule` stopping classic scripts
+  only; `import()` from code with no URL of its own resolving against
+  the document — an inline script's dynamic import of a relative path
+  had never loaded.
+- *Events.* `cancelBubble`, `returnValue`, `srcElement`; `initEvent`'s
+  resets; the stop flags cleared when a dispatch ends; passive
+  listeners, and touch and wheel listeners on the window, document,
+  html and body passive by default.
+- *The DOM.* DOMExceptions for what threw a TypeError or SyntaxError
+  with a name in its message (every invalid selector); the Text,
+  Comment, DocumentFragment and Document constructors; elements in no
+  namespace; `*AttributeNS` for no namespace (a namespace is refused
+  with NotSupportedError, not guessed); CDATA sections and processing
+  instructions (a text node named `#cdata-section`, a comment named by
+  its target: the node record's name is otherwise unused for both);
+  `cloneNode` copying a template's contents (a clone's `content` was
+  empty), a clonable shadow root and a whole document; ARIA reflection;
+  custom element names as whatwg/html#7991 widened them; insertAdjacent*
+  as specified.
+- *Ranges.* A node of another document is in another tree, not "a node
+  is needed"; offsets are unsigned longs; the live-range list was a GC
+  root, so every Range a page made lived and every mutation walked them
+  all — it is weak now.
+
+*What is left*, by the feature it needs (failing subtests at the end of
+the round; ROADMAP Open has the list): XML documents and namespaces
+(an XML parser, prefixed attributes, `createDocument` with XML content
+types; ~1,550 across dom/nodes and domparsing); the streaming and
+positional HTML insertion proposals (`domparsing/tentative`, ~1,050);
+`<template for>` partial updates (~490); customized built-ins (`is=`,
+~380) and scoped custom element registries (~320); a registry per frame
+realm and node identity across documents (adoption copies nodes; ~180);
+documents a script makes are never freed (the Range-mutations files
+make four per test and fill the bookkeeping heap); attribute nodes and
+NamedNodeMap (~460); live, indexed collections (`classList[0]`,
+HTMLCollection as an array); ElementInternals and form-associated
+elements (~85); layout the runner does not do (`elementFromPoint`,
+offsets; ~100); `moveBefore` (~115); `document.open()` on the page's own
+document (deliberately refused).
+
+*Lessons.*
+- A test harness is a client of the error path: until uncaught
+  exceptions reached the window, tests "passed" whose assertions threw.
+  Wire the reporting before trusting a pass count.
+- One missing factory (`createCDATASection`) in a shared fixture can
+  hide a directory: 140 of 27,000 Range subtests ran. Read a directory's
+  harness errors before its failures.
+- State that belongs to a node must live on the node. The wrapper is a
+  cache the collector may drop; a shadow root's init on its wrapper
+  vanished with it.
+- A wall clock in a test loop makes the counts the machine's; a clock
+  that moves a microsecond per read gives spin loops their progress and
+  every run the same numbers.
 
 
 ## Distribution: the fabric

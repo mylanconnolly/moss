@@ -2603,6 +2603,37 @@ not fix, each verified by reading:
   bar). A page's `Date.now` is not the wall clock (the page domain's counts
   from boot, webshot's fake one from the epoch), so Reddit's "time ago"
   reads "58 years".
+- **The DOM-and-script layer against WPT, what still fails (2026-12-17;
+  DESIGN, "WPT's script tests on the host").** `zig build wpt` passes
+  43,888 of 57,144 subtests over thirteen directories with no crash or
+  hang (floors in `tools/testdata/web/wpt-testharness.txt`). Left, by
+  the feature each needs, with its failing subtests: **XML documents and
+  namespaces** — an XML parser (`.xhtml` tests skipped, 53 files; XML
+  and XHTML documents loaded in frames), prefixed elements and
+  attributes in a namespace (`setAttributeNS` with one is refused),
+  `createDocument` content types, `XMLSerializer` (~1,550 in dom/nodes
+  and domparsing); **documents a script makes are never freed**
+  (`createHTMLDocument`, `new Document`, `DOMParser`: their arenas live
+  as long as the page; the Range-mutations files make four a test and
+  fill the 64 MB bookkeeping heap — 9 dom/ranges files incomplete; a
+  site that parses many snippets would too); **attribute nodes and
+  NamedNodeMap** (`createAttribute`, `attributes`, ~460); **live,
+  indexed collections** (`classList[0]`, an HTMLCollection is an array
+  here; dom/collections 40, Element-classlist 55); **a custom element
+  registry per frame realm and node identity across documents**
+  (adoption copies the nodes, so `adoptedCallback` and a frame's
+  `customElements` tests fail, ~180, and define.html's 50 run in an
+  iframe); **customized built-ins** (`is=`, ~380); **scoped custom
+  element registries** (`new CustomElementRegistry`, ~320);
+  **ElementInternals and form-associated custom elements** (~85);
+  **`moveBefore`** (~115); **`unhandledrejection`** (logged, not
+  fired); **layout in the runner** (`elementFromPoint`, offsets,
+  `caretPositionFromPoint`, ~100: the runner has no layout); the
+  **streaming and positional HTML insertion proposals**
+  (`domparsing/tentative`, ~1,050) and **`<template for>`** partial
+  updates (~490), both proposals; timestamps are not coarsened to 5 µs;
+  `document.open()` on the page's own document stays refused (a page
+  is never blown away here).
 - **Fidelity against Chrome, measured (2026-12-15; DESIGN, "A
   reference browser was on the machine all day" and "Fidelity against
   Chrome, the first list worked down").** `tools/webref` compares
@@ -6935,6 +6966,31 @@ What medit has that the Editor does not, after the editing core
   class's name bound after its static fields (Angular never booted)
   and a `return` through a `finally` that kept the try block's
   environment (Angular's component factory panicked).
+- ✅ **WPT's script tests run on the host, with floors (2026-12-17).**
+  `tools/fetch-wpt.sh testharness` fetches thirteen directories of WPT's
+  testharness tests at the reftests' pin (sparse and shallow, 15 MB,
+  never vendored), and `zig build wpt` (`tools/wpt.zig`) runs each file
+  in a child process — the document on a heapalloc heap as on the
+  board, files served through the page host's hooks, our own
+  testharnessreport.js, a deterministic fake clock — and asserts per
+  directory floors in `tools/testdata/web/wpt-testharness.txt` (a step
+  of its own, like test262). The first run: 6,054 subtests, 9 files
+  crashed and 3 hung; now 43,888 and none, and custom elements, shadow
+  DOM, events, the script and template elements and DOM parsing run
+  clean under `WPT_GC_STRESS=1`. Crashes it found: a selector escape
+  past U+10FFFF (an overflow), `document.write` into another document
+  (an index past the store), a module graph linked past a failed load,
+  `child.after()` with its own siblings (a sibling cycle), a
+  MutationObserver with no `attributeFilter` (an endless loop). Then:
+  uncaught exceptions reach the window's error event (a test's thrown
+  assertion had passed), declarative shadow DOM's script side
+  (`getHTML`, `setHTMLUnsafe`, `parseHTMLUnsafe`; a root's init moved
+  off its wrapper), script types and `import()` from inline scripts,
+  event flags and passive listeners, DOMExceptions, node constructors,
+  CDATA sections and processing instructions (every Range test's
+  fixture needs them: dom/ranges 140 -> 24,380), clones that copy a
+  template's contents, weak live ranges (DESIGN, "WPT's script tests on
+  the host").
 
 - ✅ **Web components: custom elements, inserted scripts, shadow trees
   (2026-12-17).** Reddit's front page, saved by the owner and rendered

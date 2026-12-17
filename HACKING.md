@@ -649,6 +649,28 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   beside the UCD. `zig build test262 -- test/language test/built-ins
   test/annexB` asserts the floors in `tools/test262.zig`.
 
+- The page engine's DOM-and-script layer (`lib/web/script.zig` and the
+  DOM, parser and selectors under it) against WPT's testharness tests:
+  `tools/fetch-wpt.sh testharness` fetches them once (a sparse, shallow
+  checkout at the pin, 15 MB, into `tools/testdata/wpt-th`, ignored),
+  then `zig build wpt` runs the thirteen directories it fetched and
+  checks the floors in `tools/testdata/web/wpt-testharness.txt` (~15 s
+  on the Framework; `zig build wpt -- shadow-dom dom/events` for some).
+  Each file runs in a child process with a fake clock, so a crash or a
+  hang is one file's (`crashed`, `hung` — a hang prints the scripts'
+  frames). `WPT_VERBOSE=1` lists every failing subtest with its message
+  (`=2` adds skips and each file's script errors), `WPT_FILTER=s` runs
+  the paths containing `s`, `WPT_JOBS=n` sets the parallelism, and
+  `zig-out/bin/wpt --one dom/nodes/x.html 60` runs one file in the
+  foreground (`WPT_CHILD_VERBOSE=1` prints its console). A page of your
+  own under `tools/testdata/wpt-th/scratch/` is served like any test —
+  the fastest way to ask the engine a question. `WPT_GC_STRESS=1`
+  collects at every allocation and reclaims the document between every
+  two tasks (~8.5 min for six directories); there only a
+  crash fails the run. When a fix raises a directory's count, raise its
+  floor to the number printed in the same commit; a floor never goes
+  down without a sentence in ROADMAP saying why.
+
 - A slow window, measured: boot with `debug=term` (the `terminal` row
   does) and the Terminal logs one `term: burst` line for each burst of
   output — writes, renders, frames, KB of damage, rows and cells
