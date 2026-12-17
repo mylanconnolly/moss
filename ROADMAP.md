@@ -2499,6 +2499,14 @@ not fix, each verified by reading:
   …`, the scroll's commits and relayouts, `gui: action … waited for the
   pages …, commit …`) say which of these is the board's next cost.
 
+- **A desktop that runs out of frames (2026-12-17).** The x86_64
+  browser drill's machine (512 MB, 413 usable, 277 free after boot)
+  ran out of physical frames with three slow downloads, two tabs and a
+  Save dialog open: the compositor's surface was refused and the
+  download reported "the Save dialog was cancelled", which it was not.
+  The drill rows have 768 MB now. Owed: say "out of memory" when a
+  dialog's surface is refused, and an account of where a browser
+  desktop's 270 MB goes (the 82 MB boot image is kept whole in RAM).
 - **Scripts that fail silently, and a control's default value
   (2026-12-17; DESIGN, "A site's entry page that awaits, fills a form
   and submits").** ~~A promise rejected with no handler prints
