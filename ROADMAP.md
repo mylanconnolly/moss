@@ -2494,9 +2494,9 @@ not fix, each verified by reading:
 
 - **Scripts that fail silently, and a control's default value
   (2026-12-17; DESIGN, "A site's entry page that awaits, fills a form
-  and submits").** A promise rejected with no handler prints nothing:
-  report it (`unhandledrejection`, and a log line) once the microtask
-  queue drains. An input's live value is its `value` attribute, so
+  and submits").** ~~A promise rejected with no handler prints
+  nothing~~ (said in the log once the jobs drain, 2026-12-17; the
+  `unhandledrejection` event itself is not fired yet). An input's live value is its `value` attribute, so
   `defaultValue` and `form.reset()` lose the markup's value once it is
   changed: keep the live value apart from the attribute in the DOM
   (not on the script wrapper), read by paint, the page host and

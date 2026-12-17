@@ -145,7 +145,17 @@ pub fn rejectPromise(vm: *Vm, promise: Value, reason: Value) Error!void {
     d.fulfill_reactions = Value.undefined_;
     d.reject_reactions = Value.undefined_;
     d.state = 2;
+    // Rejected with nobody listening yet: remembered, and reported by
+    // the embedder once the job queue drains if still nobody is.
+    if (!d.is_handled and vm.track_rejections and vm.rejected.items.len < 64) try vm.rejected.append(vm.meta, promise);
     try triggerReactions(vm, reactions, reason);
+}
+
+/// The reason of a rejected promise nobody handled (HostPromiseRejectionTracker's
+/// "reject" with no later "handle"), or null.
+pub fn unhandledReason(promise: Value) ?Value {
+    const d = data(promise);
+    return if (d.state == 2 and !d.is_handled) d.result else null;
 }
 
 fn triggerReactions(vm: *Vm, reactions: Value, argument: Value) Error!void {

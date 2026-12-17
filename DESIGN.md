@@ -21842,8 +21842,12 @@ submits it`):
 *Residuals.* `defaultValue` and `getAttribute('value')` follow the live
 value (they did already for typed text), so `form.reset()` cannot
 restore the markup's value after a script or the user changed it. A
-promise rejected with nobody listening is still silent: the second
-fault threw a TypeError inside the async listener and no line said so.
+promise rejected with nobody listening was silent (the second fault
+threw a TypeError inside the async listener and no line said so): the
+engine now remembers a promise rejected while unhandled
+(`Vm.track_rejections`), and the page reports those still unhandled
+when the job queue drains, as it does an uncaught error. The
+`unhandledrejection` event is not fired.
 
 *Lessons.*
 - A site that shows only its logo is running a script that stopped.

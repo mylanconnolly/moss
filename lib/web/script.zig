@@ -918,6 +918,7 @@ pub const Page = struct {
         p.* = .{ .vm = vm, .doc = doc, .main_doc = doc, .a = a, .host = host };
         try p.docs.append(a, .{ .doc = doc, .arena = null, .is_html = true, .owner = null, .view = Value.undefined_, .url = "" });
         vm.host_data = p;
+        vm.track_rejections = true;
         vm.embedder_roots = .{ .ctx = p, .trace = trace };
         vm.on_budget = budgetHook;
         vm.dom_finalizer = domFinalizer;
@@ -1938,6 +1939,12 @@ pub const Page = struct {
 
     fn runJobs(p: *Page) void {
         p.vm.runJobs() catch |e| p.reportError(e, "a promise job");
+        // A promise rejected and left so: said, as an uncaught error is
+        // (a TypeError inside an async listener was silent, 2026-12-17).
+        while (p.vm.takeUnhandled()) |reason| {
+            p.vm.exception = reason;
+            p.reportError(error.Exception, "a promise nobody handled");
+        }
     }
 
     fn reportError(p: *Page, e: Error, where: []const u8) void {
@@ -8951,6 +8958,28 @@ test "script: a page that fills a hidden form on DOMContentLoaded and submits it
         }
     };
     try std.testing.expect(found);
+}
+
+test "script: a promise rejected and left so is reported, a handled one is not" {
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  document.addEventListener('DOMContentLoaded', async function () { await 1; undefinedFunction(); });
+        \\  Promise.reject(new Error('tended')).catch(function () {});
+        \\  var late = Promise.reject(new Error('late')); setTimeout(function () { late.catch(function () {}); }, 0);
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    var said: usize = 0;
+    var listener = false;
+    for (tp.host.lines.items) |c| said += @intFromBool(c == '\n');
+    listener = std.mem.indexOf(u8, tp.host.lines.items, "undefinedFunction") != null;
+    try std.testing.expect(listener);
+    try std.testing.expect(std.mem.indexOf(u8, tp.host.lines.items, "a promise nobody handled") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tp.host.lines.items, "Error: tended") == null);
+    // One not handled by the time the jobs drain is said, as browsers do.
+    try std.testing.expect(std.mem.indexOf(u8, tp.host.lines.items, "Error: late") != null);
+    try std.testing.expect(said >= 1);
 }
 
 test "script: forms fire submit, input and change, and a script can submit or reset one" {

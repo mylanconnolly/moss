@@ -261,6 +261,10 @@ pub const Vm = struct {
     /// KeepDuringJob: WeakRef targets made or read in this job (roots
     /// until the job ends).
     kept: std.ArrayList(Value) = .empty,
+    /// Promises rejected while unhandled (when `track_rejections`): the
+    /// embedder takes them after the jobs drain (`takeUnhandled`).
+    rejected: std.ArrayList(Value) = .empty,
+    track_rejections: bool = false,
     /// A collection moved a finalization cell to its registry's ready
     /// list: the cleanup callbacks run once the job queue drains.
     cleanup_pending: bool = false,
@@ -420,6 +424,7 @@ pub const Vm = struct {
         vm.realms.deinit(vm.meta);
         vm.weak_objects.deinit(vm.meta);
         vm.kept.deinit(vm.meta);
+        vm.rejected.deinit(vm.meta);
         vm.symbol_registry.deinit(vm.meta);
         vm.frames.deinit(vm.meta);
         vm.handlers.deinit(vm.meta);
@@ -554,6 +559,7 @@ pub const Vm = struct {
     fn traceRoots(ctx: *anyopaque, m: *heap.Marker) void {
         const vm: *Vm = @ptrCast(@alignCast(ctx));
         for (vm.kept.items) |v| m.markValue(v);
+        for (vm.rejected.items) |v| m.markValue(v);
         vm.strings.markRoots(m);
         vm.objects.markRoots(m);
         realm.traceShared(vm, m);
@@ -1997,6 +2003,15 @@ pub const Vm = struct {
             if (!vm.cleanup_pending) break;
             try builtins.weakref.runCleanups(vm);
         }
+    }
+
+    /// The next promise that was rejected and is still unhandled, with
+    /// its reason; null when none is left. Call after `runJobs`.
+    pub fn takeUnhandled(vm: *Vm) ?Value {
+        while (vm.rejected.pop()) |pr| {
+            if (builtins.promise.unhandledReason(pr)) |reason| return reason;
+        }
+        return null;
     }
 
     // ---------------------------------------------------- iteration
