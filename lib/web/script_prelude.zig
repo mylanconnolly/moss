@@ -314,6 +314,13 @@ pub const source =
     \\  ed('attachShadow', function (init) { var host = this; var root = document.createDocumentFragment(); root.host = host; root.mode = (init && init.mode) || 'open'; root.innerHTML = ''; root.adoptedStyleSheets = []; root.getElementById = function (id) { return root.querySelector('#' + id); }; if (root.mode === 'open') def(host, 'shadowRoot', root); return root; });
     \\  ed('checkVisibility', function () { return true; });
     \\  ed('scrollIntoViewIfNeeded', function () { this.scrollIntoView(); });
+    \\  // ARIA's reflected attributes (ARIA §10.1 AriaMixin): `role` and
+    \\  // `ariaX` read and write `aria-x`, null when it is absent.
+    \\  ['role', 'ariaAtomic', 'ariaAutoComplete', 'ariaBrailleLabel', 'ariaBrailleRoleDescription', 'ariaBusy', 'ariaChecked', 'ariaColCount', 'ariaColIndex', 'ariaColIndexText', 'ariaColSpan', 'ariaCurrent', 'ariaDescription', 'ariaDisabled', 'ariaExpanded', 'ariaHasPopup', 'ariaHidden', 'ariaInvalid', 'ariaKeyShortcuts', 'ariaLabel', 'ariaLevel', 'ariaLive', 'ariaModal', 'ariaMultiLine', 'ariaMultiSelectable', 'ariaOrientation', 'ariaPlaceholder', 'ariaPosInSet', 'ariaPressed', 'ariaReadOnly', 'ariaRelevant', 'ariaRequired', 'ariaRoleDescription', 'ariaRowCount', 'ariaRowIndex', 'ariaRowIndexText', 'ariaRowSpan', 'ariaSelected', 'ariaSetSize', 'ariaSort', 'ariaValueMax', 'ariaValueMin', 'ariaValueNow', 'ariaValueText'].forEach(function (k) {
+    \\    if (k in E) return;
+    \\    var a = k === 'role' ? 'role' : 'aria-' + k.slice(4).toLowerCase();
+    \\    Object.defineProperty(E, k, { configurable: true, enumerable: true, get: function () { return this.getAttribute(a); }, set: function (v) { if (v === null) this.removeAttribute(a); else this.setAttribute(a, v); } });
+    \\  });
     \\  var HE = HTMLElement.prototype;
     \\  // dataset: the data-* attributes as a live map, camelCase to kebab.
     \\  if (!('dataset' in HE)) {

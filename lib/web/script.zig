@@ -278,6 +278,8 @@ pub const interfaces = [_]Iface{
         .{ .name = "createElementNS", .len = 2, .f = createElementNS },
         .{ .name = "createTextNode", .len = 1, .f = createTextNode },
         .{ .name = "createComment", .len = 1, .f = createComment },
+        .{ .name = "createCDATASection", .len = 1, .f = createCDATASection },
+        .{ .name = "createProcessingInstruction", .len = 2, .f = createProcessingInstruction },
         .{ .name = "createDocumentFragment", .f = createDocumentFragment },
         .{ .name = "createEvent", .len = 1, .f = createEvent },
         .{ .name = "createNodeIterator", .len = 1, .f = createNodeIterator },
@@ -395,6 +397,10 @@ pub const interfaces = [_]Iface{
         .{ .name = "createContextualFragment", .len = 1, .f = rangeCreateContextualFragment },
     } },
     .{ .name = "Comment", .parent = "CharacterData", .constructible = true },
+    .{ .name = "CDATASection", .parent = "Text" },
+    .{ .name = "ProcessingInstruction", .parent = "CharacterData", .attrs = &.{
+        .{ .name = "target", .get = getPiTarget },
+    } },
     .{ .name = "Element", .parent = "Node", .attrs = &parent_attrs ++ [_]Attr{
         .{ .name = "tagName", .get = getTagName },
         .{ .name = "localName", .get = getLocalName },
@@ -797,6 +803,8 @@ const I = struct {
     const doctype = ifaceIndex("DocumentType");
     const text = ifaceIndex("Text");
     const comment = ifaceIndex("Comment");
+    const cdata = ifaceIndex("CDATASection");
+    const pi = ifaceIndex("ProcessingInstruction");
     const element = ifaceIndex("Element");
     const html_element = ifaceIndex("HTMLElement");
     const input = ifaceIndex("HTMLInputElement");
@@ -1845,8 +1853,8 @@ pub const Page = struct {
             .document => I.document,
             .fragment => if (n.shadow != null) I.shadow_root else I.fragment,
             .doctype => I.doctype,
-            .text => I.text,
-            .comment => I.comment,
+            .text => if (isCdata(n)) I.cdata else I.text,
+            .comment => if (isPi(n)) I.pi else I.comment,
             .element => if (n.namespace == .svg) svgInterfaceFor(n.name) else if (n.namespace != .html or !p.isHtmlDoc()) I.element else htmlInterfaceFor(n.name),
         };
         const o = try p.vm.objects.create(p.protosOf()[k].asValue(), .dom, @sizeOf(Slot));
@@ -4184,8 +4192,7 @@ fn cloneSubtree(p: *Page, id: NodeId, deep: bool) Error!NodeId {
             ceTryUpgrade(p, e);
             break :blk e;
         },
-        .text => try doc.createText(n.text.items),
-        .comment => try doc.createComment(n.text.items),
+        .text, .comment => try copyCharacterData(doc, n),
         .fragment => try doc.createFragment(),
         .doctype => blk: {
             const dt = try doc.createDoctype(try doc.a.dupe(u8, n.name), if (n.public_id) |x| try doc.a.dupe(u8, x) else null, if (n.system_id) |x| try doc.a.dupe(u8, x) else null);
@@ -4281,8 +4288,7 @@ fn adopt(p: *Page, from: *const dom.Document, id: NodeId) Error!NodeId {
             doc.node(e).flags.owns_strings = true; // every string above is this node's
             break :blk e;
         },
-        .text => try doc.createText(n.text.items),
-        .comment => try doc.createComment(n.text.items),
+        .text, .comment => try copyCharacterData(doc, n),
         .doctype => try doc.createDoctype(try doc.a.dupe(u8, n.name), if (n.public_id) |x| try doc.a.dupe(u8, x) else null, if (n.system_id) |x| try doc.a.dupe(u8, x) else null),
         else => try doc.createFragment(),
     };
@@ -4511,14 +4517,80 @@ fn dispatchEventNative(vm: *Vm, this: Value, args: []const Value, _: Value) Erro
 
 fn getNodeType(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const id = try thisNode(vm, this);
-    return Value.fromInt(switch (pageOf(vm).doc.get(id).kind) {
+    const n = pageOf(vm).doc.get(id);
+    return Value.fromInt(switch (n.kind) {
         .element => 1,
-        .text => 3,
-        .comment => 8,
+        .text => if (isCdata(n)) 4 else 3,
+        .comment => if (isPi(n)) 7 else 8,
         .document => 9,
         .doctype => 10,
         .fragment => 11,
     });
+}
+
+/// A CDATA section is a text node named `#cdata-section`, a processing
+/// instruction a comment named by its target: the node record's name
+/// is otherwise unused for both, and each is its kind's subclass
+/// everywhere but the node type, the name and the serialization.
+const cdata_name = "#cdata-section";
+fn isCdata(n: *const dom.Node) bool {
+    return n.kind == .text and n.name.ptr == cdata_name.ptr;
+}
+fn isPi(n: *const dom.Node) bool {
+    return n.kind == .comment and n.name.len > 0;
+}
+
+/// A copy of a text or comment node in `doc`, a CDATA section or a
+/// processing instruction staying one.
+fn copyCharacterData(doc: *dom.Document, n: *const dom.Node) Error!NodeId {
+    if (n.kind == .text) {
+        const id = try doc.createText(n.text.items);
+        if (isCdata(n)) doc.node(id).name = cdata_name;
+        return id;
+    }
+    const id = try doc.createComment(n.text.items);
+    if (isPi(n)) {
+        doc.node(id).name = try doc.a.dupe(u8, n.name);
+        doc.node(id).flags.owns_strings = true;
+    }
+    return id;
+}
+
+fn getPiTarget(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const id = try thisNode(vm, this);
+    return jsStr(vm, pageOf(vm).doc.get(id).name);
+}
+
+/// `createCDATASection(data)` (DOM §4.5): not in an HTML document, and
+/// never holding `]]>`.
+fn createCDATASection(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    _ = try thisNode(vm, this);
+    if (p.isHtmlDoc()) return throwDom(vm, .NotSupportedError, "createCDATASection: not in an HTML document");
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const data = try strArg(vm, arg(args, 0), sc.a());
+    if (std.mem.indexOf(u8, data, "]]>") != null) return throwDom(vm, .InvalidCharacterError, "createCDATASection: the data holds ]]>");
+    const id = try p.doc.createText(data);
+    p.doc.node(id).name = cdata_name;
+    return p.wrapValue(id);
+}
+
+/// `createProcessingInstruction(target, data)` (DOM §4.5): a valid name
+/// for the target, and data without `?>`.
+fn createProcessingInstruction(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    _ = try thisNode(vm, this);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const target = try strArg(vm, arg(args, 0), sc.a());
+    try checkName(vm, target, false);
+    const data = try strArg(vm, arg(args, 1), sc.a());
+    if (std.mem.indexOf(u8, data, "?>") != null) return throwDom(vm, .InvalidCharacterError, "createProcessingInstruction: the data holds ?>");
+    const id = try p.doc.createComment(data);
+    p.doc.node(id).name = try p.doc.a.dupe(u8, target);
+    p.doc.node(id).flags.owns_strings = true; // the target is its copy
+    return p.wrapValue(id);
 }
 
 fn getNodeName(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
@@ -4529,8 +4601,8 @@ fn getNodeName(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     defer sc.deinit();
     return switch (n.kind) {
         .element => jsStr(vm, if (n.namespace == .html and p.isHtmlDoc()) try upperName(n.name, sc.a()) else n.name),
-        .text => jsStr(vm, "#text"),
-        .comment => jsStr(vm, "#comment"),
+        .text => jsStr(vm, if (isCdata(n)) "#cdata-section" else "#text"),
+        .comment => jsStr(vm, if (isPi(n)) n.name else "#comment"),
         .document => jsStr(vm, "#document"),
         .doctype => jsStr(vm, n.name),
         .fragment => jsStr(vm, "#document-fragment"),
@@ -11716,6 +11788,51 @@ test "script: cloneNode copies a template's contents, a clonable shadow root, an
     const out = tp.page.evalText("result", std.testing.allocator).?;
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualStrings("<b>in</b>,0,<i>sh</i>,,9,false,SCRIPT,true", out);
+}
+
+test "script: CDATA sections and processing instructions are nodes of their own types" {
+    // WPT dom/common.js builds its ranges' fixtures with
+    // createCDATASection and createProcessingInstruction: every Range
+    // test file stopped there (dom/ranges, 140 subtests of ~27,000).
+    const tp = try TestPage.open(
+        \\<body><p id=p></p><script>
+        \\  var x = new Document(), p = document.getElementById('p');
+        \\  var c = x.createCDATASection('12'), pi = x.createProcessingInstruction('t', 'd d');
+        \\  p.appendChild(c); p.append('34'); p.appendChild(pi);
+        \\  var errs = [];
+        \\  try { document.createCDATASection('a'); } catch (e) { errs.push(e.name); }
+        \\  try { x.createCDATASection(']]>'); } catch (e) { errs.push(e.name); }
+        \\  try { x.createProcessingInstruction('t', '?>'); } catch (e) { errs.push(e.name); }
+        \\  var cc = c.cloneNode(), pc = pi.cloneNode();
+        \\  window.result = [c.nodeType, c.nodeName, c instanceof Text, c instanceof CDATASection, pi.nodeType, pi.nodeName, pi.target, pi.data, p.textContent, p.innerHTML, cc.nodeType, pc.target, errs].join('|');
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    tp.vm.heap.collect();
+    _ = tp.page.reclaim();
+    const out = tp.page.evalText("result", std.testing.allocator).?;
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("4|#cdata-section|true|true|7|t|t|d d|1234|1234<?t d d>|4|t|NotSupportedError,InvalidCharacterError,InvalidCharacterError", out);
+}
+
+test "script: role and the aria properties reflect their attributes" {
+    // WPT custom-elements/reactions/AriaMixin-*-attributes.html: a custom
+    // element hears attributeChanged when `ariaLabel` is set.
+    const tp = try TestPage.open(
+        \\<body><div id=d aria-hidden=true></div><script>
+        \\  var d = document.getElementById('d');
+        \\  d.ariaLabel = 'name'; d.role = 'button';
+        \\  var before = d.ariaPressed;
+        \\  d.ariaHidden = null;
+        \\  window.result = [d.getAttribute('aria-label'), d.getAttribute('role'), before, d.hasAttribute('aria-hidden'), d.ariaValueNow].join();
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    const out = tp.page.evalText("result", std.testing.allocator).?;
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("name,button,,false,", out);
 }
 
 test "script: a module graph that failed to load fails again for the next graph sharing a module" {

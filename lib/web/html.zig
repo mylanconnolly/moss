@@ -2308,6 +2308,16 @@ fn serializeNode(a: std.mem.Allocator, doc: *const Document, id: NodeId, opts: S
             try out.append(a, '>');
         },
         .comment => {
+            // A comment with a name is a processing instruction (a
+            // script's createProcessingInstruction): `<?target data>`.
+            if (n.name.len > 0) {
+                try out.appendSlice(a, "<?");
+                try out.appendSlice(a, n.name);
+                try out.append(a, ' ');
+                try out.appendSlice(a, n.text.items);
+                try out.append(a, '>');
+                return;
+            }
             try out.appendSlice(a, "<!--");
             try out.appendSlice(a, n.text.items);
             try out.appendSlice(a, "-->");

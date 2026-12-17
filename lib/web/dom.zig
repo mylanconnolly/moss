@@ -219,7 +219,8 @@ pub const Document = struct {
             const n = d.node(id);
             if (n.flags.freed) continue;
             if (n.flags.owns_strings) {
-                if (n.kind == .element or n.kind == .doctype) d.a.free(n.name);
+                // A processing instruction (a comment with a name) owns its target.
+                if (n.kind == .element or n.kind == .doctype or (n.kind == .comment and n.name.len > 0)) d.a.free(n.name);
                 for (n.attrs.items) |at| {
                     d.a.free(at.name);
                     d.a.free(at.value);
