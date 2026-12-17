@@ -6,9 +6,10 @@
 //! (2026-09-28): `URL` and `URLSearchParams` over the native parser,
 //! `performance`, base64, text encoding, `Headers`/`Request`/
 //! `Response`, `AbortController`, `Blob`/`File`/`FormData`,
-//! `DOMParser`, the observers (an intersection observer reports every
-//! target visible once, so lazy pictures load; a resize observer
-//! reports the box once), `crypto`, a `WebSocket` and a `Worker` that
+//! `DOMParser`, the observers for a frame's window (the page's own has
+//! the real ones, `observers.zig`; a frame is not laid out, so nothing in
+//! it is in view and nothing has a size), `crypto`, a `WebSocket` and a
+//! `Worker` that
 //! never come up, `Image`/`Audio`/`Option`, `CSS`, `screen`, the
 //! navigator's and the document's remaining members (`cookie` as an
 //! in-memory jar, `currentScript`, `fonts`), `Element.animate`, and
@@ -182,11 +183,12 @@ pub const source =
     \\    def(g, 'requestIdleCallback', function (cb, o) { return setTimeout(function () { cb({ didTimeout: false, timeRemaining: function () { return 50; } }); }, (o && o.timeout) ? Math.min(o.timeout, 1) : 1); });
     \\    def(g, 'cancelIdleCallback', function (id) { clearTimeout(id); });
     \\  }
-    \\  // Observers: an intersection observer reports everything visible once
-    \\  // (lazy pictures load), a resize observer reports the box once.
+    \\  // Observers, for a frame's window (the page's own has the real ones):
+    \\  // its document is not laid out, so a target's first observation says
+    \\  // it is not in view, and none has a size a resize observer reports.
     \\  if (miss('IntersectionObserver')) {
     \\    var IO = function IntersectionObserver(cb, o) { this._cb = cb; this.root = (o && o.root) || null; this.rootMargin = (o && o.rootMargin) || '0px'; this.thresholds = [0]; this._t = []; };
-    \\    IO.prototype = { constructor: IO, observe: function (el) { if (this._t.indexOf(el) >= 0) return; this._t.push(el); var s = this; setTimeout(function () { if (s._t.indexOf(el) < 0) return; var r = el.getBoundingClientRect(); s._cb([{ target: el, isIntersecting: true, intersectionRatio: 1, time: performance.now(), boundingClientRect: r, intersectionRect: r, rootBounds: null }], s); }, 0); }, unobserve: function (el) { this._t = this._t.filter(function (x) { return x !== el; }); }, disconnect: function () { this._t = []; }, takeRecords: function () { return []; } };
+    \\    IO.prototype = { constructor: IO, observe: function (el) { if (this._t.indexOf(el) >= 0) return; this._t.push(el); var s = this; setTimeout(function () { if (s._t.indexOf(el) < 0) return; var z = { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }; s._cb([{ target: el, isIntersecting: false, intersectionRatio: 0, time: performance.now(), boundingClientRect: z, intersectionRect: z, rootBounds: null }], s); }, 0); }, unobserve: function (el) { this._t = this._t.filter(function (x) { return x !== el; }); }, disconnect: function () { this._t = []; }, takeRecords: function () { return []; } };
     \\    def(g, 'IntersectionObserver', IO);
     \\    var IOE = function IntersectionObserverEntry() {};
     \\    // A site decides whether to load its polyfill by these names on the prototype.
@@ -213,7 +215,7 @@ pub const source =
     \\  }
     \\  if (miss('ResizeObserver')) {
     \\    var RO = function ResizeObserver(cb) { this._cb = cb; this._t = []; };
-    \\    RO.prototype = { constructor: RO, observe: function (el) { if (this._t.indexOf(el) >= 0) return; this._t.push(el); var s = this; setTimeout(function () { if (s._t.indexOf(el) < 0) return; var r = el.getBoundingClientRect(); var sz = [{ inlineSize: r.width, blockSize: r.height }]; s._cb([{ target: el, contentRect: r, borderBoxSize: sz, contentBoxSize: sz, devicePixelContentBoxSize: sz }], s); }, 0); }, unobserve: function (el) { this._t = this._t.filter(function (x) { return x !== el; }); }, disconnect: function () { this._t = []; } };
+    \\    RO.prototype = { constructor: RO, observe: function (el) { if (this._t.indexOf(el) < 0) this._t.push(el); }, unobserve: function (el) { this._t = this._t.filter(function (x) { return x !== el; }); }, disconnect: function () { this._t = []; } };
     \\    def(g, 'ResizeObserver', RO);
     \\  }
     \\  if (miss('PerformanceObserver')) { var PO = function PerformanceObserver() {}; PO.prototype = { observe: function () {}, disconnect: function () {}, takeRecords: function () { return []; } }; PO.supportedEntryTypes = []; def(g, 'PerformanceObserver', PO); }

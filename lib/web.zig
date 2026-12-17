@@ -36,6 +36,8 @@ pub const damage = @import("web/damage.zig");
 pub const fonts = @import("web/fonts.zig");
 pub const store = @import("web/store.zig");
 pub const script = @import("web/script.zig");
+pub const observers = @import("web/observers.zig");
+pub const boxes = @import("web/boxes.zig");
 pub const agent = @import("web/agent.zig");
 pub const animate = @import("web/animate.zig");
 pub const https_first = @import("web/https_first.zig");
@@ -55,6 +57,8 @@ test {
     _ = media;
     _ = style;
     _ = script;
+    _ = observers;
+    _ = boxes;
     _ = agent;
     _ = layout;
     _ = store;

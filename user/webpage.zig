@@ -619,7 +619,7 @@ fn runScripts(doc: *dom.Document) void {
     // The bindings cascade a frame's document themselves (the page lays
     // out only its own): they need the user-agent sheet, parsed once.
     _ = uaSheet(env());
-    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .request = scriptRequest, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .focused = scriptFocused, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock }) catch {
+    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .boxes = scriptBoxes, .request = scriptRequest, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .focused = scriptFocused, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock }) catch {
         _ = usys.warn(glog, "webpage: the bindings did not fit");
         return;
     };
@@ -654,6 +654,59 @@ fn afterScript() void {
     }
     scheduleWake();
     runPendingNavigation();
+}
+
+/// A layout or a scroll since the observers were last updated: the
+/// serve loop's turn ends with their update (`renderObservers`), once
+/// however many layouts and scroll steps the command made.
+var observers_owed = false;
+/// Where the observed elements' boxes are in the current layout (in the
+/// layout arena, so gone with it; `costs.relayouts` names the layout).
+var box_cache: web.boxes.Cache = .{};
+/// What the observer updates cost, said on the `idle` after them.
+var obs_stats: struct { updates: u64 = 0, us: u64 = 0, worst_us: u64 = 0, targets: u64 = 0 } = .{};
+
+/// The observers ask where their targets are: from the layout as it is
+/// (laid out first only when a script changed the document since, as for
+/// `getBoundingClientRect` — which within the update happens only after
+/// a resize observer's callback did).
+fn scriptBoxes(_: *anyopaque, q: []const script.BoxQuery, out: []script.BoxAnswer) void {
+    if (scripts_up and scripts.takeDirty()) forcedRelayout();
+    const l = page.layout orelse return;
+    const s = zoomScale();
+    box_cache.answer(layoutArena(), l, costs.relayouts, .{ .scroll_y = page.scroll_y, .scale = s, .width = @as(f64, @floatFromInt(vw)) / s, .height = @as(f64, @floatFromInt(vh)) / s }, q, out);
+}
+
+/// A rendering opportunity's observer step (HTML's "update the
+/// rendering"): the resize observers' loop and the intersection
+/// observations, over the layout the command just made or scrolled.
+/// What a resize observer's callback changed is laid out and painted
+/// here; an intersection observer's entries go to a task (a wake).
+fn renderObservers() void {
+    observers_owed = false;
+    if (!scripts_up or !scripts.observing()) return;
+    const t = usys.cycles();
+    scripts.updateObservers();
+    if (scripts.takeDirty()) relayout(sheetsStale()) else if (paint_owed) {
+        paint_owed = false;
+        paintAll();
+    }
+    observers_owed = false;
+    const us = usSince(t);
+    obs_stats.updates += 1;
+    obs_stats.us += us;
+    obs_stats.worst_us = @max(obs_stats.worst_us, us);
+    obs_stats.targets = scripts.obs.targets;
+    scheduleWake();
+    runPendingNavigation();
+}
+
+fn sayObserverStats() void {
+    const st = obs_stats;
+    obs_stats = .{};
+    if (st.updates == 0) return;
+    var line: [192]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: observers updated {d} times for {d} targets: {d} us each (worst {d})", .{ st.updates, st.targets, st.us / st.updates, st.worst_us }) catch "webpage: observers updated");
 }
 
 /// What the rules dropped when the sheets were last read wait for (a
@@ -2183,6 +2236,7 @@ fn setContainerScroll(node: dom.NodeId, top: f64) void {
 /// layout of the moment allows.
 fn applyContainerScrolls() void {
     const l = page.layout orelse return;
+    observers_owed = true;
     l.has_scrolled = false;
     for (page.scrolls[0..page.n_scrolls]) |*s| {
         const bid = boxOfNode(l, s.node) orelse continue;
@@ -2384,6 +2438,7 @@ fn scrollTo(y_in: f64) bool {
     const y = @floor(@min(max_y, @max(0, y_in)));
     if (y == page.scroll_y) return false;
     page.scroll_y = y;
+    observers_owed = true;
     return true;
 }
 
@@ -3523,6 +3578,7 @@ fn serve() noreturn {
             .idle => {
                 const scrolled = scroll_stats.steps > 0;
                 sayScrollStats();
+                sayObserverStats();
                 // The content moved under the pointer: what it is over
                 // is found once, now the scroll is over (`pointer`).
                 if (scrolled or hover_stale) {
@@ -3550,6 +3606,9 @@ fn serve() noreturn {
             .traverse => |t| traverse(@bitCast(t.delta)),
             else => {},
         }
+        // The turn's rendering opportunity, for the observers: once the
+        // command's layouts and scroll steps are done.
+        if (observers_owed or (scripts_up and scripts.observersWanted())) renderObservers();
     }
 }
 

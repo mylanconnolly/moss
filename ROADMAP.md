@@ -2603,6 +2603,20 @@ not fix, each verified by reading:
   bar). A page's `Date.now` is not the wall clock (the page domain's counts
   from boot, webshot's fake one from the epoch), so Reddit's "time ago"
   reads "58 years".
+- **What the observers leave (2026-12-17; DESIGN, "The page reads its
+  own layout").** Intersection and resize observers read the real
+  layout now; not taken into account: transforms beyond a box's
+  translation, `clip-path`, and a container's horizontal scroll (the
+  layout keeps no `scroll_left`). A frame's document is not laid out, so
+  its observers answer "not in view" and "no size". An observer holds
+  its targets strongly until `unobserve`/`disconnect` (a browser keeps
+  the registration on the target): a page that drops observed nodes
+  without either keeps them. Intersection Observer v2 (`trackVisibility`,
+  `delay`) and `scrollMargin` answer their defaults. An update costs
+  ~5 µs a target on the host, most of it the JavaScript that builds
+  entries; a page with thousands of targets would want that half native.
+  `loading="lazy"` needs nothing: the page host fetches pictures only
+  near the viewport whatever the attribute says.
 - **The DOM-and-script layer against WPT, what still fails (2026-12-17;
   DESIGN, "WPT's script tests on the host").** `zig build wpt` passes
   43,888 of 57,144 subtests over thirteen directories with no crash or
@@ -6942,6 +6956,23 @@ What medit has that the Editor does not, after the editing core
 
 ### Landed (the story, with the bugs each piece found)
 
+- ✅ **The page reads its own layout: real intersection and resize
+  observers (2026-12-17).** The prelude's stand-ins told every target
+  it was in view once and never spoke again, so Reddit's front page
+  loaded every lazy picture and its first feed page at load and never
+  another. `lib/web/observers.zig` is both interfaces from their
+  specifications (thresholds, `rootMargin`, element and document roots,
+  `takeRecords`, `IntersectionObserverEntry`; content, border and
+  device-pixel boxes, the depth-limited loop and its error event) over
+  one host hook, `Host.boxes`, which `lib/web/boxes.zig` answers from a
+  layout: each target's box in the viewport, the clips between it and
+  its root, the root's area — found once a layout, then a walk up per
+  target per update. The page host updates them once a serve-loop turn
+  that laid out or scrolled, entries delivered by a task; `webshot`
+  likewise (WEBSHOT_SCROLLTO scrolls it). The browser drill's
+  `feed.html` is told its far post is out of view at load and loads its
+  feed twice as it is wheeled (DESIGN, "The page reads its own
+  layout").
 - ✅ **The TodoMVC corpus: eleven framework-built apps, driven as a
   user would (2026-12-17).** TodoMVC's prebuilt apps — plain ES6 and
   ES5, jQuery, Backbone, React 19, Preact, Vue 3, Svelte 5, Lit 3,

@@ -22593,6 +22593,123 @@ document (deliberately refused).
   that moves a microsecond per read gives spin loops their progress and
   every run the same numbers.
 
+### The page reads its own layout: intersection and resize observers (as built, 2026-12-17)
+
+On the board Reddit's front page loaded every lazy picture and its
+first feed continuation at once, and never another: the prelude's
+`IntersectionObserver` answered every `observe` with one "fully in
+view" on the next tick and never spoke again, and its `ResizeObserver`
+reported one box once. A Lit site asks both about almost every
+component. Both are real now, written from the specifications (W3C
+Intersection Observer, CSS Resize Observer 1), and the infinite feed
+loads as it is scrolled.
+
+**Who owns what.** The page domain's libraries and its host, nothing
+else. `lib/web/observers.zig` is the interfaces (JavaScript, installed
+on the page's window before the prelude) and two natives over one new
+host hook, `script.Host.boxes`: given (target, root) pairs, the host
+says where each target's border box is in the viewport, what the
+clipping boxes between it and its root cut it to, whether it is under
+the root in the containing-block chain, and the root's area (the
+viewport, or the root element's padding box when it clips, its border
+box otherwise). `lib/web/boxes.zig` answers that from a
+`layout.Layout`, for the page host and for `webshot` alike: the
+coordinates as the painter has them (a fixed subtree in the viewport's,
+sticky boxes and scrolled containers moved by `flowOffset`'s rules, the
+zoom divided out), and the clip walk as §3.2.5 has it — an absolutely
+placed box is not clipped by the boxes between it and its positioned
+containing block, a fixed one only by a transformed ancestor.
+
+**When it runs.** `Page.updateObservers` is HTML's "update the
+rendering" for the observers: the resize observers' loop, then every
+intersection observation. The host calls it once a turn of its serve
+loop, at the end, when the turn laid out or scrolled (the page, or a
+container) or a script called `observe` since (`observersWanted`), and
+only while some observer has a target (`observing`). It lays nothing
+out itself: `boxes` reads the layout the turn made, and lays out first
+only when the document changed since — which inside the update happens
+only after a resize observer's callback did, as the specification's loop
+requires. Intersection entries go to a task (a zero timer, so the host's
+next wake), never into `observe`; `takeRecords` hands the queue over.
+`webshot` makes the same opportunity at most once per WEBSHOT_FRAME_MS
+of page time (100) while the page changed, and WEBSHOT_SCROLLTO scrolls
+it, settling after each step; the script tests' harness
+(`observers.zig`'s own) lays the page out for real with `FixedFonts`.
+
+**The semantics, by the specification.** An observation starts with
+threshold index −1, so the first update always queues an entry with the
+target's true state — an element below the viewport is told it is not
+in view. After that an entry is queued when the threshold index or
+`isIntersecting` changes; intersection is edge-inclusive (a zero-height
+sentinel on the viewport's edge is in view with ratio 1, one pixel below
+is not; Chrome agrees on a local fixture). `rootMargin` takes one to
+four lengths in px or %, refused with a SyntaxError otherwise (a bare
+`0` too, as Chrome); `threshold` a number or list in [0, 1], sorted; a
+`Document` root is the viewport. `IntersectionObserverEntry` is a real
+interface with its constructor. Resize observers report the content,
+border and device-pixel content boxes; a non-replaced inline element is
+0×0; the loop delivers the targets deeper than the shallowest delivered
+until none changed, and what is left at or above that depth is reported
+as an `error` event at the window ("ResizeObserver loop completed with
+undelivered notifications.") and logged unless cancelled. The first
+update reports every target, a 0×0 or undisplayed one too: the
+specification's note says a 0×0 target does not fire, Chrome fires, and
+the page follows Chrome (checked headless on a local page). Targets in
+shadow trees work as any other: the layout boxes carry the flat tree's
+node ids.
+
+**What it costs.** Within one layout the observed elements' boxes are
+found once — one pass over the boxes, and over the fragments when an
+inline element is asked about — and kept in `boxes.Cache`, keyed by the
+layout's generation, in memory that lives as long as the layout (the
+page domain's layout arena). A later update in the same layout, a
+scroll step's, costs a walk up from each target's box: proportional to
+the targets, not the page. All targets of all observers go to the host
+in one call per update. On the host (`webshot`, ReleaseSafe), an update
+over 100 observed rows took 0.63 ms and over 1,000 rows 5.3 ms — about
+5 µs a target, most of it the JavaScript that turns the answers into
+entries; the page domain logs `webpage: observers updated N times for T
+targets: U us each` on the idle after a run of them.
+
+**Left out, said where it applies.** Transforms beyond the translation
+already in a box's place, `clip-path`, and a container's horizontal
+scroll do not clip or move a target (the layout keeps no `scroll_left`).
+A frame's window keeps the prelude's stand-ins, made honest: a frame's
+document is not laid out, so its targets are told once that they are not
+in view and none has a size to report. Intersection Observer v2
+(`trackVisibility`, `delay`) and `scrollMargin` are answered with their
+defaults. An observer holds its targets strongly until `unobserve` or
+`disconnect`, so a target a page drops without either stays alive with
+its observer (a browser's registration lives on the target). `loading=
+"lazy"` needs nothing new: the page host already fetches a picture only
+near the viewport, on idle (`loadPictures`), whatever the attribute
+says; a lazy `<iframe>` is not deferred (a frame's document is not
+rendered here at all).
+
+**Tests.** `observers: the first update tells each target its true
+state, in a task`; `…thresholds crossed as the page scrolls, and a root
+margin`; `…unobserve and disconnect stop the entries`; `…a target in a
+shadow tree, and an element root that scrolls`; `…a resize observer
+reports sizes, the changed ones, and its loop's limit`; `…a sentinel at
+the end of a feed loads more as it comes into view`; `…an intersection
+is edge-inclusive and the margin grows the root`; `boxes: a fixed box
+ignores the scroll, a scrolled container moves and clips its content`.
+The browser drill loads `feed.html` — eight 300 px posts, a sentinel
+with a 200 px bottom margin, and a question about the last post — checks
+the title says nothing loaded and the last post is out of view, then
+wheels until the feed has loaded twice.
+
+*Lessons.*
+- A stand-in that answers "yes" to every question is worse than none:
+  the page believed it, loaded everything, and its own logic for
+  "later" never ran. An honest "not in view" would have cost only the
+  pictures.
+- An observer's cost model is "per rendering opportunity", so the
+  question to the layout must be per target, not per page:
+  `getBoundingClientRect`'s host path is a pass over every box for each
+  element, which asked per target per scroll step is the page times the
+  targets.
+
 
 ## Distribution: the fabric
 

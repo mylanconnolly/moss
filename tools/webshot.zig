@@ -47,6 +47,14 @@
 //! `tools/webref`, which compares it with headless Chrome's;
 //! WEBSHOT_CLICK=#id clicks that element's centre and WEBSHOT_CLICKS=N
 //! clicks N times, settling after each.
+//!
+//! The page's intersection and resize observers are updated as the page
+//! domain does after a layout or a scroll, here at most once per
+//! WEBSHOT_FRAME_MS of page time (100) while some observer has a target
+//! and the page changed; WEBSHOT_SCROLLTO=Y[,Y…] (with scripts) then
+//! scrolls the viewport to each Y in turn and settles after each (an
+//! infinite feed loading as it is scrolled), and the run says what the
+//! updates cost.
 const std = @import("std");
 const mosslib = @import("mosslib");
 const web = mosslib.web;
@@ -1025,6 +1033,13 @@ const ScriptCtx = struct {
     requests: usize = 0,
     errors: usize = 0,
     lines: usize = 0,
+    /// The viewport's scroll (CSS pixels), and whether it moved since the
+    /// observers were last updated.
+    scroll_y: f64 = 0,
+    scrolled: bool = false,
+    obs_updates: usize = 0,
+    obs_us: i64 = 0,
+    obs_worst_us: i64 = 0,
 
     fn layoutNow(c: *ScriptCtx) void {
         if (page.takeDirty() or c.layout == null) {
@@ -1124,6 +1139,50 @@ fn union4(a: [4]f64, b: [4]f64) [4]f64 {
     return .{ x0, y0, x1 - x0, y1 - y0 };
 }
 
+/// Where the observed elements' boxes are in the current layout.
+var box_cache: web.boxes.Cache = .{};
+
+fn scriptBoxes(ctx: *anyopaque, q: []const script.BoxQuery, out: []script.BoxAnswer) void {
+    const c = ctxOf(ctx);
+    c.layoutNow();
+    const l = c.layout orelse return;
+    box_cache.answer(gpa, l, c.layouts, .{ .scroll_y = c.scroll_y * zoom, .scale = zoom, .width = @as(f64, @floatFromInt(c.vw)) / zoom, .height = @as(f64, @floatFromInt(c.vh)) / zoom }, q, out);
+}
+
+/// A rendering opportunity for the observers, as the page domain makes
+/// one after a command that laid out or scrolled: taken when an observer
+/// has a target and the page changed, scrolled or asked. True when taken.
+fn observerFrame(c: *ScriptCtx) bool {
+    if (!page.observing()) return false;
+    if (!page.observersWanted() and !page.dirty and !c.scrolled) return false;
+    c.scrolled = false;
+    c.layoutNow();
+    const t0 = std.Io.Clock.awake.now(io);
+    page.updateObservers();
+    const us: i64 = @intCast(@divTrunc(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_us));
+    c.obs_updates += 1;
+    c.obs_us += us;
+    c.obs_worst_us = @max(c.obs_worst_us, us);
+    return true;
+}
+
+/// Run the timers on the fake clock until `end` (page time) or the page
+/// is quiet, with a rendering opportunity for the observers at most once
+/// per `frame_ms`.
+fn settleTo(c: *ScriptCtx, end: f64, max_ticks: usize, ticks: *usize, frame_ms: f64) void {
+    var next_frame: f64 = fake_now;
+    while (true) : (ticks.* += 1) {
+        if (fake_now >= next_frame or page.nextDue() == null) {
+            if (observerFrame(c)) next_frame = fake_now + frame_ms;
+        }
+        const due = page.nextDue() orelse break;
+        const at = @max(fake_now + 1, due);
+        if (at > end or ticks.* > max_ticks) break;
+        fake_now = at;
+        _ = page.runDue(at);
+    }
+}
+
 fn scriptComputed(ctx: *anyopaque, id: dom.NodeId, name: []const u8, buf: []u8) ?[]const u8 {
     const c = ctxOf(ctx);
     c.layoutNow();
@@ -1190,7 +1249,7 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
     // see what the scan keeps alive; unsafe under natives).
     if (std.c.getenv("WEBSHOT_NOSCAN") != null) vm.heap.stack_hi = 0;
     vm.step_limit = steps_mb * 1_000_000;
-    page.init(&vm, doc, meta, .{ .ctx = @ptrCast(&ctx), .log = scriptLog, .fetch = scriptFetch, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .request = scriptRequest, .navigate = scriptNavigate, .ua_sheet = ua, .scratch = scriptScratch, .clock = hostClock, .ran = scriptRan }) catch {
+    page.init(&vm, doc, meta, .{ .ctx = @ptrCast(&ctx), .log = scriptLog, .fetch = scriptFetch, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .boxes = scriptBoxes, .request = scriptRequest, .navigate = scriptNavigate, .ua_sheet = ua, .scratch = scriptScratch, .clock = hostClock, .ran = scriptRan }) catch {
         std.debug.print("webshot: the bindings did not fit\n", .{});
         return;
     };
@@ -1214,7 +1273,14 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
     // until the page is quiet or the settle budget is spent.
     var ticks: usize = 0;
     var last_report: f64 = 0;
-    while (page.nextDue()) |due| : (ticks += 1) {
+    const frame_ms: f64 = if (std.c.getenv("WEBSHOT_FRAME_MS")) |v| @floatFromInt(std.fmt.parseInt(u32, std.mem.span(v), 10) catch 100) else 100;
+    var next_frame: f64 = 0;
+    while (true) : (ticks += 1) {
+        // The observers' rendering opportunity (see `observerFrame`).
+        if (fake_now >= next_frame or page.nextDue() == null) {
+            if (observerFrame(&ctx)) next_frame = fake_now + frame_ms;
+        }
+        const due = page.nextDue() orelse break;
         const at = @max(fake_now + 1, due);
         if (at > settle_ms or ticks > 20_000) break;
         fake_now = at;
@@ -1250,16 +1316,24 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
                 std.debug.print("webshot: click at {d},{d} hits <{s} class=\"{s}\" id=\"{s}\">\n", .{ cx, cy, n.name, doc.getAttr(hit, "class") orelse "", doc.getAttr(hit, "id") orelse "" });
                 const go_on = page.click(hit);
                 std.debug.print("webshot: click default {s}\n", .{if (go_on) "goes on" else "prevented"});
-                const end = fake_now + settle_ms;
-                while (page.nextDue()) |due| : (ticks += 1) {
-                    const t = @max(fake_now + 1, due);
-                    if (t > end or ticks > 40_000) break;
-                    fake_now = t;
-                    _ = page.runDue(t);
-                }
+                settleTo(&ctx, fake_now + settle_ms, 40_000, &ticks, frame_ms);
             } else std.debug.print("webshot: click at {d},{d} hits nothing\n", .{ cx, cy });
         }
     }
+    // WEBSHOT_SCROLLTO=Y[,Y…]: the viewport scrolled to each Y in turn,
+    // the timers settled after each (what an infinite feed loads).
+    if (std.c.getenv("WEBSHOT_SCROLLTO")) |sz| {
+        var it = std.mem.tokenizeScalar(u8, std.mem.span(sz), ',');
+        while (it.next()) |ys| {
+            const y = std.fmt.parseFloat(f64, ys) catch continue;
+            ctx.scroll_y = y;
+            ctx.scrolled = true;
+            page.setScroll(0, y);
+            settleTo(&ctx, fake_now + settle_ms, ticks + 20_000, &ticks, frame_ms);
+            std.debug.print("webshot: scrolled to {d}: {d} nodes, {d} observed targets\n", .{ y, doc.nodes.len, page.obs.targets });
+        }
+    }
+    if (ctx.obs_updates > 0) std.debug.print("webshot: observers: {d} updates for {d} targets, {d} us each (worst {d}), {d} passes over the boxes in {d} layouts\n", .{ ctx.obs_updates, page.obs.targets, @divTrunc(ctx.obs_us, @as(i64, @intCast(ctx.obs_updates))), ctx.obs_worst_us, box_cache.passes, ctx.layouts });
     // WEBSHOT_EVAL=EXPR: what the page's scripts concluded, asked once
     // they have settled (an expression, its value printed as text).
     if (std.c.getenv("WEBSHOT_EVAL")) |ez| {

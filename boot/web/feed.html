@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>moss fixture: feed (loading)</title>
+<style>
+  body { margin: 0; font-family: sans-serif }
+  .post { height: 300px; box-sizing: border-box; border-bottom: 1px solid rgb(200, 200, 200); padding: 8px }
+  #sentinel { height: 1px }
+</style>
+<script>
+  // An infinite feed, as a site builds one: a sentinel after the posts
+  // and an intersection observer that loads the next page when it comes
+  // within 200 px of the viewport; and a post far down that a lazy
+  // loader asks about. Nothing below the viewport may be called visible,
+  // so the feed loads nothing more until it is scrolled.
+  window.addEventListener("DOMContentLoaded", function () {
+    var feed = document.getElementById("feed"), loads = 0, far = "unknown";
+    var say = function () { document.title = "moss fixture: feed loads=" + loads + " posts=" + feed.children.length + " far=" + far; };
+    var add = function (n) {
+      for (var i = 0; i < n; i++) {
+        var d = document.createElement("div");
+        d.className = "post";
+        d.textContent = "Post " + (feed.children.length + 1);
+        feed.appendChild(d);
+      }
+    };
+    new IntersectionObserver(function (es) {
+      if (far === "unknown") far = String(es[0].isIntersecting);
+      say();
+    }).observe(document.getElementById("far"));
+    new IntersectionObserver(function (es) {
+      if (!es[es.length - 1].isIntersecting) return;
+      loads++;
+      add(4);
+      say();
+    }, { rootMargin: "0px 0px 200px 0px" }).observe(document.getElementById("sentinel"));
+  });
+</script>
+</head>
+<body>
+<div id="feed">
+<div class="post">Post 1</div>
+<div class="post">Post 2</div>
+<div class="post">Post 3</div>
+<div class="post">Post 4</div>
+<div class="post">Post 5</div>
+<div class="post">Post 6</div>
+<div class="post">Post 7</div>
+<div class="post" id="far">Post 8</div>
+</div>
+<div id="sentinel"></div>
+</body>
+</html>

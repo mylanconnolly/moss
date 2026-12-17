@@ -22,6 +22,9 @@ const selectors = @import("selectors.zig");
 const url = @import("url.zig");
 const css = @import("css.zig");
 const stylelib = @import("style.zig");
+const observers = @import("observers.zig");
+pub const BoxQuery = observers.BoxQuery;
+pub const BoxAnswer = observers.BoxAnswer;
 const Vm = js.vm.Vm;
 const Value = js.value.Value;
 const Object = js.object.Object;
@@ -67,6 +70,11 @@ pub const Host = struct {
     /// An element's own scroll offset (a scroll container's): read it
     /// (`set` null), or set it; the offset after.
     element_scroll: ?*const fn (ctx: *anyopaque, id: NodeId, set: ?f64) f64 = null,
+    /// The observers' questions (`observers.zig`): each element's box in
+    /// the viewport, what clips it short of its root, the root's area —
+    /// from the layout the host last made (laid out first only if the
+    /// document changed since, as `rect`). Null: nothing has a box.
+    boxes: ?*const fn (ctx: *anyopaque, q: []const BoxQuery, out: []BoxAnswer) void = null,
     /// A script's own request (`fetch`, XMLHttpRequest): the whole
     /// resource through the host's broker into `a`; false when refused,
     /// with `out.refused` saying why. `origin` is the page's for a
@@ -1047,6 +1055,8 @@ pub const Page = struct {
     /// each a task of the loop's next turn, in order (HTML §9.4's posted
     /// message task source), not a timer.
     posted: std.ArrayList(Value) = .empty,
+    /// The intersection and resize observers (`observers.zig`).
+    obs: observers.State = .{},
 
     /// Install the bindings into `vm` for `doc`. The VM's `host_data`
     /// becomes this page and its embedder roots this page's tables.
@@ -1157,6 +1167,7 @@ pub const Page = struct {
         }
         m.markValue(p.deliver_fn);
         m.markValue(p.slot_fn);
+        observers.trace(&p.obs, m);
         for (p.docs.items) |d| m.markValue(d.view);
         // The live ranges are not roots: one nothing else holds goes
         // (`domFinalizer` drops it from the list), or every Range a page
@@ -1366,6 +1377,29 @@ pub const Page = struct {
         return d;
     }
 
+    /// A rendering opportunity's observer step (HTML's "update the
+    /// rendering": the resize observers' loop, then the intersection
+    /// observations, whose entries a task delivers). The host calls it
+    /// once its layout is current, after a layout, a scroll or a resize,
+    /// when `observing`; it lays nothing out unless a resize observer's
+    /// callback changed the document.
+    pub fn updateObservers(p: *Page) void {
+        p.resetDoc();
+        observers.update(p) catch |e| p.reportError(e, "the observers' update");
+        p.runJobs();
+    }
+
+    /// Some observer has a target.
+    pub fn observing(p: *const Page) bool {
+        return p.obs.active;
+    }
+
+    /// An `observe` since the last update: the next rendering opportunity
+    /// must update even if nothing was laid out or scrolled.
+    pub fn observersWanted(p: *const Page) bool {
+        return p.obs.active and p.obs.want;
+    }
+
     /// Whether a stylesheet changed since the last call (and forget it).
     pub fn takeSheetsDirty(p: *Page) bool {
         const d = p.sheets_dirty;
@@ -1541,6 +1575,9 @@ pub const Page = struct {
         // The platform's smaller APIs, in JavaScript (`script_prelude.zig`),
         // over three natives: the URL parser, the clock, the current script.
         if (frame_owner == null) try ceInstall(p);
+        // The observers read the page's layout: the page's window has
+        // them; a frame's (not laid out) keeps the prelude's stand-ins.
+        if (frame_owner == null) try observers.install(p);
         _ = try vm.defineNative(g, "__urlParse", 2, urlParseNative);
         _ = try vm.defineNative(g, "__perfNow", 0, perfNowNative);
         _ = try vm.defineNative(g, "__postTask", 1, postTaskNative);
@@ -4012,6 +4049,18 @@ inline fn pageOf(vm: *Vm) *Page {
 
 fn arg(args: []const Value, i: usize) Value {
     return if (i < args.len) args[i] else Value.undefined_;
+}
+
+/// The element of the page's own document a wrapper stands for (an
+/// observer's target), else null.
+pub fn mainElement(p: *const Page, v: Value) ?NodeId {
+    if (!v.isObject()) return null;
+    const o = Vm.asObject(v);
+    if (o.class != .dom) return null;
+    const s = o.internal(Slot);
+    if (s.kind != slot_node or s.doc != 0) return null;
+    if (s.id >= p.main_doc.nodes.len or p.main_doc.get(s.id).kind != .element) return null;
+    return s.id;
 }
 
 /// `this` as a node, or a TypeError.

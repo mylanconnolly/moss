@@ -1061,7 +1061,7 @@ pub fn build(b: *std.Build) void {
         "web/entry.html",                    "web/landed.html",
         "web/keys.html",
         "web/components.html",               "web/components.js",
-        "web/components-style.js",
+        "web/components-style.js",           "web/feed.html",
         "web/portal.html",                   "web/portal.js",
         "web/img/sprite.svg",                "web/scripts.html",
         "conf/units/svc-pub.msh",            "scripts/svc-pub.msh",
