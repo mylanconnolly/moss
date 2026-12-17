@@ -22216,6 +22216,56 @@ timers that existed when it began, and timeouts nested past five levels
 wait 4 ms (HTML §8.6). `Element.scroll`, `scrollTo`, `scrollBy` were
 missing.
 
+**What followed once the page drew (as built, 2026-12-17).** *The
+header's search bar* was laid out and never seen: an absolutely placed
+box inside the fixed, `z-index`ed header was gathered into the root's
+positioned layer, at `z-index` 0 — beneath the header (4) and its white
+background. An absolute box no clip holds now paints in the stacking
+context it is in (`paint.stackingParent`: the nearest positioned
+ancestor with a `z-index`), with that context's content, as Appendix E
+orders (`paint: an absolute box paints in its stacking context`).
+*Gradients.* `lib/svg` drew a `url(#gradient)` fill as the mean of its
+stops, so the site's mascot (nine radial gradients in user space, placed
+by `gradientTransform`) was a flat blot. Linear and radial gradients
+paint now (SVG 2 §14.2): stops and attributes through the `href` chain,
+`objectBoundingBox` and `userSpaceOnUse`, `gradientTransform`, a focal
+point, `spreadMethod`, each pixel mapped back from the device by the
+inverse of the shape's matrix; `url(#missing) fallback` still falls
+back (`svg: linear and radial gradients paint…`). A gradient *stroke* is
+still its stops' mean. *The compile's chunks halve* (`ChunkArena`): a
+heap a long page has fragmented may have no 64 KB run, and a compile now
+takes smaller chunks down to what the allocation needs before it gives
+up.
+
+*Where it stands.* From the saved page and the static bundles the
+render has the header (logo, search bar with its mascot, the action
+icons), the feed tabs, the posts with their vote, comment and share
+bars, the right rail's recent posts, and the footer links. Not
+there, each because the request it needs goes to the site's own host,
+which a tool never asks: the left navigation and the feed's further
+posts (partials), avatars and pictures (the media hosts; the boxes keep
+their size), and the time since posting ("58 years": a page's
+`Date.now` is not the wall clock). And one of the page's own: the
+4.6 MB chat bundle does not compile in the 32 MB bookkeeping heap. The
+load leaves ~22 MB live with the heap's top at its end and ~10 MB free
+in 2–4 KB blocks that `lib/heapalloc` cannot join for a larger request
+(it coalesces only blocks over 4 KB); with a bigger heap
+(`WEBSHOT_META_MB=64`) it compiles. That is the allocator's next lever,
+named, not a budget raised. Peak figures on the host: cell heap 13.7 MB
+of 24, bookkeeping 22.5 MB live of 32 (top at 32), 9,268 nodes; 58
+scripts, ~7.9 s of webshot wall time of which 6.1 s are 26 forced
+layouts (each re-reads the 120 KB stylesheet).
+
+*Lessons.*
+- A component library fails as a whole: one missing platform fact
+  (a template's content, a prototype) blanks every component at once,
+  and the page's log says nothing. Ask the page (`WEBSHOT_EVAL`) what
+  its shadow roots hold before reading engine code.
+- A textual shortcut in a compiler ("does the arrow say `super`?") is a
+  cost model nobody wrote down; the parser had the exact answer.
+- A fake clock turns every polling loop into a hang; a turn of the event
+  loop must only run what was due when it began.
+
 
 ## Distribution: the fabric
 

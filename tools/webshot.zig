@@ -1263,7 +1263,7 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
     // WEBSHOT_EVAL=EXPR: what the page's scripts concluded, asked once
     // they have settled (an expression, its value printed as text).
     if (std.c.getenv("WEBSHOT_EVAL")) |ez| {
-        const out = page.evalText(std.mem.span(ez), gpa) orelse "(did not compile)";
+        const out = page.evalText(std.mem.span(ez), gpa) orelse std.fmt.allocPrint(gpa, "(did not compile: {s})", .{js.compiler.last_error}) catch "(did not compile)";
         std.debug.print("webshot: eval: {s}\n", .{out});
     }
     const t_settle = std.Io.Clock.awake.now(io);

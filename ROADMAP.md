@@ -2515,9 +2515,10 @@ not fix, each verified by reading:
   `defaultValue` and `form.reset()` lose the markup's value once it is
   changed: keep the live value apart from the attribute in the DOM
   (not on the script wrapper), read by paint, the page host and
-  scripts alike. Reddit's entry page also draws its logo wrong (an SVG
-  with `fill: url(#gradient) fallback` and radial gradients): look at
-  it with `tools/webshot` once the site itself loads.
+  scripts alike. ~~Reddit's entry page also draws its logo wrong (an SVG
+  with `fill: url(#gradient) fallback` and radial gradients)~~ — SVG
+  gradients paint since 2026-12-17 (a gradient stroke is still its
+  stops' mean).
 - **Web components, what Reddit's front page still lacks (2026-12-17;
   DESIGN, "A site built of web components").** The 32 MB bookkeeping
   heap: the page's scripts leave 22 MB live with the heap's top at its
@@ -2531,7 +2532,9 @@ not fix, each verified by reading:
   (`assign()`), `slotchange` from a slot's own fallback change, and
   `adoptedStyleSheets` changed in place (`push`) are not built; a
   detached custom element's wrapper lives for the page (its node too).
-  A page's `Date.now` is not the wall clock (the page domain's counts
+  `::placeholder` matches nothing, so a component that hides a text
+  field's placeholder to draw its own shows both (the site's search
+  bar). A page's `Date.now` is not the wall clock (the page domain's counts
   from boot, webshot's fake one from the epoch), so Reddit's "time ago"
   reads "58 years".
 - **Fidelity against Chrome, measured (2026-12-15; DESIGN, "A

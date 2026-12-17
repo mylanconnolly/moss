@@ -235,7 +235,9 @@ fn ruleMatches(r: Rule, n: *const Node) bool {
 
 // ------------------------------------------------------------- style
 
-const Paint = union(enum) { none, rgba: [4]f64, current };
+/// `gradient`: a `linearGradient` or `radialGradient` by node, resolved
+/// against the shape it fills when drawn (`Shade`).
+const Paint = union(enum) { none, rgba: [4]f64, current, gradient: u32 };
 
 const Style = struct {
     fill: Paint = .{ .rgba = .{ 0, 0, 0, 1 } },
@@ -265,6 +267,11 @@ fn parseColor(tree: *const Tree, a: std.mem.Allocator, v_raw: []const u8) ?Paint
         var ref = std.mem.trim(u8, v[4..close], " \"'");
         if (ref.len > 0 and ref[0] == '#') ref = ref[1..];
         const gid = tree.byId(ref) orelse return fallbackAfterUrl(tree, a, v[close + 1 ..]);
+        // A gradient with stops (its own or, through `href`, another's)
+        // paints as one (SVG 2 §14.2); anything else (a pattern) by the
+        // mean of what it has, else the fallback after the `url()`.
+        const gn = &tree.nodes.items[gid];
+        if ((std.mem.eql(u8, gn.name, "linearGradient") or std.mem.eql(u8, gn.name, "radialGradient")) and stopsOf(tree, gid) != null) return .{ .gradient = gid };
         return gradientMean(tree, a, gid) orelse fallbackAfterUrl(tree, a, v[close + 1 ..]);
     }
     const parsed = (color.parseText(a, v) catch return null) orelse return null;
@@ -278,6 +285,187 @@ fn fallbackAfterUrl(tree: *const Tree, a: std.mem.Allocator, rest: []const u8) P
     const r = std.mem.trim(u8, rest, " \t");
     if (r.len == 0) return .none;
     return parseColor(tree, a, r) orelse .none;
+}
+
+/// The gradient element whose `stop`s a gradient uses: its own, or
+/// those of the one its `href` names, followed (SVG 2 §14.2.3, "the
+/// template element").
+fn stopsOf(tree: *const Tree, gid: u32) ?u32 {
+    var g = gid;
+    for (0..8) |_| {
+        const n = &tree.nodes.items[g];
+        for (n.children.items) |c| if (std.mem.eql(u8, tree.nodes.items[c].name, "stop")) return g;
+        const href = n.get("href") orelse return null;
+        g = tree.byId(if (href.len > 0 and href[0] == '#') href[1..] else href) orelse return null;
+    }
+    return null;
+}
+
+/// A gradient attribute: the element's own, else the first along its
+/// `href` chain that has it.
+fn gradAttr(tree: *const Tree, gid: u32, name: []const u8) ?[]const u8 {
+    var g = gid;
+    for (0..8) |_| {
+        const n = &tree.nodes.items[g];
+        if (n.get(name)) |v| return v;
+        const href = n.get("href") orelse return null;
+        g = tree.byId(if (href.len > 0 and href[0] == '#') href[1..] else href) orelse return null;
+    }
+    return null;
+}
+
+const Stop = struct { off: f64, rgba: [4]f64 };
+
+/// A gradient ready to paint a shape (SVG 2 §14.2): its stops, its
+/// geometry in gradient space, and the map from device pixels to that
+/// space (the shape's user space, the bounding box for
+/// `objectBoundingBox`, then `gradientTransform`, all inverted).
+const Shade = struct {
+    radial: bool,
+    stops: [32]Stop = undefined,
+    n: usize = 0,
+    inv: Mat,
+    x1: f64 = 0,
+    y1: f64 = 0,
+    x2: f64 = 1,
+    y2: f64 = 0,
+    cx: f64 = 0.5,
+    cy: f64 = 0.5,
+    r: f64 = 0.5,
+    fx: f64 = 0.5,
+    fy: f64 = 0.5,
+    spread: enum { pad, reflect, repeat } = .pad,
+
+    fn at(sh: *const Shade, dx: f64, dy: f64) [4]f64 {
+        const p = sh.inv.apply(dx, dy);
+        var t: f64 = 0;
+        if (!sh.radial) {
+            const vx = sh.x2 - sh.x1;
+            const vy = sh.y2 - sh.y1;
+            const l2 = vx * vx + vy * vy;
+            t = if (l2 == 0) 1 else ((p[0] - sh.x1) * vx + (p[1] - sh.y1) * vy) / l2;
+        } else {
+            // From the focal point through p to the circle: t is how far
+            // along that ray p lies (1 on the circle).
+            const ddx = p[0] - sh.fx;
+            const ddy = p[1] - sh.fy;
+            const ox = sh.fx - sh.cx;
+            const oy = sh.fy - sh.cy;
+            const qa = ddx * ddx + ddy * ddy;
+            if (qa == 0) {
+                t = 0;
+            } else {
+                const qb = 2 * (ox * ddx + oy * ddy);
+                const qc = ox * ox + oy * oy - sh.r * sh.r;
+                const disc = qb * qb - 4 * qa * qc;
+                if (disc < 0 or sh.r <= 0) {
+                    t = 1;
+                } else {
+                    const lam = (-qb + @sqrt(disc)) / (2 * qa);
+                    t = if (lam > 0) 1 / lam else 1;
+                }
+            }
+        }
+        switch (sh.spread) {
+            .pad => t = std.math.clamp(t, 0, 1),
+            .repeat => t = t - @floor(t),
+            .reflect => {
+                const k = @mod(t, 2);
+                t = if (k > 1) 2 - k else k;
+            },
+        }
+        if (sh.n == 0) return .{ 0, 0, 0, 0 };
+        if (t <= sh.stops[0].off) return sh.stops[0].rgba;
+        for (1..sh.n) |i| {
+            const s1 = sh.stops[i];
+            if (t <= s1.off) {
+                const s0 = sh.stops[i - 1];
+                const span = s1.off - s0.off;
+                const f = if (span <= 0) 1 else (t - s0.off) / span;
+                var out: [4]f64 = undefined;
+                for (0..4) |k| out[k] = s0.rgba[k] + (s1.rgba[k] - s0.rgba[k]) * f;
+                return out;
+            }
+        }
+        return sh.stops[sh.n - 1].rgba;
+    }
+};
+
+/// The shade for gradient `gid` filling a shape drawn under `m` whose
+/// user-space bounding box is `bbox` (x0, y0, x1, y1).
+fn makeShade(tree: *const Tree, a: std.mem.Allocator, gid: u32, m: Mat, bbox: [4]f64, current: [4]f64, vw: f64, vh: f64) ?Shade {
+    const sg = stopsOf(tree, gid) orelse return null;
+    const radial = std.mem.eql(u8, tree.nodes.items[gid].name, "radialGradient");
+    const bbox_units = if (gradAttr(tree, gid, "gradientUnits")) |u| !std.mem.eql(u8, std.mem.trim(u8, u, " "), "userSpaceOnUse") else true;
+    var g2u: Mat = .{};
+    if (bbox_units) {
+        const w = bbox[2] - bbox[0];
+        const h = bbox[3] - bbox[1];
+        if (w <= 0 or h <= 0) return null;
+        g2u = .{ .a = w, .d = h, .e = bbox[0], .f = bbox[1] };
+    }
+    if (gradAttr(tree, gid, "gradientTransform")) |tf| g2u = g2u.mul(parseTransform(tf));
+    const full = m.mul(g2u);
+    var sh: Shade = .{ .radial = radial, .inv = full.inverse() orelse return null };
+    // A coordinate: a fraction of the box (or a percentage) in bounding-
+    // box units; a length of the viewport's in user space.
+    const coord = struct {
+        fn get(t: *const Tree, g: u32, name: []const u8, default: f64, bb: bool, of: f64) f64 {
+            const v = gradAttr(t, g, name) orelse return default;
+            if (bb) return number(v) orelse default;
+            return length(v, of) orelse default;
+        }
+    }.get;
+    if (radial) {
+        const diag = @sqrt((vw * vw + vh * vh) / 2);
+        sh.cx = coord(tree, gid, "cx", if (bbox_units) 0.5 else vw / 2, bbox_units, vw);
+        sh.cy = coord(tree, gid, "cy", if (bbox_units) 0.5 else vh / 2, bbox_units, vh);
+        sh.r = coord(tree, gid, "r", if (bbox_units) 0.5 else diag / 2, bbox_units, diag);
+        sh.fx = coord(tree, gid, "fx", sh.cx, bbox_units, vw);
+        sh.fy = coord(tree, gid, "fy", sh.cy, bbox_units, vh);
+    } else {
+        sh.x1 = coord(tree, gid, "x1", 0, bbox_units, vw);
+        sh.y1 = coord(tree, gid, "y1", 0, bbox_units, vh);
+        sh.x2 = coord(tree, gid, "x2", if (bbox_units) 1 else vw, bbox_units, vw);
+        sh.y2 = coord(tree, gid, "y2", 0, bbox_units, vh);
+    }
+    if (gradAttr(tree, gid, "spreadMethod")) |sp| {
+        const w = std.mem.trim(u8, sp, " ");
+        if (std.mem.eql(u8, w, "reflect")) sh.spread = .reflect else if (std.mem.eql(u8, w, "repeat")) sh.spread = .repeat;
+    }
+    // The stops, offsets made increasing (SVG 2 §14.2.4).
+    var last: f64 = 0;
+    for (tree.nodes.items[sg].children.items) |c| {
+        const cn = &tree.nodes.items[c];
+        if (!std.mem.eql(u8, cn.name, "stop") or sh.n == sh.stops.len) continue;
+        var sc: ?Paint = null;
+        var so: f64 = 1;
+        var off: f64 = if (cn.get("offset")) |v| number(v) orelse 0 else 0;
+        if (cn.get("stop-color")) |v| sc = parseColor(tree, a, v);
+        if (cn.get("stop-opacity")) |v| so = number(v) orelse 1;
+        if (cn.get("style")) |st| {
+            var it = std.mem.splitScalar(u8, st, ';');
+            while (it.next()) |d| {
+                const colon = std.mem.indexOfScalar(u8, d, ':') orelse continue;
+                const k = std.mem.trim(u8, d[0..colon], " \t");
+                const val = std.mem.trim(u8, d[colon + 1 ..], " \t");
+                if (std.mem.eql(u8, k, "stop-color")) sc = parseColor(tree, a, val);
+                if (std.mem.eql(u8, k, "stop-opacity")) so = number(val) orelse 1;
+            }
+        }
+        off = std.math.clamp(off, 0, 1);
+        if (off < last) off = last;
+        last = off;
+        var rgba: [4]f64 = if (sc) |pp| switch (pp) {
+            .rgba => |x| x,
+            .current => current,
+            else => .{ 0, 0, 0, 1 },
+        } else .{ 0, 0, 0, 1 };
+        rgba[3] *= std.math.clamp(so, 0, 1);
+        sh.stops[sh.n] = .{ .off = off, .rgba = rgba };
+        sh.n += 1;
+    }
+    return sh;
 }
 
 fn gradientMean(tree: *const Tree, a: std.mem.Allocator, gid: u32) ?Paint {
@@ -451,6 +639,11 @@ const Mat = struct {
     /// The mean scale (for stroke widths and flattening).
     fn scale(m: Mat) f64 {
         return @sqrt(@abs(m.a * m.d - m.b * m.c));
+    }
+    fn inverse(m: Mat) ?Mat {
+        const det = m.a * m.d - m.b * m.c;
+        if (det == 0 or !std.math.isFinite(det)) return null;
+        return .{ .a = m.d / det, .b = -m.b / det, .c = -m.c / det, .d = m.a / det, .e = (m.c * m.f - m.d * m.e) / det, .f = (m.b * m.e - m.a * m.f) / det };
     }
 };
 
@@ -901,6 +1094,24 @@ const Raster = struct {
         if (ix1 < r.w) row[ix1] += share * @as(f32, @floatCast(x1 - @as(f64, @floatFromInt(ix1))));
     }
 
+    /// A gradient's colour at each covered pixel's centre, over.
+    fn compositeShade(r: *Raster, bounds: [4]usize, sh: *const Shade, alpha: f64) void {
+        const cx0: usize = @intFromFloat(std.math.clamp(@round(r.clip[0]), 0, @as(f64, @floatFromInt(r.w))));
+        const cy0: usize = @intFromFloat(std.math.clamp(@round(r.clip[1]), 0, @as(f64, @floatFromInt(r.h))));
+        const cx1: usize = @intFromFloat(std.math.clamp(@round(r.clip[2]), 0, @as(f64, @floatFromInt(r.w))));
+        const cy1: usize = @intFromFloat(std.math.clamp(@round(r.clip[3]), 0, @as(f64, @floatFromInt(r.h))));
+        for (@max(bounds[1], cy0)..@max(@min(bounds[3], cy1), @max(bounds[1], cy0))) |y| for (@max(bounds[0], cx0)..@max(@min(bounds[2], cx1), @max(bounds[0], cx0))) |x| {
+            const c = @min(1, r.cov[y * r.w + x]) * (if (r.mask) |mk| mk.at(x, y) else 1);
+            if (c <= 0) continue;
+            const rgba = sh.at(@as(f64, @floatFromInt(x)) + 0.5, @as(f64, @floatFromInt(y)) + 0.5);
+            const s: f32 = c * @as(f32, @floatCast(std.math.clamp(rgba[3] * alpha, 0, 1)));
+            if (s <= 0) continue;
+            const o = (y * r.w + x) * 4;
+            for (0..3) |k| r.px[o + k] = @intFromFloat(@round(@min(255, @as(f32, @floatCast(rgba[k])) * s + @as(f32, @floatFromInt(r.px[o + k])) * (1 - s))));
+            r.px[o + 3] = @intFromFloat(@round(@min(255, 255 * s + @as(f32, @floatFromInt(r.px[o + 3])) * (1 - s))));
+        };
+    }
+
     fn composite(r: *Raster, bounds: [4]usize, rgba: [4]f64, alpha: f64) void {
         const al: f32 = @floatCast(std.math.clamp(rgba[3] * alpha, 0, 1));
         if (al == 0) return;
@@ -928,22 +1139,50 @@ const Ctx = struct {
     tree: *const Tree,
     r: *Raster,
     depth: u8 = 0,
+    /// The viewport a gradient's user-space percentages are of.
+    vw: f64 = 100,
+    vh: f64 = 100,
 };
+
+/// The shape's bounding box in its user space (`m` undone).
+fn userBox(poly: *const Poly, m: Mat) [4]f64 {
+    const inv = m.inverse() orelse return .{ 0, 0, 0, 0 };
+    var b: [4]f64 = .{ std.math.inf(f64), std.math.inf(f64), -std.math.inf(f64), -std.math.inf(f64) };
+    for (0..poly.starts.items.len) |k| for (poly.subpath(k)) |p| {
+        const q = inv.apply(p[0], p[1]);
+        b[0] = @min(b[0], q[0]);
+        b[1] = @min(b[1], q[1]);
+        b[2] = @max(b[2], q[0]);
+        b[3] = @max(b[3], q[1]);
+    };
+    return b;
+}
 
 fn drawShape(ctx: *Ctx, poly: *Poly, st: Style, m: Mat) Error!void {
     const opacity = st.opacity;
     const fill: ?[4]f64 = switch (st.fill) {
-        .none => null,
+        .none, .gradient => null,
         .current => st.color,
         .rgba => |c| c,
     };
     if (fill) |c| if (try ctx.r.edgeCover(ctx.a, poly, st.even_odd)) |bounds| {
         ctx.r.composite(bounds, c, st.fill_opacity * opacity);
     };
+    if (st.fill == .gradient) {
+        if (makeShade(ctx.tree, ctx.a, st.fill.gradient, m, userBox(poly, m), st.color, ctx.vw, ctx.vh)) |sh| {
+            if (try ctx.r.edgeCover(ctx.a, poly, st.even_odd)) |bounds| ctx.r.compositeShade(bounds, &sh, st.fill_opacity * opacity);
+        }
+    }
     const stroke: ?[4]f64 = switch (st.stroke) {
         .none => null,
         .current => st.color,
         .rgba => |c| c,
+        // A gradient stroke: the mean of its stops (strokes take the
+        // shape's box, which this outline is not).
+        .gradient => |g| if (gradientMean(ctx.tree, ctx.a, g)) |mp| switch (mp) {
+            .rgba => |c| c,
+            else => null,
+        } else null,
     };
     const sw = st.stroke_width * m.scale();
     if (stroke) |c| if (sw > 0) {
@@ -1004,6 +1243,8 @@ fn drawNode(ctx: *Ctx, id: u32, parent_m: Mat, parent_st: Style, vw: f64, vh: f6
     if (eq(u8, n.name, "defs") or eq(u8, n.name, "symbol") or eq(u8, n.name, "clipPath") or eq(u8, n.name, "mask") or eq(u8, n.name, "linearGradient") or eq(u8, n.name, "radialGradient") or eq(u8, n.name, "pattern") or eq(u8, n.name, "style") or eq(u8, n.name, "title") or eq(u8, n.name, "desc") or eq(u8, n.name, "metadata") or eq(u8, n.name, "filter") or eq(u8, n.name, "marker")) return;
     const st = styleOf(ctx.tree, ctx.a, n, parent_st);
     if (!st.display) return;
+    ctx.vw = vw;
+    ctx.vh = vh;
     var m = parent_m;
     if (n.get("transform")) |tf| m = m.mul(parseTransform(tf));
     // Through a clip path: its shapes' coverage, intersected with the
@@ -1460,4 +1701,44 @@ test "svg: clip paths clip, through a transform and a use, nested" {
     try std.testing.expectEqual([4]u8{ 0, 0, 255, 255 }, pixel(img, 5, 25));
     try std.testing.expectEqual(@as(u8, 0), pixel(img, 30, 25)[3]);
     try std.testing.expectEqual(@as(u8, 0), pixel(img, 5, 35)[3]);
+}
+
+test "svg: linear and radial gradients paint, through href and a gradientTransform, and a missing one falls back" {
+    // The shape of a site logo's markup (2026-12-17): radial gradients in
+    // user space placed by `gradientTransform`, one taking its stops from
+    // another through `xlink:href`, and `fill: url(#id) fallback`.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100" height="100" viewBox="0 0 100 100">
+        \\  <defs>
+        \\    <linearGradient id="lin"><stop offset="0" stop-color="#ff0000"/><stop offset="1" stop-color="#0000ff"/></linearGradient>
+        \\    <radialGradient id="base"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#000000"/></radialGradient>
+        \\    <radialGradient id="placed" xlink:href="#base" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(25 75) scale(20 20)"/>
+        \\  </defs>
+        \\  <rect x="0" y="0" width="100" height="50" fill="url(#lin)"/>
+        \\  <rect x="0" y="50" width="50" height="50" fill="url(#placed)"/>
+        \\  <rect x="50" y="50" width="50" height="50" style="fill: url(#nowhere) #00ff00"/>
+        \\</svg>
+    ;
+    const img = try render(a, src, 1);
+    // Left red, right blue, the middle between.
+    const left = pixel(img, 2, 25);
+    const right = pixel(img, 97, 25);
+    const mid = pixel(img, 50, 25);
+    try std.testing.expect(left[0] > 240 and left[2] < 15);
+    try std.testing.expect(right[2] > 240 and right[0] < 15);
+    try std.testing.expect(mid[0] > 100 and mid[0] < 155 and mid[2] > 100 and mid[2] < 155);
+    // The placed radial: white at its centre (25, 75), dark at radius 20
+    // and past it (padded).
+    const centre = pixel(img, 25, 75);
+    const ring = pixel(img, 25 + 19, 75);
+    const corner = pixel(img, 2, 52);
+    try std.testing.expect(centre[0] > 230 and centre[1] > 230);
+    try std.testing.expect(ring[0] < 40);
+    try std.testing.expect(corner[0] < 10 and corner[3] == 255);
+    // The fallback after a url() that names nothing.
+    const fb = pixel(img, 75, 75);
+    try std.testing.expect(fb[1] > 240 and fb[0] < 15 and fb[2] < 15);
 }

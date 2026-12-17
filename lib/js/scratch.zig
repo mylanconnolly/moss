@@ -88,8 +88,17 @@ pub const ChunkArena = struct {
                 return chunkBytes(h) + start;
             }
         }
-        const size = @max(a.chunk_size, header_len + n + alignment.toByteUnits());
-        const chunk = a.child.alignedAlloc(u8, .@"16", size) catch return null;
+        const need = header_len + n + alignment.toByteUnits();
+        var size = @max(a.chunk_size, need);
+        // A heap a long-lived page has fragmented may have no run of the
+        // usual chunk's size but many smaller ones: halve down to what
+        // this allocation needs before giving up (Reddit's front page
+        // refused a 64 KB chunk with 10 MB free in runs of 2 to 4 KB).
+        const chunk = while (true) {
+            if (a.child.alignedAlloc(u8, .@"16", size)) |c| break c else |_| {}
+            if (size == need) return null;
+            size = @max(need, size / 2);
+        };
         const h: *Header = @ptrCast(@alignCast(chunk.ptr));
         h.* = .{ .prev = a.top, .len = size };
         a.top = h;

@@ -189,6 +189,17 @@ fn within(l: *const Layout, box: BoxId, unit: BoxId) bool {
     return false;
 }
 
+/// The nearest ancestor box that is a positioned box with a z-index: the
+/// stacking context `id` paints in (null: the root's).
+fn stackingParent(l: *const Layout, id: BoxId) ?BoxId {
+    var cur = l.get(id).parent;
+    while (cur) |c| : (cur = l.get(c).parent) {
+        const st = l.get(c).style;
+        if (st.position != .static and st.z_index != null and l.get(c).kind != .root) return c;
+    }
+    return null;
+}
+
 fn zOf(l: *const Layout, id: BoxId) i32 {
     return l.get(id).style.z_index orelse 0;
 }
@@ -663,10 +674,21 @@ const Painter = struct {
         p.scroll += b.scroll_top;
         var layer: std.ArrayList(Layered) = .empty;
         try p.collectLayer(id, &layer);
+        // An absolutely positioned box no clip holds paints in the
+        // stacking context it is in (CSS 2.1 Appendix E): a positioned
+        // ancestor with a z-index paints it with its own content, above
+        // that content's backgrounds — not the root, beneath it (a
+        // fixed header with `z-index` hid its absolutely placed search
+        // bar under its own background, 2026-12-17).
         if (b.kind == .root) {
-            for (p.l.absolutes.items) |ab| if (p.gathered(ab.box) and layout.clipAncestor(p.l, ab.box) == null) try layer.append(p.l.a, .{ .box = ab.box, .z = zOf(p.l, ab.box) });
-        } else if (layout.clipsOverflow(b) or layout.isLayerBox(b)) {
-            for (p.l.absolutes.items) |ab| if (p.gathered(ab.box) and layout.clipAncestor(p.l, ab.box) == id) try layer.append(p.l.a, .{ .box = ab.box, .z = zOf(p.l, ab.box) });
+            for (p.l.absolutes.items) |ab| if (p.gathered(ab.box) and layout.clipAncestor(p.l, ab.box) == null and stackingParent(p.l, ab.box) == null) try layer.append(p.l.a, .{ .box = ab.box, .z = zOf(p.l, ab.box) });
+        } else {
+            if (layout.clipsOverflow(b) or layout.isLayerBox(b)) {
+                for (p.l.absolutes.items) |ab| if (p.gathered(ab.box) and layout.clipAncestor(p.l, ab.box) == id) try layer.append(p.l.a, .{ .box = ab.box, .z = zOf(p.l, ab.box) });
+            }
+            if (b.style.position != .static and b.style.z_index != null) {
+                for (p.l.absolutes.items) |ab| if (p.gathered(ab.box) and layout.clipAncestor(p.l, ab.box) == null and stackingParent(p.l, ab.box) == id) try layer.append(p.l.a, .{ .box = ab.box, .z = zOf(p.l, ab.box) });
+            }
         }
         std.mem.sort(Layered, layer.items, {}, layerBelow);
         var i: usize = 0;
@@ -1968,6 +1990,20 @@ test "paint: a positioned inline paints in the layer, and its outline over what 
     try std.testing.expectEqual(@as(u32, 0xff0000), px[row * w + 2] & 0xffffff);
     try std.testing.expectEqual(@as(u32, 0x0000ff), px[row * w + mid] & 0xffffff);
     try std.testing.expectEqual(@as(u32, 0x00ff00), px[row * w + out] & 0xffffff);
+}
+
+// Reddit's header (2026-12-17): a fixed header with a z-index holds an
+// absolutely placed search bar inside its in-flow, white-backed header;
+// the bar belongs to the header's stacking context and paints over that
+// background, not beneath it with the root's positioned boxes.
+test "paint: an absolute box paints in its stacking context, above that context's backgrounds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const w: usize = 100;
+    const got = try paintSource(a, "<!DOCTYPE html><body style='margin:0;background:#fff'><div style='position:fixed;top:0;left:0;right:0;z-index:4'><header style='background:#ffffff;height:40px'><div style='position:absolute;top:10px;left:0;right:0;height:20px;background:#0000ff'></div></header></div>", w, 50);
+    try std.testing.expectEqual(@as(u32, 0x0000ff), got.px[20 * w + 50] & 0xffffff);
+    try std.testing.expectEqual(@as(u32, 0xffffff), got.px[5 * w + 50] & 0xffffff);
 }
 
 // Wikipedia's app badges (2026-12-15): `.app-badge a { color:
