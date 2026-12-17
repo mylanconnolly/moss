@@ -1,15 +1,22 @@
-//! The wire's key bytes as the toolkit's text commands: the private
-//! seat keys (shared/keyboard.zig), the Emacs control codes, printable
-//! ASCII. One table for every field a user types into — the chrome's
-//! (user/widgets.zig) and a web page's form fields (user/webpage.zig,
-//! which carries no chrome), so Ctrl-W kills a word in both.
+//! The wire's keys as the toolkit's text commands: the private seat keys
+//! (shared/keyboard.zig), the Emacs control codes, and a typed character
+//! by its code point. One table for every field a user types into — the
+//! chrome's (user/widgets.zig) and a web page's form fields
+//! (user/webpage.zig, which carries no chrome), so Ctrl-W kills a word in
+//! both.
+//!
+//! A key is two things: `ch`, the legacy byte (an action, a control
+//! code, printable ASCII, or 0), and `cp`, the character it types when
+//! it types one (`shared.keyboard.Event.text`; for a window that reads
+//! only bytes, the byte itself). A character beyond ASCII has `ch` 0.
 const shared = @import("shared");
 const ui = @import("mosslib").ui;
 
-/// Null for a byte a text field does not act on.
-pub fn textCommand(ch: u8) ?ui.text.Command {
+/// Null for a key a text field does not act on.
+pub fn textCommand(ch: u8, cp: u21) ?ui.text.Command {
     const k = shared.keyboard;
     return switch (ch) {
+        0 => if (cp >= 0x80 and ui.text.insertable(cp)) .{ .insert = cp } else null,
         1, k.home => .home,
         5, k.end => .end,
         2, k.left => .left,

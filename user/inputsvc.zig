@@ -5,8 +5,10 @@
 //! IRQ-as-notification, DMA grant.
 //!
 //! One binary, four modes (arg), so a keyboard and a tablet each run their
-//! own instance: 0 = keyboard serve (keycodes → characters, served over
-//! `ConsReq.read` so a terminal reads keys like any byte source); 1 =
+//! own instance: 0 = keyboard serve (each key down and up as the device
+//! says it, served over `KbdReq.read` to the seat's keyboard service,
+//! keysvc, which owns what a key means; and the lights, on the device's
+//! status queue); 1 =
 //! keyboard drill; 2 = pointer serve (a tablet's absolute position +
 //! buttons, served over `PtrReq.read` to the compositor); 3 = pointer
 //! drill. The device the unit gives decides which it is (a keyboard at
@@ -40,7 +42,7 @@ export fn umain(log_h: u64, chan_h: u64, role: u64) callconv(.c) noreturn {
         1 => drillLoop(log_h),
         2 => servePointer(chan_h),
         3 => drillPointer(log_h),
-        else => serveLoop(chan_h),
+        else => serveLoop(chan_h, log_h),
     }
 }
 
@@ -114,6 +116,7 @@ fn bringUp(log_h: u64) void {
 
     _ = dev.negotiate(0, 0) orelse usys.exit(176);
     if (!dev.queueSetup(q_event, q_num, vq_dev, vq_dev + 512, vq_dev + 1024)) usys.exit(177);
+    statusSetup();
     dev.driverOk();
 
     const descs: [*]volatile Desc = @ptrFromInt(vq_va);
@@ -178,34 +181,94 @@ fn drillLoop(log_h: u64) noreturn {
 
 var shm_va: u64 = 0;
 var shm_len: u64 = 0;
-var keyboard: shared.keyboard.Decoder = .{};
-var fifo: [256]u8 = undefined;
+/// Raw events (`shared.kbdEvent`) not yet read; the device's own
+/// repeats (value 2) are not kept: keysvc repeats.
+var fifo: [256]u32 = undefined;
 var fifo_head: usize = 0;
 var fifo_tail: usize = 0;
+/// The reader's `read`, held until there is a key (its token and max).
+var key_wait: ?struct { token: u64, max: u64 } = null;
+var first_key_said = false;
 
-fn fifoPush(c: u8) void {
+fn fifoPush(e: u32) void {
     const next = (fifo_tail + 1) % fifo.len;
     if (next == fifo_head) return; // full: drop
-    fifo[fifo_tail] = c;
+    fifo[fifo_tail] = e;
     fifo_tail = next;
 }
 
-/// Decode every event the device has queued into typed characters.
+/// File every key event the device has queued.
 fn drainEvents() void {
     while (used_seen != usedIdx()) {
         const e = nextEvent();
-        if (e.etype == ev_key) {
-            const c = keyboard.feed(e.code, e.value);
-            if (c != 0) fifoPush(c);
-        }
+        if (e.etype == ev_key and e.value <= 1) fifoPush(shared.kbdEvent(e.code, e.value == 1, 0));
     }
     kick();
 }
 
-/// Serve the console protocol's read side: a terminal reads keystrokes as
-/// bytes, blocking until at least one is available (single client, like
-/// the virtio-console driver). Writes are meaningless to a keyboard.
-fn serveLoop(chan_h: u64) noreturn {
+fn answerWaiting(chan_h: u64, log_h: u64) void {
+    const w = key_wait orelse return;
+    if (fifo_head == fifo_tail or shm_va == 0) return;
+    const dst: [*]volatile u32 = @ptrFromInt(shm_va);
+    var n: u64 = 0;
+    const limit = @min(w.max, shm_len / 4);
+    while (n < limit and fifo_head != fifo_tail) : (n += 1) {
+        dst[n] = fifo[fifo_head];
+        fifo_head = (fifo_head + 1) % fifo.len;
+    }
+    key_wait = null;
+    if (!first_key_said) {
+        first_key_said = true;
+        _ = usys.log(log_h, "input: first key from the virtio keyboard");
+    }
+    _ = usys.replyTypedTo(shared.KbdResp, chan_h, .{ .n = .{ .n = n } }, 0, w.token);
+}
+
+// The status queue (queue 1): the driver tells the device its lights,
+// as evdev events (EV_LED, then EV_SYN). QEMU's keyboard passes them to
+// the host's.
+const q_status = 1;
+const st_num = 8;
+const ev_led = 0x11;
+var st_shadow: u16 = 0;
+var st_next: u16 = 0;
+var leds_ok = false;
+
+fn statusSetup() void {
+    // Page 0's upper half: the status queue's ring; page 1's upper half
+    // its buffers (8 events of 8 bytes).
+    leds_ok = dev.queueSetup(q_status, st_num, vq_dev + 2048, vq_dev + 2048 + 512, vq_dev + 3072);
+}
+
+fn setLeds(mask: u64) bool {
+    if (!leds_ok) return false;
+    const descs: [*]volatile Desc = @ptrFromInt(vq_va + 2048);
+    const avail: [*]volatile u16 = @ptrFromInt(vq_va + 2048 + 512 + 4);
+    const events = [_][3]u32{ .{ ev_led, 0, @intCast(mask & 1) }, .{ ev_led, 1, @intCast(mask >> 1 & 1) }, .{ ev_led, 2, @intCast(mask >> 2 & 1) }, .{ ev_syn, 0, 0 } };
+    for (events) |e| {
+        const slot = st_next % st_num;
+        st_next +%= 1;
+        const at = buf_va + 2048 + @as(u64, slot) * ev_bytes;
+        const p: [*]volatile u16 = @ptrFromInt(at);
+        p[0] = @intCast(e[0]);
+        p[1] = @intCast(e[1]);
+        @as(*volatile u32, @ptrFromInt(at + 4)).* = e[2];
+        descs[slot] = .{ .addr = buf_dev + 2048 + @as(u64, slot) * ev_bytes, .len = ev_bytes, .flags = 0, .next = 0 };
+        avail[st_shadow % st_num] = slot;
+        st_shadow +%= 1;
+    }
+    const idx: *volatile u16 = @ptrFromInt(vq_va + 2048 + 512 + 2);
+    usys.barrier();
+    idx.* = st_shadow;
+    usys.barrier();
+    dev.notify(q_status);
+    return true;
+}
+
+/// Serve the raw keyboard protocol to its one reader (keysvc): a `read`
+/// is held by its token until a key goes down or up, so `leds` can be
+/// answered meanwhile.
+fn serveLoop(chan_h: u64, log_h: u64) noreturn {
     while (true) {
         const r = usys.recvMsg(chan_h);
         if (r.err == .interrupted) {
@@ -213,23 +276,17 @@ fn serveLoop(chan_h: u64) noreturn {
             _ = dev.isrRead();
             _ = usys.irqAck(dev_h, 0); // re-enable a level line (INTx, no ITS); nothing under MSI-X
             drainEvents();
+            answerWaiting(chan_h, log_h);
             continue;
         }
         if (r.err == .peer_dead) usys.exit(0);
         if (r.err != .ok) usys.exit(175);
-        const req = shared.decodeMsg(shared.ConsReq, r.data) orelse {
+        const req = shared.decodeMsg(shared.KbdReq, r.data) orelse {
             if (r.cap != 0) _ = usys.capDrop(r.cap);
-            _ = usys.replyTyped(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 1 } }, 0);
+            _ = usys.replyTypedTo(shared.KbdResp, chan_h, .{ .kbd_err = .{ .code = 1 } }, 0, r.token);
             continue;
         };
         switch (req) {
-            // Not a console that says what is typed without waiting.
-            .take, .done, .focused => _ = usys.replyTyped(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 4 } }, 0),
-            // No log is written here.
-            .zone => {
-                if (r.cap != 0) _ = usys.capDrop(r.cap);
-                _ = usys.replyTyped(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 4 } }, 0);
-            },
             .setup => {
                 if (r.cap != 0) {
                     const m = usys.shmMap(r.cap);
@@ -240,32 +297,22 @@ fn serveLoop(chan_h: u64) noreturn {
                     }
                     _ = usys.capDrop(r.cap);
                 }
-                _ = usys.replyTyped(shared.ConsResp, chan_h, .ok, 0);
+                _ = usys.replyTypedTo(shared.KbdResp, chan_h, .ok, 0, r.token);
             },
             .read => |q| {
-                drainEvents();
-                while (fifo_head == fifo_tail) {
-                    _ = usys.notifyWait(irq_notif);
-                    _ = dev.isrRead();
-                    _ = usys.irqAck(dev_h, 0); // re-enable a level line (INTx, no ITS); nothing under MSI-X
-                    drainEvents();
-                }
                 if (shm_va == 0) {
-                    _ = usys.replyTyped(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 3 } }, 0);
+                    _ = usys.replyTypedTo(shared.KbdResp, chan_h, .{ .kbd_err = .{ .code = 3 } }, 0, r.token);
                     continue;
                 }
-                const dst: [*]volatile u8 = @ptrFromInt(shm_va);
-                var nread: u64 = 0;
-                const limit = @min(q.max, shm_len);
-                while (nread < limit and fifo_head != fifo_tail) {
-                    dst[nread] = fifo[fifo_head];
-                    fifo_head = (fifo_head + 1) % fifo.len;
-                    nread += 1;
-                }
-                _ = usys.replyTyped(shared.ConsResp, chan_h, .{ .n = .{ .n = nread } }, 0);
+                // One reader; a second read answers the first with nothing.
+                if (key_wait) |w| _ = usys.replyTypedTo(shared.KbdResp, chan_h, .{ .n = .{ .n = 0 } }, 0, w.token);
+                key_wait = .{ .token = r.token, .max = q.max };
+                drainEvents();
+                answerWaiting(chan_h, log_h);
             },
-            .write => {
-                _ = usys.replyTyped(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 2 } }, 0);
+            .leds => |q| {
+                const ok = setLeds(q.mask);
+                _ = usys.replyTypedTo(shared.KbdResp, chan_h, if (ok) .ok else .{ .kbd_err = .{ .code = 4 } }, 0, r.token);
             },
         }
     }

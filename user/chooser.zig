@@ -316,7 +316,7 @@ fn choose(saving: bool, initial: []const u8, out: *[256]u8) ?[]const u8 {
                 },
                 else => {
                     if (focus == 0) {
-                        _ = widgets.fieldKey(&edit, ev.ch);
+                        _ = widgets.fieldKey(&edit, ev.ch, ev.cp);
                         replacing = false;
                     }
                 },

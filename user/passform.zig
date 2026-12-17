@@ -196,7 +196,7 @@ fn pump() void {
         0 => switch (ev.ch) {
             13, 10 => send(),
             else => if (!busy) {
-                if (widgets.textCommand(ev.ch)) |cmd| edit.apply(cmd);
+                if (widgets.textCommand(ev.ch, ev.cp)) |cmd| edit.apply(cmd);
             },
         },
         1 => switch (wf.onPointer(ev, title)) {

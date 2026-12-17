@@ -1,13 +1,15 @@
 # The USB keyboard and mouse drill (profile usbhid), the keyboards'
-# half: QEMU's USB keyboard is started in its boot protocol, and a key
-# the host types ends the boot. The mice's half is
-# usbhid-drill-mouse.
+# half: keysvc in its drill mode, reading QEMU's USB keyboard through
+# the USB keyboards' driver (usbhid-drill-keys) as the seat would. The
+# host types `a`, presses Caps Lock (the keyboard's light is set) and
+# holds `b`, which keysvc repeats; that ends the boot. The mice's half
+# is usbhid-drill-mouse.
 {
-  image:     usbhid
+  image:     keysvc
   arg:       1
   profiles:  [usbhid]
   essential: true
   give: [
-    { tag: usb, unit: usb, class: 3, protocol: 1 }
+    { tag: raw, unit: usbhid-drill-keys, index: 1 }
   ]
 }

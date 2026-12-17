@@ -947,8 +947,10 @@ fn registerClient() u64 {
 pub fn useOrdinaryChannel() void {
     _ = refreshOutput();
     chan = display;
+    const fresh = client_chan == 0;
     if (client_chan == 0) client_chan = registerClient();
     if (client_chan != 0) chan = client_chan;
+    if (fresh and client_chan != 0) askRichKeys();
 }
 
 /// Claim the trusted path: present the token and switch `chan` to the badged
@@ -963,6 +965,7 @@ pub fn attachTrusted() bool {
             .trusted => {
                 if (ok.cap == 0) return false;
                 chan = ok.cap;
+                askRichKeys();
                 return true;
             },
             else => return false,
@@ -1302,7 +1305,40 @@ fn dragOrigin(cur: usize, local: usize, grab: usize, max_pos: usize) usize {
 /// An input event routed to our surface: a key (kind 0, `ch`), a pointer
 /// event (kind 1, surface-local `x`/`y` and button bitmask `btn`), a tick
 /// (kind 2), a restore (kind 3), or a focus change (kind 4).
-pub const Event = struct { kind: u64, surface: u64 = 0, ch: u8 = 0, x: usize = 0, y: usize = 0, btn: u64 = 0, screen_x: ?usize = null, screen_y: ?usize = null };
+///
+/// A key (kind 0) carries `ch`, the legacy byte (an action, a control
+/// code, printable ASCII; 0 for a character beyond ASCII), and with it
+/// `cp`, the character it types (0 when it types none: a chord, an
+/// action), `code` the physical key (evdev), `mods` and `phase` (press
+/// or repeat). A key that is neither — a release, a modifier alone, a
+/// dead key pending — is kind 8, and only a window that set
+/// `want_key_events` is given it (the web page host's keyup).
+pub const Event = struct {
+    kind: u64,
+    surface: u64 = 0,
+    ch: u8 = 0,
+    x: usize = 0,
+    y: usize = 0,
+    btn: u64 = 0,
+    screen_x: ?usize = null,
+    screen_y: ?usize = null,
+    cp: u21 = 0,
+    code: u16 = 0,
+    mods: shared.keyboard.Mods = .{},
+    phase: shared.keyboard.Phase = .press,
+    /// The whole key event word (0 for a key from a legacy byte).
+    word: u64 = 0,
+};
+
+/// Kind 8 events (releases, modifiers alone, a dead key pending) are
+/// handed to this window too; otherwise `nextInput` reads past them.
+pub var want_key_events = false;
+
+/// Ask the compositor for key events as words (`GpuReq.rich_keys`) on
+/// the channel this window drives: done once a channel is chosen.
+fn askRichKeys() void {
+    _ = usys.callTyped(shared.GpuReq, shared.GpuResp, chan, .{ .rich_keys = .{ .on = 1 } }, 0);
+}
 
 // When > 0, the client asked for a live clock: read input with a tick so
 // the loop wakes every `tick_ms` even with no input, and re-renders.
@@ -1310,16 +1346,33 @@ pub var tick_ms: u64 = 0;
 
 /// The next input event routed to our surface, or null if the channel died.
 pub fn nextInput() ?Event {
+    while (true) {
+        const ev = nextInputRaw() orelse return null;
+        if (ev.kind == 8 and !want_key_events) continue;
+        return ev;
+    }
+}
+
+pub fn keyEvent(surface: u64, w: u64) Event {
+    const e = shared.keyboard.Event.unpack(w);
+    const ch = e.legacy();
+    const cp: u21 = if (e.text()) |t| t else 0;
+    const typed = e.phase != .release and (ch != 0 or cp != 0);
+    return .{ .kind = if (typed) 0 else 8, .surface = surface, .ch = ch, .cp = cp, .code = e.code, .mods = e.mods, .phase = e.phase, .word = w };
+}
+
+fn nextInputRaw() ?Event {
     const rep = if (tick_ms > 0)
         usys.callTyped(shared.GpuReq, shared.GpuResp, chan, .{ .next_input_tick = .{ .ms = tick_ms } }, 0)
     else
         usys.callTyped(shared.GpuReq, shared.GpuResp, chan, .next_input, 0);
     return switch (rep) {
         .ok => |r| switch (r) {
-            .input => |v| .{
+            .input => |v| if (v.kind == 8) keyEvent(v.surface, v.arg) else .{
                 .kind = if (v.kind == 6) 1 else v.kind,
                 .surface = v.surface,
                 .ch = @intCast(v.arg & 0xff),
+                .cp = if (v.kind == 0 and v.arg >= 32 and v.arg < 127) @intCast(v.arg) else 0,
                 .x = if (v.kind == 7) shared.unpackHi(v.arg) else if (v.kind == 6) shared.ptrX(v.arg) -| win_x else shared.ptrX(v.arg),
                 .y = if (v.kind == 7) shared.unpackLo(v.arg) else if (v.kind == 6) shared.ptrY(v.arg) -| win_y else shared.ptrY(v.arg),
                 .screen_x = if (v.kind == 6) shared.ptrX(v.arg) else null,

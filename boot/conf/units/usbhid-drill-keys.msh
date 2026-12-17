@@ -1,0 +1,11 @@
+# The USB keyboard drill's driver: usbhid serving the keyboards on the
+# drill's controller to keysvc (usbhid-drill), as usb-keys does on a
+# machine. Started by the drill that gives it.
+{
+  image:  usbhid
+  arg:    0
+  budget: { user: 8mb }
+  give: [
+    { tag: usb, unit: usb, class: 3, protocol: 1 }
+  ]
+}

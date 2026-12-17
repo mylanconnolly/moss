@@ -1,0 +1,12 @@
+# The seat's keyboard service on a machine whose keyboards are USB (the
+# Raspberry Pi 5): keysvc, given the USB keyboards' driver (usb-keys:
+# raw keys from every keyboard plugged in, and their lights) as its
+# second source, serving key events to the screen's compositor. One
+# seat however many keyboards there are. Started by the screen.
+{
+  image:  keysvc
+  budget: { user: 4mb }
+  give: [
+    { tag: raw, unit: usb-keys, index: 1 }
+  ]
+}

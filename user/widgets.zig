@@ -26,17 +26,18 @@ pub fn input(r: Rect, ed: *ui.text.Editor, focused: bool) void {
 /// table the chrome's fields and a web page's share).
 pub const textCommand = textkeys.textCommand;
 
-/// A key byte for a focused field: clipboard shortcuts here (they need the
+/// A key for a focused field (its byte and the character it types,
+/// `textkeys`): clipboard shortcuts here (they need the
 /// session clipboard), everything else through `textCommand`. True when
 /// the field consumed the key.
-pub fn fieldKey(ed: anytype, ch: u8) bool {
-    return fieldKeyOpts(ed, ch, .{});
+pub fn fieldKey(ed: anytype, ch: u8, cp: u21) bool {
+    return fieldKeyOpts(ed, ch, cp, .{});
 }
 pub const FieldOptions = struct {
     /// A password field: paste yes, copy and cut never.
     secret: bool = false,
 };
-pub fn fieldKeyOpts(ed: anytype, ch: u8, opts: FieldOptions) bool {
+pub fn fieldKeyOpts(ed: anytype, ch: u8, cp: u21, opts: FieldOptions) bool {
     if (textkeys.isClipboardKey(ch)) {
         ed.typing = false;
         if (textkeys.isPasteKey(ch)) {
@@ -46,7 +47,7 @@ pub fn fieldKeyOpts(ed: anytype, ch: u8, opts: FieldOptions) bool {
         }
         return true;
     }
-    const cmd = textCommand(ch) orelse return false;
+    const cmd = textCommand(ch, cp) orelse return false;
     ed.apply(cmd);
     return true;
 }

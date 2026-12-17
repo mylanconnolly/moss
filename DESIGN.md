@@ -4336,6 +4336,112 @@ and literal clipboard bytes overlapping private key codes. The terminal drill
 paces navigation actions: injecting the next chord before the device queue
 replenishes can drop a key, even though QMP acknowledged the injection.
 
+## The keyboard: a seat service, layouts as data
+
+(As built, 2026-12-17: stage 1 of the input arc. The section above is
+how it was before; where they differ, this one holds.)
+
+**Owners and capabilities.** A keyboard's driver owns its device and
+nothing else: inputsvc in keyboard mode (`kbd`) and usbhid's keyboards
+(`usb-keys`) say only which key went down or came up (`KbdReq`, served on
+a `raw` cap: one u32 an event, the evdev code, down or up, which of the
+driver's keyboards) and set the lights when told (`KbdReq.leds`: the
+virtio keyboard's status queue, `EV_LED`; a USB keyboard's SET_REPORT,
+for which `UsbReq.control` now carries up to eight bytes towards the
+device). What a key *means* is the seat keyboard service's, **keysvc**,
+a system domain between the drivers and the compositor: the layout
+(levels, Caps Lock), the modifiers, dead keys and Compose, the shortcut
+table, key repeat (one rate for every keyboard: the repeat thread left
+usbhid), and the lights. Several keyboards are one seat there (index 0
+of its `raw` caps the virtio driver's, 1 the USB driver's). All of it is
+`lib/keymap.zig`'s `Seat`: pure, host-tested, time passed in (`feed`,
+`tick`, `nextDue`), no syscalls; keysvc runs it against the clock with a
+reader thread per driver and one thread for the seat's next deadline.
+The units: `keysvc` (given `kbd`) for the QEMU compositors, `keysvc-usb`
+(given `usb-keys`) for the Pi's screen; the compositor's `keys` give
+names one of them. The serial console is untouched: there the host's
+terminal does the layout and sends UTF-8.
+
+**The event word.** keysvc tells the compositor key events as 64-bit
+words (`keymap.Event`, re-exported as `shared.keyboard.Event`):
+
+    bits  0..20  code point produced (NFC, precomposed; 0 for none)
+    bits 21..28  action (the seat's private keys, 128..255; 0 none)
+    bits 29..37  physical key (evdev code)
+    bits 38..45  modifiers: Shift, Ctrl, Alt, Meta, Level3, Caps (lock
+                 state), Num (lock state), spare
+    bits 46..47  phase: 0 press, 1 repeat, 2 release
+    bit  48      a dead key or Compose sequence is pending after this
+    bit  49      the code point came from a dead key or Compose
+    bits 50..55  the active layout's input method (0: none; stage 2)
+    bits 56..63  zero
+
+`Event.text()` is what it types into a field (a printable code point, no
+action, no Control/Alt/Meta), `Event.legacy()` the byte a window that never
+asked for more gets (an action, a control code, printable ASCII, or
+nothing). The action registry moved into `lib/keymap.zig` with it (the
+shared module imports the keymap as it imports the devicetree parser), so
+the wire and the seat cannot disagree on a number.
+
+**The protocols.** keysvc → compositor (`keys`, `KeyReq`): `setup` (a
+buffer), `read {max}` (held by its token until there is an event; up to
+`max` words), `focus` (the focus moved: a pending dead key or Compose
+sequence is dropped, never finished in another window). The compositor
+reads in a thread of its own, as before, into a ring of words.
+Compositor → client: `kind` 0 is unchanged (the legacy byte, presses and
+repeats only); a client that sends `GpuReq.rich_keys {on: 1}` gets `kind`
+8 instead, the whole word, for every press, repeat and release,
+modifiers alone included, per badge for as long as its channel lives.
+`windowframe` asks for it on the channel it chooses, so every toolkit
+window has it: its `Event` gains `cp`, `code`, `mods`, `phase` and the
+word; a typed key is still `kind` 0 (with `ch` the legacy byte, 0 for a
+character beyond ASCII) and a release or a modifier alone is `kind` 8,
+read past unless the window sets `want_key_events`. A release goes to the
+surface that had the press (`press_target`), wherever the focus is by
+then. The toolkit's fields take a code point (`Command.insert: u21`,
+`textkeys.textCommand(ch, cp)`), and `Editor` holds 256 bytes with eight
+undo steps (the 64-byte one with 32 cost the same). The Terminal sends a
+character beyond ASCII as UTF-8 and an Alt chord with no action as Esc
+and the character, as terminals send Meta; Page Up and Page Down are
+their own actions in the word (`page_up`, `page_down`), so Ctrl-^ and
+Ctrl-_ are no longer the scrollback keys for a rich client (a legacy one
+still gets 0x1e and 0x1f).
+
+**The action rule.** The shortcut table (`keymap.bound`) matches a
+letter by the character its key is printed with: the active layout's
+base level, or for a layout that is not Latin its Latin companion's (US
+unless it says). A key with no letter there matches by where it sits
+(digits, punctuation, Tab, the arrows, the F-keys); one whose US position
+is a letter that has moved elsewhere matches nothing as a letter. The
+same rule makes Ctrl's control codes and the Emacs Alt keys. On US every
+chord is what the old decoder made: its tests run against the seat's
+legacy byte.
+
+**Alt-Tab** walks the windows most recently used first: the first Tab
+with Alt held shows the second most recent window (raised and focused at
+once: a covered window with the keys is typed into blind), each Tab after
+moves on (Shift: back), and Alt let go commits the walk: only then does
+the window it ended on become the most recent (`walkStep`,
+`commitWalk`; `comp: walk committed on …`). The compositor consumes the
+Alt release that ends a walk. When the focus is on no window (the bar,
+a window just minimized) the first step goes to the most recent one. A
+switcher drawn over the screen can be built on this walk.
+
+**Failure.** keysvc not answering is the keyboard stopped: the
+compositor says so once (`comp: the keyboard service is not answering`),
+reads no driver itself, and goes on asking slowly for when the service
+is started again.
+
+**Repeat.** keysvc's, 400 ms then every 33 ms. A device's own repeats (a
+second "down" with no "up", QEMU's host autorepeat) are not typed: the
+seat ignores a down for a key it holds, so nothing is repeated twice.
+
+**Board log lines** for what QEMU cannot show of real USB: `keysvc:
+layout …, repeat after … ms then every … ms`, `usbhid: a keyboard, in
+its boot protocol`, `usbhid: first key from keyboard N`, `keysvc: first
+key from the USB keyboards (code N)`, `usbhid: the lights were set (mask
+N)` (a few times a boot), `keysvc: lights N acknowledged by …`.
+
 ## The kernel's object tables
 
 Domains, threads, channels, notifications, shared-memory objects and

@@ -8,8 +8,10 @@ const std = @import("std");
 const textrun = @import("../textrun.zig");
 
 pub const Command = union(enum) {
-    /// One printable ASCII character.
-    insert: u8,
+    /// One printable character, by code point (a key the layout made:
+    /// `x`, `é`, `ж`, `क`). Control characters and surrogates insert
+    /// nothing.
+    insert: u21,
     home,
     end,
     left,
@@ -61,8 +63,11 @@ pub const Visuals = struct {
     line: *const fn (ctx: *anyopaque, text: []const u8, out: []textrun.Cell) textrun.Visual,
 };
 
-/// The chrome's fields: a name, a search, a passphrase.
-pub const Editor = EditorOf(64);
+/// The chrome's fields: a name, a search, a passphrase. 256 bytes: a
+/// line in a script with three bytes a letter (Devanagari, Thai) is 85
+/// letters. Eight undo steps (typing groups into one), so an editor
+/// costs what the 64-byte one with 32 did.
+pub const Editor = EditorSized(256, 8);
 
 /// The fields of a script's window (the mshl `gui` runtime): any line an
 /// app asks for, an address among them, so as long as a page's URL can
@@ -377,7 +382,11 @@ pub fn EditorSized(comptime capacity_: usize, comptime depth: usize) type {
                 else => {},
             }
             switch (cmd) {
-                .insert => |ch| if (ch >= 32 and ch < 127) self.insert(&.{ch}),
+                .insert => |cp| if (insertable(cp)) {
+                    var b: [4]u8 = undefined;
+                    const n = std.unicode.utf8Encode(cp, &b) catch 0;
+                    if (n != 0) self.insert(b[0..n]);
+                },
                 .home => self.move(0, false),
                 .end => self.move(self.len, false),
                 .left => self.move(if (selected) self.low() else self.prev(self.cursor), false),
@@ -406,6 +415,14 @@ pub fn EditorSized(comptime capacity_: usize, comptime depth: usize) type {
         }
     };
 }
+/// A code point a key may type into a field: printable, not a C0 or C1
+/// control, not a surrogate.
+pub fn insertable(cp: u21) bool {
+    if (cp < 32 or cp == 127 or (cp >= 0x80 and cp < 0xa0)) return false;
+    if (cp >= 0xd800 and cp <= 0xdfff) return false;
+    return cp <= 0x10ffff;
+}
+
 fn continuation(ch: u8) bool {
     return ch & 0xc0 == 0x80;
 }
@@ -446,7 +463,7 @@ test "a double-click selects the run of like characters under it" {
     try std.testing.expectEqualStrings("x", e.buf[0..e.len]);
 }
 test "full buffer replacement and word selection" {
-    var e: Editor = .{};
+    var e: EditorOf(64) = .{};
     e.seed(&(@as([64]u8, @splat('x'))));
     e.apply(.{ .insert = 'y' });
     try std.testing.expectEqual(@as(usize, 64), e.len);
@@ -486,7 +503,7 @@ test "undo groups typing, restores selection, branches redo, and bounds history"
     try std.testing.expect(e.undo_len <= 32);
 }
 test "paste refuses malformed data and truncates on UTF-8 boundaries" {
-    var e: Editor = .{};
+    var e: EditorOf(64) = .{};
     e.seed("seed");
     e.paste(&.{0xff});
     try std.testing.expectEqualStrings("seed", e.buf[0..e.len]);
@@ -498,6 +515,16 @@ test "paste refuses malformed data and truncates on UTF-8 boundaries" {
     e.paste("é世界");
     e.undo(false);
     try std.testing.expectEqual(@as(usize, 63), e.len);
+}
+
+test "a key types a code point: UTF-8 in, controls and surrogates refused" {
+    var e: Editor = .{};
+    for ([_]u21{ 'n', 0xe9, 0x436, 0x915, 0x1f600 }) |cp| e.apply(.{ .insert = cp });
+    try std.testing.expectEqualStrings("n\u{e9}\u{436}\u{915}\u{1f600}", e.buf[0..e.len]);
+    for ([_]u21{ 0, 9, 27, 127, 0x85, 0xd800 }) |cp| e.apply(.{ .insert = cp });
+    try std.testing.expectEqualStrings("n\u{e9}\u{436}\u{915}\u{1f600}", e.buf[0..e.len]);
+    e.undo(false);
+    try std.testing.expectEqual(@as(usize, 0), e.len);
 }
 
 test "a larger editor keeps the rules; a multi-line one keeps its line breaks" {

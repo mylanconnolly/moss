@@ -1703,7 +1703,9 @@ fn inputReader(channel: u64) callconv(.c) void {
     while (true) {
         input_event = switch (usys.callTyped(shared.GpuReq, shared.GpuResp, channel, .next_input, 0)) {
             .ok => |rep| switch (rep) {
-                .input => |v| .{ .kind = v.kind, .surface = v.surface, .ch = @intCast(v.arg & 0xff), .x = if (v.kind == 7) shared.unpackHi(v.arg) else shared.ptrX(v.arg), .y = if (v.kind == 7) shared.unpackLo(v.arg) else shared.ptrY(v.arg), .btn = shared.ptrBtn(v.arg) },
+                // Keys come as words (the window asked for them): typed
+                // ones as kind 0 with their character, the rest kind 8.
+                .input => |v| if (v.kind == 8) wf.keyEvent(v.surface, v.arg) else .{ .kind = v.kind, .surface = v.surface, .ch = @intCast(v.arg & 0xff), .x = if (v.kind == 7) shared.unpackHi(v.arg) else shared.ptrX(v.arg), .y = if (v.kind == 7) shared.unpackLo(v.arg) else shared.ptrY(v.arg), .btn = shared.ptrBtn(v.arg) },
                 else => .{ .kind = 255 },
             },
             .err => .{ .kind = 255 },
@@ -1720,6 +1722,36 @@ fn queueKey(ch: u8) void {
     key_tail +%= 1;
 }
 
+/// A character to the shell as its UTF-8 bytes, after `prefix` (Esc for
+/// an Alt chord, as terminals send Meta), all or none.
+fn queueChar(cp: u21, prefix: ?u8, log_h: u64) void {
+    var b: [5]u8 = undefined;
+    var n: usize = 0;
+    if (prefix) |p| {
+        b[0] = p;
+        n = 1;
+    }
+    n += std.unicode.utf8Encode(cp, b[n..]) catch return;
+    if (key_queue.len - (key_tail -% key_head) < n) return noteDropped(log_h, n);
+    for (b[0..n]) |c| queueKey(c);
+    dropping = false;
+}
+
+/// Page Up and Page Down: the scrollback's. From a key word, its own
+/// action (Ctrl-^ and Ctrl-_ are 0x1e and 0x1f too, and go to the shell);
+/// from a byte, the byte.
+fn pageKey(ev: wf.Event) ?bool {
+    if (ev.word != 0) {
+        const a = shared.keyboard.Event.unpack(ev.word).action;
+        if (a == shared.keyboard.page_up) return true;
+        if (a == shared.keyboard.page_down) return false;
+        return null;
+    }
+    if (ev.ch == pg_up) return true;
+    if (ev.ch == pg_dn) return false;
+    return null;
+}
+
 fn pumpWindow(log_h: u64) void {
     if (!input_ready.load(.acquire)) return;
     const ev = input_event;
@@ -1728,12 +1760,17 @@ fn pumpWindow(log_h: u64) void {
     switch (ev.kind) {
         0 => {
             if (menuKey(ev.ch, log_h)) return;
-            if (ev.ch == pg_up) return scrollBy(true, log_h);
-            if (ev.ch == pg_dn) return scrollBy(false, log_h);
+            if (pageKey(ev)) |up| return scrollBy(up, log_h);
             if (scroll_off != 0) {
                 scroll_off = 0;
                 render();
                 push();
+            }
+            // A character beyond ASCII: its UTF-8, as the serial line's
+            // terminal sends it.
+            if (ev.ch == 0) {
+                if (ev.cp >= 0x80) queueChar(ev.cp, null, log_h);
+                return;
             }
             if (console_keys.feed(ev.ch, false)) |first| {
                 const needed = 1 + console_keys.pending.len;
@@ -1748,6 +1785,19 @@ fn pumpWindow(log_h: u64) void {
             }
         },
         1 => routePointer(ev, log_h),
+        // A key that typed nothing in a field: an Alt chord with no
+        // action is Esc and the character, as terminals send Meta.
+        8 => {
+            const e = shared.keyboard.Event.unpack(ev.word);
+            if (e.phase != .release and e.mods.alt and !e.mods.ctrl and !e.mods.meta and e.action == 0 and e.cp >= 32 and e.cp != 127) {
+                if (scroll_off != 0) {
+                    scroll_off = 0;
+                    render();
+                    push();
+                }
+                queueChar(e.cp, 0x1b, log_h);
+            }
+        },
         3 => {
             wf.surface_visible = true;
             repaintWin();

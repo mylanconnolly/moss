@@ -211,9 +211,13 @@ const Surface = struct {
     pend_head: usize = 0,
     pend_tail: usize = 0,
 };
-const PendEv = union(enum) { ptr: struct { lx: u64, ly: u64, buttons: u32 }, key: u8 };
-/// Room for a typed line behind a click; the oldest goes on overflow.
-const pend_cap = 64;
+/// A key is its event word (`shared.keyboard.Event`): what the owner is
+/// told is decided as it is delivered (a rich reader gets the word, any
+/// other the legacy byte, and nothing when there is none).
+const PendEv = union(enum) { ptr: struct { lx: u64, ly: u64, buttons: u32 }, key: u64 };
+/// Room for a typed line behind a click, presses and releases; the oldest
+/// goes on overflow.
+const pend_cap = 128;
 var surfaces: [max_surfaces]Surface = @splat(.{});
 var next_z: u32 = 1;
 /// The compositor's ground, seen wherever no surface covers the scanout.
@@ -238,8 +242,8 @@ var trust_token: u64 = 0; // 0 = the trusted path is disabled (no token)
 
 // Focus: the compositor reads the keyboard (if it holds one) and routes
 // keystrokes to the focused surface; Alt-Tab cycles focus.
-var keys_chan: u64 = 0; // inputsvc channel, 0 when the seat gives no keyboard
-var keys_buf: [*]volatile u8 = undefined;
+var keys_chan: u64 = 0; // keysvc's channel, 0 when the seat gives no keyboard
+var keys_buf: [*]volatile u64 = undefined;
 var next_incarnation: u64 = 1;
 var menu_bar: u64 = 0;
 // The desktop's struts: the top bar and the dock reserve an edge each
@@ -260,7 +264,45 @@ var menu_incarnation: u64 = 0;
 var menu_token: u64 = 1;
 var focused: u64 = 0; // focused surface id, 0 = none
 var comp_log: u64 = 0; // the compositor's log handle (set in gpudrv)
-const key_switch_focus: u8 = shared.keyboard.switch_window;
+
+// Rich keys: the clients (by badge) that asked for every key event as a
+// word (`rich_keys`): presses, repeats and releases, modifiers too, the
+// character beyond ASCII. Every other client gets `kind` 0's byte, as
+// before keysvc.
+var rich_badges: [max_readers]u64 = @splat(0);
+fn isRich(badge: u64) bool {
+    if (badge == 0) return false;
+    for (rich_badges) |b| if (b == badge) return true;
+    return false;
+}
+fn setRich(badge: u64, on: bool) void {
+    for (&rich_badges) |*b| if (b.* == badge) {
+        if (!on) b.* = 0;
+        return;
+    };
+    if (!on) return;
+    for (&rich_badges) |*b| if (b.* == 0) {
+        b.* = badge;
+        return;
+    };
+}
+
+/// Which surface each key's press went to (by evdev code; 0: none, or
+/// the compositor took it), so its release goes there too, wherever the
+/// focus has gone meanwhile.
+var press_target: [512]u8 = @splat(0);
+
+/// The windows most recently focused first, by id and incarnation (a
+/// slot reused is a new window). Alt-Tab walks it; releasing Alt commits
+/// the walk, and the window it ended on moves to the front.
+const MruEntry = struct { id: u64 = 0, incarnation: u64 = 0 };
+var mru: [max_surfaces]MruEntry = @splat(.{});
+var walk: [max_surfaces]u64 = @splat(0);
+var walk_len: usize = 0;
+var walk_at: usize = 0;
+var walking = false;
+/// The focus as keysvc and the recency list last heard of it.
+var focus_seen: u64 = 0;
 
 // ---------------------------------------------------- command building
 
@@ -2929,68 +2971,133 @@ fn fbRead(off: usize, dst: [*]u8, len: usize) void {
 // ------------------------------------------------------------- focus
 
 /// Set up the keyboard the seat gave us: our own shm buffer for
-/// inputsvc's read replies. Called once if we hold a keys channel.
+/// keysvc's read replies. Called once if we hold a keys channel.
 fn setupKeyboard() void {
     const ks = usys.shmCreate(1);
     if (ks.err != .ok) usys.exit(171);
     const km = usys.shmMap(ks.data[0]);
     if (km.err != .ok) usys.exit(172);
     keys_buf = @ptrFromInt(km.data[0]);
-    _ = usys.callTyped(shared.ConsReq, shared.ConsResp, keys_chan, .setup, ks.data[0]);
+    _ = usys.callTyped(shared.KeyReq, shared.KeyResp, keys_chan, .setup, ks.data[0]);
 }
 
-/// One keystroke from inputsvc (blocks until one), as a byte; 0 on error.
-fn readKey() u8 {
-    return switch (usys.callTyped(shared.ConsReq, shared.ConsResp, keys_chan, .{ .read = .{ .max = 1 } }, 0)) {
+/// The key events keysvc has (blocks until one): how many words are at
+/// `keys_buf`; null when keysvc did not answer.
+fn readKeys() ?usize {
+    return switch (usys.callTyped(shared.KeyReq, shared.KeyResp, keys_chan, .{ .read = .{ .max = key_ring_cap / 2 } }, 0)) {
         .ok => |rep| switch (rep) {
-            .n => |x| if (x.n >= 1) keys_buf[0] else 0,
-            else => 0,
+            .n => |x| @intCast(x.n),
+            else => null,
         },
-        .err => 0,
+        .err => null,
     };
 }
 
-/// Move focus to the next window (by id, wrapping) — Alt-Tab's job — and
-/// bring it to the front: a window that has the keys and is covered is
-/// a window typed into blind (2026-12-10: focus moved, z did not). The
-/// order is the slots', not the most recently used: the keyboard service
-/// hands this compositor keys, never the Alt key's release, so there is
-/// no "Alt let go" to end a walk through a recency list on.
-fn cycleFocus(chan_h: u64) void {
+/// A window that may be walked to: the same rule focusTopmost applies.
+/// Only windows take part once any exist: titleless resident chrome
+/// (the bar, the dock) is never a keyboard target here, with the same
+/// fallback for a display of raw titleless surfaces (the focus drill, a
+/// console-only boot); never a surface that takes no keys, nor one in
+/// the top layer (a notice banner).
+fn walkable(sf: *const Surface, any_window: bool) bool {
+    if (any_window and sf.title_len == 0 and !sf.trusted) return false;
+    return !sf.no_focus and !sf.top;
+}
+
+/// The focus moved (by any path: a click, a new window, a minimize, a
+/// step of a walk): the recency list hears it unless a walk is open
+/// (the walk commits when Alt is let go), and keysvc hears it so a
+/// pending dead key is not finished in another window.
+fn noteFocus() void {
+    if (focused == focus_seen) return;
+    focus_seen = focused;
+    if (!walking) mruTouch(focused);
+    if (keys_chan != 0) _ = usys.callTyped(shared.KeyReq, shared.KeyResp, keys_chan, .focus, 0);
+}
+
+fn mruTouch(id: u64) void {
+    const sf = findSurface(id) orelse return;
+    const entry: MruEntry = .{ .id = id, .incarnation = sf.incarnation };
+    var at: usize = mru.len - 1;
+    for (mru, 0..) |m, i| if (m.id == id and m.incarnation == entry.incarnation) {
+        at = i;
+        break;
+    };
+    std.mem.copyBackwards(MruEntry, mru[1 .. at + 1], mru[0..at]);
+    mru[0] = entry;
+}
+
+/// One step of an Alt-Tab walk (Shift: backwards): the first step takes
+/// the windows in recency order, most recent first, and moves to the
+/// second; each step after moves on. The window stepped to is shown,
+/// raised and focused at once (a window that has the keys and is
+/// covered is a window typed into blind, 2026-12-10); the walk is
+/// committed when Alt is let go (`commitWalk`), and only then does the
+/// recency list change. A switcher drawn over the screen will be built
+/// on this walk.
+fn walkStep(chan_h: u64, back: bool) void {
     // Focus never leaves a login surface: a trusted prompt keeps the
     // keyboard (secure attention), and its Tab is its own (field
     // navigation), not the compositor's to steal.
     if (findSurface(focused)) |sf| {
         if (sf.trusted) return;
     }
-    // Only windows take part once any exist: titleless resident chrome
-    // (the bar, the dock) is never a keyboard target here — the same rule
-    // focusTopmost applies, with the same fallback for a display of raw
-    // titleless surfaces (the focus drill, a console-only boot).
-    var any_window = false;
-    for (&surfaces) |*sf| {
-        if (sf.used and (sf.title_len != 0 or sf.trusted)) any_window = true;
+    if (!walking) {
+        var any_window = false;
+        for (&surfaces) |*sf| {
+            if (sf.used and (sf.title_len != 0 or sf.trusted)) any_window = true;
+        }
+        walk_len = 0;
+        // The focused window first, then the rest by recency, then any
+        // never focused, by slot.
+        if (findSurface(focused)) |sf| if (walkable(sf, any_window)) {
+            walk[0] = focused;
+            walk_len = 1;
+        };
+        for (mru) |m| {
+            const sf = findSurface(m.id) orelse continue;
+            if (sf.incarnation != m.incarnation or !walkable(sf, any_window)) continue;
+            if (std.mem.indexOfScalar(u64, walk[0..walk_len], m.id) != null) continue;
+            walk[walk_len] = m.id;
+            walk_len += 1;
+        }
+        for (1..max_surfaces + 1) |id| {
+            const sf = findSurface(id) orelse continue;
+            if (!walkable(sf, any_window)) continue;
+            if (std.mem.indexOfScalar(u64, walk[0..walk_len], id) != null) continue;
+            walk[walk_len] = id;
+            walk_len += 1;
+        }
+        // When the focus is on no window (the bar, the dock, a window
+        // just minimized), the first step goes to the most recent one.
+        walk_at = if (walk_len > 0 and walk[0] == focused) 0 else walk_len -| 1;
+        walking = true;
     }
-    var id: u64 = focused;
-    var tries: u64 = 0;
-    while (tries < max_surfaces) : (tries += 1) {
-        id = (id % max_surfaces) + 1; // 1..max_surfaces, wrapping
-        const sf = findSurface(id) orelse continue;
-        if (any_window and sf.title_len == 0 and !sf.trusted) continue;
-        // Never a surface that takes no keys, nor one in the top layer
-        // (a notice banner): those are not windows to switch to.
-        if (sf.no_focus or sf.top) continue;
-        if (id == focused) return;
-        const was_hidden = sf.hidden;
-        // Switching to a minimized window restores it — the dock pill's
-        // restore, by keyboard: unhide, raise, focus, and wake the owner
-        // to repaint (kind 3). A covered one is raised and focused.
-        showWindow(chan_h, id);
-        var lb: [64]u8 = undefined;
-        _ = usys.log(comp_log, std.fmt.bufPrint(&lb, "comp: switch to {s}{s}", .{ sf.title[0..sf.title_len], if (was_hidden) " (restored)" else "" }) catch "comp: switch");
-        if (was_hidden) _ = usys.log(comp_log, "comp: switch restored");
-        return;
-    }
+    if (walk_len == 0 or (walk_len == 1 and walk[0] == focused)) return;
+    walk_at = if (back) (walk_at + walk_len - 1) % walk_len else (walk_at + 1) % walk_len;
+    const id = walk[walk_at];
+    const sf = findSurface(id) orelse return;
+    if (id == focused) return;
+    const was_hidden = sf.hidden;
+    // Switching to a minimized window restores it — the dock pill's
+    // restore, by keyboard: unhide, raise, focus, and wake the owner
+    // to repaint (kind 3). A covered one is raised and focused.
+    showWindow(chan_h, id);
+    var lb: [64]u8 = undefined;
+    _ = usys.log(comp_log, std.fmt.bufPrint(&lb, "comp: switch to {s}{s}", .{ sf.title[0..sf.title_len], if (was_hidden) " (restored)" else "" }) catch "comp: switch");
+    if (was_hidden) _ = usys.log(comp_log, "comp: switch restored");
+}
+
+/// Alt let go: the walk ends where it is, and that window is now the
+/// most recent.
+fn commitWalk() void {
+    if (!walking) return;
+    walking = false;
+    mruTouch(focused);
+    focus_seen = focused;
+    var lb: [64]u8 = undefined;
+    const title = if (findSurface(focused)) |sf| sf.title[0..sf.title_len] else "";
+    _ = usys.log(comp_log, std.fmt.bufPrint(&lb, "comp: walk committed on {s}", .{title}) catch "comp: walk committed");
 }
 
 /// The next keystroke for the focused surface: keys go to whoever has
@@ -3006,19 +3113,19 @@ fn cycleFocus(chan_h: u64) void {
 var key_bell: u64 = 0;
 var key_reader_stack: [32 << 10]u8 align(16) = undefined;
 
-const key_ring_cap = 64;
-var key_ring: [key_ring_cap]u8 = undefined;
+const key_ring_cap = 256;
+var key_ring: [key_ring_cap]u64 = undefined;
 var key_head: usize = 0; // consumer (serve loop)
 var key_tail: usize = 0; // producer (reader thread)
 
-fn keyRingPush(c: u8) void {
+fn keyRingPush(c: u64) void {
     const t = @atomicLoad(usize, &key_tail, .monotonic);
     const nt = (t + 1) % key_ring_cap;
     if (nt == @atomicLoad(usize, &key_head, .acquire)) return; // full: drop
     key_ring[t] = c;
     @atomicStore(usize, &key_tail, nt, .release);
 }
-fn keyRingPeek() ?u8 {
+fn keyRingPeek() ?u64 {
     const h = @atomicLoad(usize, &key_head, .monotonic);
     if (h == @atomicLoad(usize, &key_tail, .acquire)) return null;
     return key_ring[h];
@@ -3028,17 +3135,27 @@ fn keyRingPop() void {
     @atomicStore(usize, &key_head, (h + 1) % key_ring_cap, .release);
 }
 
-/// The reader thread: block on inputsvc for a key, buffer it, ring the
-/// doorbell. On error (inputsvc gone, teardown) back off so we do not spin.
+/// The reader thread: block on keysvc for key events, buffer them, ring
+/// the doorbell. keysvc not answering is the keyboard stopped: said once,
+/// and nothing stands in for it (no driver is read here); the reads go on,
+/// slowly, for when it is started again.
+var keys_lost = false;
 fn keyReader(_: u64) callconv(.c) void {
     while (true) {
-        const c = readKey();
-        if (c == 0) {
-            usys.sleepMs(10);
+        const n = readKeys() orelse {
+            if (!keys_lost) {
+                keys_lost = true;
+                _ = usys.warn(comp_log, "comp: the keyboard service is not answering: nothing types until it is back");
+            }
+            usys.sleepMs(250);
             continue;
+        };
+        if (keys_lost) {
+            keys_lost = false;
+            _ = usys.log(comp_log, "comp: the keyboard service is back");
         }
-        keyRingPush(c);
-        _ = usys.notifySignal(key_bell, 1);
+        for (0..n) |i| keyRingPush(keys_buf[i]);
+        if (n != 0) _ = usys.notifySignal(key_bell, 1);
     }
 }
 
@@ -3188,6 +3305,7 @@ fn wakeReader(chan_h: u64, badge: u64, surface: u64, kind: u64) void {
 /// keys for an instant, the next opens) flashed its whole chrome bright
 /// and dim, once a menu crossed.
 fn pumpFocus(chan_h: u64) void {
+    noteFocus();
     syncMenuApp();
     const chrome_keys = if (findSurface(focused)) |f| f.title_len == 0 and !f.trusted else false;
     for (&surfaces, 0..) |*sf, i| {
@@ -3243,6 +3361,7 @@ fn takeReader(badge: u64) ?u64 {
     return null;
 }
 fn dropReader(badge: u64) void {
+    setRich(badge, false);
     for (&readers) |*rd| if (rd.used and rd.badge == badge) {
         rd.* = .{};
         refreshTicks();
@@ -3250,14 +3369,78 @@ fn dropReader(badge: u64) void {
     };
 }
 
-/// Hand buffered keys to the client that owns the focused surface. Alt-Tab is
-/// absorbed here (it cycles focus, never reaches a client). A key with no
-/// reader waiting on the focused surface joins that surface's queue until
-/// one parks — buffered, like a terminal's own fifo, never delivered
-/// elsewhere, and in order with the pointer events around it.
+/// A key event as `badge`'s reader is told it: the word (`kind` 8) for a
+/// client that asked for rich keys, else the legacy byte (`kind` 0).
+fn keyInput(badge: u64, surface: u64, w: u64) shared.GpuResp {
+    if (isRich(badge)) return .{ .input = .{ .surface = surface, .kind = 8, .arg = w } };
+    return .{ .input = .{ .surface = surface, .kind = 0, .arg = shared.keyboard.Event.unpack(w).legacy() } };
+}
+
+/// Whether `badge` is told anything of this event: a rich client every
+/// event, any other only one with a legacy byte.
+fn keyFor(badge: u64, w: u64) bool {
+    return isRich(badge) or shared.keyboard.Event.unpack(w).legacy() != 0;
+}
+
+/// Hand a key event to surface `id`'s owner: now, if it has a reader
+/// parked and nothing queued ahead, else behind what is queued for it
+/// (in arrival order, with the pointer's events around it).
+fn deliverKey(chan_h: u64, id: u64, w: u64) void {
+    const sf = findSurface(id) orelse return;
+    if (!keyFor(sf.owner, w)) return;
+    if (sf.pend_head != sf.pend_tail) {
+        pendPush(sf, .{ .key = w });
+        return;
+    }
+    const token = takeReader(sf.owner) orelse {
+        pendPush(sf, .{ .key = w });
+        return;
+    };
+    _ = usys.replyTypedTo(shared.GpuResp, chan_h, keyInput(sf.owner, id, w), 0, token);
+}
+
+fn isModifier(code: u16) bool {
+    return switch (code) {
+        42, 54, 29, 97, 56, 100, 125, 126 => true,
+        else => false,
+    };
+}
+
+/// Hand buffered key events to the client that owns the focused surface.
+/// Alt-Tab is absorbed here (it walks the focus, never reaches a client),
+/// and the Alt release that ends a walk with it. A press goes to the
+/// focused surface and its release to the same surface, wherever the
+/// focus is by then; a modifier's release with no press seen (held
+/// across a walk) goes to the focused one. An event with no reader
+/// waiting joins its surface's queue until one parks — buffered, like a
+/// terminal's own fifo, never delivered elsewhere.
 fn dispatchKeys(chan_h: u64) void {
-    while (keyRingPeek()) |c| {
-        if (c == shared.keyboard.menu_focus or c == shared.keyboard.launcher) {
+    while (keyRingPeek()) |w| {
+        const e = shared.keyboard.Event.unpack(w);
+        const code: u16 = e.code;
+        if (e.phase == .release) {
+            keyRingPop();
+            // Alt let go ends a walk; that release was the walk's.
+            if (walking and (code == 56 or code == 100 or !e.mods.alt)) {
+                commitWalk();
+                if (code == 56 or code == 100) {
+                    press_target[code] = 0;
+                    continue;
+                }
+            }
+            const target = press_target[code];
+            press_target[code] = 0;
+            if (target != 0) {
+                deliverKey(chan_h, target, w);
+            } else if (isModifier(code)) {
+                if (findSurface(focused) != null) deliverKey(chan_h, focused, w);
+            }
+            continue;
+        }
+        // A key pressed without Alt ends a walk (its release was lost).
+        if (walking and !e.mods.alt and !isModifier(code)) commitWalk();
+        const c = e.legacy();
+        if (e.action == shared.keyboard.menu_focus or e.action == shared.keyboard.launcher) {
             const bar = findSurface(menu_bar);
             const secure = if (findSurface(focused)) |sf| sf.trusted else false;
             if (bar == null or bar.?.incarnation != menu_bar_incarnation or bar.?.hidden or bar.?.title_len != 0 or secure) {
@@ -3269,32 +3452,25 @@ fn dispatchKeys(chan_h: u64) void {
             // Preserve the key while the bar is busy; ordinary delivery below
             // wakes only its owner, never the previously focused application.
         }
-        if (c == key_switch_focus) {
-            cycleFocus(chan_h); // composites what it changed (showWindow)
+        if (e.action == shared.keyboard.switch_window) {
+            walkStep(chan_h, e.mods.shift); // composites what it changed (showWindow)
             keyRingPop();
+            press_target[code] = 0;
             continue; // reserved even with only one window
         }
         // The keep question takes every key while it is up.
-        if (keepKey(c)) {
+        if (c != 0 and keepKey(c)) {
             keyRingPop();
+            press_target[code] = 0;
             continue;
         }
-        const sf = findSurface(focused) orelse {
-            keyRingPop(); // nothing focused: the key has nowhere to go
-            continue;
-        };
         keyRingPop();
-        // Behind anything already waiting for this surface, or held for it
-        // until a reader parks: its queue keeps arrival order.
-        if (sf.pend_head != sf.pend_tail) {
-            pendPush(sf, .{ .key = c });
-            continue;
+        if (findSurface(focused) == null) {
+            press_target[code] = 0;
+            continue; // nothing focused: the key has nowhere to go
         }
-        const token = takeReader(sf.owner) orelse {
-            pendPush(sf, .{ .key = c });
-            continue;
-        };
-        _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .input = .{ .surface = focused, .kind = 0, .arg = c } }, 0, token);
+        if (e.phase == .press) press_target[code] = @intCast(focused);
+        deliverKey(chan_h, focused, w);
     }
 }
 
@@ -3649,7 +3825,7 @@ fn flushPending(chan_h: u64) void {
         const e = sf.pend[sf.pend_head];
         sf.pend_head = (sf.pend_head + 1) % pend_cap;
         switch (e) {
-            .key => |c| _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .input = .{ .surface = i + 1, .kind = 0, .arg = c } }, 0, token),
+            .key => |w| _ = usys.replyTypedTo(shared.GpuResp, chan_h, keyInput(sf.owner, i + 1, w), 0, token),
             .ptr => |p| {
                 // A press delivered late is worth a line (the pill-click hunt);
                 // the moves and releases around it are not.
@@ -3722,7 +3898,7 @@ fn serveSurfaces(chan_h: u64) noreturn {
         // badge and a second holder's parked read would overwrite the
         // first's token — the shared-buffer race, by another name.
         const surface_op = switch (req) {
-            .create_surface, .next_input, .next_input_tick, .register, .attach_trusted, .drop_input, .wake_reader => true,
+            .create_surface, .next_input, .next_input_tick, .register, .attach_trusted, .drop_input, .wake_reader, .rich_keys => true,
             else => false,
         };
         if (surface_op and badge == control_badge) {
@@ -4108,12 +4284,25 @@ fn serveSurfaces(chan_h: u64) noreturn {
                     if (!sf.used or sf.owner != badge) continue;
                     while (sf.pend_head != sf.pend_tail) : (sf.pend_head = (sf.pend_head + 1) % pend_cap) {
                         switch (sf.pend[sf.pend_head]) {
-                            .key => nkeys += 1,
+                            // Keys typed: a release, a modifier alone
+                            // are not counted (the count is what the
+                            // person typed, as before keys had phases).
+                            .key => |w| {
+                                const e = shared.keyboard.Event.unpack(w);
+                                if (e.phase != .release and (e.legacy() != 0 or e.text() != null)) nkeys += 1;
+                            },
                             .ptr => nptr += 1,
                         }
                     }
                 }
                 _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .dropped = .{ .keys = nkeys, .pointer = nptr } }, 0, token);
+            },
+            .rich_keys => |q| {
+                // From now on this client's keys come as words (`kind` 8):
+                // every press, repeat and release, modifiers too. Its
+                // badge's, for as long as its channel lives.
+                setRich(badge, q.on != 0);
+                _ = usys.replyTypedTo(shared.GpuResp, chan_h, .ok, 0, token);
             },
             .wake_reader => {
                 // The caller's other thread has drawn something (a page's

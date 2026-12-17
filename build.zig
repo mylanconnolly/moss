@@ -560,6 +560,9 @@ pub fn build(b: *std.Build) void {
     // and dtsvc (userspace) enumerates devices with — one copy, reached
     // as `shared.dt` by both.
     shared_mod.addImport("dt", b.createModule(.{ .root_source_file = b.path("lib/dt.zig") }));
+    // The seat's keymap: the action registry and the rich key event every
+    // program reaches as `shared.keyboard`, and the layouts keysvc runs.
+    shared_mod.addImport("keymap", b.createModule(.{ .root_source_file = b.path("lib/keymap.zig") }));
 
     // Static libraries (lib/): pure freestanding-safe modules — the locked
     // code-sharing model (no dynamic loader).
@@ -742,6 +745,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "vcfw", .src = "user/vcfw.zig" },
         .{ .name = "xhci", .src = "user/xhci.zig" },
         .{ .name = "usbhid", .src = "user/usbhid.zig" },
+        .{ .name = "keysvc", .src = "user/keysvc.zig" },
         .{ .name = "passform", .src = "user/passform.zig" },
         .{ .name = "pictures", .src = "user/pictures.zig" },
         .{ .name = "logkeep", .src = "user/logkeep.zig" },
@@ -792,6 +796,7 @@ pub fn build(b: *std.Build) void {
         // The lint reads the application-metadata vocabulary from the
         // same shared module init parses it with, so the two cannot drift.
         const shared_host_mod = b.createModule(.{ .root_source_file = b.path("shared/lib.zig"), .target = host_target, .optimize = .Debug });
+        shared_host_mod.addImport("keymap", b.createModule(.{ .root_source_file = b.path("lib/keymap.zig"), .target = host_target, .optimize = .Debug }));
         const toolModule = struct {
             fn make(bb: *std.Build, name: []const u8, tgt: std.Build.ResolvedTarget, imports: []const std.Build.Module.Import) *std.Build.Module {
                 return bb.createModule(.{
@@ -864,6 +869,7 @@ pub fn build(b: *std.Build) void {
     // the synopses and the index; the check is part of `zig build test`.
     {
         const host_shared = b.createModule(.{ .root_source_file = b.path("shared/lib.zig"), .target = host_target, .optimize = .Debug });
+        host_shared.addImport("keymap", b.createModule(.{ .root_source_file = b.path("lib/keymap.zig"), .target = host_target, .optimize = .Debug }));
         const host_lib = b.createModule(.{ .root_source_file = b.path("lib/lib.zig"), .target = host_target, .optimize = .Debug });
         const cmdref_mod = b.createModule(.{
             .root_source_file = b.path("tools/cmdref.zig"),
@@ -1180,6 +1186,8 @@ pub fn build(b: *std.Build) void {
         "conf/units/screen.msh",             "conf/units/screen-term.msh",
         "conf/units/usersvc-screen.msh",     "conf/units/gui-screen.msh",
         "conf/units/usbhid-drill.msh",       "conf/units/usbhid-drill-mouse.msh",
+        "conf/units/usbhid-drill-keys.msh",  "conf/units/keysvc.msh",
+        "conf/units/keysvc-usb.msh",
         "conf/units/gui-screen-down.msh",    "conf/units/first-login-down.msh",
     }) |f| {
         // A board's build ships no users: its first is made at the
@@ -1776,7 +1784,14 @@ pub fn build(b: *std.Build) void {
         .target = host_target,
         .optimize = optimize,
     });
+    const keymap_test_mod = b.createModule(.{
+        .root_source_file = b.path("lib/keymap.zig"),
+        .target = host_target,
+        .optimize = optimize,
+    });
+    shared_test_mod.addImport("keymap", keymap_test_mod);
     const shared_tests = b.addTest(.{ .root_module = shared_test_mod });
+    const keymap_tests = b.addTest(.{ .root_module = keymap_test_mod });
     const dt_test_mod = b.createModule(.{
         .root_source_file = b.path("lib/dt.zig"),
         .target = host_target,
@@ -1992,6 +2007,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(lineedit_tests).step);
     test_step.dependOn(&b.addRunArtifact(shared_tests).step);
     test_step.dependOn(&b.addRunArtifact(dt_tests).step);
+    test_step.dependOn(&b.addRunArtifact(keymap_tests).step);
     test_step.dependOn(&b.addRunArtifact(fbcon_tests).step);
     test_step.dependOn(&b.addRunArtifact(refusalrun_tests).step);
     test_step.dependOn(&b.addRunArtifact(bcmgrants_tests).step);

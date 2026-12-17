@@ -577,11 +577,13 @@ pub const UsbReq = union(UsbReqTag) {
     /// endpoint towards the host asked from then on, each answer a
     /// report `next` hands over. -> ok
     open: struct { id: u64 },
-    /// A request of the class's own to the interface, with no data:
-    /// `setup` is the eight bytes of a control transfer's setup, the
-    /// first the low byte. Refused unless it is a class request to
-    /// this interface. -> ok
-    control: struct { id: u64, setup: u64 },
+    /// A request of the class's own to the interface: `setup` is the
+    /// eight bytes of a control transfer's setup, the first the low
+    /// byte, and `data` up to eight bytes it sends the device (its
+    /// length is the setup's; a keyboard's lights are one). Refused
+    /// unless it is a class request to this interface, towards the
+    /// device. -> ok
+    control: struct { id: u64, setup: u64, data: u64 = 0 },
     /// Wait for what comes next for the holder: a report from an
     /// open interface, or word that the interfaces of its class are
     /// no longer what they were (one came, one went: ask again with
@@ -991,6 +993,10 @@ pub const ImageId = enum(u64) {
     /// The msh checker: reads a copy of a document's text and says what
     /// is wrong with it (shared/check.zig), for the Editor.
     mshcheck = 74,
+    /// The seat's keyboard service: the keyboards' drivers' raw keys
+    /// through the layout, the shortcut table, repeat and the
+    /// accessibility filters, to the compositor (lib/keymap.zig).
+    keysvc = 75,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -1453,7 +1459,8 @@ pub const CapTag = enum(u64) {
     /// The display server's channel (gpusvc): a client drives the surface
     /// protocol (create_surface, commit) over it.
     display = 23,
-    /// inputsvc's channel, for a console server that reads the keyboard.
+    /// The seat's keyboard service (keysvc, `KeyReq`): the compositor
+    /// reads key events over it.
     keys = 24,
     /// The system font service's channel (fontsvc): a client lays out and
     /// rasterizes text through it (shared glyph atlas), so type is
@@ -1621,9 +1628,14 @@ pub const CapTag = enum(u64) {
     /// Index 0 the user's own store (img/ in the home), 1 the system's.
     /// What the msh checker holds, to complete `run NAME` and `use NAME`.
     programs = 59,
+    /// A keyboard's driver (`KbdReq`): the keys as the device says them
+    /// (an evdev code, down or up) and its lights. What the seat's
+    /// keyboard service (keysvc) holds, one per driver (index 0 the
+    /// virtio keyboard's, 1 the USB keyboards').
+    raw = 60,
 };
 
-pub const cap_tag_count = 60;
+pub const cap_tag_count = 61;
 
 /// The display controller's driver (user/hvsdrv.zig), asked by the
 /// compositor over a `flip` cap. Three words a message.
@@ -2445,6 +2457,15 @@ pub const GpuReq = union(enum(u64)) {
     /// caller's reader only (its badge): no other window is woken.
     /// -> ok.
     wake_reader: void,
+    /// `on` 1: from now on the caller's keys come as `kind` 8 events,
+    /// the whole key event word (`shared.keyboard.Event`): every press,
+    /// repeat and release (a release goes to the surface that had the
+    /// press), modifiers alone, a character beyond ASCII, a dead key
+    /// pending. `on` 0, or never asked: `kind` 0, the legacy byte, as
+    /// before the seat had a keyboard service. Per badge (a registered
+    /// client's, or the trusted one's), for as long as its channel
+    /// lives. -> ok.
+    rich_keys: struct { on: u64 },
 };
 pub const GpuResp = union(enum(u64)) {
     menu: struct { token: u64, profile: u64, enabled: u64 },
@@ -2479,6 +2500,9 @@ pub const GpuResp = union(enum(u64)) {
     /// Kind 7 reports an output change; arg is the clamped window origin
     /// via packPair(x,y). Query output_info for the new dimensions.
     /// Kind 6 is opt-in tracked pointer input: ptrArg in scanout coordinates.
+    /// Kind 8 is a key event to a client that asked for them
+    /// (`rich_keys`): `arg` is the event word (`shared.keyboard.Event`).
+    /// Such a client still gets kind 0 for a menu's keys.
     input: struct { surface: u64, kind: u64 = 0, arg: u64 = 0 },
     /// The trust token matched: + a badged channel cap the client uses in
     /// place of the shared display channel for all further requests.
@@ -2819,6 +2843,55 @@ pub const ConsResp = union(enum(u64)) {
     ok: void,
     n: struct { n: u64 },
     cons_err: struct { code: u64 },
+};
+
+/// A keyboard's driver (inputsvc in keyboard mode, usbhid's keyboards),
+/// to the seat's keyboard service (keysvc, `raw` cap): the keys as the
+/// device says them, nothing decided. One reader; the driver answers by
+/// token, so `leds` may come while a `read` waits.
+pub const KbdReq = union(enum(u64)) {
+    /// + shm cap: where `read` puts the events.
+    setup: void,
+    /// Block until a key goes down or up; up to `max` events at buf as
+    /// little-endian u32s: bits 0..15 the evdev code, bit 16 set for
+    /// down (clear for up), bits 24..31 which keyboard of the driver's
+    /// (0 for the only one; a USB driver numbers its devices). A device
+    /// that goes away with keys held says they came up. -> `n`.
+    read: struct { max: u64 },
+    /// Light the lights: `mask` bit 0 Num Lock, 1 Caps Lock, 2 Scroll
+    /// Lock (HID's order), on every keyboard of the driver's. -> ok, or
+    /// `kbd_err` 4 when the device has no lights this driver can set.
+    leds: struct { mask: u64 },
+};
+pub const KbdResp = union(enum(u64)) {
+    ok: void,
+    n: struct { n: u64 },
+    kbd_err: struct { code: u64 },
+};
+/// A raw key event's fields (`KbdReq.read`).
+pub fn kbdEvent(code: u16, down: bool, device: u8) u32 {
+    return @as(u32, code) | @as(u32, @intFromBool(down)) << 16 | @as(u32, device) << 24;
+}
+
+/// The seat's keyboard service (keysvc), to the compositor (`keys`
+/// cap): key events as `shared.keyboard.Event` words — the character a
+/// layout made, the action a chord is bound to, the physical key, the
+/// modifiers and the phase (press, repeat, release). One reader; keysvc
+/// answers by token, so `focus` may come while a `read` waits.
+pub const KeyReq = union(enum(u64)) {
+    /// + shm cap: where `read` puts the words.
+    setup: void,
+    /// Block until there is an event; up to `max` 64-bit little-endian
+    /// words at buf, oldest first. -> `n`.
+    read: struct { max: u64 },
+    /// The keyboard focus moved to another window: a pending dead key or
+    /// Compose sequence is dropped, never finished there. -> ok.
+    focus: void,
+};
+pub const KeyResp = union(enum(u64)) {
+    ok: void,
+    n: struct { n: u64 },
+    key_err: struct { code: u64 },
 };
 
 /// The pointer service — inputsvc in pointer mode, driving a virtio-input

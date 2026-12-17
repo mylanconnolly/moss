@@ -1324,6 +1324,9 @@ fn edit(result: anyerror!void) bool {
 }
 /// A key: the completion popup's if it is open and the key is one of
 /// its own, else the document's (and then the popup follows the word).
+/// The character the key being handled types (0 for none): `ch` is its
+/// legacy byte, 0 for a character beyond ASCII.
+var key_cp: u21 = 0;
 fn key(ch: u8) void {
     if (pending == .none and !active.finding and ch != shared.menus.minimize) {
         if (popKey(ch)) return;
@@ -1409,7 +1412,7 @@ fn documentKey(ch: u8) void {
             active.in_with = !(active.replacing and active.in_with);
             active.replacing = true;
         } else if (focusedField()) |f| {
-            _ = ui.fieldKey(f, ch);
+            _ = ui.fieldKey(f, ch, key_cp);
         }
         return;
     }
@@ -1536,6 +1539,10 @@ fn documentKey(ch: u8) void {
         27 => active.ed.setCursor(active.ed.cursor, false),
         else => if (ch >= 32 and ch < 127) {
             if (!edit(active.ed.typed(&.{ch}))) return;
+        } else if (ch == 0 and key_cp >= 0xa0) {
+            var b: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(key_cp, &b) catch return;
+            if (!edit(active.ed.typed(b[0..n]))) return;
         },
     }
     reveal();
@@ -1744,7 +1751,10 @@ export fn umain(log_cap: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
                 _ = wf.refreshAppearance();
                 for (tabs.items) |tab| tab.needs_reveal = true;
             } else repaint = false;
-        } else if (ev.kind == 1) pointer(ev) else key(ev.ch);
+        } else if (ev.kind == 1) pointer(ev) else {
+            key_cp = ev.cp;
+            key(ev.ch);
+        }
         // The checker's answers, and what is due to it: an msh document
         // whose text has stood still for a pause is checked (never per
         // keystroke), and completion asked for. Nothing here waits for

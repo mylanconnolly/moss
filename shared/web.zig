@@ -123,6 +123,9 @@ pub const HostResp = union(enum(u64)) {
     scroll: struct { dy: u64 },
     /// The pointer: `kind` is a `PointerKind`, at viewport (x, y).
     pointer: struct { kind: u64, x: u64, y: u64 },
+    /// A key: `code` its legacy byte (an action, a control code,
+    /// printable ASCII; 0 for a character beyond ASCII), `ch` the
+    /// character it types (a code point; 0 when it types none).
     key: struct { code: u64, ch: u64 },
     /// Write the document out into the data buffer (`what` is a `Dump`);
     /// the page answers with a `dumped` event.

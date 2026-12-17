@@ -162,7 +162,7 @@ pub fn run(control: u64, log: u64) bool {
                     selected = (selected + count - 1) % count;
                 },
                 '\n', '\r' => open = true,
-                else => if (ui.fieldKey(&query, ev.ch)) {
+                else => if (ui.fieldKey(&query, ev.ch, ev.cp)) {
                     filter();
                     message = "";
                 },

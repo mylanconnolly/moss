@@ -1,6 +1,7 @@
-# The keyboard for the graphical seat: inputsvc in serve mode (arg 0),
-# mapping key presses to characters and serving them over the console
-# read protocol. Activated on demand by the terminal (a `keys` give).
+# The virtio keyboard's driver: inputsvc in keyboard mode (arg 0), saying
+# which key went down or came up, and setting the keyboard's lights, to
+# the seat's keyboard service (keysvc, a `raw` give); what a key means is
+# keysvc's. Started by keysvc.
 {
   image:  inputsvc
   arg:    0

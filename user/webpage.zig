@@ -2587,7 +2587,7 @@ fn fieldChanged(id: dom.NodeId) void {
 /// submits (a textarea takes a newline), Copy and Cut send the selection
 /// to the window for the clipboard (never a password's), the rest is
 /// the editor's table.
-fn fieldKey(id: dom.NodeId, ch: u8) bool {
+fn fieldKey(id: dom.NodeId, ch: u8, cp: u21) bool {
     fieldSync(id);
     click_node = null; // a key between clicks: the next click is a first
     if (ch == '\n') {
@@ -2609,7 +2609,7 @@ fn fieldKey(id: dom.NodeId, ch: u8) bool {
         }
         return true;
     }
-    const cmd = textkeys.textCommand(ch) orelse return false;
+    const cmd = textkeys.textCommand(ch, cp) orelse return false;
     field.apply(cmd);
     fieldChanged(id);
     return true;
@@ -2913,7 +2913,7 @@ fn keyInfo(ch: u8) script.KeyInfo {
     };
 }
 
-fn key(ch: u8) void {
+fn key(ch: u8, cp: u21) void {
     if (page.doc == null) return;
     const kb = shared.keyboard;
     // The script sees the key first: a listener that prevents the
@@ -2930,7 +2930,7 @@ fn key(ch: u8) void {
     }
     if (page.focus) |f| {
         if (fieldKind(f) != null) {
-            if (fieldKey(f, ch)) return;
+            if (fieldKey(f, ch, cp)) return;
         } else if (ch == '\n' or ch == ' ') {
             activate(f, true);
             return;
@@ -3253,7 +3253,10 @@ fn serve() noreturn {
             .key => |k| {
                 const steps = scroll_stats.steps;
                 cmd_began = usys.cycles();
-                key(@truncate(k.ch));
+                // A key told by its character alone (`code` 0) is its
+                // byte when it is ASCII.
+                const byte: u8 = if (k.code != 0) @truncate(k.code) else if (k.ch < 128) @truncate(k.ch) else 0;
+                key(byte, @truncate(k.ch));
                 timedStep(steps);
             },
             .dump => |d| {

@@ -16,7 +16,7 @@
   budget: { user: 32mb }
   give: [
     { tag: device, device: gpu }
-    { tag: keys, unit: kbd }
+    { tag: keys, unit: keysvc }
     { tag: ptr, unit: ptr }
     { tag: buf, shm: 1 }
     { secret: conf/trust.token }

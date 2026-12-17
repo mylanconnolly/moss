@@ -3867,6 +3867,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             }
             pressed = null;
             const ch = ev.ch;
+            const cp = ev.cp;
             if (trace_input and ch != 0) input_serial += 1;
             if (!want_trusted and (ch == shared.keyboard.close_window or ch == shared.keyboard.close_all)) {
                 closed = true;
@@ -4004,7 +4005,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                 const f = fieldFor(c.id, "");
                 const was = f.edit.buf;
                 const was_len = f.edit.len;
-                if (widgets.fieldKeyOpts(&f.edit, ch, .{ .secret = f.secret })) {
+                if (widgets.fieldKeyOpts(&f.edit, ch, cp, .{ .secret = f.secret })) {
                     reveal_focus = true;
                     // `live: true`: an edit that changed the text fires
                     // the field's own id, with the fields and carets.
@@ -4033,14 +4034,14 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                     }
                     const sel = guipage.selectionOf(pageOf(c));
                     if (sel.len > 0) _ = @import("clipboard.zig").set(sel);
-                    guipage.key(pageOf(c), ch);
+                    guipage.key(pageOf(c), ch, cp);
                     continue :input;
                 }
                 // Printable keys, the editing keys and chords (the Emacs
                 // control codes among them: a field in the page edits by
                 // the same rules as the chrome's), the arrows and Tab.
-                if ((ch >= 0x20 and ch != 0x7f) or ch == key_up or ch == key_down or ch == 0x1e or ch == 0x1f or ch == '\n' or ch == '\t' or ch == shared.keyboard.back_tab or ch == 8 or ch == 0x7f or ch == shared.keyboard.home or ch == shared.keyboard.end or textkeys.textCommand(ch) != null) {
-                    guipage.key(pageOf(c), ch);
+                if ((ch >= 0x20 and ch != 0x7f) or cp >= 0x80 or ch == key_up or ch == key_down or ch == 0x1e or ch == 0x1f or ch == '\n' or ch == '\t' or ch == shared.keyboard.back_tab or ch == 8 or ch == 0x7f or ch == shared.keyboard.home or ch == shared.keyboard.end or textkeys.textCommand(ch, cp) != null) {
+                    guipage.key(pageOf(c), ch, cp);
                     continue :input;
                 }
             };

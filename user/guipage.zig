@@ -700,8 +700,8 @@ pub fn scroll(s: *Slot, dy: i64) void {
     s.touched();
 }
 
-pub fn key(s: *Slot, ch: u8) void {
-    _ = host.send(s.page, .{ .key = .{ .code = ch, .ch = ch } });
+pub fn key(s: *Slot, ch: u8, cp: u21) void {
+    _ = host.send(s.page, .{ .key = .{ .code = ch, .ch = cp } });
     s.touched();
 }
 

@@ -16,10 +16,13 @@
 //! What it does with them. Every keyboard and mouse that can speak
 //! the class's "boot" protocol (nearly all) is put in it, so the
 //! reports have a fixed shape and the device's own description of
-//! them need not be read. A keyboard's report is turned into the
-//! bytes the seat reads, by the same decoder the virtio keyboard's
-//! driver uses, and served as that driver serves them (`ConsReq`:
-//! `setup` with a buffer, then `read`). A mouse's report says how far
+//! them need not be read. A keyboard's report is turned into the keys
+//! that went down and came up (evdev codes, `lib/usb.zig`'s table) and
+//! served as the virtio keyboard's driver serves them, to the seat's
+//! keyboard service (`KbdReq`: `setup` with a buffer, then `read`);
+//! what a key means, and that a held key repeats, is keysvc's. Its
+//! `leds` lights every keyboard's lights (a SET_REPORT each). A
+//! mouse's report says how far
 //! it moved; the pointer protocol (`PtrReq`) is a position in
 //! 0..32767 each way, so the position is kept here, moved by each
 //! report and held inside the range.
@@ -30,19 +33,15 @@
 //! its token) until there is something for it. A report filed rings a
 //! bell the first is bound to.
 //!
-//! A held key repeats here, because nothing else can: a USB keyboard
-//! says a key went down and says it came up, and what a key does
-//! while held is its host's to decide. A third thread files the key
-//! again, as the virtio keyboard's host does for its driver, after a
-//! pause and then at a rate; it waits on a bell while nothing is held.
+//! A keyboard pulled out with keys held says they came up (its last
+//! report against an empty one), so nothing stays held in keysvc.
 //!
-//! Not done: the pause and rate as a setting; the lights (caps lock); a device
-//! that speaks only its own report format (some gaming mice, every
-//! touchpad and tablet).
+//! Not done: a device that speaks only its own report format (some
+//! gaming mice, every touchpad and tablet).
 //!
-//! `arg` 1 and 3 are the two as the drill runs them (profile
-//! `usbhid`): QEMU's keyboard and mouse on its controller, the mouse
-//! moved and clicked, a key typed from the host, and a key held.
+//! `arg` 3 is the mice's half as the drill runs it (profile `usbhid`):
+//! QEMU's mouse on its controller, moved and clicked. The keyboards'
+//! half is this program serving (`arg` 0) to keysvc in its drill mode.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -81,8 +80,8 @@ fn unlock() void {
     @atomicStore(u32, &lock_word, 0, .release);
 }
 
-var decoder: shared.keyboard.Decoder = .{};
-var keys: [256]u8 = undefined;
+/// Raw key events (`shared.kbdEvent`) not yet read.
+var keys: [256]u32 = undefined;
 var keys_head: usize = 0;
 var keys_tail: usize = 0;
 
@@ -103,69 +102,14 @@ var before_buttons: ?u32 = null;
 var n_keyboards: u32 = 0;
 var n_mice: u32 = 0;
 
-/// The key that is repeating (0: none) and when it is next due. The
-/// last key to go down that typed something; a modifier going down or
-/// up beside it changes what it types and not that it repeats.
-var held_code: u16 = 0;
-var held_due: u64 = 0;
-var held_bell: u64 = 0;
-const repeat_after_ms = 400;
-const repeat_every_ms = 33;
-
-/// `value` as the keyboard decoder takes it: 0 up, 1 down, 2 again.
 /// Caller holds the lock.
-fn typed(code: u16, value: u32) bool {
-    const c = decoder.feed(code, value);
-    if (c == 0) return false;
+fn fileKey(code: u16, down: bool, device: u8) void {
     const next = (keys_tail + 1) % keys.len;
-    if (next == keys_head) return true; // full: dropped
-    keys[keys_tail] = c;
+    if (next == keys_head) return; // full: dropped
+    keys[keys_tail] = shared.kbdEvent(code, down, device);
     keys_tail = next;
-    return true;
 }
-
-fn fileKey(code: u16, down: bool) void {
-    lock();
-    const said = typed(code, @intFromBool(down));
-    var began = false;
-    if (down and said) {
-        held_code = code;
-        held_due = usys.nowMs() + repeat_after_ms;
-        began = true;
-    } else if (!down and code == held_code) {
-        held_code = 0;
-    }
-    unlock();
-    if (began) _ = usys.notifySignal(held_bell, 1);
-}
-
-var repeater_stack: [16 << 10]u8 align(16) = undefined;
-fn repeater(_: u64) callconv(.c) void {
-    while (true) {
-        lock();
-        const code = held_code;
-        const due = held_due;
-        unlock();
-        if (code == 0) {
-            _ = usys.notifyWait(held_bell);
-            continue;
-        }
-        const now = usys.nowMs();
-        if (now < due) {
-            usys.sleepMs(due - now);
-            continue;
-        }
-        lock();
-        // Still that key, and not let go and pressed again meanwhile.
-        const again = held_code == code and held_due == due;
-        if (again) {
-            _ = typed(code, 2);
-            held_due = now + repeat_every_ms;
-        }
-        unlock();
-        if (again) _ = usys.notifySignal(bell, 1);
-    }
-}
+var first_key: [16]bool = @splat(false);
 
 fn fileMouse(m: hid.Mouse) void {
     lock();
@@ -270,14 +214,23 @@ fn look(c: *Controller) void {
         lock();
         if (kind == .keyboard) n_keyboards += 1 else n_mice += 1;
         unlock();
+        // Said for the drill, and so that one board log shows each
+        // keyboard and mouse that came up.
+        _ = usys.log(log_h, if (kind == .keyboard) "usbhid: a keyboard, in its boot protocol" else "usbhid: a mouse, in its boot protocol");
+        if (kind == .keyboard) setLights(c, slot);
     }
-    for (&c.open) |*o| {
+    for (&c.open, 0..) |*o, k| {
         if (!o.live or o.seen) continue;
         o.live = false;
         lock();
-        // A keyboard pulled out with a key down never says it came up.
-        if (o.kind == .keyboard) held_code = 0;
-        if (o.kind == .keyboard) n_keyboards -= 1 else n_mice -= 1;
+        // A keyboard pulled out with keys down never says they came
+        // up: its last report against an empty one says it for it.
+        if (o.kind == .keyboard) {
+            var changes: [20]hid.Keyboard.Change = undefined;
+            const none: [8]u8 = @splat(0);
+            for (o.keyboard.feed(&none, &changes)) |ch| fileKey(ch.code, false, deviceIndex(c, k));
+            n_keyboards -= 1;
+        } else n_mice -= 1;
         unlock();
     }
     _ = usys.notifySignal(bell, 1);
@@ -299,12 +252,20 @@ fn reader(which: u64) callconv(.c) void {
                 var bytes: [16]u8 = undefined;
                 std.mem.writeInt(u64, bytes[0..8], r.a, .little);
                 std.mem.writeInt(u64, bytes[8..16], r.b, .little);
-                for (&c.open) |*o| {
+                for (&c.open, 0..) |*o, k| {
                     if (!o.live or o.id != id) continue;
                     switch (o.kind) {
                         .keyboard => {
                             var changes: [20]hid.Keyboard.Change = undefined;
-                            for (o.keyboard.feed(bytes[0..len], &changes)) |ch| fileKey(ch.code, ch.down);
+                            const dev = deviceIndex(c, k);
+                            lock();
+                            for (o.keyboard.feed(bytes[0..len], &changes)) |ch| fileKey(ch.code, ch.down, dev);
+                            unlock();
+                            if (!first_key[dev % first_key.len]) {
+                                first_key[dev % first_key.len] = true;
+                                var line: [64]u8 = undefined;
+                                _ = usys.log(log_h, std.fmt.bufPrint(&line, "usbhid: first key from keyboard {d}", .{dev}) catch "usbhid: first key");
+                            }
                         },
                         .mouse => if (hid.Mouse.parse(bytes[0..len])) |m| fileMouse(m),
                     }
@@ -320,6 +281,34 @@ fn reader(which: u64) callconv(.c) void {
 
 // ------------------------------------------------------- serving
 
+/// A keyboard's number in its events: which controller and which of
+/// its slots.
+fn deviceIndex(c: *const Controller, slot: usize) u8 {
+    const which: usize = if (c == &controllers[1]) 1 else 0;
+    return @intCast(which * 8 + slot);
+}
+
+/// The lights the seat last asked for, and the last said to have been
+/// taken (for the board log: a few times a boot, not every press).
+var lights: u64 = 0;
+var lights_said: u64 = 0;
+var lights_lines: u32 = 0;
+
+/// One keyboard's lights: SET_REPORT, an output report of one byte
+/// (bit 0 Num Lock, 1 Caps Lock, 2 Scroll Lock: the order `KbdReq.leds`
+/// gives them in).
+fn setLights(c: *Controller, o: *const Open) void {
+    const number: u8 = @truncate(o.id);
+    const setup: usb.Setup = .{ .request_type = 0x21, .request = 0x09, .value = 0x0200, .index = number, .length = 1 };
+    const ok = if (ask(c, .{ .control = .{ .id = o.id, .setup = @bitCast(setup.bytes()), .data = lights & 7 } })) |rep| rep == .ok else false;
+    if (ok and lights != lights_said and lights_lines < 4) {
+        lights_said = lights;
+        lights_lines += 1;
+        var line: [64]u8 = undefined;
+        _ = usys.log(log_h, std.fmt.bufPrint(&line, "usbhid: the lights were set (mask {d})", .{lights}) catch "usbhid: the lights were set");
+    } else if (!ok) warn("usbhid: a keyboard refused its lights", .{});
+}
+
 var shm_va: u64 = 0;
 var shm_len: u64 = 0;
 /// A reader's `read` held open: one of keys, one of the pointer.
@@ -330,15 +319,15 @@ fn answerWaiting(chan_h: u64) void {
     lock();
     defer unlock();
     if (key_wait) |w| if (keys_head != keys_tail and shm_va != 0) {
-        const dst: [*]volatile u8 = @ptrFromInt(shm_va);
+        const dst: [*]volatile u32 = @ptrFromInt(shm_va);
         var n: u64 = 0;
-        const limit = @min(w.max, shm_len);
+        const limit = @min(w.max, shm_len / 4);
         while (n < limit and keys_head != keys_tail) : (n += 1) {
             dst[n] = keys[keys_head];
             keys_head = (keys_head + 1) % keys.len;
         }
         key_wait = null;
-        _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .n = .{ .n = n } }, 0, w.token);
+        _ = usys.replyTypedTo(shared.KbdResp, chan_h, .{ .n = .{ .n = n } }, 0, w.token);
     };
     if (ptr_wait) |token| if (frames_head != frames_tail) {
         const f = frames[frames_head];
@@ -370,19 +359,12 @@ fn serve(chan_h: u64) noreturn {
             answerWaiting(chan_h);
             continue;
         }
-        const req = shared.decodeMsg(shared.ConsReq, r.data) orelse {
+        const req = shared.decodeMsg(shared.KbdReq, r.data) orelse {
             if (r.cap != 0) _ = usys.capDrop(r.cap);
-            _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 1 } }, 0, r.token);
+            _ = usys.replyTypedTo(shared.KbdResp, chan_h, .{ .kbd_err = .{ .code = 1 } }, 0, r.token);
             continue;
         };
         switch (req) {
-            // Not a console that says what is typed without waiting.
-            .take, .done, .focused => _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 4 } }, 0, r.token),
-            // No log is written here.
-            .zone => {
-                if (r.cap != 0) _ = usys.capDrop(r.cap);
-                _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 4 } }, 0, r.token);
-            },
             .setup => {
                 if (r.cap != 0) {
                     const m = usys.shmMap(r.cap);
@@ -393,47 +375,38 @@ fn serve(chan_h: u64) noreturn {
                     }
                     _ = usys.capDrop(r.cap);
                 }
-                _ = usys.replyTypedTo(shared.ConsResp, chan_h, .ok, 0, r.token);
+                _ = usys.replyTypedTo(shared.KbdResp, chan_h, .ok, 0, r.token);
             },
             .read => |q| {
                 if (shm_va == 0) {
-                    _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 3 } }, 0, r.token);
+                    _ = usys.replyTypedTo(shared.KbdResp, chan_h, .{ .kbd_err = .{ .code = 3 } }, 0, r.token);
                     continue;
                 }
                 // One reader of keys; a second answers the first.
-                if (key_wait) |w| _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .n = .{ .n = 0 } }, 0, w.token);
+                if (key_wait) |w| _ = usys.replyTypedTo(shared.KbdResp, chan_h, .{ .n = .{ .n = 0 } }, 0, w.token);
                 key_wait = .{ .token = r.token, .max = q.max };
             },
-            .write => _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 2 } }, 0, r.token),
+            .leds => |q| {
+                lights = q.mask & 7;
+                for (&controllers) |*c| {
+                    if (c.cap == 0) continue;
+                    for (&c.open) |*o| if (o.live and o.kind == .keyboard) setLights(c, o);
+                }
+                _ = usys.replyTypedTo(shared.KbdResp, chan_h, .ok, 0, r.token);
+            },
         }
         answerWaiting(chan_h);
     }
 }
 
-/// The drill. The mice's driver: the host moves the mouse and presses
-/// its left button; it says so and stays. The keyboards': the host
-/// then types `a` and holds `b`, which repeats, and its exit ends the
-/// boot.
+/// The drill's mice's half: the host moves the mouse and presses its
+/// left button; it says so and stays.
 fn drill() noreturn {
-    var ready = false;
-    var typed_a = false;
-    var said_a = false;
-    var held: u32 = 0;
     var moved = false;
     var pressed = false;
     while (true) {
         _ = usys.notifyWait(bell);
         lock();
-        if (!ready and n_keyboards + n_mice == 1) {
-            ready = true;
-            _ = usys.log(log_h, if (mine == .keyboard) "usbhid: a keyboard, in its boot protocol" else "usbhid: a mouse, in its boot protocol");
-        }
-        while (keys_head != keys_tail) {
-            const c = keys[keys_head];
-            keys_head = (keys_head + 1) % keys.len;
-            if (c == 'a') typed_a = true;
-            if (c == 'b') held += 1;
-        }
         while (frames_head != frames_tail) {
             const f = frames[frames_head];
             frames_head = (frames_head + 1) % frames.len;
@@ -447,15 +420,6 @@ fn drill() noreturn {
             }
         }
         unlock();
-        if (typed_a and !said_a) {
-            said_a = true;
-            _ = usys.log(log_h, "usbhid: the key a was typed");
-        }
-        if (typed_a and held >= 4) {
-            _ = usys.log(log_h, "usbhid: the held key b repeated");
-            _ = usys.log(log_h, "usbhid-test: PASS");
-            usys.exit(0);
-        }
     }
 }
 
@@ -472,12 +436,6 @@ export fn umain(log: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
         if (c.cap == 0) continue;
         if (usys.threadCreate(reader, i, &c.stack) != .ok) usys.exit(178);
     }
-    if (mine == .keyboard) {
-        const hb = usys.notifyCreate();
-        if (hb.err != .ok) usys.exit(179);
-        held_bell = hb.data[0];
-        if (usys.threadCreate(repeater, 0, &repeater_stack) != .ok) usys.exit(179);
-    }
-    if (arg & 0xff == 1 or arg & 0xff == 3) drill();
+    if (arg & 0xff == 3) drill();
     serve(chan_h);
 }

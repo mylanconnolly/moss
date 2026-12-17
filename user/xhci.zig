@@ -1047,9 +1047,15 @@ fn holderAnswer(h: *Holder, req: shared.UsbReq) shared.UsbResp {
                 .index = std.mem.readInt(u16, b[4..6], .little),
                 .length = std.mem.readInt(u16, b[6..8], .little),
             };
-            // The class's own request, to this interface, with no data.
-            if (setup.request_type != 0x21 or setup.index != f.i.number or setup.length != 0) return .none;
+            // The class's own request, to this interface, with at most
+            // eight bytes of data towards the device (SET_REPORT's
+            // lights).
+            if (setup.request_type != 0x21 or setup.index != f.i.number or setup.length > 8) return .none;
             if (!configure(f)) return .none;
+            if (setup.length != 0) {
+                const bytes: [8]u8 = @bitCast(std.mem.nativeToLittle(u64, q.data));
+                @memcpy(devices[f.slot].data()[0..setup.length], bytes[0..setup.length]);
+            }
             return if (request(f.slot, setup, true) != null) .ok else .none;
         },
         else => return .none,

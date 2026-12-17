@@ -1,6 +1,6 @@
 # The compositor with a keyboard (the focus drill / a real seat): gpusvc
 # in serve mode, given both the virtio-gpu device and the keyboard
-# (inputsvc via kbd), so it owns focus and routes keystrokes to the
+# (keysvc, over the kbd driver), so it owns focus and routes key events to the
 # focused surface. Plain `gpusvc` (no keyboard) is for the display-only
 # drills.
 {
@@ -9,7 +9,7 @@
   budget: { user: 32mb }
   give: [
     { tag: device, device: gpu }
-    { tag: keys, unit: kbd }
+    { tag: keys, unit: keysvc }
     { tag: buf, shm: 1 }
     { secret: conf/trust.token }
   ]
