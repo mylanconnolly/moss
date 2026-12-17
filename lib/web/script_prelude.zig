@@ -85,9 +85,12 @@ pub const source =
     \\    Object.defineProperty(URLC.prototype, Symbol.toStringTag, { value: 'URL' });
     \\    URLC.canParse = function (u, b) { return !!__urlParse(String(u), b === undefined ? undefined : String(b)); };
     \\    URLC.parse = function (u, b) { try { return new URLC(u, b); } catch (e) { return null; } };
-    \\    var blobs = 0;
-    \\    URLC.createObjectURL = function () { return 'blob:' + location.origin + '/' + (++blobs); };
-    \\    URLC.revokeObjectURL = function () {};
+    \\    // A blob: URL names its Blob until revoked (File API §8). The engine reads `__blobs` when a
+    \\    // script's src or an import names one (`Page.blobText`).
+    \\    var blobs = 0, blobReg = Object.create(null);
+    \\    def(g, '__blobs', blobReg);
+    \\    URLC.createObjectURL = function (b) { if (!b || typeof b._p !== 'string') throw new TypeError("Failed to execute 'createObjectURL': the argument is not a Blob"); var u = 'blob:' + location.origin + '/' + (++blobs); blobReg[u] = b; return u; };
+    \\    URLC.revokeObjectURL = function (u) { delete blobReg[String(u)]; };
     \\    def(g, 'URL', URLC);
     \\    def(g, 'webkitURL', URLC);
     \\  }
@@ -190,6 +193,20 @@ pub const source =
     \\    ['target', 'isIntersecting', 'intersectionRatio', 'time', 'boundingClientRect', 'intersectionRect', 'rootBounds'].forEach(function (k) { IOE.prototype[k] = k === 'isIntersecting' ? false : k === 'intersectionRatio' || k === 'time' ? 0 : null; });
     \\    def(g, 'IntersectionObserverEntry', IOE);
     \\  }
+    \\  // Constraint validation's custom half (HTML §4.10.20.3): a control remembers the message a script
+    \\  // gives it and is invalid while it has one. The built-in checks (required, pattern, type) are not made.
+    \\  ['HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'HTMLButtonElement', 'HTMLFieldSetElement', 'HTMLOutputElement', 'HTMLObjectElement'].forEach(function (n) {
+    \\    var C = g[n]; if (!C || C.prototype.setCustomValidity) return;
+    \\    var P = C.prototype, msgs = new WeakMap();
+    \\    var msg = function (e) { return msgs.get(e) || ''; };
+    \\    def(P, 'setCustomValidity', function setCustomValidity(m) { if (!arguments.length) throw new TypeError('setCustomValidity: 1 argument required'); msgs.set(this, String(m)); });
+    \\    Object.defineProperty(P, 'validationMessage', { configurable: true, enumerable: true, get: function () { return msg(this); } });
+    \\    Object.defineProperty(P, 'willValidate', { configurable: true, enumerable: true, get: function () { return !this.disabled && n !== 'HTMLFieldSetElement' && n !== 'HTMLOutputElement' && n !== 'HTMLObjectElement'; } });
+    \\    Object.defineProperty(P, 'validity', { configurable: true, enumerable: true, get: function () { var c = !!msg(this); return { valueMissing: false, typeMismatch: false, patternMismatch: false, tooLong: false, tooShort: false, rangeUnderflow: false, rangeOverflow: false, stepMismatch: false, badInput: false, customError: c, valid: !c }; } });
+    \\    var check = function () { if (!msg(this) || this.disabled) return true; this.dispatchEvent(new Event('invalid', { cancelable: true })); return false; };
+    \\    def(P, 'checkValidity', function checkValidity() { return check.call(this); });
+    \\    def(P, 'reportValidity', function reportValidity() { return check.call(this); });
+    \\  });
     \\  // What kinds of script this engine runs (a module loader's polyfill asks before it takes over).
     \\  if (g.HTMLScriptElement && !g.HTMLScriptElement.supports) {
     \\    Object.defineProperty(g.HTMLScriptElement, 'supports', { value: function supports(t) { return t === 'classic' || t === 'module' || t === 'importmap'; }, writable: true, configurable: true });

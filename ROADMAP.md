@@ -2507,6 +2507,36 @@ not fix, each verified by reading:
   The drill rows have 768 MB now. Owed: say "out of memory" when a
   dialog's surface is refused, and an account of where a browser
   desktop's 270 MB goes (the 82 MB boot image is kept whole in RAM).
+- **The browser's address bar and its tools (asked for 2026-12-17;
+  after page correctness).**
+  - *The address shows its start.* A long URL is shown from its end
+    today; unfocused, the field shows the scheme and host first.
+  - *Who you are talking to.* The registrable domain stands out and the
+    rest is dimmed; https and plain http are told apart at a glance
+    (http is "not secure", more so on a page with a password field); a
+    host in mixed scripts or with look-alike letters is shown in its
+    punycode form; a URL carrying `user@` before the host is called
+    out; the site button shows the certificate's subject and issuer.
+    A blocklist of known phishing sites needs somebody's service and
+    is a decision to bring to the owner, not assumed.
+  - *Suggestions as you type.* History and bookmarks first, then a
+    search with the chosen engine; text that is not a URL searches.
+  - *A search engine setting.* Presets (Kagi, DuckDuckGo, Google, Bing,
+    Brave, Startpage, Wikipedia) and a custom one given as a URL with a
+    query placeholder. This needs a settings page for the browser.
+  - *A developer console.* The page's console lines and errors with
+    their sources, an expression prompt in the page's realm, the
+    requests a page made with status and timing, and the DOM as a tree:
+    a window of the browser, reaching the page over the channel the
+    host already has, never a second way into the page domain.
+- **blob: URLs elsewhere (2026-12-17).** A script's `src` and an
+  `import` of a `blob:` URL read the Blob; `fetch`, XMLHttpRequest, an
+  image, a frame and a worker of one do not yet. A Blob holds text
+  only.
+- **Constraint validation's built-in checks (2026-12-17).** A control
+  keeps a custom validity message; `required`, `pattern`, `type`, the
+  length and range checks are not made, and a form submits without
+  them.
 - **Scripts that fail silently, and a control's default value
   (2026-12-17; DESIGN, "A site's entry page that awaits, fills a form
   and submits").** ~~A promise rejected with no handler prints

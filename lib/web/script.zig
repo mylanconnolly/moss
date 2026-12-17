@@ -1881,8 +1881,9 @@ pub const Page = struct {
                 break :blk u.href(sa) catch src;
             };
             const inline_data = url.decodeData(sa, abs) catch null;
+            const blob_text = p.blobText(sa, abs) catch null;
             const t0 = p.clockMs();
-            const text: []const u8 = if (inline_data) |d| d.bytes else (fetch(p.host.ctx, abs) orelse {
+            const text: []const u8 = if (inline_data) |d| d.bytes else if (blob_text) |b| b else (fetch(p.host.ctx, abs) orelse {
                 p.logf(.err, "script: could not load {s}", .{abs});
                 return .failed;
             });
@@ -1891,7 +1892,7 @@ pub const Page = struct {
             if (module) p.runModule(text, abs) else p.runSource(text, abs);
             p.reportRan(abs, text.len, fetched - t0, fetched);
             // The compile copied what it keeps: the body goes back.
-            if (inline_data == null) if (p.host.release) |rel| rel(p.host.ctx, text);
+            if (inline_data == null and blob_text == null) if (p.host.release) |rel| rel(p.host.ctx, text);
             return .ran;
         }
         var scratch = std.heap.ArenaAllocator.init(p.a);
@@ -2113,6 +2114,23 @@ pub const Page = struct {
     /// cascade), else the page's own allocator.
     pub fn scratchBase(p: *Page) std.mem.Allocator {
         return if (p.host.scratch) |f| f(p.host.ctx) else p.a;
+    }
+
+    /// The text of the Blob a `blob:` URL names (`URL.createObjectURL`,
+    /// kept by the prelude in `__blobs`), copied into `a`; null for any
+    /// other URL and for one that names nothing (never made, or revoked).
+    fn blobText(p: *Page, a: std.mem.Allocator, abs: []const u8) Error!?[]u8 {
+        if (!std.ascii.startsWithIgnoreCase(abs, "blob:")) return null;
+        const vm = p.vm;
+        const reg = try vm.get(vm.global, .{ .atom = try vm.atom("__blobs") }, vm.global.asValue());
+        if (!reg.isObject()) return null;
+        // A fragment is not part of the name.
+        const name = abs[0 .. std.mem.indexOfScalar(u8, abs, '#') orelse abs.len];
+        const blob = try vm.get(Vm.asObject(reg), .{ .atom = try vm.atom(name) }, reg);
+        if (!blob.isObject()) return null;
+        const text = try vm.get(Vm.asObject(blob), .{ .atom = try vm.atom("_p") }, blob);
+        if (!text.isString()) return null;
+        return try vm.utf8(Vm.asString(text), a);
     }
 
     fn runJobs(p: *Page) void {
@@ -6363,6 +6381,11 @@ fn hostLoad(vm: *Vm, referrer: ?[]const u8, specifier_in: []const u8) Error!?js.
     if (std.ascii.startsWithIgnoreCase(specifier, "data:")) {
         const d = (url.decodeData(sa, specifier) catch null) orelse return null;
         return .{ .name = try vm.meta.dupe(u8, specifier), .source = try vm.meta.dupe(u8, d.bytes) };
+    }
+    // A `blob:` module is its Blob's text (a module loader's polyfill
+    // rewrites what it loads into these, and probes with one first).
+    if (try p.blobText(sa, specifier)) |text| {
+        return .{ .name = try vm.meta.dupe(u8, specifier), .source = try vm.meta.dupe(u8, text) };
     }
     const relative = std.mem.startsWith(u8, specifier, "./") or std.mem.startsWith(u8, specifier, "../") or std.mem.startsWith(u8, specifier, "/");
     const absolute = std.mem.indexOf(u8, specifier, "://") != null;
@@ -10840,6 +10863,50 @@ test "script: what a polyfill loader asks before it loads: script kinds and the 
     defer tp.close();
     tp.page.runScripts();
     try std.testing.expectEqualStrings("log:true true false\nlog:true\n", tp.host.lines.items);
+}
+
+test "script: a control keeps a custom validity message and is invalid while it has one" {
+    const tp = try TestPage.open(
+        \\<body><input id="i"><button id="b" disabled></button><script>
+        \\  var i = document.getElementById('i'), heard = 0;
+        \\  i.addEventListener('invalid', function () { heard++; });
+        \\  console.log(i.checkValidity(), i.validity.valid, i.validationMessage === '', i.willValidate, document.getElementById('b').willValidate);
+        \\  i.setCustomValidity('no');
+        \\  console.log(i.checkValidity(), i.reportValidity(), i.validity.customError, i.validationMessage, heard);
+        \\  i.setCustomValidity('');
+        \\  console.log(i.checkValidity(), i.validity.valid);
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    try std.testing.expectEqualStrings("log:true true true true false\nlog:false false true no 2\nlog:true true\n", tp.host.lines.items);
+}
+
+test "script: a blob: URL is its Blob's text for a script, an import and an inserted module, until revoked" {
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  var u = URL.createObjectURL(new Blob(['globalThis.classic = 7;'], { type: 'text/javascript' }));
+        \\  var s = document.createElement('script'); s.src = u; s.onload = function () { console.log('classic', classic); };
+        \\  document.head.appendChild(s);
+        \\  var m = URL.createObjectURL(new Blob(['export const v = 41; globalThis.ran = (globalThis.ran || 0) + 1;'], { type: 'text/javascript' }));
+        \\  import(m).then(function (ns) {
+        \\    console.log('import', ns.v, ran);
+        \\    URL.revokeObjectURL(m);
+        \\    var gone = URL.createObjectURL(new Blob(['export default 1'])); URL.revokeObjectURL(gone);
+        \\    return import(gone).then(function () { console.log('revoked loaded'); }, function () { console.log('revoked refused'); });
+        \\  });
+        \\  try { URL.createObjectURL('x'); } catch (e) { console.log(e instanceof TypeError); }
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    var i: usize = 0;
+    while (i < 8) : (i += 1) _ = tp.page.runDue(@floatFromInt(i * 10));
+    const out = tp.host.lines.items;
+    try std.testing.expect(std.mem.indexOf(u8, out, "log:true\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "log:classic 7\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "log:import 41 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "log:revoked refused\n") != null);
 }
 
 test "script: the wrappers survive a collection at every safe point" {
