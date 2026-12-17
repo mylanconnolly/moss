@@ -15,8 +15,14 @@ cd "$(dirname "$0")/.." || exit 2
 out=zig-out/gate
 mkdir -p "$out"
 t0=$(date +%s)
-(timeout 2400 zig build check > "$out/aarch64.log" 2>&1; echo $? > "$out/aarch64.rc") &
-(timeout 2400 zig build -Darch=x86_64 check -Dlane=1 -Dhost-tests=false > "$out/x86_64.log" 2>&1; echo $? > "$out/x86_64.rc") &
+# How many drills at once, a port: half the cores idle now, 3 to 8,
+# read here and handed to both runs. The runner reads the load itself
+# when it is not told, but by the time it starts the gate's own two
+# builds have every core busy: nine gates on a quiet machine (load 0.6)
+# ran three at a time (2026-12-17).
+jobs=$(awk -v n="$(nproc 2>/dev/null || echo 4)" '{ l = ($1 > $2) ? $1 : $2; j = int((n - l) / 2); if (j < 3) j = 3; if (j > 8) j = 8; print j }' /proc/loadavg 2>/dev/null || echo 3)
+(timeout 2400 zig build check -Djobs="$jobs" > "$out/aarch64.log" 2>&1; echo $? > "$out/aarch64.rc") &
+(timeout 2400 zig build -Darch=x86_64 check -Dlane=1 -Dhost-tests=false -Djobs="$jobs" > "$out/x86_64.log" 2>&1; echo $? > "$out/x86_64.rc") &
 wait
 zig build fmt-test lint-test ls-test > "$out/msh.log" 2>&1; echo $? > "$out/msh.rc"
 zig build -Dboard=rpi5 rpi5-boot > "$out/rpi5.log" 2>&1; echo $? > "$out/rpi5.rc"
