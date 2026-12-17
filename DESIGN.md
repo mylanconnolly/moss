@@ -22251,7 +22251,8 @@ load leaves ~22 MB live with the heap's top at its end and ~10 MB free
 in 2–4 KB blocks that `lib/heapalloc` cannot join for a larger request
 (it coalesces only blocks over 4 KB); with a bigger heap
 (`WEBSHOT_META_MB=64`) it compiles. That is the allocator's next lever,
-named, not a budget raised. Peak figures on the host: cell heap 13.7 MB
+named, not a budget raised (pulled the same day: "A heap whose free
+bytes are one pool"). Peak figures on the host: cell heap 13.7 MB
 of 24, bookkeeping 22.5 MB live of 32 (top at 32), 9,268 nodes; 58
 scripts, ~7.9 s of webshot wall time of which 6.1 s are 26 forced
 layouts (each re-reads the 120 KB stylesheet).
@@ -22710,6 +22711,65 @@ wheels until the feed has loaded twice.
   element, which asked per target per scroll step is the page times the
   targets.
 
+
+### A heap whose free bytes are one pool (as built, 2026-12-17)
+
+Reddit's front page, on the host, left its 32 MB bookkeeping heap with
+the top at the region's end, 23 MB live and 9.4 MB free — 3.1 MB of it
+in 48 large blocks and the rest in thousands of 2, 3 and 4 KB class
+blocks — and a 4.6 MB bundle (on the board, an 861 KB one) failed "out
+of memory compiling": the compiler's scratch asked for chunks no free
+block could serve, though the bytes were there. `lib/heapalloc` kept a
+block of 4 KB or less in the size class it was first cut to: reused by
+its own class, never merged with a neighbour.
+
+*As built.* Every block is exact-sized in 16-byte granules and
+coalesces. The 16-byte header is unchanged in size (`back`, the owner's
+`tag`, a word of bits, `size`); the record at a block's start says
+whether it is free and whether the block before it is, and a free block
+keeps its size in its last four bytes, so a block freed finds a free
+predecessor and merges with it as with a free successor (boundary tags,
+Knuth's "previous is free" bit: a live block carries no footer). Free
+blocks wait in segregated lists — one per size up to 496 bytes, then
+sixteen per power of two — with a bitmap of the non-empty ones, and an
+allocation takes the smallest list whose every block fits (TLSF's two
+levels, from Masmano et al.'s paper) and splits it. Two fast paths keep
+it near the slab's speed: an exact list's head is taken whole, and a
+small request is cut from the *victim*, the rest of the block last
+split for one (Doug Lea's "designated victim"), kept out of the lists —
+a page load's small allocations otherwise split a freed compile chunk
+with a list removal and an insertion each. A block freed at the top
+still lowers it; a list growing at the top still grows in place, and
+now one beside a free block grows into it; a shrink gives its tail
+back. `report()` prints free bytes by size band and the largest free
+block, which is the number an out-of-memory line needs.
+
+*Measured.* The tests that fail on the slab allocator and pass now:
+small blocks of every size filling a 4 MB region, all freed but one in
+fifty outside the middle two-fifths, then a third of the region in one
+block; 3 MB of 2–4 KB blocks under live ones, freed, then one megabyte;
+and a 60,000-step random alloc/resize/free run checked against a shadow
+model (no overlap, every byte as written, a walk of the heap agreeing
+with the lists, `live` and the top back to zero). A local fixture of 40
+generated scripts (2.3 MB) and a 2 MB bundle compiled last: the slab
+allocator refused the bundle ("out of memory compiling", top 25,978 KB,
+live 20,211 KB, 5,766 KB free and the largest piece 2 MB short); now it
+compiles, top 32,463 KB, live 28,937 KB, largest free 3,166 KB. The
+same pages with a 400 KB bundle: top 29,161 KB to 22,501, live 19,759 KB
+to 18,257 — exact sizes cost less than a 1.5× ladder, so the per-block
+cost fell. A replay of that load's 203,035 bookkeeping operations (a
+trace from `webshot`): 16–17 ns an operation before, 20–21 after under
+ReleaseFast, level under ReleaseSafe (the page's build); without the
+victim it had been 1.7 times. Script time of the page in `webshot`, ten
+alternating runs: median 425 ms before, 435 after.
+
+*Lessons.*
+- A size-class allocator's free bytes are as many pools as it has
+  classes. Count the free bytes by the size a request can use (the
+  largest block), not by their sum.
+- A coalescing heap's cost is where the free memory is: after a compile
+  frees its scratch below what it kept, every small allocation splits
+  that hole. Cut from one remainder in turn, as from a top.
 
 ## Distribution: the fabric
 

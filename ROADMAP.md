@@ -2586,12 +2586,14 @@ not fix, each verified by reading:
   app (they change no title; the runner has no in-page coordinates to
   type into).
 - **Web components, what Reddit's front page still lacks (2026-12-17;
-  DESIGN, "A site built of web components").** The 32 MB bookkeeping
+  DESIGN, "A site built of web components").** ~~The 32 MB bookkeeping
   heap: the page's scripts leave 22 MB live with the heap's top at its
   end and ~10 MB free in 2–4 KB blocks the allocator cannot join
   (`lib/heapalloc` coalesces only blocks over 4 KB), so the 4.6 MB chat
-  bundle never compiles and a late compile can fail; the fix is in the
-  allocator (or in what churns those classes), not a bigger budget. A
+  bundle never compiles and a late compile can fail~~ — every block
+  coalesces since 2026-12-17 (DESIGN, "A heap whose free bytes are one
+  pool"); whether the chat bundle now fits on Reddit's page is to be
+  measured on the real fixture. A
   closed shadow root's nodes still show in `composedPath()`; focus does
   not delegate into a shadow tree (`delegatesFocus` is recorded only);
   `::part`, `:host-context` across a closed root, manual slot assignment

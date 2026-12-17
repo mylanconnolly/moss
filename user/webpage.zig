@@ -62,8 +62,8 @@ var host: u64 = 0;
 /// fixed halves fit neither (2026-09-23).
 var region: [40 << 20]u8 align(16) = undefined;
 /// The document heap is [0, hi) and grows up from 0; the layout stack
-/// [hi, len) grows down. The document side is a heap that frees (size
-/// classes, coalescing large blocks — `lib/heapalloc`), not a bump
+/// [hi, len) grows down. The document side is a heap that frees (every
+/// block coalescing — `lib/heapalloc`), not a bump
 /// arena: a text set again, an attribute list regrown, a fetched script
 /// compiled, give their bytes back. The BBC's page filled a 40 MB bump
 /// arena in ten seconds of timers with its node count flat — a CSS-in-JS
