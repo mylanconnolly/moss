@@ -6,14 +6,14 @@
 # Raise a floor with the number the run prints when a fix lands.
 #
 # directory                                         passed  crashed+hung
-dom/nodes                                           2544    0
-dom/events                                          760     0
+dom/nodes                                           2599    0
+dom/events                                          1386    0
 dom/ranges                                          140     0
 dom/collections                                     15      0
 dom/lists                                           164     0
-custom-elements                                     2614    0
+custom-elements                                     2629    0
 shadow-dom                                          8250    0
-html/semantics/scripting-1/the-script-element       359     0
+html/semantics/scripting-1/the-script-element       653     0
 html/semantics/scripting-1/the-template-element     290     0
 html/webappapis/timers                              15      0
 html/webappapis/microtask-queuing                   7       0

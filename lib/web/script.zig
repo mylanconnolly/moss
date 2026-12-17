@@ -166,6 +166,8 @@ const ev_cancelable: u32 = 1 << 5;
 const ev_trusted: u32 = 1 << 6;
 /// The event crosses shadow boundaries (DOM §2.2 "composed flag").
 const ev_composed: u32 = 1 << 7;
+/// A passive listener is running: preventDefault is ignored.
+const ev_in_passive: u32 = 1 << 8;
 /// A constructed CSSStyleSheet: the slot's `id` is its index in the
 /// document's `constructed` list, not an element.
 const sheet_constructed: u32 = 1 << 31;
@@ -642,6 +644,9 @@ pub const interfaces = [_]Iface{
         .{ .name = "defaultPrevented", .get = eventDefaultPrevented },
         .{ .name = "isTrusted", .get = eventIsTrusted },
         .{ .name = "composed", .get = eventComposed },
+        .{ .name = "cancelBubble", .get = eventCancelBubble, .set = eventSetCancelBubble },
+        .{ .name = "returnValue", .get = eventReturnValue, .set = eventSetReturnValue },
+        .{ .name = "srcElement", .get = eventSrcElement },
     }, .methods = &.{
         .{ .name = "preventDefault", .f = eventPreventDefault },
         .{ .name = "stopPropagation", .f = eventStopPropagation },
@@ -974,6 +979,9 @@ pub const Page = struct {
     current_script: ?NodeId = null,
     /// Which of the page's documents `current_script` is in.
     current_script_doc: u32 = 0,
+    /// The error event of an exception being reported (`reportToWindow`):
+    /// the window's `onerror` gets it as five arguments.
+    reporting: ?*Object = null,
     /// Live ranges and node iterators: the DOM's mutations move them.
     ranges: std.ArrayList(Value) = .empty,
     iterators: std.ArrayList(Value) = .empty,
@@ -1489,6 +1497,7 @@ pub const Page = struct {
         _ = try vm.defineNative(g, "requestAnimationFrame", 1, requestAnimationFrame);
         _ = try vm.defineNative(g, "cancelAnimationFrame", 1, clearTimer);
         _ = try vm.defineNative(g, "queueMicrotask", 1, queueMicrotask);
+        _ = try vm.defineNative(g, "reportError", 1, reportErrorNative);
         _ = try vm.defineNative(g, "alert", 0, alert);
         _ = try vm.defineNative(g, "confirm", 0, confirmNative);
         _ = try vm.defineNative(g, "prompt", 0, promptNative);
@@ -1932,7 +1941,7 @@ pub const Page = struct {
 
     fn isModuleScript(p: *Page, id: NodeId) bool {
         const t = p.doc.getAttr(id, "type") orelse return false;
-        return std.ascii.eqlIgnoreCase(std.mem.trim(u8, t, " \t\r\n"), "module");
+        return std.ascii.eqlIgnoreCase(std.mem.trim(u8, t, " \t\r\n\x0c"), "module");
     }
 
     /// What running a script element came to: run (or tried: its own
@@ -1940,14 +1949,35 @@ pub const Page = struct {
     /// `src` could not be fetched (an `error` event for an inserted one).
     const ScriptOutcome = enum { ran, skipped, failed };
 
-    /// Whether a script element's `type` is one that runs (HTML
-    /// §4.12.1.1: classic or module); a `nomodule` one never does here.
+    /// Whether a script element's type is one that runs (HTML §4.12.1.1
+    /// "prepare the script element" steps 8-10: classic or module); a
+    /// classic one with `nomodule` never does here (modules run).
     fn runnableScript(p: *Page, id: NodeId) bool {
-        if (p.doc.getAttr(id, "nomodule") != null) return false;
         if (isModuleScript(p, id)) return true;
-        const t = p.doc.getAttr(id, "type") orelse return true;
-        const tt = std.mem.trim(u8, t, " \t\r\n");
-        return tt.len == 0 or std.ascii.eqlIgnoreCase(tt, "text/javascript") or std.ascii.eqlIgnoreCase(tt, "application/javascript") or std.ascii.eqlIgnoreCase(tt, "text/ecmascript") or std.ascii.eqlIgnoreCase(tt, "application/ecmascript");
+        if (p.doc.getAttr(id, "nomodule") != null) return false;
+        return classicScriptType(p.doc.getAttr(id, "type"), p.doc.getAttr(id, "language"));
+    }
+
+    /// Whether a script's `type` and `language` make it a classic
+    /// script: no type and no or an empty language, an empty type, or a
+    /// type (else `text/` + the language), stripped of ASCII whitespace,
+    /// that is a JavaScript MIME type essence — whole, any case, no
+    /// parameters (MIME Sniffing §4.6). `type=" "` is not empty.
+    /// (The `language` is not stripped; see below.)
+    fn classicScriptType(type_attr: ?[]const u8, language: ?[]const u8) bool {
+        // Only a `type` is stripped: `language="javascript "` does not
+        // run (every engine, and WPT's script-type-and-language-js).
+        var buf: [64]u8 = undefined;
+        const t = if (type_attr) |ty| blk: {
+            if (ty.len == 0) return true;
+            break :blk std.mem.trim(u8, ty, " \t\n\r\x0c");
+        } else if (language) |l| blk: {
+            if (l.len == 0) return true;
+            break :blk std.fmt.bufPrint(&buf, "text/{s}", .{l}) catch return false;
+        } else return true;
+        const essences = [_][]const u8{ "application/ecmascript", "application/javascript", "application/x-ecmascript", "application/x-javascript", "text/ecmascript", "text/javascript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2", "text/javascript1.3", "text/javascript1.4", "text/javascript1.5", "text/jscript", "text/livescript", "text/x-ecmascript", "text/x-javascript" };
+        for (essences) |e| if (std.ascii.eqlIgnoreCase(t, e)) return true;
+        return false;
     }
 
     fn runScriptElement(p: *Page, id: NodeId) void {
@@ -2255,10 +2285,69 @@ pub const Page = struct {
                 p.script_errors += 1;
                 var buf: [512]u8 = undefined;
                 const text = p.exceptionText(&buf);
+                const thrown = p.vm.exception;
                 p.vm.exception = Value.undefined_;
+                // HTML §8.1.4.6 "report an exception": an ErrorEvent at the
+                // window first (`onerror`, `addEventListener('error')`);
+                // one canceled is handled and not logged. A rejection
+                // nobody handled is not an error event.
+                if (!std.mem.eql(u8, where, "a promise nobody handled")) {
+                    if (p.reportToWindow(thrown, text, where)) return;
+                }
                 p.logf(.err, "script: uncaught {s} ({s})", .{ text, where });
             },
         }
+    }
+
+    /// The error event of an uncaught exception, at the window of the
+    /// realm running now; true when a handler canceled it (`onerror`
+    /// returning true, `preventDefault`). Not while one is being
+    /// reported: an exception in an error handler is only logged.
+    fn reportToWindow(p: *Page, thrown: Value, text: []const u8, where: []const u8) bool {
+        if (p.reporting != null) return false;
+        const vm = p.vm;
+        const mark = vm.heap.tempMark();
+        defer vm.heap.tempRelease(mark);
+        if (thrown.isCell()) vm.heap.tempPush(thrown.asCell());
+        const ev = p.newEvent(I.event, "error", false, true, true) catch return false;
+        vm.heap.tempPush(ev.cell());
+        // Where it was thrown: an Error knows its site; another value
+        // has only the script it came out of.
+        var filename: []const u8 = where;
+        var line: usize = 0;
+        var col: usize = 0;
+        if (thrown.isObject() and Vm.asObject(thrown).class == .error_) {
+            const ed = Vm.asObject(thrown).internal(js.vm.ErrorData);
+            if (ed.code) |code| if (code.data.source) |src| {
+                const lc = src.lineCol(@min(ed.pos, src.len));
+                line = lc[0];
+                col = lc[1];
+                filename = src.name;
+            };
+        }
+        // The message an `onerror` sees: "Uncaught " and the value as a
+        // string (an Error's "Name: message"; not its stack).
+        var sbuf: [512]u8 = undefined;
+        const as_text: []const u8 = blk: {
+            const s = vm.toString(thrown) catch {
+                vm.exception = Value.undefined_;
+                break :blk text;
+            };
+            break :blk js.builtins.utf8Buf(vm, s, &sbuf) catch text;
+        };
+        var mbuf: [600]u8 = undefined;
+        const message = std.fmt.bufPrint(&mbuf, "Uncaught {s}", .{as_text}) catch "Uncaught exception";
+        p.setEventProp(ev, "message", vm.str(message) catch return false) catch return false;
+        p.setEventProp(ev, "filename", vm.str(filename) catch return false) catch return false;
+        p.setEventProp(ev, "lineno", Value.fromInt(@intCast(@min(line, std.math.maxInt(i32))))) catch return false;
+        p.setEventProp(ev, "colno", Value.fromInt(@intCast(@min(col, std.math.maxInt(i32))))) catch return false;
+        p.setEventProp(ev, "error", thrown) catch return false;
+        p.reporting = ev;
+        defer p.reporting = null;
+        const saved_realm = vm.realm;
+        defer vm.switchRealm(saved_realm);
+        const go_on = p.dispatch(vm.global.asValue(), ev) catch return false;
+        return !go_on;
     }
 
     fn exceptionText(p: *Page, buf: []u8) []const u8 {
@@ -2753,9 +2842,11 @@ pub const Page = struct {
         const slot = ev.internal(Slot);
         if (slot.flags & ev_dispatching != 0) return vm.throwTypeError("the event is already being dispatched");
         slot.flags |= ev_dispatching;
-        slot.flags &= ~(ev_stop | ev_stop_immediate);
+        // DOM §2.9 step 25: the stop flags are cleared when a dispatch
+        // ends, not when it begins (cancelBubble set before dispatching
+        // stops it at once).
         defer {
-            slot.flags &= ~ev_dispatching;
+            slot.flags &= ~(ev_dispatching | ev_stop | ev_stop_immediate);
             p.setEventProp(ev, "eventPhase", Value.fromInt(0)) catch {};
             p.setEventProp(ev, "currentTarget", Value.null_) catch {};
         }
@@ -2924,14 +3015,29 @@ pub const Page = struct {
         };
         if (!vm.isCallable(handler)) return;
         const this_v = if (node_id) |id| try p.wrapValue(id) else target;
+        if (p.reporting == ev and Vm.asObject(target) == vm.global) {
+            // HTML §8.1.8.1: the window's `onerror` is called with the
+            // message, source, line, column and error, and returning true
+            // cancels the event.
+            var args: [5]Value = undefined;
+            for ([_][]const u8{ "message", "filename", "lineno", "colno", "error" }, 0..) |k, i| args[i] = try vm.get(ev, .{ .atom = try vm.atom(k) }, ev.asValue());
+            const r = vm.call(handler, this_v, &args) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                error.Exception => {
+                    var buf: [512]u8 = undefined;
+                    const t = p.exceptionText(&buf);
+                    vm.exception = Value.undefined_;
+                    p.logf(.err, "script: uncaught {s} (in onerror)", .{t});
+                    return;
+                },
+            };
+            if (r.isBool() and r.asBool()) ev.internal(Slot).flags |= ev_canceled;
+            return;
+        }
         const r = vm.call(handler, this_v, &.{ev.asValue()}) catch |e| switch (e) {
             error.OutOfMemory => return e,
             error.Exception => {
-                var buf: [512]u8 = undefined;
-                const t = p.exceptionText(&buf);
-                vm.exception = Value.undefined_;
-                p.script_errors += 1;
-                p.logf(.err, "script: uncaught {s} (in {s})", .{ t, prop });
+                p.reportError(error.Exception, prop);
                 return;
             },
         };
@@ -2996,6 +3102,9 @@ pub const Page = struct {
             if (!try p.hasListener(list, snap.items[k], cb, flags)) continue;
             if (flags & flag_once != 0) try p.removeListener(list, snap.items[k], cb, flags);
             try p.setEventProp(ev, "currentTarget", target);
+            // A passive listener's preventDefault does nothing (DOM §2.10).
+            if (flags & flag_passive != 0) slot.flags |= ev_in_passive;
+            defer slot.flags &= ~ev_in_passive;
             const r: Error!Value = if (vm.isCallable(cb)) vm.callRooted(cb, target, &.{ev.asValue()}) else blk: {
                 if (!cb.isObject()) break :blk Value.undefined_;
                 const h = try vm.get(Vm.asObject(cb), .{ .atom = try vm.atom("handleEvent") }, cb);
@@ -3005,13 +3114,9 @@ pub const Page = struct {
             };
             _ = r catch |e| switch (e) {
                 error.OutOfMemory => return e,
-                error.Exception => {
-                    var buf: [512]u8 = undefined;
-                    const text = p.exceptionText(&buf);
-                    vm.exception = Value.undefined_;
-                    p.script_errors += 1;
-                    p.logf(.err, "script: uncaught {s} (in a listener)", .{text});
-                },
+                // Reported (an error event at the window), and the
+                // dispatch goes on to the next listener.
+                error.Exception => p.reportError(error.Exception, "in a listener"),
             };
         }
     }
@@ -4340,7 +4445,22 @@ fn addEventListener(vm: *Vm, this: Value, args: []const Value, _: Value) Error!V
     const cb = arg(args, 1);
     if (cb.isNullish()) return Value.undefined_;
     const type_v = try vm.toStringValue(arg(args, 0));
-    const flags = try listenerFlags(vm, arg(args, 2));
+    var flags = try listenerFlags(vm, arg(args, 2));
+    // DOM §2.7 "default passive value": touchstart, touchmove, wheel and
+    // mousewheel listeners on the window, the document, its html or
+    // body element are passive unless `passive` says otherwise.
+    const opts = arg(args, 2);
+    const passive_given = opts.isObject() and !(try vm.get(Vm.asObject(opts), .{ .atom = try vm.atom("passive") }, opts)).isUndefined();
+    if (!passive_given) {
+        var tb: [16]u8 = undefined;
+        const tn = js.builtins.utf8Buf(vm, Vm.asString(type_v), &tb) catch "";
+        const eq = std.mem.eql;
+        if (eq(u8, tn, "touchstart") or eq(u8, tn, "touchmove") or eq(u8, tn, "wheel") or eq(u8, tn, "mousewheel")) {
+            const node = p.nodeOfValue(o.asValue());
+            const is_root = if (node) |id| id == dom.document_id or p.doc.isHtml(id, "html") or p.doc.isHtml(id, "body") else o == vm.global;
+            if (is_root) flags |= Page.flag_passive;
+        }
+    }
     const list = (try p.listenerList(o, true)).?;
     if (try p.hasListener(list, type_v, cb, flags)) return Value.undefined_;
     try vm.arrayPush(list, type_v);
@@ -5584,9 +5704,13 @@ fn initCustomEvent(vm: *Vm, this: Value, args: []const Value, nt: Value) Error!V
 fn initEvent(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const ev = try thisEvent(vm, this);
+    // DOM §2.2 initEvent: nothing while dispatching; else the flags
+    // reset (stopped, canceled, trusted), the target gone.
+    if (ev.internal(Slot).flags & ev_dispatching != 0) return Value.undefined_;
     try p.setEventProp(ev, "type", try vm.toStringValue(arg(args, 0)));
+    try p.setEventProp(ev, "target", Value.null_);
     const s = ev.internal(Slot);
-    s.flags &= ~(ev_bubbles | ev_cancelable);
+    s.flags &= ~(ev_bubbles | ev_cancelable | ev_stop | ev_stop_immediate | ev_canceled | ev_trusted);
     if (vm.toBoolean(arg(args, 1))) s.flags |= ev_bubbles;
     if (vm.toBoolean(arg(args, 2))) s.flags |= ev_cancelable;
     return Value.undefined_;
@@ -6978,8 +7102,35 @@ fn keyGetModifierState(vm: *Vm, this: Value, args: []const Value, _: Value) Erro
 fn eventPreventDefault(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const ev = try thisEvent(vm, this);
     const s = ev.internal(Slot);
-    if (s.flags & ev_cancelable != 0) s.flags |= ev_canceled;
+    if (s.flags & ev_cancelable != 0 and s.flags & ev_in_passive == 0) s.flags |= ev_canceled;
     return Value.undefined_;
+}
+
+/// `cancelBubble`: the stop-propagation flag; setting true sets it,
+/// false does nothing (DOM §2.2).
+fn eventCancelBubble(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const ev = try thisEvent(vm, this);
+    return Value.fromBool(ev.internal(Slot).flags & ev_stop != 0);
+}
+fn eventSetCancelBubble(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const ev = try thisEvent(vm, this);
+    if (vm.toBoolean(arg(args, 0))) ev.internal(Slot).flags |= ev_stop;
+    return Value.undefined_;
+}
+/// `returnValue`: false once canceled; setting false cancels as
+/// preventDefault does, true does nothing.
+fn eventReturnValue(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const ev = try thisEvent(vm, this);
+    return Value.fromBool(ev.internal(Slot).flags & ev_canceled == 0);
+}
+fn eventSetReturnValue(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    if (!vm.toBoolean(arg(args, 0))) return eventPreventDefault(vm, this, &.{}, Value.undefined_);
+    _ = try thisEvent(vm, this);
+    return Value.undefined_;
+}
+fn eventSrcElement(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const ev = try thisEvent(vm, this);
+    return vm.get(ev, .{ .atom = try vm.atom("target") }, this);
 }
 fn eventStopPropagation(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const ev = try thisEvent(vm, this);
@@ -7277,7 +7428,12 @@ fn hostLoad(vm: *Vm, referrer: ?[]const u8, specifier_in: []const u8) Error!?js.
     const relative = std.mem.startsWith(u8, specifier, "./") or std.mem.startsWith(u8, specifier, "../") or std.mem.startsWith(u8, specifier, "/");
     const absolute = std.mem.indexOf(u8, specifier, "://") != null;
     if (!relative and !absolute) return null;
-    const base = url.parse(sa, referrer orelse p.url, null) catch null;
+    // The referrer is a module's or an external script's URL; code with
+    // no URL of its own (an inline script, eval, a timer's string)
+    // resolves against the document (HTML §8.1.6.5's fallback to the
+    // settings object's base URL). Taken as the base, its name made
+    // `import('./x.js')` in an inline script a module that never loads.
+    const base = (if (referrer) |r| url.parse(sa, r, null) catch null else null) orelse (url.parse(sa, p.url, null) catch null);
     const u = url.parse(sa, specifier, if (base) |*b| b else null) catch return null;
     // The canonical name has no fragment: one module per resource.
     const abs = u.serialize(sa, true) catch return null;
@@ -8424,6 +8580,14 @@ fn requestAnimationFrame(vm: *Vm, _: Value, args: []const Value, _: Value) Error
     const func = arg(args, 0);
     if (!vm.isCallable(func)) return vm.throwTypeError("requestAnimationFrame needs a function");
     return p.addTimer(func, &.{}, 0, false, true);
+}
+
+/// `reportError(e)` (HTML §8.1.4.6): `e` reported as an uncaught
+/// exception is — an error event at the window, then the log.
+fn reportErrorNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    vm.exception = arg(args, 0);
+    pageOf(vm).reportError(error.Exception, "reportError");
+    return Value.undefined_;
 }
 
 fn queueMicrotask(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
@@ -11411,6 +11575,60 @@ test "script: declarative shadow roots from setHTMLUnsafe and parseHTMLUnsafe, g
     const out = tp.page.evalText("result + '|' + h.shadowRoot.slotAssignment + ':' + h.shadowRoot.clonable + ':' + h.getHTML({ shadowRoots: [h.shadowRoot] })", std.testing.allocator).?;
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualStrings("<p><template shadowrootmode=\"open\" shadowrootserializable=\"\"><b>in</b><slot></slot></template>light</p>|<p>light</p>|<div><script>window.ran = 1</script></div>|undefined|0|NotSupportedError|manual:true:<template shadowrootmode=\"open\" shadowrootclonable=\"\"></template>", out);
+}
+
+test "script: an uncaught exception is an error event at the window; script types; cancelBubble and passive" {
+    // WPT: testharness learns of an uncaught exception from the window's
+    // error event, which was never fired (a failing assertion in a
+    // listener passed); script-type-and-language-js.html; Event-
+    // cancelBubble.html; passive-by-default.html.
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  var log = [];
+        \\  window.onerror = function (m, f, l, c, e) { log.push('onerror:' + m + ':' + (e && e.message) + ':' + (l > 0)); return true; };
+        \\  window.addEventListener('error', function (ev) { log.push('listener:' + ev.message); });
+        \\</script>
+        \\<script>throw new Error('boom')</script>
+        \\<script>document.body.addEventListener('x', function () { throw 7; }); document.body.dispatchEvent(new Event('x')); log.push('after');</script>
+        \\<script type=" ">window.ranSpace = 1</script>
+        \\<script type="text/javascript; charset=utf-8">window.ranParam = 1</script>
+        \\<script type="application/x-javascript">window.ranX = 1</script>
+        \\<script language="javascript ">window.ranLang = 1</script>
+        \\<script language="javascript">window.ranLang2 = 1</script>
+        \\<script>
+        \\  var e = new Event('y'); e.cancelBubble = true; var heard = 0;
+        \\  document.body.addEventListener('y', function () { heard++; });
+        \\  document.body.dispatchEvent(e);
+        \\  var w = new Event('wheel', { cancelable: true });
+        \\  window.addEventListener('wheel', function (ev) { ev.preventDefault(); });
+        \\  window.dispatchEvent(w);
+        \\  window.result = [typeof ranSpace, typeof ranParam, ranX, typeof ranLang, ranLang2, heard, w.defaultPrevented, e.cancelBubble].join();
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    const out = tp.page.evalText("log.join('|') + '/' + result", std.testing.allocator).?;
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("onerror:Uncaught Error: boom:boom:true|listener:Uncaught Error: boom|onerror:Uncaught 7:undefined:false|listener:Uncaught 7|after/undefined,undefined,1,undefined,1,0,false,false", out);
+    // onerror returned true: handled, so not logged.
+    try std.testing.expect(std.mem.indexOf(u8, tp.host.lines.items, "uncaught") == null);
+}
+
+test "script: import() from an inline classic script and from eval resolves against the document" {
+    // WPT module/dynamic-import/string-compilation-*.html: the referrer
+    // of code with no URL ("inline script", "eval") was taken as the
+    // base, and a relative specifier never loaded.
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  import('./lib/name.js').then(function (m) { window.a = m.name; }, function (e) { window.a = 'fail:' + e; });
+        \\  eval("import('../dir/lib/name.js')").then(function (m) { window.b = m.name; }, function (e) { window.b = 'fail:' + e; });
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    const out = tp.page.evalText("a + ',' + b", std.testing.allocator).?;
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("moss,moss", out);
 }
 
 test "script: a module graph that failed to load fails again for the next graph sharing a module" {

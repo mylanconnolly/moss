@@ -404,6 +404,45 @@ fn skipReason(path: []const u8, src: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The skip reason of the first local script a test loads (`src="…js"`
+/// or `// META: script=`) that needs what files cannot give; WPT's own
+/// `/resources/` are not scanned (testharness.js names `.py` handlers).
+fn helperSkipReason(gpa: std.mem.Allocator, root: std.Io.Dir, path: []const u8, src: []const u8) !?[]const u8 {
+    const dir = path[0 .. std.mem.lastIndexOfScalar(u8, path, '/') orelse 0];
+    var i: usize = 0;
+    while (true) {
+        const a = std.mem.indexOfPos(u8, src, i, "src=\"");
+        const b = std.mem.indexOfPos(u8, src, i, "META: script=");
+        const at = if (a != null and (b == null or a.? < b.?)) a.? + 5 else if (b) |bb| bb + 13 else break;
+        const end = std.mem.indexOfAnyPos(u8, src, at, "\"\n\r ") orelse break;
+        i = end;
+        const ref = src[at..end];
+        if (!std.mem.endsWith(u8, ref, ".js") or std.mem.indexOf(u8, ref, "://") != null) continue;
+        const rel = if (ref[0] == '/') try gpa.dupe(u8, ref[1..]) else try normalize(gpa, dir, ref);
+        if (std.mem.startsWith(u8, rel, "resources/")) continue;
+        const text = root.readFileAlloc(io, rel, gpa, .limited(4 << 20)) catch continue;
+        if (skipReason(rel, text)) |why| return why;
+    }
+    return null;
+}
+
+/// `dir/ref` with `.` and `..` resolved.
+fn normalize(gpa: std.mem.Allocator, dir: []const u8, ref: []const u8) ![]const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeScalar(u8, dir, '/');
+    while (it.next()) |s| try parts.append(gpa, s);
+    var rt = std.mem.tokenizeScalar(u8, ref, '/');
+    while (rt.next()) |s| {
+        if (std.mem.eql(u8, s, ".")) continue;
+        if (std.mem.eql(u8, s, "..")) {
+            _ = parts.pop();
+            continue;
+        }
+        try parts.append(gpa, s);
+    }
+    return std.mem.join(gpa, "/", parts.items);
+}
+
 /// Each variant's query (`<meta name=variant content=?x>`, or
 /// `// META: variant=?x`), or one empty one.
 fn variantsOf(gpa: std.mem.Allocator, src: []const u8, script_test: bool) ![]const []const u8 {
@@ -638,7 +677,10 @@ pub fn main(init: std.process.Init) !u8 {
                 if (std.mem.indexOf(u8, src, "/resources/testharness.js") == null) continue;
             } else if (!forWindow(src)) continue;
             const url_base = if (script_test) try std.fmt.allocPrint(gpa, "{s}.html", .{p[0 .. p.len - 3]}) else p;
-            const skip = skipReason(p, src);
+            var skip = skipReason(p, src);
+            // What its own helper scripts need counts too (a helper that
+            // loads a `.py` handler); the harness's are not looked at.
+            if (skip == null) skip = try helperSkipReason(gpa, root, p, src);
             for (try variantsOf(gpa, src, script_test)) |v| {
                 try tests.append(gpa, .{ .url_path = try std.fmt.allocPrint(gpa, "{s}{s}", .{ url_base, v }), .dir = di, .skip = skip });
             }
