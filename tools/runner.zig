@@ -2387,7 +2387,11 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!q.typeText("http://www.moss.test:8080/entry.html") or !q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "webpage: form submits GET to http://www.moss.test:8080/landed.html?solution=abab&entry=1", 1, "the entry page's script did not submit its form with the value it set", spec, polls)) return false;
     if (!try waitLogN(log_path, "page t2: title \"moss fixture: landed ?solution=abab&entry=1\"", 1, "the page the entry page led to never ran its script", spec, polls)) return false;
-    sleepMs(500);
+    // The page it led to was loaded from inside the entry page's load,
+    // so its engine was set up deep in the stack; its timer runs from
+    // the serve loop, above that. A collection during `map` must still
+    // find the array map holds (it did not: a fault at 0x12).
+    if (!try waitLogN(log_path, "page t2: title \"moss fixture: churned ok\"", 1, "the landed page's timer did not survive its collections (or the page domain died)", spec, polls)) return false;
     if (std.mem.indexOf(u8, readLog(log_path), "page t2: crashed") != null) return sfail(spec, log_path, "the page domain died after a script's form submit");
     // A page's own history is not a load: app.html's script pushes
     // `?step=1` and goes back, and the page reports both URLs. Until

@@ -21782,7 +21782,7 @@ Reddit answers a first visit with an 8 KB page: a logo, a hidden GET
 form, and one script that waits for `DOMContentLoaded` in an async
 listener, awaits a value, writes it into the form's `solution` field
 (`form.elements.namedItem`), and calls `requestSubmit()`. On moss the
-logo sat there for ever, with nothing in the log. Four faults, each
+logo sat there for ever, with nothing in the log. Five faults, each
 enough alone; the first three found by running the page's own script
 as a host test
 (`script: a page that fills a hidden form on DOMContentLoaded and
@@ -21821,6 +21821,24 @@ submits it`):
   the script has returned. The browser drill loads `entry.html`, which
   does all of this, and fails with that very panic without the fix.
 
+- *The collector did not read the whole native stack* (the board
+  again, the next build). The front page loaded and the page domain
+  took a data abort at 0x12 in `Objects.lookup`, under
+  `Array.prototype.map`'s `createDataProperty`: the array map was
+  filling had been freed. The collector may run at any native depth
+  because it reads the native stack for cells held in Zig locals, up to
+  `heap.stack_hi`, which `Vm.init` sets to its own frame, "above every
+  frame the engine runs in". In the page domain that was never
+  guaranteed: the engine is set up deep inside a load, and a timer or
+  a promise job is entered from the serve loop through fewer frames,
+  so a native's locals can sit above the bound. The deferred
+  navigation made it certain, loading the next page from inside the
+  last one's load. The page host now sets the bound to its entry
+  frame. `landed.html` runs a `map` whose callback makes garbage from
+  a timer; without the fix the drill takes the same abort at the same
+  address. This is the likely cause of the page crashes on the board
+  that no log explained before the crash reports existed.
+
 *Residuals.* `defaultValue` and `getAttribute('value')` follow the live
 value (they did already for typed text), so `form.reset()` cannot
 restore the markup's value after a script or the user changed it. A
@@ -21837,6 +21855,10 @@ fault threw a TypeError inside the async listener and no line said so.
   engine had been re-initialized between the two, and the log's
   "loaded in 1886 ms" on the line before the panic said what had run
   in between.
+- "Above every frame it runs in" is a property of the embedder's call
+  graph, not of the engine: a bound taken where the engine happens to
+  be set up is a bug waiting for a shallower entry. The embedder says
+  where its stack starts.
 - A value with two homes has two bugs. The "dirty value on the
   wrapper" looked faithful to the specification and was invisible to
   everything outside the script engine.

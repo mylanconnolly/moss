@@ -578,6 +578,17 @@ fn runScripts(doc: *dom.Document) void {
         _ = usys.warn(glog, "webpage: the script engine did not fit its heap");
         return;
     };
+    // The collector reads the native stack for cells a native holds in
+    // a local, up to this bound. The engine's own default is the frame
+    // that set it up, which is only right if every later entry runs
+    // below it: this one is set up deep inside a load, and a timer or a
+    // job entered from the serve loop runs in frames above that. A map
+    // callback then collected the array `Array.prototype.map` was
+    // filling (2026-12-17, a fault at 0x12 on a site's front page; worse
+    // once a script's navigation loaded the next page from inside the
+    // last one's load). The top of the domain's own frame is above all
+    // of them.
+    vm.heap.stack_hi = stack_top;
     vm.host_now = scriptNow;
     scripts_up = true;
     // The bindings cascade a frame's document themselves (the page lays
@@ -3343,7 +3354,11 @@ fn serve() noreturn {
     }
 }
 
+/// The entry frame's address: above every frame the page ever runs in.
+var stack_top: usize = 0;
+
 export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) noreturn {
+    stack_top = @frameAddress();
     glog = log_h;
     host = chan_h;
     if (arg != wire.page_arg) {

@@ -14,6 +14,21 @@
     document.getElementById('q').textContent = s;
     document.title = 'moss fixture: landed ' + s;
   });
+  // From a timer, so entered from the page's serve loop: a native
+  // (map) holds the array it is filling in a local while its callback
+  // makes enough garbage for several collections. The collector must
+  // find that array on the native stack.
+  setTimeout(function () {
+    var a = [];
+    for (var i = 0; i < 400; i++) a.push(i);
+    var out = a.map(function (x) {
+      var junk = [];
+      for (var j = 0; j < 500; j++) junk.push({ j: j, s: 'x' + j });
+      return { v: x, n: junk.length };
+    });
+    var ok = out.length === 400 && out[399].v === 399 && out[0].n === 500;
+    document.title = 'moss fixture: churned ' + (ok ? 'ok' : 'bad');
+  }, 50);
 </script>
 </body>
 </html>
