@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<title>filter: the colour functions on pure colours, chained in order; a drop shadow without blur</title>
+<style>
+body { margin: 0; }
+div { position: absolute; width: 40px; height: 40px; }
+.inv { left: 10px; top: 10px; background: black; filter: invert(1) invert(0); }
+.op { left: 60px; top: 10px; background: #00ff00; filter: opacity(50%); }
+.gray { left: 110px; top: 10px; background: white; filter: grayscale(1) brightness(0); }
+.chain { left: 160px; top: 10px; background: black; filter: brightness(0.5) invert(1); }
+.shadow { left: 10px; top: 80px; background: #0000ff; filter: drop-shadow(50px 10px 0 #ff0000); }
+.sepia0 { left: 210px; top: 10px; background: #00ffff; filter: sepia(0) saturate(1) hue-rotate(0deg) contrast(1); }
+</style>
+<div class="inv"></div>
+<div class="op"></div>
+<div class="gray"></div>
+<div class="chain"></div>
+<div class="shadow"></div>
+<div class="sepia0"></div>

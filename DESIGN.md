@@ -24178,6 +24178,209 @@ the layout's arithmetic (ROADMAP's Open list has the next step).
   list) is an order a cache changes; a canonical one (the tree's) costs
   a sort.
 
+### Reddit's gallery: clips, stacking, filters and scrollers (as built, 2026-12-18)
+
+The board's photo (build 7b89bfa, 1920x902, dark, scripts on): a
+gallery post drawn as a pile — the slides' pictures on top of one
+another, and an enlarged, sharp copy of a picture over and past the
+post, under the neighbouring columns. The owner's saved page has a
+two-slide gallery whose pictures are not in the cache; the host loop
+served generated pictures (stripes and a disc, a magenta frame) under
+their URLs from a scratch copy of the cache, so both engines drew the
+same bytes, and Chrome ran as the previous pass ran it (`webref
+--block`, both engines in a namespace without a network; its NetLog:
+46 connect attempts, none succeeded, no Reddit host among the
+requests that reached its network stack).
+
+*Measured first.* The gallery is a custom element whose slides are
+`li` items (`position: relative`, a flex row) each holding an
+absolutely placed backdrop picture (`top: 0; left: 0; width: 100%;
+height: 100%; object-fit: cover; opacity: .3; transform: scale(1.2);
+filter: blur(24px); z-index: 0`) and a `figure` with `z-index: 10`
+holding the picture itself; the list sits in an `overflow: hidden` box
+inside a rounded `overflow: hidden; isolation: isolate` card. Settled
+(3 s of page time), moss's geometry agreed with Chrome's but for the
+backdrop's transform; the photo's pile is the state before the
+carousel script has given the slides `overflow: hidden` — reached on
+the host with `WEBSHOT_SETTLE=0`, and on the board for as long as the
+page's scripts take. A synthetic page with that structure (no script)
+reproduced it exactly and was the reduction for the rest:
+
+1. *An absolute box was clipped by the wrong overflow boxes.* The
+   painter's `clipAncestor` let only the overflow boxes between an
+   absolute box and its containing block clip it — the rule upside
+   down. CSS 2.1 §11.1.1 (CSS Overflow 3 §3): an overflow box clips
+   every descendant whose containing block is that box or inside it;
+   one between a box and its containing block does not. The backdrop's
+   containing block is its slide, inside the clipping list, so nothing
+   clipped it and it was painted at the root, 1.2 times the slide's
+   size, over the page. `layout.clipWalk` follows the containing-block
+   chain (an out-of-flow box's own containing block in turn), stopping
+   at a layer or a stacking context (which paints it, inside whatever
+   clips that context).
+2. *The backdrop painted over the picture.* A flex or grid item's
+   `z-index` makes a stacking context whatever its `position` (CSS
+   Flexbox 1 §4.3, Grid 1 §9.5); moss ignored it on a static item, so
+   the `z-index: 10` figure painted in the flow, under the `z-index: 0`
+   backdrop. And a `position: relative` box with `z-index: auto` is not
+   a stacking context: what has a z-index inside it belongs to the
+   stacking context around it (CSS 2.1 Appendix E). The painter's units
+   now *hoist* such boxes: a unit that owns its layer (the root, a
+   stacking context, a box that clips — the painter clips a unit whole)
+   collects the z-indexed boxes inside the relatively positioned
+   z-auto boxes of its flow, and those boxes leave them to it
+   (`ownsLayer`, `collectFlowLayer`, `hoistFrom`).
+3. *The document grew by every clipped backdrop.* Each absolute box
+   made the root taller, clipped or not (1151 px for Chrome's 700 on
+   the reduction). An absolute box an overflow box clips across the
+   block axis no longer counts (`overflowClipper`).
+4. *No filter.* Built (below): the backdrop is blurred, at 30%.
+5. *Square clips.* `overflow: hidden` with `border-radius` clipped to
+   the square padding box; the backdrop's corners showed past the
+   card's rounded ones.
+6. *The pagination dots at the left.* `position: absolute; inset-inline:
+   0; margin: 0 auto; width: fit-content`: with `left`, `right` and a
+   width all given, auto margins take the room equally (CSS 2.1
+   §10.3.7); moss resolved them to zero. Now across and down
+   (`top`/`bottom`/`height` given, §10.6.4).
+7. *`getBoundingClientRect` ignored transforms and container scrolls.*
+   `layout.transformedRect` carries a box through its own and its
+   ancestors' transforms (each about its origin) and both hosts add the
+   scroll containers' offsets: the backdrop is 840x648 in both engines
+   now, and a carousel's `scrollIntoView` aligns where Chrome does.
+8. *A fixed box inside a transformed or filtered one* was painted as if
+   fixed to the viewport inside the layer (`inFixed` now asks whether
+   its containing block is the viewport).
+
+**Rounded clips.** `paintClipped`: the canvas is clipped to the
+padding box as before; when the box has corners, the four corner
+squares (the padding edge's radii: the outer less the wider border)
+are kept before its content paints and mixed back after, by how much of
+each pixel lies outside the curve (`roundCover`, the coverage the
+painter's rounded backgrounds use, so a clipped edge and a painted one
+agree to the bit). Painting over a pixel is linear in that pixel, so
+`c·new + (1−c)·old` is the content clipped at coverage `c` whatever the
+content is — a scaled layer, a picture, an absolute box, text. It
+costs the corner squares (a few hundred pixels) from the paint's
+scratch; without scratch the clip stays square.
+
+**`clip-path`** was already built (`inset()` with `round`, `circle()`,
+`ellipse()`, `polygon()`); not anti-aliased, `path()` not built.
+**`contain: paint`** clips as `overflow: clip` does and is a containing
+block for absolute and fixed descendants (`size`, `layout`, `style`
+parsed, not applied). `overflow-clip-margin` was built.
+
+**Filters** (`lib/web/filter.zig`, Filter Effects 1 §13 and 2 §3):
+`blur()`, `brightness()`, `contrast()`, `grayscale()`, `invert()`,
+`opacity()`, `saturate()`, `sepia()`, `hue-rotate()`, `drop-shadow()`,
+in the order written, on `filter` and `backdrop-filter` (and their
+`-webkit-` spellings); a list naming `url()` is no filter (an
+unresolved reference ignores the chain, and moss resolves none). A
+filtered box is a layer (`isLayerBox`): its subtree is painted twice,
+over black and over white, the pair made premultiplied (the render over
+black is the colour times alpha), the functions run in the layer's own
+coordinates, and the result composited through the clip path, the
+opacity and the transform, in that order (Filter Effects 1 §4). The
+layer is grown by how far the functions spread ink (`filter.outset`:
+three deviations for a blur, a shadow's offset and blur) and cull's
+inks by the same; a band repaint paints the part it needs grown by
+that reach. The colour functions are the spec's matrices on the
+unpremultiplied colour in sRGB, clamped after each. The blur is the
+spec's three box passes per axis (sizes from `⌊s·3·√(2π)/4 + ½⌋`, odd
+centred, even offset half a pixel), as running sums over four-lane
+vectors, transparent black outside an element's surface and the edge
+repeated for a backdrop. Past a deviation of 8 the surface is averaged
+over k×k blocks (k a power of two), blurred with the rest of the
+deviation (the averaging counted as a blur of k/√12) and stretched back
+bilinearly: within about 3% of the exact passes (the test measures
+it). A band painted alone starts and ends on the whole layer's block
+grid, so it is the same pixels as that band of the whole (the scroll
+bench's check against a whole paint: 0 pixels differ). `backdrop-filter`
+takes the canvas's pixels under the box's border box (a layer's own
+buffer when inside one: the spec's backdrop root), within the clip,
+runs the functions, and puts them back inside the rounded border box
+before the box paints. A filter, a backdrop filter or `contain:
+paint` is a containing block for absolute and fixed descendants like
+a transform: `has_filter` and `has_backdrop_filter` are layout fields,
+the lists themselves paint fields (`invalidate.paint_fields`), so a
+filter that comes or goes lays out again and one that changes only
+repaints; the incremental-layout sweep sets each.
+
+*Memory.* A layer's surfaces come from the paint's scratch, the page
+domain's picture scratch (16 MB, `budget.picture_scratch`), reset per
+paint: the bottom 12 MB for layers (two surfaces of the layer, and for
+a filter a third once the white one is given back; a layer is at most
+`layer_max_pixels`, a million pixels), the top 4 MB
+(`budget.kept_surfaces`) for filtered surfaces kept from one paint to
+the next (`paint.Surfaces`). A kept surface is the filter's whole
+output, placed by document coordinates, so a scroll step that repaints
+a band across it composites the band from it and it moves with the
+kept pixels; it is made whole the second time an element is wanted
+with nothing changed (a scroll across it), or when most of it is
+wanted; any paint that is not a scroll step lets them all go (the page
+domain's `paintOpts`), and a picture's decode takes the whole scratch
+back first. A layer too big or a scratch too full paints the box
+plainly — clipped, unfiltered — and the page says so once ("a filter
+painted without its effect").
+
+**Measured** (host, ReleaseSafe; the machine shared, load 4–6):
+
+| | |
+|---|---|
+| `blur(4px)` of a megapixel (exact passes) | 12.5 ms |
+| `blur(16px)` (reduced 2×) | 11.8 ms |
+| `blur(40px)` (reduced 8×) | 8.3 ms |
+| the reduction page (1000x700): one 700x540 backdrop, `scale(1.2)`, opacity .3, `blur(24px)` (its layer 846x686) | 49 ms a whole paint; 30 ms with the blur taken out |
+| Reddit's front page, 60-px scroll steps (`WEBSHOT_STEPS`), surfaces kept | 8.6 ms a step |
+| the same, made again each step | 19.0 ms a step |
+
+So a 40-px blur of a 700x540 region is about 3 ms of blurring on the
+host (the rest of a layer's cost is painting its subtree twice and the
+composite); the board is three to four times slower.
+
+**Horizontal scrolling and snapping.** A box keeps `scroll_left` beside
+`scroll_top`; the painter moves a scrolled box's content across (`dx`),
+the hit test, the observers (`boxes.zig`) and the damage snapshot read
+it, and `scrollExtentX`/`scrollMaxX` say how far it can go. A script
+may scroll any scroll container, `overflow: hidden` included
+(`scrollsOn`; the user's wheel only `scroll`/`auto`): `scrollLeft`,
+`scrollTo`/`scrollBy`/`scroll` with `left` and `top` or two numbers,
+`scrollWidth`/`scrollHeight` (two host hooks beside `element_scroll`),
+and `scrollIntoView({inline, block})`, which moves each scroll
+container the element is in and then the viewport. `scroll-snap-type`,
+`scroll-snap-align`, `scroll-snap-stop` and `overscroll-behavior` are
+parsed; a programmatic scroll comes to rest at the nearest snap position
+(`snapScroll`: start, end or centre of the snapport; `proximity` only
+within a third of it), a wheel step on a snapping container at the
+next one the way it went. A synthetic carousel (a flex row of
+full-width slides, `x mandatory`) gives Chrome's numbers for every
+call: `scrollLeft = 130` rests at 0, `scrollTo({left: 520})` at 600,
+`scrollBy({left: -300})` at 300, `scrollIntoView({inline: 'start'})`
+of the third slide at 600, an `overflow: hidden` row's `scrollLeft =
+75` at 75 and `scrollIntoView({inline: 'end'})` at 150.
+
+**Against Chrome** (`webref --same-fonts --dark`, scripts on, the
+generated pictures in both): the gallery's box, pixels differing by
+more than 16 in a channel, 27.7% -> 16.5% at 1920x902 (what is left is
+the main picture: Chrome picks a larger `srcset` candidate, so its
+stripes fall a pixel or two apart); the backdrop's two structural
+causes (140 px each) are gone; the dots are centred.
+
+*Lessons.*
+- The photo's state was not the settled one: a pile that lasted as
+  long as the board's scripts took. `WEBSHOT_SETTLE=0` and 50 showed
+  it on the host in a second; the settled comparison had shown nothing
+  but a missing blur.
+- A clip rule stated as "between the box and its containing block"
+  reads plausibly and is exactly backwards; the hit test had it right
+  all along (`hittable`'s escape), and the painter had its own copy.
+- A cache that renders more than it is asked for must earn it: kept
+  surfaces made whole at the first want made the scroll bench slower;
+  made whole at the second, they halve a Reddit scroll step.
+- A reduced blur is a different blur for a different origin: two bands
+  reduced from their own corners disagree at the seam. Aligning to the
+  whole layer's grid made them the same pixels.
+
 ### A second tab's page keeps the window's height (as built, 2026-12-17)
 
 On the board, maximized: one tab's page was `1920x902` at y 95; after

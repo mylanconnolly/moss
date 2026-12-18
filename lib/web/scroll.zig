@@ -195,14 +195,13 @@ pub const Pins = struct {
             // What its children may paint in.
             var inner = c;
             if (b.kind != .text and layout.clipsOverflow(b)) {
-                const ox = b.style.overflow_x;
-                const oy = b.style.overflow_y;
-                const m = if (ox == .clip or oy == .clip) @max(0, b.style.overflow_clip_margin) else 0;
-                if (ox != .visible or (oy != .visible and oy != .clip)) {
+                const axes = layout.clipAxes(b.style);
+                const m = if (layout.clipsAtEdge(b.style)) @max(0, b.style.overflow_clip_margin) else 0;
+                if (axes[0]) {
                     inner.x0 = @max(inner.x0, b.x - m);
                     inner.x1 = @min(inner.x1, b.x + b.w + m);
                 }
-                if (oy != .visible or (ox != .visible and ox != .clip)) {
+                if (axes[1]) {
                     inner.y0 = @max(inner.y0, b.y - m);
                     inner.y1 = @min(inner.y1, b.y + b.h + m);
                 }

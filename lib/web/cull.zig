@@ -18,6 +18,7 @@
 const std = @import("std");
 const layout = @import("layout.zig");
 const style = @import("style.zig");
+const filter = @import("filter.zig");
 
 const Layout = layout.Layout;
 const BoxId = layout.BoxId;
@@ -170,14 +171,13 @@ fn own(l: *const Layout, id: BoxId, ink: []const Ink, loose: []const Ink, frags:
     // box further up paints.
     const st = b.style;
     if (b.kind != .root and layout.clipsOverflow(b) and kids.y0 <= kids.y1) {
-        const ox = st.overflow_x;
-        const oy = st.overflow_y;
-        const m = if (ox == .clip or oy == .clip) @max(0, st.overflow_clip_margin) else 0;
-        if (ox != .visible or (oy != .visible and oy != .clip)) {
+        const axes = layout.clipAxes(st);
+        const m = if (layout.clipsAtEdge(st)) @max(0, st.overflow_clip_margin) else 0;
+        if (axes[0]) {
             kids.x0 = @max(kids.x0, b.x - m - 1);
             kids.x1 = @min(kids.x1, b.x + b.w + m + 1);
         }
-        if (oy != .visible or (ox != .visible and ox != .clip)) {
+        if (axes[1]) {
             kids.y0 = @max(kids.y0, b.y - m - 1);
             kids.y1 = @min(kids.y1, b.y + b.h + m + 1);
         }
@@ -185,6 +185,16 @@ fn own(l: *const Layout, id: BoxId, ink: []const Ink, loose: []const Ink, frags:
     if (kids.x0 <= kids.x1 and kids.y0 <= kids.y1) r.join(kids);
     if (esc.x0 <= esc.x1 and esc.y0 <= esc.y1) r.join(esc);
     if (r.y1 < r.y0) return .{ .ink = r, .loose = esc };
+    // A filter spreads the subtree's ink (a blur by three deviations, a
+    // shadow by its offset and blur), before any transform moves it.
+    if (st.filter.len > 0) {
+        const fo = filter.outset(st.filter);
+        r.x0 -= fo[0];
+        r.y0 -= fo[1];
+        r.x1 += fo[2];
+        r.y1 += fo[3];
+        if (esc.y0 <= esc.y1) esc = r;
+    }
     // A translation moves the whole subtree; a rotation or a scale about
     // the transform origin keeps it within the circle round the origin
     // through its farthest corner (scaled), applied innermost first —

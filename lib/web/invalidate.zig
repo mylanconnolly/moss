@@ -862,6 +862,11 @@ pub const paint_fields = [_][]const u8{
     "visibility",          "cursor",            "mask_image",        "mask_base",             "mask_position",
     "mask_size",           "mask_repeat",       "border_radius",     "transition_property",   "transition_none",
     "transition_duration", "transition_delay",  "transition_timing", "customs",
+    // What a filter does (that there is one is `has_filter`: a
+    // containing block, so a filter that comes or goes lays out again),
+    // and how a scroll container snaps and chains its scrolls.
+    "filter",              "backdrop_filter",   "scroll_snap_axis",  "scroll_snap_strict",    "scroll_snap_align",
+    "scroll_snap_always",  "overscroll",
 };
 
 /// The first node of `changed` (whose style `style.restyle` changed from
@@ -1084,8 +1089,9 @@ test "invalidate: insertions and removals under :nth-child and + rules restyle t
 test "invalidate: the paint-only properties are ones the layout proper never names" {
     const src = @embedFile("layout.zig");
     // Named in layout.zig only by its helpers for the painter and the
-    // hit test (`isLayerBox`, `paintBounds`, `hittable`).
-    const ok = [_][]const u8{ "opacity", "transform_fns", "clip_path", "visibility", "z_index", "outline_width", "outline_offset", "outline_style", "color", "background_color", "customs" };
+    // hit test (`isLayerBox`, `paintBounds`, `hittable`,
+    // `transformedRect`, `isZItem`) and for scrolling (`snapScroll`).
+    const ok = [_][]const u8{ "opacity", "transform_fns", "transform_origin", "scroll_snap_axis", "scroll_snap_strict", "scroll_snap_align", "clip_path", "visibility", "z_index", "outline_width", "outline_offset", "outline_style", "color", "background_color", "customs", "filter", "backdrop_filter" };
     inline for (paint_fields) |name| {
         const used = std.mem.indexOf(u8, src, "style." ++ name) != null or std.mem.indexOf(u8, src, "st." ++ name) != null;
         if (used) {
@@ -1228,6 +1234,11 @@ const sweep_styles = [_][]const u8{
     "flex-grow: 1",                                  "flex: 0 0 80px",                  "overflow: hidden",                   "border: 3px solid",
     "box-sizing: border-box; width: 100px; padding: 10px", "columns: 2",                "text-transform: uppercase",          "direction: rtl",
     "transform: translate(4px, 6px)",                "color: red",                      "visibility: hidden",                 "list-style-position: inside",
+    // A filter, a backdrop filter and `contain: paint` are containing
+    // blocks for absolute and fixed descendants: one that comes or goes
+    // moves them, though what it paints is the painter's.
+    "filter: blur(3px)",                             "backdrop-filter: invert(1)",      "contain: paint",                     "position: absolute; left: 0; right: 0; margin: 0 auto; width: 50px",
+    "z-index: 2",                                    "overflow: hidden; border-radius: 9px", "position: absolute; top: 0; bottom: 0; height: 20px; margin: auto 0", "filter: drop-shadow(2px 2px 0 red)",
 };
 
 /// What the sweep inserts: blocks, inlines, floats, absolutes, flex and

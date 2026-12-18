@@ -72,6 +72,12 @@ pub const Host = struct {
     /// An element's own scroll offset (a scroll container's): read it
     /// (`set` null), or set it; the offset after.
     element_scroll: ?*const fn (ctx: *anyopaque, id: NodeId, set: ?f64) f64 = null,
+    /// The same across (`scrollLeft`). A host snaps either to the
+    /// container's snap positions (CSS Scroll Snap 1).
+    element_scroll_x: ?*const fn (ctx: *anyopaque, id: NodeId, set: ?f64) f64 = null,
+    /// A box's scrollable size in CSS pixels (`scrollWidth`,
+    /// `scrollHeight`); null: none known (its client size stands).
+    scroll_size: ?*const fn (ctx: *anyopaque, id: NodeId) ?[2]f64 = null,
     /// The observers' questions (`observers.zig`): each element's box in
     /// the viewport, what clips it short of its root, the root's area —
     /// from the layout the host last made (laid out first only if the
@@ -515,9 +521,9 @@ pub const interfaces = [_]Iface{
         .{ .name = "clientTop", .get = getZero },
         .{ .name = "clientLeft", .get = getZero },
         .{ .name = "scrollTop", .get = getScrollTop, .set = setScrollTop },
-        .{ .name = "scrollLeft", .get = getZero, .set = setIgnored },
-        .{ .name = "scrollWidth", .get = getClientWidth },
-        .{ .name = "scrollHeight", .get = getClientHeight },
+        .{ .name = "scrollLeft", .get = getScrollLeft, .set = setScrollLeft },
+        .{ .name = "scrollWidth", .get = getScrollWidth },
+        .{ .name = "scrollHeight", .get = getScrollHeight },
         .{ .name = "shadowRoot", .get = getShadowRoot },
         .{ .name = "slot", .get = getSlotAttr, .set = setSlotAttr },
         .{ .name = "assignedSlot", .get = getAssignedSlot },
@@ -10179,36 +10185,75 @@ fn scrollElementTo(p: *Page, id: NodeId, f: *const fn (ctx: *anyopaque, id: Node
     if (after != before and p.doc == p.main_doc) p.elementScrolled(id);
 }
 
+fn getScrollLeft(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    const f = p.host.element_scroll_x orelse return Value.fromInt(0);
+    return Value.fromF64(f(p.host.ctx, id, null));
+}
+
+fn setScrollLeft(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    const f = p.host.element_scroll_x orelse return Value.undefined_;
+    const v = if (args.len > 0) (vm.toNumber(args[0]) catch 0) else 0;
+    scrollElementTo(p, id, f, if (std.math.isNan(v)) 0 else v);
+    return Value.undefined_;
+}
+
+fn getScrollWidth(vm: *Vm, this: Value, args: []const Value, nt: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    if (!clientIsViewport(p, id)) if (p.host.scroll_size) |f| if (f(p.host.ctx, id)) |sz| return Value.fromF64(@round(sz[0]));
+    return getClientWidth(vm, this, args, nt);
+}
+
+fn getScrollHeight(vm: *Vm, this: Value, args: []const Value, nt: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    if (!clientIsViewport(p, id)) if (p.host.scroll_size) |f| if (f(p.host.ctx, id)) |sz| return Value.fromF64(@round(sz[1]));
+    return getClientHeight(vm, this, args, nt);
+}
+
 /// CSSOM View §7 `element.scroll(x, y)` / `scroll({ left, top,
-/// behavior })` and `scrollTo`, `scrollBy`: the block direction moves
-/// the element's own scroll offset (the host's, which has no
-/// horizontal one); `behavior` is taken as instant.
-fn elementScrollArgs(vm: *Vm, args: []const Value) Error!?f64 {
+/// behavior })` and `scrollTo`, `scrollBy`: each axis given moves the
+/// element's own scroll offset on it (the host's, snapped as the
+/// container says); `behavior` is taken as instant.
+fn elementScrollArgs(vm: *Vm, args: []const Value) Error![2]?f64 {
     const a0 = arg(args, 0);
+    var out: [2]?f64 = .{ null, null };
     if (a0.isObject()) {
-        const top = try vm.get(Vm.asObject(a0), .{ .atom = try vm.atom("top") }, a0);
-        if (top.isUndefined()) return null;
-        const t = try vm.toNumber(top);
-        return if (std.math.isNan(t)) 0 else t;
+        for ([_][]const u8{ "left", "top" }, 0..) |name, k| {
+            const v = try vm.get(Vm.asObject(a0), .{ .atom = try vm.atom(name) }, a0);
+            if (v.isUndefined()) continue;
+            const t = try vm.toNumber(v);
+            out[k] = if (std.math.isNan(t)) 0 else t;
+        }
+        return out;
     }
-    if (args.len < 2) return null;
-    const t = try vm.toNumber(args[1]);
-    return if (std.math.isNan(t)) 0 else t;
+    if (args.len < 2) return out;
+    for (0..2) |k| {
+        const t = try vm.toNumber(args[k]);
+        out[k] = if (std.math.isNan(t)) 0 else t;
+    }
+    return out;
 }
 
 fn elementScrollTo(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
-    const f = p.host.element_scroll orelse return Value.undefined_;
-    if (try elementScrollArgs(vm, args)) |top| scrollElementTo(p, id, f, top);
+    const want = try elementScrollArgs(vm, args);
+    if (want[0]) |left| if (p.host.element_scroll_x) |f| scrollElementTo(p, id, f, left);
+    if (want[1]) |top| if (p.host.element_scroll) |f| scrollElementTo(p, id, f, top);
     return Value.undefined_;
 }
 
 fn elementScrollBy(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
-    const f = p.host.element_scroll orelse return Value.undefined_;
-    if (try elementScrollArgs(vm, args)) |dy| scrollElementTo(p, id, f, f(p.host.ctx, id, null) + dy);
+    const want = try elementScrollArgs(vm, args);
+    if (want[0]) |dx| if (p.host.element_scroll_x) |f| scrollElementTo(p, id, f, f(p.host.ctx, id, null) + dx);
+    if (want[1]) |dy| if (p.host.element_scroll) |f| scrollElementTo(p, id, f, f(p.host.ctx, id, null) + dy);
     return Value.undefined_;
 }
 
@@ -10269,12 +10314,76 @@ fn getClientRects(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value 
     return arr.asValue();
 }
 
-fn scrollIntoView(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+/// CSSOM View §7.1 `scrollIntoView(arg)`: each scroll container the
+/// element is in (an ancestor whose `overflow` on that axis is not
+/// `visible` or `clip`) moves so the element is where `inline` and
+/// `block` say (`start`, `center`, `end`, `nearest`; a boolean
+/// `false` is block `end`) — across through `scrollLeft`, down through
+/// `scrollTop`, each snapped as its container says — and then the
+/// viewport down. A carousel's "next" scrolls a slide into view this way.
+fn scrollIntoView(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
+    const Align = enum { start, center, end, nearest };
+    var al: [2]Align = .{ .nearest, .start }; // inline, block
+    const a0 = arg(args, 0);
+    if (a0.isObject()) {
+        for ([_][]const u8{ "inline", "block" }, 0..) |name, k| {
+            const v = try vm.get(Vm.asObject(a0), .{ .atom = try vm.atom(name) }, a0);
+            if (!v.isString()) continue;
+            const w = try docStr(vm, v);
+            inline for (@typeInfo(Align).@"enum".fields) |fd| if (std.mem.eql(u8, w, fd.name)) {
+                al[k] = @enumFromInt(fd.value);
+            };
+        }
+    } else if (a0.isBool() and !a0.asBool()) al[1] = .end;
+    var cur = p.doc.flatParent(id);
+    var depth: usize = 0;
+    while (cur) |anc| : (cur = p.doc.flatParent(anc)) {
+        depth += 1;
+        if (depth > 256 or anc == dom.document_id or clientIsViewport(p, anc)) break;
+        if (p.doc.get(anc).kind != .element) continue;
+        inline for (.{ 0, 1 }) |axis| {
+            const hook = if (axis == 0) p.host.element_scroll_x else p.host.element_scroll;
+            if (hook) |f| if (scrollsAxis(p, anc, axis)) {
+                const ra = rectOf(p, anc);
+                const rt = rectOf(p, id);
+                if (ra != null and rt != null) {
+                    const a = ra.?;
+                    const t = rt.?;
+                    const a0p = a[axis];
+                    const a1p = a[axis] + a[axis + 2];
+                    const t0 = t[axis];
+                    const t1 = t[axis] + t[axis + 2];
+                    const delta: f64 = switch (al[axis]) {
+                        .start => t0 - a0p,
+                        .end => t1 - a1p,
+                        .center => (t0 + t1) / 2 - (a0p + a1p) / 2,
+                        .nearest => if (t0 < a0p) t0 - a0p else if (t1 > a1p) @min(t1 - a1p, t0 - a0p) else 0,
+                    };
+                    if (delta != 0) scrollElementTo(p, anc, f, f(p.host.ctx, anc, null) + delta);
+                }
+            };
+        }
+    }
     const r = rectOf(p, id) orelse return Value.undefined_;
-    if (p.host.scroll) |f| f(p.host.ctx, p.scroll_x, p.scroll_y + r[1]);
+    const by: f64 = switch (al[1]) {
+        .start => r[1],
+        .end => r[1] + r[3] - @as(f64, @floatFromInt(p.viewport_h)),
+        .center => r[1] + r[3] / 2 - @as(f64, @floatFromInt(p.viewport_h)) / 2,
+        .nearest => if (r[1] < 0) r[1] else if (r[1] + r[3] > @as(f64, @floatFromInt(p.viewport_h))) @min(r[1] + r[3] - @as(f64, @floatFromInt(p.viewport_h)), r[1]) else 0,
+    };
+    if (p.host.scroll) |f| f(p.host.ctx, p.scroll_x, p.scroll_y + by);
     return Value.undefined_;
+}
+
+/// Whether an element's `overflow` on an axis (0 across, 1 down) makes
+/// it a scroll container a script may move (`hidden`, `scroll`, `auto`).
+fn scrollsAxis(p: *Page, id: NodeId, axis: u1) bool {
+    const f = p.host.computed orelse return false;
+    var buf: [64]u8 = undefined;
+    const v = f(p.host.ctx, id, if (axis == 0) "overflow-x" else "overflow-y", &buf) orelse return false;
+    return std.mem.eql(u8, v, "hidden") or std.mem.eql(u8, v, "scroll") or std.mem.eql(u8, v, "auto");
 }
 
 // ------------------------------------------------------------ requests

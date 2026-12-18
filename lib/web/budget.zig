@@ -19,8 +19,13 @@ pub const script_bookkeeping: usize = 96 << 20;
 /// (`web.picstore`): a 4K view covered edge to edge (31.6 MB) and room
 /// near it.
 pub const picture_store: usize = 40 << 20;
-/// A picture's file and its decoder, reset per picture.
+/// A picture's file and its decoder, reset per picture; between
+/// pictures, a paint's layers (opacity, transforms, clip paths, filters)
+/// in all but its top `kept_surfaces`, which keeps filtered surfaces from
+/// one paint to the next (`web.paint.Surfaces`) until a picture wants
+/// the whole of it.
 pub const picture_scratch: usize = 16 << 20;
+pub const kept_surfaces: usize = 4 << 20;
 /// Rasterized glyphs, kept across navigations.
 pub const glyphs: usize = 2 << 20;
 /// The parsed user-agent sheet.

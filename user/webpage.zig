@@ -774,7 +774,7 @@ fn runScripts(doc: *dom.Document) void {
     // The bindings cascade a frame's document themselves (the page lays
     // out only its own): they need the user-agent sheet, parsed once.
     _ = uaSheet(env());
-    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .boxes = scriptBoxes, .request = scriptRequest, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .focused = scriptFocused, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock }) catch {
+    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .element_scroll_x = scriptElementScrollX, .scroll_size = scriptScrollSize, .boxes = scriptBoxes, .request = scriptRequest, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .focused = scriptFocused, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock }) catch {
         _ = usys.warn(glog, "webpage: the bindings did not fit");
         return;
     };
@@ -1004,8 +1004,23 @@ var pstore: web.picstore.Store = undefined;
 /// The background pictures' URLs, for the page.
 var bg_href_heap: [64 << 10]u8 = undefined;
 var bg_href_fba: std.heap.FixedBufferAllocator = undefined;
-var picture_scratch: [web.budget.picture_scratch]u8 = undefined;
+var picture_scratch: [web.budget.picture_scratch]u8 align(16) = undefined;
 var picture_scratch_fba: std.heap.FixedBufferAllocator = undefined;
+/// Between pictures the scratch is a paint's: its layers in the bottom,
+/// and in the top `web.budget.kept_surfaces` the filtered surfaces kept
+/// from one paint to the next (`web.paint.Surfaces`), good while only
+/// the scroll changes; a picture's decode takes the whole scratch back.
+var kept_surfaces: web.paint.Surfaces = .{};
+var paint_notes: web.paint.Notes = .{};
+var paint_notes_said: u32 = 0;
+
+/// The picture scratch for a picture's file and decoder: all of it, the
+/// kept surfaces let go.
+fn pictureScratch() std.mem.Allocator {
+    kept_surfaces.drop();
+    picture_scratch_fba = std.heap.FixedBufferAllocator.init(&picture_scratch);
+    return picture_scratch_fba.allocator();
+}
 
 /// What the page is doing, for the out-of-memory line.
 var phase: []const u8 = "loading";
@@ -1292,7 +1307,7 @@ const Background = struct {
 };
 
 const max_scrolls = 32;
-const ContainerScroll = struct { node: dom.NodeId, top: f64 };
+const ContainerScroll = struct { node: dom.NodeId, top: f64, left: f64 = 0 };
 
 /// CSS transitions and animations: the engine keeps the ends of what
 /// runs; the page keeps the clock (the host's ticks) and restyles each
@@ -2132,8 +2147,7 @@ fn decodeImage(i: usize, doc: *const dom.Document, node: dom.NodeId, base: *cons
     // The file and the decoder's working memory in the scratch, reset
     // per picture; the pixels (and the file, while there is room) are
     // kept in the store.
-    picture_scratch_fba.reset();
-    const scratch = picture_scratch_fba.allocator();
+    const scratch = pictureScratch();
     const u = web.url.resolve(scratch, src, base) catch return failed(i, first);
     const href = u.href(scratch) catch return failed(i, first);
     const kept_file = p.file;
@@ -2178,8 +2192,7 @@ fn renderSvg(i: usize, doc: *const dom.Document, node: dom.NodeId, b: *const web
     const cw = b.w - b.border[1] - b.border[3] - b.padding[1] - b.padding[3];
     const ch = b.h - b.border[0] - b.border[2] - b.padding[0] - b.padding[2];
     if (cw < 1 or ch < 1) return failed(i, first);
-    picture_scratch_fba.reset();
-    const scratch = picture_scratch_fba.allocator();
+    const scratch = pictureScratch();
     var markup: std.ArrayList(u8) = .empty;
     web.html.serializeOuter(scratch, doc, node, &markup) catch return failed(i, first);
     const c = b.style.color;
@@ -2203,8 +2216,7 @@ fn renderSvg(i: usize, doc: *const dom.Document, node: dom.NodeId, b: *const web
 /// so one not in view waits.
 fn loadBackground(url_text: []const u8, base_text: ?[]const u8, full: bool) bool {
     if (findBackground(url_text, base_text)) |bg| return reloadBackground(bg, full);
-    picture_scratch_fba.reset();
-    const scratch = picture_scratch_fba.allocator();
+    const scratch = pictureScratch();
     const href = backgroundHref(scratch, url_text, base_text) orelse return false;
     for (page.backgrounds[0..page.n_backgrounds]) |*bg| if (std.mem.eql(u8, bg.href, href)) {
         // The same picture under another spelling (or sheet).
@@ -2244,8 +2256,7 @@ fn reloadBackground(bg: *Background, full: bool) bool {
     const i = bg.pic orelse return false;
     if (!pstore.wanted(i)) return false;
     if (full and !pstore.pics[i].in_view) return false;
-    picture_scratch_fba.reset();
-    const scratch = picture_scratch_fba.allocator();
+    const scratch = pictureScratch();
     const kept_file = pstore.pics[i].file;
     const bytes = kept_file orelse (fetchPicture(scratch, bg.href, 2 << 20) orelse return false);
     const d = decodePicture(scratch, bytes, bg.href, .{ 0, 0 }) orelse return false;
@@ -3060,7 +3071,9 @@ fn scrollWheel(dy: f64) void {
             const max = web.layout.scrollMax(l, bid);
             if (max <= 0) continue;
             const top = containerScroll(n);
-            const want = @floor(@min(max, @max(0, top + dy)));
+            // A snapping container steps to its next snap position the
+            // way the wheel went (CSS Scroll Snap 1 §6).
+            const want = @floor(@min(max, @max(0, web.layout.snapScroll(l, bid, 1, top, top + dy, dy))));
             if (want == top) continue; // at its end: the wheel goes on up
             scroll_stats.hit_us += usSince(t_hit);
             setContainerScroll(n, want);
@@ -3092,14 +3105,27 @@ fn containerScroll(node: dom.NodeId) f64 {
     return 0;
 }
 
+fn containerScrollX(node: dom.NodeId) f64 {
+    for (page.scrolls[0..page.n_scrolls]) |s| if (s.node == node) return s.left;
+    return 0;
+}
+
 fn setContainerScroll(node: dom.NodeId, top: f64) void {
-    for (page.scrolls[0..page.n_scrolls]) |*s| if (s.node == node) {
-        s.top = top;
-        return;
-    };
-    if (page.n_scrolls == max_scrolls) return;
-    page.scrolls[page.n_scrolls] = .{ .node = node, .top = top };
+    const s = containerEntry(node) orelse return;
+    s.top = top;
+}
+
+fn setContainerScrollX(node: dom.NodeId, left: f64) void {
+    const s = containerEntry(node) orelse return;
+    s.left = left;
+}
+
+fn containerEntry(node: dom.NodeId) ?*ContainerScroll {
+    for (page.scrolls[0..page.n_scrolls]) |*s| if (s.node == node) return s;
+    if (page.n_scrolls == max_scrolls) return null;
+    page.scrolls[page.n_scrolls] = .{ .node = node, .top = 0 };
     page.n_scrolls += 1;
+    return &page.scrolls[page.n_scrolls - 1];
 }
 
 /// Set every kept container offset on its box, clamped to what the
@@ -3112,19 +3138,25 @@ fn applyContainerScrolls() void {
         const bid = boxOfNode(l, s.node) orelse continue;
         const max = web.layout.scrollMax(l, bid);
         s.top = @min(s.top, max);
+        s.left = @min(s.left, web.layout.scrollMaxX(l, bid));
         l.box(bid).scroll_top = s.top;
-        if (s.top > 0) l.has_scrolled = true;
+        l.box(bid).scroll_left = s.left;
+        if (s.top > 0 or s.left > 0) l.has_scrolled = true;
     }
 }
 
-/// A script's `element.scrollTop`: read, or set and repaint.
+/// A script's `element.scrollTop`: read, or set and repaint — on any
+/// scroll container, `overflow: hidden` included (CSS Overflow 3 §3),
+/// snapped to its snap positions (CSS Scroll Snap 1 §5.2: a
+/// programmatic scroll is snapped as a user's is).
 fn scriptElementScroll(_: *anyopaque, id: dom.NodeId, set: ?f64) f64 {
     if (set) |v| {
         const l = page.layout orelse return 0;
         const bid = boxOfNode(l, id) orelse return 0;
-        if (!web.layout.isScrollContainer(l.get(bid))) return 0;
-        const want = @floor(@min(web.layout.scrollMax(l, bid), @max(0, v)));
-        if (want != containerScroll(id)) {
+        if (!web.layout.scrollsOn(l.get(bid), 1, false)) return 0;
+        const from = containerScroll(id);
+        const want = @floor(@min(web.layout.scrollMax(l, bid), @max(0, web.layout.snapScroll(l, bid, 1, from, v, 0))));
+        if (want != from) {
             setContainerScroll(id, want);
             applyContainerScrolls();
             paintAll();
@@ -3133,12 +3165,62 @@ fn scriptElementScroll(_: *anyopaque, id: dom.NodeId, set: ?f64) f64 {
     return containerScroll(id);
 }
 
+/// `element.scrollLeft`: the same across.
+fn scriptElementScrollX(_: *anyopaque, id: dom.NodeId, set: ?f64) f64 {
+    if (set) |v| {
+        const l = page.layout orelse return 0;
+        const bid = boxOfNode(l, id) orelse return 0;
+        if (!web.layout.scrollsOn(l.get(bid), 0, false)) return 0;
+        const from = containerScrollX(id);
+        const want = @floor(@min(web.layout.scrollMaxX(l, bid), @max(0, web.layout.snapScroll(l, bid, 0, from, v, 0))));
+        if (want != from) {
+            setContainerScrollX(id, want);
+            applyContainerScrolls();
+            paintAll();
+        }
+    }
+    return containerScrollX(id);
+}
+
+/// `scrollWidth` and `scrollHeight` of a scroll container: its padding
+/// box and what overflows it.
+fn scriptScrollSize(_: *anyopaque, id: dom.NodeId) ?[2]f64 {
+    if (scriptsDirty()) forcedRelayout();
+    const l = page.layout orelse return null;
+    const bid = boxOfNode(l, id) orelse return null;
+    const b = l.get(bid);
+    if (!web.layout.clipsOverflow(b)) return null;
+    const s = zoomScale();
+    return .{ web.layout.scrollExtentX(l, bid) / s, web.layout.scrollExtent(l, bid) / s };
+}
+
 /// What a paint gets: the highlights, the focus, and the pictures'
 /// scratch as the layers' memory (pictures are fetched between paints,
 /// never during one, so the scratch is free then).
 fn paintOpts() web.paint.Options {
-    picture_scratch_fba.reset();
-    return .{ .highlights = highlightsNow(), .focus = page.focus, .caret = caretOpts(), .scratch = picture_scratch_fba.allocator(), .ink = if (page.pins.ink.len > 0) page.pins.ink else null };
+    return paintOptsWith(false);
+}
+
+/// `keep`: a scroll step, which may composite from the filtered surfaces
+/// the paint before kept; any other paint may follow a change to what
+/// they show, and lets them go.
+fn paintOptsWith(keep: bool) web.paint.Options {
+    const split = picture_scratch.len - web.budget.kept_surfaces;
+    if (kept_surfaces.region.len == 0) kept_surfaces.region = @alignCast(std.mem.bytesAsSlice(u32, picture_scratch[split..]));
+    if (!keep) kept_surfaces.drop();
+    picture_scratch_fba = std.heap.FixedBufferAllocator.init(picture_scratch[0..split]);
+    noteFilters();
+    return .{ .highlights = highlightsNow(), .focus = page.focus, .caret = caretOpts(), .scratch = picture_scratch_fba.allocator(), .ink = if (page.pins.ink.len > 0) page.pins.ink else null, .surfaces = &kept_surfaces, .notes = &paint_notes };
+}
+
+/// A filter painted without its effect (a layer past the painter's
+/// largest, or no room in the scratch): said once a page, with the
+/// largest layer refused.
+fn noteFilters() void {
+    if (paint_notes.filters_dropped == 0 or paint_notes_said != 0) return;
+    paint_notes_said = paint_notes.filters_dropped;
+    var line: [200]u8 = undefined;
+    _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: a filter painted without its effect ({d} so far; a layer of {d} px, the most a layer has is {d})", .{ paint_notes.filters_dropped, paint_notes.dropped_pixels, web.paint.layer_max_pixels }) catch "webpage: a filter painted without its effect");
 }
 
 /// What scrolling cost since the input last went quiet, said once on
@@ -3267,7 +3349,7 @@ fn scrollBy(dy: f64) void {
     web.fonts.rasterized = 0;
     const frame: web.scroll.Frame = .{ .dst = paintTarget(), .src = shownBuffer(), .w = vw, .h = vh };
     var visits: usize = 0;
-    var opts = paintOpts();
+    var opts = paintOptsWith(true);
     opts.visits = &visits;
     const r = web.scroll.scrollTo(l, &page.pins, frame, before, page.scroll_y, opts) catch outOfMemory();
     last_glyphs = web.fonts.rasterized;
@@ -3362,7 +3444,17 @@ fn nodeRect(id: dom.NodeId) ?[4]f64 {
             },
         }
     }
-    return if (have) r else null;
+    if (!have) return null;
+    // Through any transform, and moved by the scroll containers it is
+    // in (their own offsets, a sticky box's), as `getBoundingClientRect`
+    // gives it.
+    for (0..l.boxes.len) |i| if (l.boxes.get(i).node == id) {
+        var t = web.layout.transformedRect(l, @intCast(i), r);
+        t[0] += web.layout.flowOffsetX(l, @intCast(i));
+        t[1] += web.layout.flowOffset(l, @intCast(i), page.scroll_y);
+        return t;
+    };
+    return r;
 }
 
 fn union4(a: [4]f64, b: [4]f64) [4]f64 {
@@ -4534,6 +4626,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
     pstore.name = storeName;
     bg_href_fba = std.heap.FixedBufferAllocator.init(&bg_href_heap);
     picture_scratch_fba = std.heap.FixedBufferAllocator.init(&picture_scratch);
+    kept_surfaces = .{};
     page_fonts.initIn(&glyph_heap);
     page_fonts.on_web_face_used = webFaceUsed;
     page_fonts.face_loader = loadScriptFace;

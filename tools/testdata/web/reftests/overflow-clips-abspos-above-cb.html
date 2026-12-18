@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<title>An overflow box clips an absolute box whose containing block is inside it, not one whose containing block is outside it; a z-indexed flex item paints over the absolute</title>
+<style>
+body { margin: 0; }
+.clip { overflow: hidden; width: 100px; height: 60px; margin: 20px; }
+.slide { position: relative; display: flex; height: 100%; }
+.bg { position: absolute; left: -50px; top: -50px; width: 200px; height: 200px; background: blue; z-index: 0; }
+.fig { z-index: 1; width: 50%; height: 100%; background: green; }
+.static { overflow: hidden; width: 40px; height: 20px; }
+.escapes { position: absolute; left: 160px; top: 20px; width: 60px; height: 60px; background: orange; }
+</style>
+<div class="clip"><div class="slide"><div class="bg"></div><div class="fig"></div></div></div>
+<div style="position: relative; height: 0"><div class="static"><div class="escapes"></div></div></div>

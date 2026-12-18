@@ -18,9 +18,9 @@
 //! zoom, a `position: fixed` subtree in the viewport's; a sticky box and
 //! the content of a scrolled container move by `layout.flowOffset`'s
 //! rules. Answers are in CSS pixels relative to the viewport, as
-//! `getBoundingClientRect`. Not taken into account: transforms other
-//! than the translation already in a box's place, `clip-path`, and a
-//! container's horizontal scroll (the layout keeps none).
+//! `getBoundingClientRect`, a container's horizontal scroll included
+//! (`Box.scroll_left`, 2026-12-18). Not taken into account: transforms
+//! other than the translation already in a box's place, `clip-path`.
 const std = @import("std");
 const dom = @import("dom.zig");
 const layout = @import("layout.zig");
@@ -172,9 +172,11 @@ pub const Cache = struct {
             n += 1;
         }
         var off: [max_depth]f64 = undefined;
+        var off_x: [max_depth]f64 = undefined;
         var fixed: [max_depth]bool = undefined;
         const moved = l.has_sticky or l.has_scrolled;
         var acc: f64 = 0;
+        var acc_x: f64 = 0;
         var fx = false;
         var k = n;
         while (k > 0) {
@@ -182,11 +184,13 @@ pub const Cache = struct {
             const b = l.get(chain[k]);
             const sticky: f64 = if (l.has_sticky and b.style.position == .sticky) layout.stickyOffset(l, chain[k], v.scroll_y) else 0;
             off[k] = if (moved) acc + sticky else 0;
-            if (moved) acc += sticky - (if (layout.isScrollContainer(b)) b.scroll_top else 0);
+            off_x[k] = if (moved) acc_x else 0;
+            if (moved) acc += sticky - b.scroll_top;
+            if (moved) acc_x -= b.scroll_left;
             fx = fx or (l.has_fixed and b.style.position == .fixed);
             fixed[k] = fx;
         }
-        out.border = toView(e.rect, off[0], fixed[0], v);
+        out.border = toViewX(e.rect, off_x[0], off[0], fixed[0], v);
         if (!e.inline_) {
             const b = l.get(bid);
             out.size = .{ b.w / v.scale, b.h / v.scale };
@@ -218,7 +222,7 @@ pub const Cache = struct {
                 break;
             };
             if (layout.clipsOverflow(pb)) {
-                const pv = toView(paddingBox(pb), off[i], fixed[i], v);
+                const pv = toViewX(paddingBox(pb), off_x[i], off[i], fixed[i], v);
                 if (out.clip) |cr| {
                     if (observers.edgeIntersect(cr, pv)) |x| out.clip = x else out.clip_empty = true;
                 } else out.clip = pv;
@@ -235,6 +239,11 @@ pub const Cache = struct {
 
 fn paddingBox(b: *const layout.Box) [4]f64 {
     return .{ b.x + b.border[3], b.y + b.border[0], b.w - b.border[1] - b.border[3], b.h - b.border[0] - b.border[2] };
+}
+
+fn toViewX(r: [4]f64, off_x: f64, off: f64, fixed: bool, v: View) [4]f64 {
+    const t = toView(r, off, fixed, v);
+    return .{ t[0] + off_x / v.scale, t[1], t[2], t[3] };
 }
 
 fn toView(r: [4]f64, off: f64, fixed: bool, v: View) [4]f64 {

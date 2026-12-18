@@ -13,6 +13,7 @@ const layout = @import("layout.zig");
 const style = @import("style.zig");
 const color = @import("color.zig");
 const cull = @import("cull.zig");
+const filter = @import("filter.zig");
 const textrun = @import("../textrun.zig");
 const bidi = @import("../bidi.zig");
 
@@ -149,6 +150,81 @@ pub const Options = struct {
     ink: ?[]const cull.Ink = null,
     /// Counts the boxes the painter entered (for a host's log).
     visits: ?*usize = null,
+    /// What the painter could not do, for the host to say (once).
+    notes: ?*Notes = null,
+    /// Filtered surfaces kept between paints (null: none kept).
+    surfaces: ?*Surfaces = null,
+};
+
+/// Filtered surfaces kept from one paint to the next (a filter's output,
+/// premultiplied, over the whole of its element's reach), so a scroll
+/// step that repaints a band across a blurred element composites the
+/// band from what the last paint made instead of rendering and blurring
+/// it again; the band moves with the kept pixels because a surface is
+/// placed by document coordinates. The memory is the host's: a region
+/// it sets aside (the page domain lends the top of its picture scratch,
+/// and takes it back — `drop` — before a picture decodes there). The
+/// host calls `drop` before any paint other than a scroll step: a
+/// surface is good while nothing but the scroll position changed (no
+/// restyle, relayout, picture, caret or hover since it was made).
+pub const Surfaces = struct {
+    region: []u32 = &.{},
+    top: usize = 0,
+    entries: [max_entries]Entry = undefined,
+    n: usize = 0,
+    /// Composites from a kept surface, and surfaces made, since start.
+    hits: u64 = 0,
+    made: u64 = 0,
+    /// Elements whose surfaces were wanted and not kept since the last
+    /// change (the next want makes them whole).
+    missed: [max_entries]NodeId = undefined,
+    n_missed: usize = 0,
+
+    pub const max_entries = 8;
+    const Entry = struct { node: NodeId, key: u64, x: f64, y: f64, w: usize, h: usize, px: []u32 };
+
+    pub fn drop(s: *Surfaces) void {
+        s.n = 0;
+        s.top = 0;
+        s.n_missed = 0;
+    }
+
+    fn find(s: *const Surfaces, node: NodeId, key: u64) ?*const Entry {
+        for (s.entries[0..s.n]) |*e| if (e.node == node and e.key == key) return e;
+        return null;
+    }
+
+    /// Whether a surface for `node` was wanted and not kept since the
+    /// last change; noted when it was not.
+    fn missedBefore(s: *Surfaces, node: NodeId) bool {
+        for (s.missed[0..s.n_missed]) |m| if (m == node) return true;
+        s.missed[s.n_missed % s.missed.len] = node;
+        s.n_missed = @min(s.missed.len, s.n_missed + 1);
+        return false;
+    }
+
+    /// Room for a surface of `len` pixels, everything kept before let go
+    /// when it does not fit beside it; null when it cannot fit at all.
+    fn take(s: *Surfaces, len: usize) ?[]u32 {
+        if (len > s.region.len) return null;
+        if (s.top + len > s.region.len or s.n == max_entries) s.drop();
+        const out = s.region[s.top .. s.top + len];
+        s.top += len;
+        return out;
+    }
+};
+
+/// The most pixels a layer may have: two surfaces of it (renders over
+/// black and over white, 8 MB) and a third for a filter's passes fit the
+/// paint's scratch beside nested layers.
+pub const layer_max_pixels: usize = 1 << 20;
+
+/// What a paint left undone: filters painted without their effect (no
+/// scratch for the layer, or a layer past `layer_max_pixels`), and the
+/// largest such layer's pixels.
+pub const Notes = struct {
+    filters_dropped: u32 = 0,
+    dropped_pixels: usize = 0,
 };
 
 /// Paint the whole layout, scrolled by `scroll_y` document pixels
@@ -206,15 +282,46 @@ fn within(l: *const Layout, box: BoxId, unit: BoxId) bool {
     return false;
 }
 
-/// The nearest ancestor box that is a positioned box with a z-index: the
-/// stacking context `id` paints in (null: the root's).
+/// The nearest ancestor box that is a positioned box or a flex or grid
+/// item with a z-index: the stacking context `id` paints in (null: the
+/// root's).
 fn stackingParent(l: *const Layout, id: BoxId) ?BoxId {
     var cur = l.get(id).parent;
     while (cur) |c| : (cur = l.get(c).parent) {
-        const st = l.get(c).style;
-        if (st.position != .static and st.z_index != null and l.get(c).kind != .root) return c;
+        if (zBox(l, c)) return c;
     }
     return null;
+}
+
+/// A box with a z-index that makes it a stacking context: positioned,
+/// or a flex or grid item (CSS Flexbox 1 §4.3).
+fn zBox(l: *const Layout, id: BoxId) bool {
+    const b = l.get(id);
+    if (b.kind == .root or b.kind == .text or b.style.z_index == null) return false;
+    return b.style.position != .static or layout.isZItem(l, id);
+}
+
+/// Whether a box's content is a unit that keeps its z-indexed
+/// descendants: the root, a stacking context, or a box that clips (the
+/// painter clips a unit as a whole). A relatively positioned box with
+/// `z-index: auto` is not one: what has a z-index inside it belongs to
+/// the unit around it (CSS 2.1 Appendix E), and is hoisted there.
+fn ownsLayer(l: *const Layout, id: BoxId) bool {
+    const b = l.get(id);
+    if (b.kind == .root or zBox(l, id) or layout.isLayerBox(b) or layout.clipsOverflow(b)) return true;
+    // Only a unit the flow's collection reaches (and hoists from) gives
+    // its z-indexed boxes away: an in-flow block that is relatively
+    // positioned or sticky. Any other box a unit paints (an absolute, a
+    // float, an inline-block) keeps them.
+    return !((b.style.position == .relative or b.style.position == .sticky) and b.isBlockLevel() and !b.isOutOfFlow());
+}
+
+/// A block-level box that paints in its unit's positioned layer, not
+/// with the flow: relatively positioned or sticky, a layer box, or a
+/// flex or grid item with a z-index.
+fn layerUnit(l: *const Layout, id: BoxId) bool {
+    const b = l.get(id);
+    return b.style.position == .relative or b.style.position == .sticky or layout.isLayerBox(b) or layout.isZItem(l, id);
 }
 
 fn zOf(l: *const Layout, id: BoxId) i32 {
@@ -228,6 +335,37 @@ const Layered = struct { box: BoxId, z: i32 };
 fn layerBelow(_: void, a: Layered, b: Layered) bool {
     if (a.z != b.z) return a.z < b.z;
     return a.box < b.box;
+}
+
+/// A layer pixel premultiplied from its renders over black and over
+/// white: alpha is one less the difference, and the render over black is
+/// already the colour times it.
+fn premultiplied(black: u32, white: u32) u32 {
+    var diff: u32 = 0;
+    inline for (.{ 0, 8, 16 }) |shf| diff += ((white >> shf) & 0xff) -| ((black >> shf) & 0xff);
+    const a: u32 = 255 - @min(255, (diff + 1) / 3);
+    if (a == 0) return 0;
+    var out: u32 = a << 24;
+    inline for (.{ 0, 8, 16 }) |shf| {
+        const ch: u32 = @min(a, (black >> shf) & 0xff);
+        out |= ch << shf;
+    }
+    return out;
+}
+
+/// `a` and `b` mixed channel by channel: `t` of `b`, `1 - t` of `a`,
+/// with `Canvas.blend`'s arithmetic (so a clipped edge and a painted
+/// one of the same coverage agree to the bit).
+fn mixWords(a: u32, b: u32, t: f64) u32 {
+    const cov: u32 = @intFromFloat(@round(std.math.clamp(t, 0, 1) * 255));
+    if (cov >= 255) return b;
+    var out: u32 = 0;
+    inline for (.{ 0, 8, 16 }) |sh| {
+        const f = (b >> sh) & 0xff;
+        const d = (a >> sh) & 0xff;
+        out |= (((f * cov + d * (255 - cov)) / 255) & 0xff) << sh;
+    }
+    return out;
 }
 
 fn rootBackground(l: *const Layout) ?u32 {
@@ -454,23 +592,40 @@ const Painter = struct {
         }
     }
 
-    /// A translucent, transformed or clipped box: its subtree painted
-    /// into a layer of its own — twice, over black and over white, so
-    /// the alpha of every pixel is the difference — then composited
-    /// onto the canvas through its transform (each destination pixel
-    /// mapped back and sampled at the nearest layer pixel), its clip
-    /// shape and its opacity. A layer that does not fit the scratch
-    /// paints plainly.
+    /// A translucent, transformed, clipped or filtered box: its subtree
+    /// painted into a layer of its own — twice, over black and over
+    /// white, so the alpha of every pixel is the difference — then its
+    /// filter run over that (Filter Effects 1 §4: the filter first,
+    /// then the clip, the mask and the opacity, all before the
+    /// transform places it), then composited onto the canvas through
+    /// its transform (each destination pixel mapped back and sampled at
+    /// the nearest layer pixel), its clip shape and its opacity. A
+    /// filter needs the layer grown by how far it spreads ink
+    /// (`filter.outset`) and the part painted grown by how far each
+    /// pixel reads (its reach): the rest of the box need not be drawn.
+    ///
+    /// The layer's memory is the paint's scratch (`Options.scratch`:
+    /// the page domain's picture scratch, reset for each paint): two
+    /// surfaces of the layer's size, and for a filter a third for its
+    /// passes once the white one is given back. A layer past
+    /// `layer_max_pixels`, or one the scratch cannot hold, paints
+    /// plainly — clipped by what clips it, without its effect — and a
+    /// filter that is dropped that way is counted in `Options.notes`
+    /// for the host to say once.
     fn paintLayered(p: *Painter, id: BoxId) Error!void {
         const b = p.l.get(id);
-        const scratch = p.opts.scratch orelse return p.paintPlain(id);
+        const scratch = p.opts.scratch orelse return p.plainFallback(id, 0);
         const sb = layout.paintBounds(p.l, id);
         if (sb.w <= 0 or sb.h <= 0) return;
+        const fl = b.style.filter;
+        const filtering = fl.len > 0 and !filter.isIdentity(fl);
+        const ext: [4]f64 = if (filtering) filter.outset(fl) else .{ 0, 0, 0, 0 };
+        const reach = @max(@max(ext[0], ext[1]), @max(ext[2], ext[3]));
         const m = p.transformOf(b);
         const inv = invert(m) orelse return;
         // The source rect in painter space (x document, y scrolled), and
         // where the transform puts it on the canvas.
-        const src: [4]f64 = .{ sb.x, sb.y - p.scroll, sb.x + sb.w, sb.y - p.scroll + sb.h };
+        const src: [4]f64 = .{ sb.x - ext[0], sb.y - p.scroll - ext[1], sb.x + sb.w + ext[2], sb.y - p.scroll + sb.h + ext[3] };
         var dx0: f64 = std.math.inf(f64);
         var dy0: f64 = std.math.inf(f64);
         var dx1: f64 = -std.math.inf(f64);
@@ -488,7 +643,8 @@ const Painter = struct {
         const cx1 = @min(@ceil(dx1), @as(f64, @floatFromInt(@min(p.canvas.clip_x1, p.canvas.w))) + p.dx);
         const cy1 = @min(@ceil(dy1), @as(f64, @floatFromInt(@min(p.canvas.clip_y1, p.canvas.h))));
         if (cx1 <= cx0 or cy1 <= cy0) return;
-        // The part of the source that maps into it.
+        // The part of the source that maps into it, and what a filter
+        // reads around that.
         var sx0: f64 = std.math.inf(f64);
         var sy0: f64 = std.math.inf(f64);
         var sx1: f64 = -std.math.inf(f64);
@@ -500,19 +656,64 @@ const Painter = struct {
             sx1 = @max(sx1, q[0]);
             sy1 = @max(sy1, q[1]);
         }
-        sx0 = @max(@floor(sx0) - 1, @floor(src[0]));
-        sy0 = @max(@floor(sy0) - 1, @floor(src[1]));
-        sx1 = @min(@ceil(sx1) + 1, @ceil(src[2]));
-        sy1 = @min(@ceil(sy1) + 1, @ceil(src[3]));
+        sx0 = @max(@floor(sx0) - 1 - reach, @floor(src[0]));
+        sy0 = @max(@floor(sy0) - 1 - reach, @floor(src[1]));
+        sx1 = @min(@ceil(sx1) + 1 + reach, @ceil(src[2]));
+        sy1 = @min(@ceil(sy1) + 1 + reach, @ceil(src[3]));
         if (sx1 <= sx0 or sy1 <= sy0) return;
+        // A filtered layer is kept whole between paints when the host
+        // keeps surfaces: rendered over all its reach once, composited
+        // band by band after (`Surfaces`).
+        var keep: ?struct { node: NodeId, key: u64 } = null;
+        if (filtering) if (p.opts.surfaces) |sf| if (b.node) |node| {
+            const fx0 = @floor(src[0]);
+            const fy0 = @floor(src[1]);
+            const fw = @ceil(src[2]) - fx0;
+            const fh = @ceil(src[3]) - fy0;
+            const len = @as(usize, @intFromFloat(@max(0, fw))) * @as(usize, @intFromFloat(@max(0, fh)));
+            if (len > 0 and len <= layer_max_pixels and len <= sf.region.len) {
+                const key = surfaceKey(p.l, b, fx0, fy0 + p.scroll, fw, fh);
+                if (sf.find(node, key)) |e| {
+                    sf.hits += 1;
+                    p.backdrop(b);
+                    return p.composite(b, inv, .{ cx0, cy0, cx1, cy1 }, e.px, null, e.w, e.h, e.x, e.y - p.scroll);
+                }
+                // Made whole the second time it is wanted with nothing
+                // else changed (a scroll across it, which will want the
+                // next band and the next), or when the part wanted is
+                // most of it; a single repaint (a hover, a caret) paints
+                // only its part.
+                const wanted = (sx1 - sx0) * (sy1 - sy0);
+                if (sf.missedBefore(node) or wanted * 2 >= fw * fh) {
+                    sx0 = fx0;
+                    sy0 = fy0;
+                    sx1 = fx0 + fw;
+                    sy1 = fy0 + fh;
+                    keep = .{ .node = node, .key = key };
+                }
+            }
+        };
+        // A blur that works on a reduced copy reduces in blocks counted
+        // from the layer's corner: a part of the layer starts and ends on
+        // the whole layer's block grid, so a band painted alone is the
+        // same pixels as that band of the whole (no seam where two meet).
+        if (filtering and keep == null) {
+            const g: f64 = @floatFromInt(filter.grid(fl));
+            const ox = @floor(src[0]);
+            const oy = @floor(src[1]);
+            sx0 = ox + @floor((sx0 - ox) / g) * g;
+            sy0 = oy + @floor((sy0 - oy) / g) * g;
+            sx1 = @min(@ceil(src[2]), ox + @ceil((sx1 - ox) / g) * g);
+            sy1 = @min(@ceil(src[3]), oy + @ceil((sy1 - oy) / g) * g);
+        }
         const lw: usize = @intFromFloat(sx1 - sx0);
         const lh: usize = @intFromFloat(sy1 - sy0);
-        if (lw == 0 or lh == 0 or lw * lh > layer_max_pixels) return p.paintPlain(id);
-        const black = scratch.alloc(u32, lw * lh) catch return p.paintPlain(id);
+        if (lw == 0 or lh == 0 or lw * lh > layer_max_pixels) return p.plainFallback(id, lw * lh);
+        const black = scratch.alloc(u32, lw * lh) catch return p.plainFallback(id, lw * lh);
         defer scratch.free(black);
-        const white = scratch.alloc(u32, lw * lh) catch return p.paintPlain(id);
-        defer scratch.free(white);
-        for ([_][]u32{ black, white }, [_]u32{ 0x000000, 0xffffff }) |buf, bg| {
+        var white: ?[]u32 = scratch.alloc(u32, lw * lh) catch return p.plainFallback(id, lw * lh);
+        defer if (white) |wh| scratch.free(wh);
+        for ([_][]u32{ black, white.? }, [_]u32{ 0x000000, 0xffffff }) |buf, bg| {
             const lc = Canvas.init(buf.ptr, lw, lh);
             lc.fillAll(bg);
             var q = p.*;
@@ -522,13 +723,51 @@ const Painter = struct {
             q.layer_root = id;
             try q.paintPlain(id);
         }
-        // Composite.
+        if (filtering) {
+            // Premultiplied (the render over black is the colour times
+            // its alpha), the white surface given back, the functions run.
+            for (black, white.?) |*bl, wh| bl.* = premultiplied(bl.*, wh);
+            scratch.free(white.?);
+            white = null;
+            filter.apply(scratch, .{ .px = black, .w = lw, .h = lh }, fl, b.style.color, .transparent) catch {
+                if (p.opts.notes) |n| n.filters_dropped += 1;
+            };
+            if (keep) |k| if (p.opts.surfaces) |sf| if (sf.take(lw * lh)) |kept| {
+                @memcpy(kept, black);
+                sf.entries[sf.n] = .{ .node = k.node, .key = k.key, .x = sx0, .y = sy0 + p.scroll, .w = lw, .h = lh, .px = kept };
+                sf.n += 1;
+                sf.made += 1;
+            };
+        }
+        p.backdrop(b);
+        return p.composite(b, inv, .{ cx0, cy0, cx1, cy1 }, black, white, lw, lh, sx0, sy0);
+    }
+
+    /// What a kept surface is a rendering of: the element's box, its
+    /// style (the interned pointer), the layout, and the surface's
+    /// place and size in document coordinates.
+    fn surfaceKey(l: *const Layout, b: *const Box, x: f64, y: f64, w: f64, h: f64) u64 {
+        var hs = std.hash.Wyhash.init(0);
+        for ([_]f64{ b.x, b.y, b.w, b.h, x, y, w, h }) |v| hs.update(std.mem.asBytes(&v));
+        hs.update(std.mem.asBytes(&@intFromPtr(b.style)));
+        hs.update(std.mem.asBytes(&@intFromPtr(l)));
+        return hs.final();
+    }
+
+    /// A layer onto the canvas: each destination pixel in [d0, d1)
+    /// mapped back through the inverse transform to the layer (at
+    /// `ox`, `oy` in painter space), there sampled at the nearest pixel,
+    /// cut by the clip shape, scaled by the opacity. The layer is a
+    /// premultiplied surface, or (with `white`) the pair of renders.
+    fn composite(p: *Painter, b: *const Box, inv: Affine, d: [4]f64, black: []const u32, white: ?[]const u32, lw: usize, lh: usize, ox: f64, oy: f64) void {
         const opacity = b.style.opacity;
         const clipped = b.style.clip_path != .none;
-        var y = cy0;
-        while (y < cy1) : (y += 1) {
-            var x = cx0;
-            while (x < cx1) : (x += 1) {
+        const sx0 = ox;
+        const sy0 = oy;
+        var y = d[1];
+        while (y < d[3]) : (y += 1) {
+            var x = d[0];
+            while (x < d[2]) : (x += 1) {
                 const s = apply(inv, x + 0.5, y + 0.5);
                 const u = s[0] - sx0;
                 const v = s[1] - sy0;
@@ -536,10 +775,11 @@ const Painter = struct {
                 if (clipped and !clipInside(b, s[0], s[1] + p.scroll)) continue;
                 const i = @as(usize, @intFromFloat(v)) * lw + @as(usize, @intFromFloat(u));
                 const bl = black[i];
-                const wh = white[i];
-                var diff: u32 = 0;
-                inline for (.{ 0, 8, 16 }) |shf| diff += ((wh >> shf) & 0xff) -| ((bl >> shf) & 0xff);
-                const a = 1 - @as(f64, @floatFromInt(diff)) / (3 * 255);
+                const a = if (white) |wh| blk: {
+                    var diff: u32 = 0;
+                    inline for (.{ 0, 8, 16 }) |shf| diff += ((wh[i] >> shf) & 0xff) -| ((bl >> shf) & 0xff);
+                    break :blk 1 - @as(f64, @floatFromInt(diff)) / (3 * 255);
+                } else @as(f64, @floatFromInt(bl >> 24)) / 255;
                 if (a <= 0.002) continue;
                 var fg: u32 = 0;
                 inline for (.{ 0, 8, 16 }) |shf| {
@@ -552,7 +792,83 @@ const Painter = struct {
         }
     }
 
-    const layer_max_pixels: usize = 1 << 20;
+    /// A layer painted without its effect (no scratch, or too large):
+    /// clipped as anything in its place is; a filter that is lost so is
+    /// counted for the host to report.
+    fn plainFallback(p: *Painter, id: BoxId, pixels: usize) Error!void {
+        const st = p.l.get(id).style;
+        if (p.opts.notes) |n| if (st.filter.len > 0 or st.backdrop_filter.len > 0) {
+            n.filters_dropped += 1;
+            n.dropped_pixels = @max(n.dropped_pixels, pixels);
+        };
+        return p.paintPlain(id);
+    }
+
+    /// `backdrop-filter` (Filter Effects 2 §3): what is painted behind
+    /// the box, in its border box (rounded with its corners), run
+    /// through the functions and put back, before the box paints. The
+    /// backdrop is what this canvas holds under it — a layer's own
+    /// buffer when the box is inside one, which is the spec's Backdrop
+    /// Root (§3.1). Read inside the canvas's clip only (what is outside
+    /// may be the box's own last frame); a blur extends the edge pixels
+    /// past that (`Edge.clamp`), as Chrome extends a backdrop's edges.
+    /// A transformed box's backdrop is taken under its untransformed
+    /// border box.
+    fn backdrop(p: *Painter, b: *const Box) void {
+        const fl = b.style.backdrop_filter;
+        if (fl.len == 0 or filter.isIdentity(fl)) return;
+        const cb = p.clipBounds(b.x, b.y, b.w, b.h);
+        if (cb.x1 <= cb.x0 or cb.y1 <= cb.y0) return;
+        const x0: usize = @intFromFloat(cb.x0);
+        const y0: usize = @intFromFloat(cb.y0);
+        const w: usize = @intFromFloat(cb.x1 - cb.x0);
+        const h: usize = @intFromFloat(cb.y1 - cb.y0);
+        const scratch = p.opts.scratch orelse {
+            if (p.opts.notes) |n| n.filters_dropped += 1;
+            return;
+        };
+        if (w * h > layer_max_pixels) {
+            if (p.opts.notes) |n| {
+                n.filters_dropped += 1;
+                n.dropped_pixels = @max(n.dropped_pixels, w * h);
+            }
+            return;
+        }
+        const surf = scratch.alloc(u32, w * h) catch {
+            if (p.opts.notes) |n| n.filters_dropped += 1;
+            return;
+        };
+        defer scratch.free(surf);
+        const c = p.canvas;
+        for (0..h) |r| for (0..w) |k| {
+            surf[r * w + k] = 0xff000000 | (c.px[(y0 + r) * c.w + x0 + k] & 0xffffff);
+        };
+        filter.apply(scratch, .{ .px = surf, .w = w, .h = h }, fl, b.style.color, .clamp) catch {
+            if (p.opts.notes) |n| n.filters_dropped += 1;
+            return;
+        };
+        const radii = p.radiiOf(b);
+        const rounded = radii[0] > 0 or radii[1] > 0 or radii[2] > 0 or radii[3] > 0;
+        const op = b.style.opacity;
+        for (0..h) |r| for (0..w) |k| {
+            var cov: f64 = op;
+            if (rounded) cov *= roundCover(b.x - p.dx, b.y - p.scroll, b.w, b.h, radii, @floatFromInt(x0 + k), @floatFromInt(y0 + r));
+            if (cov <= 0) continue;
+            const v = surf[r * w + k];
+            const a = v >> 24;
+            if (a == 0) continue;
+            // Unpremultiplied for the blend (a backdrop stays opaque but
+            // for `opacity()` among the functions).
+            var fg: u32 = 0;
+            inline for (.{ 0, 8, 16 }) |shf| {
+                const ch: u32 = @min(255, (((v >> shf) & 0xff) * 255 + a / 2) / a);
+                fg |= ch << shf;
+            }
+            const at = &c.px[(y0 + r) * c.w + x0 + k];
+            at.* = mixWords(at.*, fg, cov * @as(f64, @floatFromInt(a)) / 255);
+        };
+    }
+
 
     fn paintPlain(p: *Painter, id: BoxId) Error!void {
         const b = p.l.get(id);
@@ -588,6 +904,10 @@ const Painter = struct {
         const saved_scroll = p.scroll;
         defer p.scroll = saved_scroll;
         if (b.style.position == .sticky) p.scroll -= layout.stickyOffset(p.l, id, p.scroll);
+        // A backdrop filter works on what is behind the box, before the
+        // box paints (in a layer, `paintLayered` does it on the canvas
+        // the layer goes onto).
+        if (p.layer_root == null or p.layer_root.? != id) p.backdrop(b);
         if (b.kind != .root and (b.kind != .inline_box or picture_bm != null) and b.kind != .anon_block) p.paintSelf(b, id);
         if (picture_bm) |bm| {
             p.picture(b, bm);
@@ -596,7 +916,7 @@ const Painter = struct {
         }
         const saved = p.canvas;
         p.clipTo(b);
-        p.paintContent(id) catch |e| {
+        p.paintClipped(id) catch |e| {
             p.canvas = saved;
             return e;
         };
@@ -689,6 +1009,11 @@ const Painter = struct {
         const saved_scroll = p.scroll;
         defer p.scroll = saved_scroll;
         p.scroll += b.scroll_top;
+        // Scrolled across: the content's document x is further left on
+        // the canvas (`dx` is the document x of the canvas's left edge).
+        const saved_dx = p.dx;
+        defer p.dx = saved_dx;
+        p.dx += b.scroll_left;
         var layer: std.ArrayList(Layered) = .empty;
         try p.collectLayer(id, &layer);
         // An absolutely positioned box no clip holds paints in the
@@ -703,7 +1028,7 @@ const Painter = struct {
             if (layout.clipsOverflow(b) or layout.isLayerBox(b)) {
                 for (p.l.absolutes.items) |ab| if (p.gathered(ab.box) and layout.clipAncestor(p.l, ab.box) == id) try layer.append(p.l.a, .{ .box = ab.box, .z = zOf(p.l, ab.box) });
             }
-            if (b.style.position != .static and b.style.z_index != null) {
+            if (zBox(p.l, id)) {
                 for (p.l.absolutes.items) |ab| if (p.gathered(ab.box) and layout.clipAncestor(p.l, ab.box) == null and stackingParent(p.l, ab.box) == id) try layer.append(p.l.a, .{ .box = ab.box, .z = zOf(p.l, ab.box) });
             }
         }
@@ -715,13 +1040,126 @@ const Painter = struct {
         try p.paintFlow(id, .inlines);
         while (i < layer.items.len) : (i += 1) try p.paintPositioned(layer.items[i].box);
         p.scroll = saved_scroll;
+        p.dx = saved_dx;
         if (layout.isScrollContainer(b)) p.scrollbar(b, id);
+    }
+
+    /// A box's content inside its clip (`clipTo` has narrowed the
+    /// canvas to the padding box): when the box clips its overflow and
+    /// has rounded corners, the clip is rounded too (CSS Backgrounds 3
+    /// §5.3: the padding edge's curve, the outer radius less the
+    /// border), anti-aliased as the box's own corners are. The corner
+    /// squares are kept before the content paints and mixed back after
+    /// by how much of each pixel lies outside the curve: what paints
+    /// over a pixel is linear in the pixel, so keeping `c` of the new
+    /// value and `1 - c` of the old is the content clipped by a
+    /// coverage of `c`, whatever the content was — a transformed,
+    /// translucent or filtered layer, a picture, text. Without scratch
+    /// memory for the squares the clip stays square.
+    fn paintClipped(p: *Painter, id: BoxId) Error!void {
+        const b = p.l.get(id);
+        const save = p.roundClipBegin(b);
+        defer if (save) |sv| p.roundClipEnd(sv);
+        try p.paintContent(id);
+    }
+
+    const CornerSave = struct {
+        /// The clip's rounded rect in canvas pixels, and its radii.
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        r: [4]f64,
+        /// Each corner's square of canvas pixels: x0, y0, x1, y1.
+        rects: [4][4]usize,
+        pix: []u32,
+    };
+
+    fn roundClipBegin(p: *Painter, b: *const Box) ?CornerSave {
+        if (b.kind == .root or !layout.clipsOverflow(b)) return null;
+        // A clip on one axis only (`overflow-x: clip`) is not rounded.
+        const axes = layout.clipAxes(b.style);
+        if (!axes[0] or !axes[1]) return null;
+        // A clip reaching past the padding box (`overflow-clip-margin`)
+        // stays square.
+        if (layout.clipsAtEdge(b.style) and (b.style.overflow_clip_margin != 0 or b.style.overflow_clip_box != .padding_box)) return null;
+        const outer = p.radiiOf(b);
+        if (outer[0] <= 0 and outer[1] <= 0 and outer[2] <= 0 and outer[3] <= 0) return null;
+        const scratch = p.opts.scratch orelse return null;
+        const bd = b.border;
+        // The padding edge's radii: the outer less the wider border at
+        // the corner (circular, as the painter's corners are).
+        const r: [4]f64 = .{
+            @max(0, outer[0] - @max(bd[3], bd[0])),
+            @max(0, outer[1] - @max(bd[1], bd[0])),
+            @max(0, outer[2] - @max(bd[1], bd[2])),
+            @max(0, outer[3] - @max(bd[3], bd[2])),
+        };
+        const x = b.x + bd[3] - p.dx;
+        const y = b.y + bd[0] - p.scroll;
+        const w = b.w - bd[1] - bd[3];
+        const h = b.h - bd[0] - bd[2];
+        if (w <= 0 or h <= 0) return null;
+        const c = p.canvas;
+        const cx0: f64 = @floatFromInt(c.clip_x0);
+        const cy0: f64 = @floatFromInt(c.clip_y0);
+        const cx1: f64 = @floatFromInt(@min(c.clip_x1, c.w));
+        const cy1: f64 = @floatFromInt(@min(c.clip_y1, c.h));
+        var sv: CornerSave = .{ .x = x, .y = y, .w = w, .h = h, .r = r, .rects = undefined, .pix = &.{} };
+        var total: usize = 0;
+        for (0..4) |k| {
+            const rk = r[k];
+            const left = k == 0 or k == 3;
+            const top = k == 0 or k == 1;
+            const fx0 = if (left) x else x + w - rk;
+            const fy0 = if (top) y else y + h - rk;
+            const x0 = @max(cx0, @floor(fx0));
+            const y0 = @max(cy0, @floor(fy0));
+            const x1 = @min(cx1, @ceil(fx0 + rk));
+            const y1 = @min(cy1, @ceil(fy0 + rk));
+            if (rk <= 0 or x1 <= x0 or y1 <= y0) {
+                sv.rects[k] = .{ 0, 0, 0, 0 };
+                continue;
+            }
+            sv.rects[k] = .{ @intFromFloat(x0), @intFromFloat(y0), @intFromFloat(x1), @intFromFloat(y1) };
+            total += (sv.rects[k][2] - sv.rects[k][0]) * (sv.rects[k][3] - sv.rects[k][1]);
+        }
+        if (total == 0) return null;
+        sv.pix = scratch.alloc(u32, total) catch return null;
+        var i: usize = 0;
+        for (sv.rects) |rc| for (rc[1]..rc[3]) |py| for (rc[0]..rc[2]) |px_| {
+            sv.pix[i] = c.px[py * c.w + px_];
+            i += 1;
+        };
+        return sv;
+    }
+
+    fn roundClipEnd(p: *Painter, sv: CornerSave) void {
+        const c = p.canvas;
+        var i: usize = 0;
+        for (sv.rects) |rc| for (rc[1]..rc[3]) |py| for (rc[0]..rc[2]) |px_| {
+            const before = sv.pix[i];
+            i += 1;
+            const cov = roundCover(sv.x, sv.y, sv.w, sv.h, sv.r, @floatFromInt(px_), @floatFromInt(py));
+            if (cov >= 1) continue;
+            const at = &c.px[py * c.w + px_];
+            if (cov <= 0) {
+                at.* = before;
+                continue;
+            }
+            at.* = mixWords(before, at.*, cov);
+        };
+        if (p.opts.scratch) |scratch| scratch.free(sv.pix);
     }
 
     /// The relatively positioned and sticky block-level boxes of a
     /// unit's flow: the subtree, not entering another unit (a float, a
     /// clipping box, or a positioned box, each painting its own).
     fn collectLayer(p: *Painter, id: BoxId, out: *std.ArrayList(Layered)) Error!void {
+        return p.collectFlowLayer(id, ownsLayer(p.l, id), out);
+    }
+
+    fn collectFlowLayer(p: *Painter, id: BoxId, owner: bool, out: *std.ArrayList(Layered)) Error!void {
         // The relatively positioned inline-level boxes of its lines (each
         // once, the outermost: what is inside paints with it).
         var last: ?BoxId = null;
@@ -735,16 +1173,45 @@ const Painter = struct {
             } else false;
             if (!seen) try out.append(p.l.a, .{ .box = u, .z = zOf(p.l, u) });
         };
+
+        // The block-level units: each relatively positioned, sticky,
+        // layer or z-indexed box once (not entered: it paints its own),
+        // and in a unit that owns its layer the z-indexed boxes inside
+        // relatively positioned ones that do not (hoisted, CSS 2.1
+        // Appendix E: a `z-index: 10` flex item in a `position: relative`
+        // slide paints over the slide's absolutely placed backdrop, which
+        // the unit around the slide paints). A unit that does not own
+        // its layer leaves those to the one that does.
         for (p.l.get(id).children.items) |c| {
             if (p.inkOutside(c, p.scroll)) continue;
             const cb = p.l.get(c);
             if (cb.isOutOfFlow() or !cb.isBlockLevel()) continue;
-            if (cb.style.position == .relative or cb.style.position == .sticky or layout.isLayerBox(cb)) {
+            if (zBox(p.l, c)) {
+                if (owner) try out.append(p.l.a, .{ .box = c, .z = zOf(p.l, c) });
+                continue;
+            }
+            if (layerUnit(p.l, c)) {
                 try out.append(p.l.a, .{ .box = c, .z = zOf(p.l, c) });
+                if (owner and !ownsLayer(p.l, c)) try p.hoistFrom(c, out);
                 continue;
             }
             if (layout.clipsOverflow(cb)) continue;
-            try p.collectLayer(c, out);
+            try p.collectFlowLayer(c, owner, out);
+        }
+    }
+
+    /// The z-indexed boxes in a unit that does not own its layer, for
+    /// the unit that does.
+    fn hoistFrom(p: *Painter, id: BoxId, out: *std.ArrayList(Layered)) Error!void {
+        for (p.l.get(id).children.items) |c| {
+            const cb = p.l.get(c);
+            if (cb.kind == .text or cb.isOutOfFlow() or !cb.isBlockLevel()) continue;
+            if (zBox(p.l, c)) {
+                try out.append(p.l.a, .{ .box = c, .z = zOf(p.l, c) });
+                continue;
+            }
+            if (ownsLayer(p.l, c)) continue;
+            try p.hoistFrom(c, out);
         }
     }
 
@@ -831,16 +1298,15 @@ const Painter = struct {
         if (b.kind == .root) return;
         // Per axis: `clip` on one axis leaves the other visible; any
         // other non-visible value makes both clip (CSS Overflow §3.1).
-        const ox = b.style.overflow_x;
-        const oy = b.style.overflow_y;
-        const clip_x = ox != .visible or (oy != .visible and oy != .clip);
-        const clip_y = oy != .visible or (ox != .visible and ox != .clip);
+        const axes = layout.clipAxes(b.style);
+        const clip_x = axes[0];
+        const clip_y = axes[1];
         if (!clip_x and !clip_y) return;
         var x0 = b.x + b.border[3] - p.dx;
         var y0 = b.y + b.border[0] - p.scroll;
         var x1 = x0 + b.w - b.border[1] - b.border[3];
         var y1 = y0 + b.h - b.border[0] - b.border[2];
-        if (ox == .clip or oy == .clip) {
+        if (layout.clipsAtEdge(b.style)) {
             // `overflow-clip-margin`: the clip reaches past the box it
             // names by the margin.
             switch (b.style.overflow_clip_box) {
@@ -903,7 +1369,7 @@ const Painter = struct {
             if (cb.style.visibility != .visible or cb.style.opacity == 0 or cb.style.display == .none) continue;
             // A relatively positioned or sticky box — or a layer box — is
             // in the unit's positioned layer, painted whole after the flow.
-            if (cb.style.position == .relative or cb.style.position == .sticky or layout.isLayerBox(cb)) continue;
+            if (layerUnit(p.l, c)) continue;
             if (p.isAtomicBlock(cb)) {
                 if (phase == .backgrounds) try p.paintBox(c);
                 continue;
@@ -917,7 +1383,7 @@ const Painter = struct {
                 // with the positioned boxes it clips — painted whole at
                 // the backgrounds phase, since nothing of it may escape
                 // to interleave with what is around it.
-                if (phase == .backgrounds) try p.paintContent(c);
+                if (phase == .backgrounds) try p.paintClipped(c);
             } else {
                 try p.paintFlow(c, phase);
             }
@@ -2178,6 +2644,50 @@ test "paint: a picture's percentage height and its object-fit" {
         for (cs.blue) |pt| try std.testing.expectEqual(@as(u32, 0x0000ff), px_[pt[1] * w + pt[0]] & 0xffffff);
         for (cs.white) |pt| try std.testing.expectEqual(@as(u32, 0xffffff), px_[pt[1] * w + pt[0]] & 0xffffff);
     }
+}
+
+// A carousel's track scrolled across (2026-12-18): the slides move left
+// by the box's `scroll_left` (a host's, set as a script's `scrollLeft`
+// would), clipped to its rounded padding box; a blurred layer keeps its
+// ink inside the box it spreads from by three deviations.
+test "paint: a box scrolled across, and a blur's reach" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const w: usize = 200;
+    const h: usize = 120;
+    const src = "<!DOCTYPE html><body style='margin:0;background:#fff'><div id=t style='display:flex;overflow-x:auto;width:100px;height:40px;margin:10px;border-radius:10px'><div style='flex:0 0 100%;background:#ff0000'></div><div style='flex:0 0 100%;background:#00ff00'></div></div>" ++
+        "<div style='width:40px;height:20px;margin:30px 0 0 60px;background:#000000;filter:blur(4px)'></div>";
+    const doc = try html.parse(a, src, .{});
+    const env: style.Env = .{ .width = @floatFromInt(w), .height = @floatFromInt(h) };
+    const sheets = try style.collectDocumentSheets(a, doc, env);
+    const styles = try a.create(style.Styles);
+    styles.* = try style.compute(a, doc, sheets, env);
+    var fixed: layout.FixedFonts = .{};
+    const l = try layout.layoutDocument(a, doc, styles, fixed.fonts(), @floatFromInt(w), @floatFromInt(h));
+    for (0..l.boxes.len) |i| {
+        const b = l.boxes.get(i);
+        if (b.node != null and doc.getAttr(b.node.?, "id") != null) {
+            l.box(@intCast(i)).scroll_left = 100;
+            l.has_scrolled = true;
+        }
+    }
+    const px = try a.alloc(u32, w * h);
+    var canvas = Canvas.init(px.ptr, w, h);
+    canvas.fillAll(0xffffff);
+    try paintWith(l, &canvas, 0, .{ .scratch = a });
+    // The second slide where the first was; the rounded corner white.
+    try std.testing.expectEqual(@as(u32, 0x00ff00), px[30 * w + 60] & 0xffffff);
+    try std.testing.expectEqual(@as(u32, 0xffffff), px[10 * w + 10] & 0xffffff);
+    try std.testing.expectEqual(@as(u32, 0xffffff), px[30 * w + 150] & 0xffffff);
+    // The blurred box (60..100 x 80..100): dark at its centre, grey at
+    // its edge, untouched three deviations out and past.
+    const centre = px[90 * w + 80] & 0xff;
+    const edge = px[90 * w + 60] & 0xff;
+    try std.testing.expect(centre < 90);
+    try std.testing.expect(edge > centre and edge < 200);
+    try std.testing.expectEqual(@as(u32, 0xffffff), px[90 * w + 46] & 0xffffff);
+    try std.testing.expectEqual(@as(u32, 0xffffff), px[90 * w + 115] & 0xffffff);
 }
 
 test "paint: the reftests, counted" {

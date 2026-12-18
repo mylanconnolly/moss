@@ -351,6 +351,34 @@ fn histoFree(_: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ra: usize) 
 }
 const histo_vtable: std.mem.Allocator.VTable = .{ .alloc = histoAlloc, .resize = histoResize, .remap = histoRemap, .free = histoFree };
 
+/// The memory a paint's layers (opacity, transforms, clip paths,
+/// filters) are drawn in, and the filtered surfaces it keeps between
+/// paints: the page domain's picture scratch, split as the page splits
+/// it (`user/webpage.zig` `paintOpts`, `web.budget.kept_surfaces`) and
+/// reset per paint.
+var paint_scratch: ?std.heap.FixedBufferAllocator = null;
+var surfaces: web.paint.Surfaces = .{};
+var paint_notes: web.paint.Notes = .{};
+
+/// Options for a paint with the page's layer memory; `keep`: the
+/// filtered surfaces of the paint before may be used (a scroll step),
+/// else they are dropped first.
+fn paintOptsWith(keep: bool) web.paint.Options {
+    if (paint_scratch == null) {
+        const region = gpa.alloc(u8, scratch_bytes) catch return .{};
+        const split = scratch_bytes - web.budget.kept_surfaces;
+        paint_scratch = std.heap.FixedBufferAllocator.init(region[0..split]);
+        surfaces.region = @alignCast(std.mem.bytesAsSlice(u32, region[split..]));
+    }
+    paint_scratch.?.reset();
+    if (!keep) surfaces.drop();
+    return .{ .scratch = paint_scratch.?.allocator(), .surfaces = &surfaces, .notes = &paint_notes };
+}
+
+fn paintOpts() web.paint.Options {
+    return paintOptsWith(false);
+}
+
 /// The page domain's picture scratch (`user/webpage.zig`, 8 MB, reset
 /// per picture), which decodes under WEBSHOT_PAGE=1: a picture too big
 /// for it fails here as it does there.
@@ -558,6 +586,7 @@ pub fn main(init: std.process.Init) !u8 {
     styles.* = try web.style.compute(gpa, doc, sheets, env);
     const t_style = std.Io.Clock.awake.now(io);
     var l = try web.layout.layoutDocumentWith(gpa, doc, styles, faces.fonts(), images, @floatFromInt(vw), @floatFromInt(vh));
+    applyElementScrolls(l);
     const t_layout = std.Io.Clock.awake.now(io);
     std.debug.print("webshot: to sheets {d} ms, style {d} ms, layout {d} ms\n", .{ @divTrunc(t0.durationTo(t_sheets).nanoseconds, std.time.ns_per_ms), @divTrunc(t_sheets.durationTo(t_style).nanoseconds, std.time.ns_per_ms), @divTrunc(t_style.durationTo(t_layout).nanoseconds, std.time.ns_per_ms) });
 
@@ -619,6 +648,7 @@ pub fn main(init: std.process.Init) !u8 {
     styles = try gpa.create(web.style.Styles);
     styles.* = try web.style.compute(gpa, doc, sheets, env);
     l = try web.layout.layoutDocumentWith(gpa, doc, styles, faces.fonts(), images, @floatFromInt(vw), @floatFromInt(vh));
+    applyElementScrolls(l);
     // Page mode: the page's passes over its pictures, at the top and then
     // wherever WEBSHOT_PICTURE_SCROLL puts the view, each laid out again
     // when a picture's size became known (as the page's `idle` does).
@@ -637,6 +667,7 @@ pub fn main(init: std.process.Init) !u8 {
                 const sized = picturePass(l, doc, y, vw, vh);
                 // Laid out again: a size known now, or kept smaller than drawn.
                 l = try web.layout.layoutDocumentWith(gpa, doc, styles, faces.fonts(), images, @floatFromInt(vw), @floatFromInt(vh));
+                applyElementScrolls(l);
                 if (!sized) break;
             }
             const st = &store.?;
@@ -721,8 +752,9 @@ pub fn main(init: std.process.Init) !u8 {
     const canvas = ui.Canvas.init(px.ptr, vw, h);
     canvas.fillAll(0xffffff);
     const t_p0 = std.Io.Clock.awake.now(io);
-    try web.paint.paint(l, &canvas, 0);
+    try web.paint.paintWith(l, &canvas, 0, paintOpts());
     std.debug.print("webshot: paint {d} us\n", .{@divTrunc(t_p0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_us)});
+    if (paint_notes.filters_dropped > 0) std.debug.print("webshot: {d} filters painted without their effect (the largest layer {d} px; at most {d})\n", .{ paint_notes.filters_dropped, paint_notes.dropped_pixels, web.paint.layer_max_pixels });
     // WEBSHOT_RELAYOUT=N: the page laid out and painted N more times
     // (a resize's relayout, an animation's frames), the mean timed.
     if (std.c.getenv("WEBSHOT_RELAYOUT")) |rz| {
@@ -934,8 +966,13 @@ fn scrollBench(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, vh
     plain.sticky = plain_sticky;
     _ = &plain_fixed;
     _ = &plain_sticky;
-    const Mode = enum { whole, round_one, banded };
-    for ([_]Mode{ .whole, .round_one, .banded }) |mode| {
+    // Every mode paints layers with the page's memory; `banded` keeps the
+    // filtered surfaces from step to step as the page does, and
+    // `banded_fresh` makes them again each step (what keeping saves).
+    const Mode = enum { whole, round_one, banded, banded_fresh };
+    for ([_]Mode{ .whole, .round_one, .banded, .banded_fresh }) |mode| {
+        const hits0 = surfaces.hits;
+        const made0 = surfaces.made;
         // WEBSHOT_FRESH=1: each mode starts with no glyph rasterized, as
         // a page's first scroll through new text does.
         if (std.c.getenv("WEBSHOT_FRESH") != null) faces.dropCache();
@@ -943,7 +980,7 @@ fn scrollBench(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, vh
         const drops0 = web.fonts.dropped;
         var y: f64 = 0;
         var shown: usize = 0;
-        _ = try web.scroll.paintWhole(l, .{ .dst = bufs[0].ptr, .src = bufs[0].ptr, .w = vw, .h = vh }, 0, .{});
+        _ = try web.scroll.paintWhole(l, .{ .dst = bufs[0].ptr, .src = bufs[0].ptr, .w = vw, .h = vh }, 0, paintOpts());
         var n: usize = 0;
         var total_us: i64 = 0;
         var worst_us: i64 = 0;
@@ -958,10 +995,13 @@ fn scrollBench(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, vh
             const dst = shown ^ 1;
             const f: web.scroll.Frame = .{ .dst = bufs[dst].ptr, .src = bufs[shown].ptr, .w = vw, .h = vh };
             const t = Clock.awake.now(io);
+            var o = paintOptsWith(mode == .banded);
+            o.visits = &visits;
+            if (mode == .banded_fresh) o.surfaces = null;
             const r = switch (mode) {
-                .whole => try web.scroll.paintWhole(l, f, ny, .{ .visits = &visits }),
-                .round_one => try web.scroll.scrollTo(l, &plain, f, y, ny, .{ .visits = &visits }),
-                .banded => try web.scroll.scrollTo(l, &pins, f, y, ny, .{ .visits = &visits }),
+                .whole => try web.scroll.paintWhole(l, f, ny, o),
+                .round_one => try web.scroll.scrollTo(l, &plain, f, y, ny, o),
+                .banded, .banded_fresh => try web.scroll.scrollTo(l, &pins, f, y, ny, o),
             };
             const us: i64 = @intCast(@divTrunc(t.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us));
             total_us += us;
@@ -979,7 +1019,9 @@ fn scrollBench(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, vh
             // which step) and written to PATH.MODE.ppm: the banded frame, the whole
             // one, and the differing pixels in red, side by side.
             if (mode != .whole and !diff_said) if (std.c.getenv("WEBSHOT_DIFF")) |dp| {
-                _ = try web.scroll.paintWhole(l, .{ .dst = want.ptr, .src = want.ptr, .w = vw, .h = vh }, y, .{});
+                var wo = paintOptsWith(true);
+                wo.surfaces = null;
+                _ = try web.scroll.paintWhole(l, .{ .dst = want.ptr, .src = want.ptr, .w = vw, .h = vh }, y, wo);
                 var nd: usize = 0;
                 var bx0: usize = vw;
                 var by0: usize = vh;
@@ -1013,9 +1055,9 @@ fn scrollBench(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, vh
         }
         diff_said = false;
         if (n == 0) return;
-        std.debug.print("webshot: {s}: {d} steps, {d} us a step on average, worst {d} us; {d} pixels painted in {d} rects a step, {d} moved, {d} boxes entered a step, {d} px kept a step, {d} painted whole; {d} glyphs rasterized, the cache started over {d} times\n", .{ @tagName(mode), n, @divTrunc(total_us, @as(i64, @intCast(n))), worst_us, pixels / n, rects / n, moved / n, visits / n, kept / n, wholes, web.fonts.rasterized - glyphs0, web.fonts.dropped - drops0 });
+        std.debug.print("webshot: {s}: {d} steps, {d} us a step on average, worst {d} us; {d} pixels painted in {d} rects a step, {d} moved, {d} boxes entered a step, {d} px kept a step, {d} painted whole; {d} glyphs rasterized, the cache started over {d} times; filtered surfaces: {d} composited from kept ones, {d} made\n", .{ @tagName(mode), n, @divTrunc(total_us, @as(i64, @intCast(n))), worst_us, pixels / n, rects / n, moved / n, visits / n, kept / n, wholes, web.fonts.rasterized - glyphs0, web.fonts.dropped - drops0, surfaces.hits - hits0, surfaces.made - made0 });
         if (mode != .whole) {
-            _ = try web.scroll.paintWhole(l, .{ .dst = want.ptr, .src = want.ptr, .w = vw, .h = vh }, y, .{});
+            _ = try web.scroll.paintWhole(l, .{ .dst = want.ptr, .src = want.ptr, .w = vw, .h = vh }, y, paintOpts());
             var diff: usize = 0;
             for (bufs[shown], want) |g, w| if (g != w) {
                 diff += 1;
@@ -1545,6 +1587,7 @@ const ScriptCtx = struct {
             c.last = .{ .us = @intCast(@divTrunc(t1.durationTo(t4).nanoseconds, 1000)), .style_us = @intCast(@divTrunc(t2.durationTo(t3).nanoseconds, 1000)), .layout_us = @intCast(@divTrunc(t3.durationTo(t4).nanoseconds, 1000)), .how = how, .why = if (plan.full) plan.why else if (plan.top_why.len > 0) plan.top_why else plan.why, .whole = plan.full, .cascaded = rs.cascaded, .total = rs.total, .boxes = if (laid_now) l.boxes.len - l.inc.reused_boxes else 0, .of = l.boxes.len, .reused = if (laid_now) l.inc.reused else 0, .widest = if (laid_now) l.inc.widest else 0, .widest_why = if (laid_now) l.inc.widest_why else .none };
             c.styles = st;
             c.layout = l;
+            applyElementScrolls(l);
             c.layouts += 1;
             c.layout_ms += @intCast(@divTrunc(t1.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms));
             // A page that reads its layout after every change pays a
@@ -1661,7 +1704,17 @@ fn scriptRect(ctx: *anyopaque, id: dom.NodeId) ?[4]f64 {
             },
         }
     }
-    return if (have) r else null;
+    if (!have) return null;
+    // Through any transform, and moved by the scroll containers it is
+    // in (their own offsets, a sticky box's), as `getBoundingClientRect`
+    // gives it.
+    for (0..l.boxes.len) |i| if (l.boxes.get(i).node == id) {
+        var t = web.layout.transformedRect(l, @intCast(i), r);
+        t[0] += web.layout.flowOffsetX(l, @intCast(i));
+        t[1] += web.layout.flowOffset(l, @intCast(i), c.scroll_y * zoom);
+        return t;
+    };
+    return r;
 }
 
 fn union4(a: [4]f64, b: [4]f64) [4]f64 {
@@ -1670,6 +1723,72 @@ fn union4(a: [4]f64, b: [4]f64) [4]f64 {
     const x1 = @max(a[0] + a[2], b[0] + b[2]);
     const y1 = @max(a[1] + a[3], b[1] + b[3]);
     return .{ x0, y0, x1 - x0, y1 - y0 };
+}
+
+/// The containers a script scrolled (`scrollLeft`, `scrollTop`,
+/// `scrollTo`, `scrollIntoView`), as the page domain keeps them
+/// (`user/webpage.zig` `ContainerScroll`), set on each layout's boxes.
+var el_scrolls: [64]struct { node: dom.NodeId, at: [2]f64 } = undefined;
+var n_el_scrolls: usize = 0;
+
+fn applyElementScrolls(l: *web.layout.Layout) void {
+    for (el_scrolls[0..n_el_scrolls]) |*s| {
+        const bid = principalBox(l, s.node) orelse continue;
+        s.at[0] = @min(s.at[0], web.layout.scrollMaxX(l, bid));
+        s.at[1] = @min(s.at[1], web.layout.scrollMax(l, bid));
+        l.box(bid).scroll_left = s.at[0];
+        l.box(bid).scroll_top = s.at[1];
+        if (s.at[0] > 0 or s.at[1] > 0) l.has_scrolled = true;
+    }
+}
+
+fn principalBox(l: *const web.layout.Layout, node: dom.NodeId) ?web.layout.BoxId {
+    for (0..l.boxes.len) |i| {
+        const b = l.boxes.get(i);
+        if (b.node == node and b.kind != .text and b.kind != .inline_box and b.laid_out) return @intCast(i);
+    }
+    return null;
+}
+
+fn elementScrollAxis(ctx: *anyopaque, id: dom.NodeId, set: ?f64, axis: u1) f64 {
+    const c = ctxOf(ctx);
+    var at: ?*[2]f64 = null;
+    for (el_scrolls[0..n_el_scrolls]) |*s| if (s.node == id) {
+        at = &s.at;
+    };
+    if (set) |v| {
+        c.layoutNow();
+        const l = c.layout orelse return 0;
+        const bid = principalBox(l, id) orelse return 0;
+        if (!web.layout.scrollsOn(l.get(bid), axis, false)) return 0;
+        if (at == null) {
+            if (n_el_scrolls == el_scrolls.len) return 0;
+            el_scrolls[n_el_scrolls] = .{ .node = id, .at = .{ 0, 0 } };
+            at = &el_scrolls[n_el_scrolls].at;
+            n_el_scrolls += 1;
+        }
+        const max = if (axis == 0) web.layout.scrollMaxX(l, bid) else web.layout.scrollMax(l, bid);
+        at.?[axis] = @floor(@min(max, @max(0, web.layout.snapScroll(l, bid, axis, at.?[axis], v * zoom, 0))));
+        applyElementScrolls(l);
+    }
+    return if (at) |a| a[axis] / zoom else 0;
+}
+
+fn scriptElementScroll(ctx: *anyopaque, id: dom.NodeId, set: ?f64) f64 {
+    return elementScrollAxis(ctx, id, set, 1);
+}
+
+fn scriptElementScrollX(ctx: *anyopaque, id: dom.NodeId, set: ?f64) f64 {
+    return elementScrollAxis(ctx, id, set, 0);
+}
+
+fn scriptScrollSize(ctx: *anyopaque, id: dom.NodeId) ?[2]f64 {
+    const c = ctxOf(ctx);
+    c.layoutNow();
+    const l = c.layout orelse return null;
+    const bid = principalBox(l, id) orelse return null;
+    if (!web.layout.clipsOverflow(l.get(bid))) return null;
+    return .{ web.layout.scrollExtentX(l, bid) / zoom, web.layout.scrollExtent(l, bid) / zoom };
 }
 
 /// Where the observed elements' boxes are in the current layout.
@@ -1792,7 +1911,7 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
     // see what the scan keeps alive; unsafe under natives).
     if (std.c.getenv("WEBSHOT_NOSCAN") != null) vm.heap.stack_hi = 0;
     vm.step_limit = steps_mb * 1_000_000;
-    page.init(&vm, doc, meta, .{ .ctx = @ptrCast(&ctx), .log = scriptLog, .fetch = scriptFetch, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .boxes = scriptBoxes, .request = scriptRequest, .navigate = scriptNavigate, .ua_sheet = ua, .scratch = scriptScratch, .clock = hostClock, .ran = scriptRan }) catch {
+    page.init(&vm, doc, meta, .{ .ctx = @ptrCast(&ctx), .log = scriptLog, .fetch = scriptFetch, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .boxes = scriptBoxes, .request = scriptRequest, .navigate = scriptNavigate, .element_scroll = scriptElementScroll, .element_scroll_x = scriptElementScrollX, .scroll_size = scriptScrollSize, .ua_sheet = ua, .scratch = scriptScratch, .clock = hostClock, .ran = scriptRan }) catch {
         std.debug.print("webshot: the bindings did not fit\n", .{});
         return;
     };
@@ -2073,6 +2192,13 @@ fn writeGeom(doc: *const dom.Document, styles: *const web.style.Styles, l: *cons
                             have = true;
                         },
                     }
+                }
+                // As the screen shows it, through any transform (as
+                // Chrome's `getBoundingClientRect` gives it).
+                if (have) {
+                    r = web.layout.transformedRect(l, first_box[n], r);
+                    r[0] += web.layout.flowOffsetX(l, first_box[n]);
+                    r[1] += web.layout.flowOffset(l, first_box[n], 0);
                 }
                 if (have) try out.print(gpa, ",\"rect\":[{d:.2},{d:.2},{d:.2},{d:.2}]", .{ r[0], r[1], r[2], r[3] });
                 if (n < styles.computed.len) {

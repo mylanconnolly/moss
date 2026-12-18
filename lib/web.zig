@@ -34,6 +34,7 @@ pub const style = @import("web/style.zig");
 pub const sheetcache = @import("web/sheetcache.zig");
 pub const layout = @import("web/layout.zig");
 pub const paint = @import("web/paint.zig");
+pub const filter = @import("web/filter.zig");
 pub const scroll = @import("web/scroll.zig");
 pub const cull = @import("web/cull.zig");
 pub const damage = @import("web/damage.zig");
@@ -74,6 +75,7 @@ test {
     _ = layout;
     _ = store;
     _ = paint;
+    _ = filter;
     _ = scroll;
     _ = cull;
     _ = damage;

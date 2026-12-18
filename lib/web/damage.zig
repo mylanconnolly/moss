@@ -44,6 +44,7 @@ pub const BoxGeom = struct {
     rel_dx: f64,
     rel_dy: f64,
     scroll_top: f64,
+    scroll_left: f64,
     border: [4]f64,
     padding: [4]f64,
     /// A hash of its text and its list marker's.
@@ -242,6 +243,7 @@ fn geomOf(l: *const Layout, id: layout.BoxId, ink: cull.Ink, hashes: *HashCache)
         .rel_dx = b.rel_dx,
         .rel_dy = b.rel_dy,
         .scroll_top = b.scroll_top,
+        .scroll_left = b.scroll_left,
         .border = b.border,
         .padding = b.padding,
         .text = std.hash.Wyhash.hash(0, b.text) ^ std.hash.Wyhash.hash(1, b.marker_text),

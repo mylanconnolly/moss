@@ -294,6 +294,9 @@ pub const Box = struct {
     /// A scroll container's offset (the host keeps it across layouts
     /// and sets it after each): its content paints that much higher.
     scroll_top: f64 = 0,
+    /// The same across (a scroll container's horizontal offset, the
+    /// host's; CSS Overflow 3 §2.3).
+    scroll_left: f64 = 0,
     /// Used margins, and the content box's inset from the border box.
     margin: [4]f64 = .{ 0, 0, 0, 0 },
     padding: [4]f64 = .{ 0, 0, 0, 0 },
@@ -700,8 +703,15 @@ pub fn layoutDocumentFrom(a: std.mem.Allocator, doc: *const Document, styles: *c
         try layoutAbsolute(l, ab.box, ab.cb);
         if (l.absolutes.items.len != before) std.mem.sort(Absolute, l.absolutes.items[ai + 1 ..], {}, ByBox.lt);
     }
+    // An absolute box an overflow box clips (CSS Overflow 3 §2.2: the
+    // clipped part is not scrollable overflow of anything above) makes
+    // the document no taller: the clipping box is in the flow already.
     for (l.absolutes.items) |ab| {
         const b = l.get(ab.box);
+        if (overflowClipper(l, ab.box)) |clip| {
+            const cs = l.get(clip).style;
+            if (cs.overflow_y != .visible or cs.overflow_x != .clip) continue;
+        }
         root.h = @max(root.h, b.y + b.h);
     }
     l.height = root.h;
@@ -1216,6 +1226,73 @@ fn newPiece(l: *Layout, like: BoxId, container: BoxId) Error!BoxId {
 /// split by blocks include the blocks; Google's `span#footer`, two
 /// blocks and no text of its own, had no box at all, 2026-12-15).
 /// Null for a box that was not split or holds no block.
+/// A rect of box `id` (x, y, w, h, in the layout's coordinates) as the
+/// screen shows it: carried through the `transform` of the box and of
+/// every ancestor that has one beyond a translation (a translation is in
+/// the boxes' places already), innermost first, each about its
+/// `transform-origin` — the bounding box of the result, as
+/// `getBoundingClientRect` gives (CSSOM View §6.1). Reddit's gallery
+/// backdrops are `scale(1.2)`: Chrome says 840×648 where the box is
+/// 700×540.
+pub fn transformedRect(l: *const Layout, id: BoxId, rect: [4]f64) [4]f64 {
+    var r = rect;
+    var cur: ?BoxId = id;
+    while (cur) |c| : (cur = l.get(c).parent) {
+        const b = l.get(c);
+        if (b.kind == .text or b.style.transform_fns.len == 0) continue;
+        const m = transformMatrix(b);
+        var x0: f64 = std.math.inf(f64);
+        var y0: f64 = std.math.inf(f64);
+        var x1: f64 = -std.math.inf(f64);
+        var y1: f64 = -std.math.inf(f64);
+        for ([_][2]f64{ .{ r[0], r[1] }, .{ r[0] + r[2], r[1] }, .{ r[0], r[1] + r[3] }, .{ r[0] + r[2], r[1] + r[3] } }) |p| {
+            const x = m[0] * p[0] + m[2] * p[1] + m[4];
+            const y = m[1] * p[0] + m[3] * p[1] + m[5];
+            x0 = @min(x0, x);
+            y0 = @min(y0, y);
+            x1 = @max(x1, x);
+            y1 = @max(y1, y);
+        }
+        if (!std.math.isFinite(x0 + y0 + x1 + y1)) continue;
+        r = .{ x0, y0, x1 - x0, y1 - y0 };
+    }
+    return r;
+}
+
+/// A box's transform in the layout's coordinates: its functions in
+/// order about its origin, CSS's `matrix(a, b, c, d, e, f)`.
+pub fn transformMatrix(b: *const Box) [6]f64 {
+    const st = b.style;
+    const ox = b.x + resolveLP(st.transform_origin[0], b.w);
+    const oy = b.y + resolveLP(st.transform_origin[1], b.h);
+    var m: [6]f64 = .{ 1, 0, 0, 1, ox, oy };
+    for (st.transform_fns) |f| {
+        const fm: [6]f64 = switch (f) {
+            .translate => |t| .{ 1, 0, 0, 1, resolveLP(t[0], b.w), resolveLP(t[1], b.h) },
+            .scale => |s| .{ s[0], 0, 0, s[1], 0, 0 },
+            .rotate => |deg| blk: {
+                const rad = deg * std.math.pi / 180;
+                break :blk .{ @cos(rad), @sin(rad), -@sin(rad), @cos(rad), 0, 0 };
+            },
+            .skew => |sk| .{ 1, @tan(sk[1] * std.math.pi / 180), @tan(sk[0] * std.math.pi / 180), 1, 0, 0 },
+            .matrix => |mm| mm,
+        };
+        m = mulAffine(m, fm);
+    }
+    return mulAffine(m, .{ 1, 0, 0, 1, -ox, -oy });
+}
+
+fn mulAffine(m: [6]f64, n: [6]f64) [6]f64 {
+    return .{
+        m[0] * n[0] + m[2] * n[1],
+        m[1] * n[0] + m[3] * n[1],
+        m[0] * n[2] + m[2] * n[3],
+        m[1] * n[2] + m[3] * n[3],
+        m[0] * n[4] + m[2] * n[5] + m[4],
+        m[1] * n[4] + m[3] * n[5] + m[5],
+    };
+}
+
 pub fn hoistedRect(l: *const Layout, id: BoxId) ?[4]f64 {
     const b = l.get(id);
     if (!b.split) return null;
@@ -1793,7 +1870,9 @@ fn containingBlockFor(l: *const Layout, id: BoxId) BoxId {
         const pb = l.get(pid);
         if (pb.kind == .root) return pid;
         if (pb.kind == .anon_block) continue;
-        if (pb.style.has_transform) return pid;
+        // So is a box with a filter or a backdrop filter (Filter Effects
+        // 1 §4, 2 §3) or `contain: paint` (CSS Containment 2 §3.3).
+        if (pb.style.has_transform or pb.style.has_filter or pb.style.has_backdrop_filter or pb.style.contain_paint) return pid;
         if (!fixed and pb.style.position != .static) return pid;
     }
     return l.root;
@@ -2140,6 +2219,11 @@ fn layoutAbsoluteFresh(l: *Layout, id: BoxId, cb_x: f64, cb_y: f64, cb_w: f64, c
     var inner: Bfc = .{ .root = id };
     const extras = horizontalExtras(b);
     var content_w: f64 = undefined;
+    // Whether the width is given (a length, a keyword such as
+    // `fit-content`, a replaced box's size) rather than `auto`: then
+    // `left`, `width` and `right` all set leave the auto margins the
+    // room between (CSS 2.1 §10.3.7).
+    var width_given = true;
     if (isReplacedBox(l, b)) {
         content_w = replacedSize(l, id, cb_w)[0];
     } else if (resolveLA(st.width, cb_w)) |w| {
@@ -2147,14 +2231,40 @@ fn layoutAbsoluteFresh(l: *Layout, id: BoxId, cb_x: f64, cb_y: f64, cb_w: f64, c
     } else if (try intrinsicWidth(l, id, cb_w - (left orelse 0) - (right orelse 0) - b.margin[1] - b.margin[3] - extras)) |w| {
         content_w = w;
     } else if (left != null and right != null) {
+        width_given = false;
         content_w = cb_w - left.? - right.? - b.margin[1] - b.margin[3] - extras;
     } else {
         // Shrink-to-fit: the preferred widths are border-box ones.
+        width_given = false;
         const pref = try preferredWidths(l, id);
         const avail = cb_w - (left orelse 0) - (right orelse 0) - b.margin[1] - b.margin[3] - extras;
         content_w = @min(@max(pref.min - extras, avail), pref.max - extras);
     }
     b.w = constrainWidth(b, content_w, cb_w) + extras;
+    // Auto margins between given insets and a given width share the
+    // room (both auto: equally — unless that is negative, when the end
+    // side takes it all — one auto: what is left). Reddit's carousel
+    // dots, `inset-inline: 0; margin: 0 auto; width: fit-content`, sat
+    // at the left (2026-12-18).
+    if (width_given and left != null and right != null and (margins[1] == null or margins[3] == null)) {
+        const room = cb_w - left.? - right.? - b.w;
+        if (margins[1] == null and margins[3] == null) {
+            if (room < 0 and !cbRtl(l, b)) {
+                b.margin[3] = 0;
+                b.margin[1] = room;
+            } else if (room < 0) {
+                b.margin[1] = 0;
+                b.margin[3] = room;
+            } else {
+                b.margin[3] = room / 2;
+                b.margin[1] = room / 2;
+            }
+        } else if (margins[3] == null) {
+            b.margin[3] = room - b.margin[1];
+        } else {
+            b.margin[1] = room - b.margin[3];
+        }
+    }
     b.x = if (left) |x| cb_x + x + b.margin[3] else if (right) |r| cb_x + cb_w - r - b.margin[1] - b.w else cb_x + b.margin[3];
     b.y = if (top) |t| cb_y + t + b.margin[0] else if (bottom != null) cb_y else cb_y + b.margin[0];
     // Both insets auto on an axis: the static position (when the flow
@@ -2194,6 +2304,24 @@ fn layoutAbsoluteFresh(l: *Layout, id: BoxId, cb_x: f64, cb_y: f64, cb_w: f64, c
     try layoutBlockContents(l, id, &inner, cb_w);
     if (given_h) |h| l.box(id).h = h + verticalExtras(l.get(id));
     if (top == null and bottom != null) try moveBox(l, id, 0, cb_y + cb_h - bottom.? - b.margin[2] - l.get(id).h - l.get(id).y);
+    // The same down (CSS 2.1 §10.6.4): `top`, `height` and `bottom`
+    // given, an auto margin takes the room.
+    if (top != null and bottom != null and (st.height != .auto or isReplacedBox(l, b)) and (margins[0] == null or margins[2] == null)) {
+        const nb = l.box(id);
+        const room = cb_h - top.? - bottom.? - nb.h;
+        var mt = nb.margin[0];
+        if (margins[0] == null and margins[2] == null) {
+            mt = room / 2;
+            nb.margin[2] = room / 2;
+        } else if (margins[0] == null) {
+            mt = room - nb.margin[2];
+        } else {
+            nb.margin[2] = room - mt;
+        }
+        const dy = mt - nb.margin[0];
+        nb.margin[0] = mt;
+        if (dy != 0) try moveBox(l, id, 0, dy);
+    }
     if (sp.anchor) |an| if (top == null and bottom == null and sp.fy != 0) {
         // A share of the room left: known once the box has its height.
         const ab = l.get(an);
@@ -6979,9 +7107,28 @@ pub fn isScrollContainer(b: *const Box) bool {
     return b.kind != .root and b.kind != .text and (b.style.overflow_y == .scroll or b.style.overflow_y == .auto);
 }
 
-/// A box that clips its content (any non-visible overflow).
+/// A box that clips its content (any non-visible overflow, or `contain:
+/// paint`).
 pub fn clipsOverflow(b: *const Box) bool {
-    return b.kind != .root and b.kind != .text and (b.style.overflow_x != .visible or b.style.overflow_y != .visible);
+    return b.kind != .root and b.kind != .text and (b.style.overflow_x != .visible or b.style.overflow_y != .visible or b.style.contain_paint);
+}
+
+/// Which axes a box clips its content on, across and down: `clip` on
+/// one axis leaves the other visible, any other non-visible value makes
+/// both clip (CSS Overflow 3 §3.1); `contain: paint` clips both, at the
+/// overflow clip edge as `clip` does (CSS Containment 2 §3.3).
+pub fn clipAxes(st: *const style.Computed) [2]bool {
+    if (st.contain_paint) return .{ true, true };
+    const ox = st.overflow_x;
+    const oy = st.overflow_y;
+    return .{ ox != .visible or (oy != .visible and oy != .clip), oy != .visible or (ox != .visible and ox != .clip) };
+}
+
+/// Whether a box's clip is at its overflow clip edge (`overflow: clip`
+/// or `contain: paint`: `overflow-clip-margin` applies), not at its
+/// padding box.
+pub fn clipsAtEdge(st: *const style.Computed) bool {
+    return st.overflow_x == .clip or st.overflow_y == .clip or st.contain_paint;
 }
 
 /// The scrollable overflow of a container: how far its content reaches
@@ -7024,30 +7171,100 @@ pub fn scrollMax(l: *const Layout, id: BoxId) f64 {
 }
 
 /// A box the painter renders as a layer of its own (a stacking
-/// context): translucent, transformed beyond a translation, or clipped
-/// by a shape.
+/// context): translucent, transformed beyond a translation, clipped by
+/// a shape, or filtered (its own pixels, or the backdrop behind it).
 pub fn isLayerBox(b: *const Box) bool {
     if (b.kind == .root or b.kind == .text) return false;
     const st = b.style;
-    return (st.opacity > 0 and st.opacity < 1) or st.transform_fns.len > 0 or st.clip_path != .none;
+    return (st.opacity > 0 and st.opacity < 1) or st.transform_fns.len > 0 or st.clip_path != .none or st.filter.len > 0 or st.backdrop_filter.len > 0;
 }
 
 /// The nearest ancestor that owns an absolutely positioned box's
-/// painting — a layer box anywhere above it (a stacking context takes
-/// every descendant), or an overflow box between it and its containing
-/// block (inclusive). None for a fixed box, unless a layer holds it.
+/// painting: a layer box above it (a stacking context takes every
+/// descendant), or the nearest overflow box that clips it — and a box
+/// clips an out-of-flow descendant when the descendant's containing
+/// block is that box or inside it (CSS 2.1 §11.1.1, CSS Overflow 3
+/// §3): an overflow box between the descendant and its containing
+/// block does not clip it, one above the containing block does (its
+/// containing block's own chain is followed the same way). Null when a
+/// stacking context (a positioned box or flex item with a z-index)
+/// comes first — that context paints it, inside whatever clips the
+/// context — or when nothing clips it (a fixed box: the viewport).
+///
+/// Until 2026-12-18 only the boxes between it and its containing
+/// block clipped, which is the rule upside down: Reddit's gallery
+/// backdrop (absolute in a relative slide, the slide in an `overflow:
+/// hidden` list) was painted over the whole page, enlarged.
 pub fn clipAncestor(l: *const Layout, id: BoxId) ?BoxId {
+    return clipWalk(l, id, true);
+}
+
+/// The nearest overflow box that clips an out-of-flow box, by the rule
+/// above (layers and stacking contexts aside): what it paints outside
+/// that box is not seen, and does not make the document taller.
+pub fn overflowClipper(l: *const Layout, id: BoxId) ?BoxId {
+    return clipWalk(l, id, false);
+}
+
+fn clipWalk(l: *const Layout, id: BoxId, painting: bool) ?BoxId {
+    // The containing block still to reach (null: in flow from here up,
+    // every clip applies).
+    var cb: ?BoxId = containingBlockFor(l, id);
+    if (cb.? == l.root) return if (painting) layerAbove(l, id) else null;
+    var p = l.get(id).parent;
+    while (p) |pid| : (p = l.get(pid).parent) {
+        const pb = l.get(pid);
+        if (pb.kind == .root) return null;
+        if (painting and isLayerBox(pb)) return pid;
+        const at_cb = cb != null and cb.? == pid;
+        if (cb == null or at_cb) {
+            if (clipsOverflow(pb)) return pid;
+            if (painting and isStackingContext(l, pid)) return null;
+        }
+        if (at_cb or cb == null) {
+            // Out of flow itself: escape again, to its own block.
+            cb = if (pb.style.position == .absolute or pb.style.position == .fixed) containingBlockFor(l, pid) else null;
+            if (cb != null and cb.? == l.root) return if (painting) layerAbove(l, pid) else null;
+        }
+    }
+    return null;
+}
+
+/// The nearest layer box above `id`, for a box no clip holds.
+fn layerAbove(l: *const Layout, id: BoxId) ?BoxId {
+    var p = l.get(id).parent;
+    while (p) |pid| : (p = l.get(pid).parent) if (isLayerBox(l.get(pid))) return pid;
+    return null;
+}
+
+/// Whether a box is a stacking context the painter keeps (CSS 2.1
+/// Appendix E, CSS Flexbox 1 §4.3, CSS Grid 1 §9.5): a positioned box
+/// with a z-index, a flex or grid item with one (whatever its
+/// position), or a layer box.
+pub fn isStackingContext(l: *const Layout, id: BoxId) bool {
     const b = l.get(id);
-    const cb = containingBlockFor(l, id);
-    var past_cb = b.style.position == .fixed;
+    if (b.kind == .root or b.kind == .text) return false;
+    if (isLayerBox(b)) return true;
+    if (b.style.z_index == null) return false;
+    return b.style.position != .static or isZItem(l, id);
+}
+
+/// A flex or grid item whose z-index applies though it is not
+/// positioned (CSS Flexbox 1 §4.3): it paints as a positioned box
+/// would, in its stacking context's layer.
+pub fn isZItem(l: *const Layout, id: BoxId) bool {
+    const b = l.get(id);
+    if (b.style.z_index == null or b.style.position != .static or b.isOutOfFlow() or b.isFloat()) return false;
     var p = b.parent;
     while (p) |pid| : (p = l.get(pid).parent) {
         const pb = l.get(pid);
-        if (isLayerBox(pb)) return pid;
-        if (!past_cb and clipsOverflow(pb)) return pid;
-        if (pid == cb) past_cb = true;
+        if (pb.kind == .anon_block) continue;
+        return switch (pb.style.display) {
+            .flex, .inline_flex, .grid, .inline_grid => true,
+            else => false,
+        };
     }
-    return null;
+    return false;
 }
 
 pub const Bounds = struct { x: f64, y: f64, w: f64, h: f64 };
@@ -7139,10 +7356,139 @@ pub fn flowOffset(l: *const Layout, id: BoxId, scroll_y: f64) f64 {
     while (cur) |c| : (cur = l.get(c).parent) {
         const b = l.get(c);
         if (b.style.position == .sticky) off += stickyOffset(l, c, scroll_y);
-        if (!first and isScrollContainer(b)) off -= b.scroll_top;
+        // Any box a host scrolled (an `overflow: hidden` one may be, by
+        // a script: it is a scroll container, CSS Overflow 3 §3).
+        if (!first) off -= b.scroll_top;
         first = false;
     }
     return off;
+}
+
+/// How far a box is moved across by the horizontal scroll offsets of the
+/// boxes above it (CSS Overflow 3 §2.3).
+pub fn flowOffsetX(l: *const Layout, id: BoxId) f64 {
+    if (!l.has_scrolled) return 0;
+    var off: f64 = 0;
+    var cur = l.get(id).parent;
+    while (cur) |c| : (cur = l.get(c).parent) off -= l.get(c).scroll_left;
+    return off;
+}
+
+/// Whether a box may be scrolled on an axis (0 across, 1 down) — by a
+/// script, or by the user when `user`: it clips its overflow on that
+/// axis with `hidden` (scripts only), `scroll` or `auto` (CSS Overflow 3
+/// §3: `clip` makes no scroll container).
+pub fn scrollsOn(b: *const Box, axis: u1, user: bool) bool {
+    if (b.kind == .root or b.kind == .text) return false;
+    const o = if (axis == 0) b.style.overflow_x else b.style.overflow_y;
+    return switch (o) {
+        .scroll, .auto => true,
+        .hidden => !user,
+        else => false,
+    };
+}
+
+/// The scrollable overflow across: how far the content reaches right of
+/// the padding box's left edge (descendants, floats and positioned ones
+/// included, a fixed one not).
+pub fn scrollExtentX(l: *const Layout, id: BoxId) f64 {
+    const b = l.get(id);
+    const left = b.x + b.border[3];
+    var right = left + b.w - b.border[1] - b.border[3];
+    var stack: [256]BoxId = undefined;
+    var n: usize = 0;
+    for (b.children.items) |c| if (n < stack.len) {
+        stack[n] = c;
+        n += 1;
+    };
+    while (n > 0) {
+        n -= 1;
+        const cid = stack[n];
+        const cb = l.get(cid);
+        if (cb.kind == .text or cb.style.position == .fixed) continue;
+        if (cb.laid_out and cb.kind != .inline_box) right = @max(right, cb.x + cb.w + cb.margin[1]);
+        for (cb.lines.items) |ln| right = @max(right, ln.x + ln.w);
+        if (clipsOverflow(cb)) continue;
+        for (cb.children.items) |c| if (n < stack.len) {
+            stack[n] = c;
+            n += 1;
+        };
+    }
+    return right - left + b.padding[1];
+}
+
+/// How far a box can scroll across.
+pub fn scrollMaxX(l: *const Layout, id: BoxId) f64 {
+    const b = l.get(id);
+    const inner = b.w - b.border[1] - b.border[3];
+    const over = scrollExtentX(l, id) - inner;
+    return if (over < 0.5) 0 else over;
+}
+
+/// Where a scroll container's offset on an axis (0 across, 1 down)
+/// comes to rest when asked to go to `want` (CSS Scroll Snap 1): with
+/// `scroll-snap-type` on that axis, at the snap position of one of its
+/// descendants' `scroll-snap-align` (start, end or centre of the
+/// snapport, the padding box), clamped to what it can scroll. `dir`
+/// is the direction the scroll went (a wheel step, a button): the
+/// nearest position past the start in that direction is taken, so a
+/// step to the next slide is never snapped back; 0 takes the nearest
+/// to `want` (a programmatic scroll). `mandatory` always snaps;
+/// `proximity` only within a third of the snapport. `want` itself when
+/// nothing applies.
+pub fn snapScroll(l: *const Layout, id: BoxId, axis: u1, from: f64, want: f64, dir: f64) f64 {
+    const b = l.get(id);
+    const st = b.style;
+    const on = switch (st.scroll_snap_axis) {
+        .none => false,
+        .x, .@"inline" => axis == 0,
+        .y, .block => axis == 1,
+        .both => true,
+    };
+    if (!on) return want;
+    const max = if (axis == 0) scrollMaxX(l, id) else scrollMax(l, id);
+    const port0 = if (axis == 0) b.x + b.border[3] else b.y + b.border[0];
+    const port = if (axis == 0) b.w - b.border[1] - b.border[3] else b.h - b.border[0] - b.border[2];
+    var best: ?f64 = null;
+    var best_d: f64 = std.math.inf(f64);
+    var stack: [256]BoxId = undefined;
+    var n: usize = 0;
+    for (b.children.items) |c| if (n < stack.len) {
+        stack[n] = c;
+        n += 1;
+    };
+    while (n > 0) {
+        n -= 1;
+        const cid = stack[n];
+        const cb = l.get(cid);
+        if (cb.kind == .text) continue;
+        const al = cb.style.scroll_snap_align[if (axis == 0) 1 else 0];
+        if (al != .none and cb.laid_out) {
+            const s0 = if (axis == 0) cb.x else cb.y;
+            const sz = if (axis == 0) cb.w else cb.h;
+            const pos = std.math.clamp(switch (al) {
+                .start => s0 - port0,
+                .end => s0 + sz - port0 - port,
+                .center => s0 + sz / 2 - port0 - port / 2,
+                .none => unreachable,
+            }, 0, max);
+            const ok = if (dir > 0) pos > from + 0.5 else if (dir < 0) pos < from - 0.5 else true;
+            const d = @abs(pos - want);
+            if (ok and d < best_d) {
+                best = pos;
+                best_d = d;
+            }
+        }
+        // A nested scroll container snaps its own content.
+        if (cid != id and clipsOverflow(cb)) continue;
+        for (cb.children.items) |c| if (n < stack.len) {
+            stack[n] = c;
+            n += 1;
+        };
+    }
+    const pos = best orelse return want;
+    if (!st.scroll_snap_strict and @abs(pos - want) > port / 3) return want;
+    return pos;
 }
 
 /// Whether a box is inside a `position: fixed` subtree: laid out in
@@ -7151,7 +7497,9 @@ pub fn inFixed(l: *const Layout, id: BoxId) bool {
     if (!l.has_fixed) return false;
     var cur: ?BoxId = id;
     while (cur) |c| : (cur = l.get(c).parent) {
-        if (l.get(c).style.position == .fixed) return true;
+        // A fixed box whose containing block is a transformed or
+        // filtered ancestor scrolls with that ancestor.
+        if (l.get(c).style.position == .fixed and containingBlockFor(l, c) == l.root) return true;
     }
     return false;
 }
@@ -7170,7 +7518,9 @@ pub fn hitTest(l: *const Layout, x: f64, y: f64, scroll_y: f64) ?NodeId {
         const run = l.fragments.slice(i);
         i += run.len;
         for (run) |*f| {
-            if (f.dead or !(x >= f.x and x < f.x + f.w)) continue;
+            if (f.dead) continue;
+            const xx = x - flowOffsetX(l, f.box);
+            if (!(xx >= f.x and xx < f.x + f.w)) continue;
             const yy = (if (inFixed(l, f.box)) y - scroll_y else y) - flowOffset(l, f.box, scroll_y);
             if (!(yy >= f.y and yy < f.y + f.h)) continue;
             if (!hittable(l, f.box, x, y, scroll_y)) continue;
@@ -7188,13 +7538,14 @@ pub fn hitTest(l: *const Layout, x: f64, y: f64, scroll_y: f64) ?NodeId {
         bi += run.len;
         for (run, 0..) |*b, k| {
             if (b.kind == .root or b.kind == .text or b.kind == .inline_box) continue;
-            if (!(b.laid_out and x >= b.x and x < b.x + b.w)) continue;
             const id: BoxId = @intCast(base + k);
+            const xx = x - flowOffsetX(l, id);
+            if (!(b.laid_out and xx >= b.x and xx < b.x + b.w)) continue;
             const yy = (if (inFixed(l, id)) y - scroll_y else y) - flowOffset(l, id, scroll_y);
             if (!(yy >= b.y and yy < b.y + b.h)) continue;
             // A box broken across columns is where its fragments are, not
             // the gaps of the union around them.
-            if (b.col_split and !inColumnPieces(l, id, x, yy)) continue;
+            if (b.col_split and !inColumnPieces(l, id, xx, yy)) continue;
             if (!hittable(l, id, x, y, scroll_y)) continue;
             const depth = boxDepth(l, id);
             if (best == null or depth >= best_depth) {
@@ -7234,14 +7585,14 @@ fn hittable(l: *const Layout, id: BoxId, x: f64, y: f64, scroll_y: f64) bool {
             escaping = false;
         }
         if (clipsOverflow(a)) {
-            const ox = a.style.overflow_x;
-            const oy = a.style.overflow_y;
-            const clip_x = ox != .visible or (oy != .visible and oy != .clip);
-            const clip_y = oy != .visible or (ox != .visible and ox != .clip);
+            const axes = clipAxes(a.style);
+            const clip_x = axes[0];
+            const clip_y = axes[1];
             const yy = (if (inFixed(l, c)) y - scroll_y else y) - flowOffset(l, c, scroll_y);
+            const xx = x - flowOffsetX(l, c);
             const x0 = a.x + a.border[3];
             const y0 = a.y + a.border[0];
-            if (clip_x and !(x >= x0 and x < x0 + a.w - a.border[1] - a.border[3])) return false;
+            if (clip_x and !(xx >= x0 and xx < x0 + a.w - a.border[1] - a.border[3])) return false;
             if (clip_y and !(yy >= y0 and yy < y0 + a.h - a.border[0] - a.border[2])) return false;
         }
         if (a.style.position == .absolute) escaping = true;
@@ -8595,4 +8946,66 @@ test "layout: rtl blocks — over-constrained margins, tables, flex, grid and co
     try std.testing.expectEqual(@as(f64, 200), p1.x);
     try std.testing.expectEqual(@as(f64, 0), p2.x);
     try std.testing.expectEqual(p1.y, p2.y);
+}
+
+// Reddit's gallery (2026-12-18): each slide's absolutely placed
+// backdrop, inside the slides' `overflow: hidden` list, made the
+// document a slide taller per slide (moss 1151 px for Chrome's 700). An
+// absolute box an overflow box clips makes the document no taller; one
+// that escapes the clip (its containing block outside it) still does.
+test "layout: a clipped absolute box makes the document no taller" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const clipped = try layoutText(a, "<!DOCTYPE html><body style='margin:0'><div style='overflow:hidden;height:100px'><div style='position:relative;height:100px'><div style='position:absolute;top:0;height:900px;width:10px'></div></div></div>", 400);
+    try std.testing.expectEqual(@as(f64, 300), clipped.height);
+    const escapes = try layoutText(a, "<!DOCTYPE html><body style='margin:0'><div style='position:relative'><div style='overflow:hidden;height:100px'><div style='position:absolute;top:0;height:900px;width:10px'></div></div></div>", 400);
+    try std.testing.expectEqual(@as(f64, 900), escapes.height);
+    // Clipped only across (`overflow-x: clip`): the height still counts.
+    const across = try layoutText(a, "<!DOCTYPE html><body style='margin:0'><div style='overflow-x:clip;height:100px'><div style='position:relative;height:100px'><div style='position:absolute;top:0;height:900px;width:10px'></div></div></div>", 400);
+    try std.testing.expectEqual(@as(f64, 900), across.height);
+}
+
+// A carousel's track (2026-12-18): a flex row of full-width slides in
+// an `overflow-x: auto` box with `scroll-snap-type: x mandatory`. Its
+// scrollable width is the slides', a programmatic scroll comes to rest
+// at a slide's start, a wheel step goes on to the next one, and a box
+// that is only `overflow: hidden` is a scroll container for scripts but
+// not for the user; `clip` is not one at all.
+test "layout: a horizontal scroller's extent, and where it snaps" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0'>" ++
+        "<div id=t style='display:flex;overflow-x:auto;scroll-snap-type:x mandatory;width:300px;height:50px'>" ++
+        "<div style='flex:0 0 100%;scroll-snap-align:start'></div><div style='flex:0 0 100%;scroll-snap-align:start'></div><div style='flex:0 0 100%;scroll-snap-align:center'></div></div>" ++
+        "<div id=p style='display:flex;overflow-x:auto;scroll-snap-type:x proximity;width:300px;height:50px'><div style='flex:0 0 200px;scroll-snap-align:start'></div><div style='flex:0 0 200px;scroll-snap-align:start'></div></div>" ++
+        "<div id=h style='overflow:hidden;width:100px'></div><div id=c style='overflow-x:clip;width:100px'></div>", 400);
+    const t = boxOf(l, l.doc, "#t");
+    const tid = boxIdOf(l, t);
+    try std.testing.expectEqual(@as(f64, 900), scrollExtentX(l, tid));
+    try std.testing.expectEqual(@as(f64, 600), scrollMaxX(l, tid));
+    // The nearest slide's start; a centre-aligned last slide at its centre
+    // (clamped to what scrolls).
+    try std.testing.expectEqual(@as(f64, 0), snapScroll(l, tid, 0, 0, 130, 0));
+    try std.testing.expectEqual(@as(f64, 300), snapScroll(l, tid, 0, 0, 170, 0));
+    try std.testing.expectEqual(@as(f64, 600), snapScroll(l, tid, 0, 300, 520, 0));
+    // A step forward from a slide goes to the next, however small.
+    try std.testing.expectEqual(@as(f64, 300), snapScroll(l, tid, 0, 0, 40, 40));
+    try std.testing.expectEqual(@as(f64, 0), snapScroll(l, tid, 0, 300, 260, -40));
+    // Not on the other axis.
+    try std.testing.expectEqual(@as(f64, 17), snapScroll(l, tid, 1, 0, 17, 0));
+    // Proximity: only within a third of the snapport.
+    const p = boxIdOf(l, boxOf(l, l.doc, "#p"));
+    try std.testing.expectEqual(@as(f64, 100), snapScroll(l, p, 0, 0, 100, 0));
+    try std.testing.expectEqual(@as(f64, 0), snapScroll(l, p, 0, 0, 30, 0));
+    try std.testing.expect(scrollsOn(boxOf(l, l.doc, "#h"), 0, false));
+    try std.testing.expect(!scrollsOn(boxOf(l, l.doc, "#h"), 0, true));
+    try std.testing.expect(!scrollsOn(boxOf(l, l.doc, "#c"), 0, false));
+    try std.testing.expect(scrollsOn(t, 0, true));
+}
+
+fn boxIdOf(l: *const Layout, b: *const Box) BoxId {
+    for (0..l.boxes.len) |i| if (l.boxes.get(i).node == b.node and l.boxes.get(i).kind == b.kind) return @intCast(i);
+    unreachable;
 }

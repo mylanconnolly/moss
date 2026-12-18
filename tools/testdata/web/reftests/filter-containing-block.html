@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<title>filter, backdrop-filter and contain: paint make a containing block for absolute and fixed descendants; contain: paint clips; backdrop-filter works on what is behind</title>
+<style>
+body { margin: 0; }
+.f { margin: 20px 0 0 20px; width: 60px; height: 40px; background: #00ff00; filter: blur(0); }
+.bf { position: absolute; left: 120px; top: 20px; width: 60px; height: 40px; backdrop-filter: invert(1); }
+.under { position: absolute; left: 120px; top: 20px; width: 30px; height: 40px; background: black; }
+.cp { margin: 40px 0 0 20px; width: 60px; height: 40px; background: #0000ff; contain: paint; }
+.abs { position: absolute; left: 10px; top: 10px; width: 20px; height: 20px; background: #ff00ff; }
+.fixed { position: fixed; left: 30px; top: 10px; width: 20px; height: 20px; background: #ffff00; }
+.big { position: absolute; left: 40px; top: 20px; width: 100px; height: 100px; background: #ff0000; }
+</style>
+<div class="f"><div class="abs"></div><div class="fixed"></div></div>
+<div class="under"></div>
+<div class="bf"></div>
+<div class="cp"><div class="big"></div></div>

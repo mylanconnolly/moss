@@ -211,9 +211,30 @@ pub const ClipPath = union(enum) {
     ellipse: struct { rx: ?LengthPercent, ry: ?LengthPercent, cx: LengthPercent, cy: LengthPercent },
     polygon: []const [2]LengthPercent,
 };
+/// One function of a `filter` or `backdrop-filter` list (Filter Effects
+/// 1 §5.1), in the order written: `blur` its standard deviation in
+/// pixels; the colour functions their amount (a percentage as a
+/// fraction); `hue_rotate` degrees; `drop_shadow` its offset, its blur
+/// radius (twice the deviation, as `box-shadow`'s) and colour (null:
+/// `currentcolor`).
+pub const FilterFn = union(enum) {
+    blur: f64,
+    brightness: f64,
+    contrast: f64,
+    grayscale: f64,
+    invert: f64,
+    opacity: f64,
+    saturate: f64,
+    sepia: f64,
+    hue_rotate: f64,
+    drop_shadow: struct { dx: f64, dy: f64, blur: f64, color: ?Color },
+};
 pub const Visibility = enum { visible, hidden, collapse };
 pub const Cursor = enum { auto, default, none, context_menu, help, pointer, progress, wait, cell, crosshair, text, vertical_text, alias, copy, move, no_drop, not_allowed, grab, grabbing, e_resize, n_resize, ne_resize, nw_resize, s_resize, se_resize, sw_resize, w_resize, ew_resize, ns_resize, nesw_resize, nwse_resize, col_resize, row_resize, all_scroll, zoom_in, zoom_out };
 pub const BoxSizing = enum { content_box, border_box };
+pub const SnapAxis = enum { none, x, y, block, @"inline", both };
+pub const SnapAlign = enum { none, start, end, center };
+pub const Overscroll = enum { auto, contain, none };
 /// How a replaced element's picture fills its content box (CSS Images 3
 /// §5.5); `object-position` is taken as its initial `50% 50%`.
 pub const ObjectFit = enum { fill, contain, cover, none, scale_down };
@@ -390,6 +411,31 @@ pub const Computed = struct {
     has_transform: bool = false,
     transform_origin: [2]LengthPercent = .{ .{ .percent = 50 }, .{ .percent = 50 } },
     clip_path: ClipPath = .none,
+    /// `filter` and `backdrop-filter` (Filter Effects 1, Filter Effects
+    /// 2 §3): the functions, empty for `none` (and for a list naming a
+    /// `url()`, which "ignores the whole filter chain" when the
+    /// reference does not resolve — moss resolves none). What they do is
+    /// the painter's; that they are there is the layout's
+    /// (`has_filter`, `has_backdrop_filter`: a containing block for
+    /// absolute and fixed descendants, as a transform is).
+    filter: []const FilterFn = &.{},
+    backdrop_filter: []const FilterFn = &.{},
+    has_filter: bool = false,
+    has_backdrop_filter: bool = false,
+    /// `contain` (CSS Containment 2 §3): only `paint` is acted on — the
+    /// box clips its content to its padding box as `overflow: clip`
+    /// would, and is a containing block for absolute and fixed
+    /// descendants (`size`, `layout`, `style` and `inline-size` are
+    /// parsed and not applied).
+    contain_paint: bool = false,
+    /// `scroll-snap-type`, `scroll-snap-align` (block, inline),
+    /// `scroll-snap-stop` (CSS Scroll Snap 1) and `overscroll-behavior`
+    /// (x, y; CSS Overscroll 1).
+    scroll_snap_axis: SnapAxis = .none,
+    scroll_snap_strict: bool = false,
+    scroll_snap_align: [2]SnapAlign = .{ .none, .none },
+    scroll_snap_always: bool = false,
+    overscroll: [2]Overscroll = .{ .auto, .auto },
     /// `transition-*`, as lists (the i-th property takes the i-th
     /// duration, delay and timing, each list repeating): an empty
     /// property list means `all`, a null entry means `all` too.
@@ -576,6 +622,14 @@ pub const Prop = enum {
     transform_origin,
     clip_path,
     overflow_clip_margin,
+    filter,
+    backdrop_filter,
+    contain,
+    scroll_snap_type,
+    scroll_snap_align,
+    scroll_snap_stop,
+    overscroll_behavior_x,
+    overscroll_behavior_y,
     transition_property,
     transition_duration,
     transition_delay,
@@ -1974,6 +2028,14 @@ fn expandOne(a: std.mem.Allocator, d: css.Declaration, decls: *std.ArrayList(Dec
         for (corners, 0..) |p, c| try push(a, decls, p, h[idx[h.len - 1][c] .. idx[h.len - 1][c] + 1], d.important);
         return;
     }
+    if (eq(name, "overscroll-behavior")) {
+        if (vals.len > 2) return;
+        try push(a, decls, .overscroll_behavior_x, vals[0..1], d.important);
+        try push(a, decls, .overscroll_behavior_y, if (vals.len == 2) vals[1..2] else vals[0..1], d.important);
+        return;
+    }
+    if (eq(name, "overscroll-behavior-inline")) return push(a, decls, .overscroll_behavior_x, vals, d.important);
+    if (eq(name, "overscroll-behavior-block")) return push(a, decls, .overscroll_behavior_y, vals, d.important);
     if (eq(name, "overflow")) {
         if (vals.len > 2) return;
         try push(a, decls, .overflow_x, vals[0..1], d.important);
@@ -2201,6 +2263,9 @@ fn columnAlias(name: []const u8) []const u8 {
     for ([_][]const u8{ "-webkit-", "-moz-" }) |pre| {
         if (!sw(name, pre)) continue;
         const rest = name[pre.len..];
+        // `-webkit-filter` and `-webkit-backdrop-filter` (Safari's
+        // spelling, which sites still write first) are the properties.
+        if (std.ascii.eqlIgnoreCase(rest, "filter") or std.ascii.eqlIgnoreCase(rest, "backdrop-filter")) return rest;
         if (sw(rest, "column-break-")) return name;
         if (sw(rest, "column-") or std.ascii.eqlIgnoreCase(rest, "columns")) return rest;
     }
@@ -2676,6 +2741,102 @@ fn angleDeg(v: css.Value) ?f64 {
     if (eq(d.unit, "turn")) return d.num.value * 360;
     if (eq(d.unit, "grad")) return d.num.value * 0.9;
     return null;
+}
+
+/// A `filter` or `backdrop-filter` value (Filter Effects 1 §5.1): `none`
+/// (empty), or functions in order. A `url()` in the list empties it (no
+/// filter element resolves here, and an unresolved one ignores the whole
+/// chain, §5.1). Null when invalid: an unknown function, a negative
+/// amount, more than one argument where one is taken.
+fn filterOf(a: std.mem.Allocator, vals: []const css.Value, font_size: f64, env: Env) ?[]const FilterFn {
+    const eq = std.ascii.eqlIgnoreCase;
+    var out: std.ArrayList(FilterFn) = .empty;
+    var url = false;
+    var n_items: usize = 0;
+    for (vals) |v| {
+        if (isWs(v)) continue;
+        n_items += 1;
+        if (ident(v)) |w| {
+            if (eq(w, "none") and vals.len == 1) return &.{};
+            return null;
+        }
+        if (v == .token and v.token == .url) {
+            url = true;
+            continue;
+        }
+        if (v != .function) return null;
+        const f = v.function;
+        if (eq(f.name, "url")) {
+            url = true;
+            continue;
+        }
+        var args: [8]css.Value = undefined;
+        var n: usize = 0;
+        for (f.values) |x| {
+            if (isWs(x) or (x == .token and x.token == .comma)) continue;
+            if (n == args.len) return null;
+            args[n] = x;
+            n += 1;
+        }
+        const amount = struct {
+            /// A number or percentage, at least zero; `max` clamps (a
+            /// grayscale past 100% is 100%).
+            fn of(x: []const css.Value, dflt: f64, max: ?f64) ?f64 {
+                if (x.len == 0) return dflt;
+                if (x.len != 1) return null;
+                const val: f64 = if (x[0] == .token and x[0].token == .number) x[0].token.number.value else if (x[0] == .token and x[0].token == .percentage) x[0].token.percentage.value / 100 else return null;
+                if (val < 0) return null;
+                return if (max) |m| @min(m, val) else val;
+            }
+        }.of;
+        const fv: FilterFn = if (eq(f.name, "blur")) blk: {
+            if (n > 1) return null;
+            const sd = if (n == 0) 0 else lengthPx(args[0], font_size, env) orelse return null;
+            if (sd < 0) return null;
+            break :blk .{ .blur = sd };
+        } else if (eq(f.name, "brightness"))
+            .{ .brightness = amount(args[0..n], 1, null) orelse return null }
+        else if (eq(f.name, "contrast"))
+            .{ .contrast = amount(args[0..n], 1, null) orelse return null }
+        else if (eq(f.name, "saturate"))
+            .{ .saturate = amount(args[0..n], 1, null) orelse return null }
+        else if (eq(f.name, "grayscale"))
+            .{ .grayscale = amount(args[0..n], 1, 1) orelse return null }
+        else if (eq(f.name, "invert"))
+            .{ .invert = amount(args[0..n], 1, 1) orelse return null }
+        else if (eq(f.name, "opacity"))
+            .{ .opacity = amount(args[0..n], 1, 1) orelse return null }
+        else if (eq(f.name, "sepia"))
+            .{ .sepia = amount(args[0..n], 1, 1) orelse return null }
+        else if (eq(f.name, "hue-rotate")) blk: {
+            if (n > 1) return null;
+            break :blk .{ .hue_rotate = if (n == 0) 0 else angleDeg(args[0]) orelse return null };
+        } else if (eq(f.name, "drop-shadow")) blk: {
+            // <color>? && <length>{2,3}: two offsets and a blur radius.
+            var lens: [3]f64 = .{ 0, 0, 0 };
+            var nl: usize = 0;
+            var col: ?Color = null;
+            for (args[0..n]) |x| {
+                if (lengthPx(x, font_size, env)) |px| {
+                    if (nl == 3) return null;
+                    lens[nl] = px;
+                    nl += 1;
+                } else if (color.parseValue(x)) |pc| {
+                    if (col != null) return null;
+                    col = switch (pc) {
+                        .color => |c| c,
+                        .current => null,
+                    };
+                } else return null;
+            }
+            if (nl < 2 or lens[2] < 0) return null;
+            break :blk .{ .drop_shadow = .{ .dx = lens[0], .dy = lens[1], .blur = lens[2], .color = col } };
+        } else return null;
+        out.append(a, fv) catch return null;
+    }
+    if (n_items == 0) return null;
+    if (url) return &.{};
+    return out.items;
 }
 
 /// `transform-origin`: one or two values, keywords or lengths (a third,
@@ -3177,6 +3338,26 @@ fn expandFont(a: std.mem.Allocator, vals: []const css.Value, important: bool, de
 /// A computed property as CSS text, for a script's `getComputedStyle`:
 /// the properties the cascade computes to a value a script can use
 /// (lengths in px, colours as rgb()); null for the rest.
+/// A filter list as `getComputedStyle` gives it (CSSOM's serialization:
+/// lengths in px, amounts as numbers, the shadow's colour resolved).
+fn filterText(a: std.mem.Allocator, fl: []const FilterFn, current: Color) ?[]const u8 {
+    if (fl.len == 0) return "none";
+    var out: std.ArrayList(u8) = .empty;
+    for (fl, 0..) |f, i| {
+        if (i > 0) out.append(a, ' ') catch return null;
+        switch (f) {
+            .blur => |sd| out.print(a, "blur({d}px)", .{sd / px_scale}) catch return null,
+            .hue_rotate => |d| out.print(a, "hue-rotate({d}deg)", .{d}) catch return null,
+            .drop_shadow => |ds| {
+                const c = ds.color orelse current;
+                out.print(a, "drop-shadow({s} {d}px {d}px {d}px)", .{ c.serialize(a) catch return null, ds.dx / px_scale, ds.dy / px_scale, ds.blur / px_scale }) catch return null;
+            },
+            inline else => |amount, tag| out.print(a, "{s}({d})", .{ @tagName(tag), amount }) catch return null,
+        }
+    }
+    return out.items;
+}
+
 pub fn propertyText(c: *const Computed, name: []const u8, buf: []u8) ?[]const u8 {
     var fba = std.heap.FixedBufferAllocator.init(buf);
     const a = fba.allocator();
@@ -3251,6 +3432,8 @@ pub fn propertyText(c: *const Computed, name: []const u8, buf: []u8) ?[]const u8
     if (eq(u8, name, "z-index")) return if (c.z_index) |z| (std.fmt.allocPrint(a, "{d}", .{z}) catch null) else "auto";
     if (eq(u8, name, "box-sizing")) return P.kebab(a, @tagName(c.box_sizing));
     if (eq(u8, name, "object-fit")) return P.kebab(a, @tagName(c.object_fit));
+    if (eq(u8, name, "filter")) return filterText(a, c.filter, c.color);
+    if (eq(u8, name, "backdrop-filter")) return filterText(a, c.backdrop_filter, c.color);
     if (eq(u8, name, "overflow-x")) return @tagName(c.overflow_x);
     if (eq(u8, name, "overflow-y")) return @tagName(c.overflow_y);
     if (eq(u8, name, "overflow")) return @tagName(c.overflow_y);
@@ -4850,6 +5033,23 @@ pub fn copyProp(out: *Computed, from: *const Computed, p: Prop) void {
         },
         .transform_origin => out.transform_origin = from.transform_origin,
         .clip_path => out.clip_path = from.clip_path,
+        .filter => {
+            out.filter = from.filter;
+            out.has_filter = from.has_filter;
+        },
+        .backdrop_filter => {
+            out.backdrop_filter = from.backdrop_filter;
+            out.has_backdrop_filter = from.has_backdrop_filter;
+        },
+        .contain => out.contain_paint = from.contain_paint,
+        .scroll_snap_type => {
+            out.scroll_snap_axis = from.scroll_snap_axis;
+            out.scroll_snap_strict = from.scroll_snap_strict;
+        },
+        .scroll_snap_align => out.scroll_snap_align = from.scroll_snap_align,
+        .scroll_snap_stop => out.scroll_snap_always = from.scroll_snap_always,
+        .overscroll_behavior_x => out.overscroll[0] = from.overscroll[0],
+        .overscroll_behavior_y => out.overscroll[1] = from.overscroll[1],
         .overflow_clip_margin => {
             out.overflow_clip_margin = from.overflow_clip_margin;
             out.overflow_clip_box = from.overflow_clip_box;
@@ -5274,6 +5474,72 @@ fn applyValues(out: *Computed, p: Prop, vals_in: []const css.Value, parent: *con
             out.clip_path = clipPathOf(a, vals, font_size, env) orelse return error.Invalid;
             return true;
         },
+        .filter, .backdrop_filter => {
+            const fl = filterOf(a, vals, font_size, env) orelse return error.Invalid;
+            if (p == .filter) {
+                out.filter = fl;
+                out.has_filter = fl.len > 0;
+            } else {
+                out.backdrop_filter = fl;
+                out.has_backdrop_filter = fl.len > 0;
+            }
+            return true;
+        },
+        .contain => {
+            // `none`, `strict`, `content`, or any of `size`,
+            // `inline-size`, `layout`, `style`, `paint` (CSS Containment
+            // 2 §3); `strict` and `content` include `paint`.
+            var paint_ = false;
+            var k: usize = 0;
+            for (vals) |v| {
+                if (isWs(v)) continue;
+                const w = ident(v) orelse return error.Invalid;
+                const eq = std.ascii.eqlIgnoreCase;
+                if (eq(w, "none")) {
+                    if (k > 0) return error.Invalid;
+                } else if (eq(w, "strict") or eq(w, "content") or eq(w, "paint")) {
+                    paint_ = true;
+                } else if (!(eq(w, "size") or eq(w, "inline-size") or eq(w, "layout") or eq(w, "style"))) return error.Invalid;
+                k += 1;
+            }
+            if (k == 0) return error.Invalid;
+            out.contain_paint = paint_;
+            return true;
+        },
+        .scroll_snap_type => {
+            // `none` | [ x | y | block | inline | both ] [ mandatory | proximity ]?
+            var axis: ?SnapAxis = null;
+            var strict = false;
+            var k: usize = 0;
+            for (vals) |v| {
+                if (isWs(v)) continue;
+                const w = ident(v) orelse return error.Invalid;
+                const eq = std.ascii.eqlIgnoreCase;
+                if (k == 0) {
+                    axis = keyword(SnapAxis, v) orelse return error.Invalid;
+                } else if (k == 1 and axis.? != .none and (eq(w, "mandatory") or eq(w, "proximity"))) {
+                    strict = eq(w, "mandatory");
+                } else return error.Invalid;
+                k += 1;
+            }
+            out.scroll_snap_axis = axis orelse return error.Invalid;
+            out.scroll_snap_strict = strict;
+            return true;
+        },
+        .scroll_snap_align => {
+            // One or two of none | start | end | center: block, then inline.
+            var got: [2]SnapAlign = undefined;
+            var k: usize = 0;
+            for (vals) |v| {
+                if (isWs(v)) continue;
+                if (k == 2) return error.Invalid;
+                got[k] = keyword(SnapAlign, v) orelse return error.Invalid;
+                k += 1;
+            }
+            if (k == 0) return error.Invalid;
+            out.scroll_snap_align = .{ got[0], if (k == 2) got[1] else got[0] };
+            return true;
+        },
         .overflow_clip_margin => {
             out.overflow_clip_margin = 0;
             out.overflow_clip_box = .padding_box;
@@ -5664,6 +5930,12 @@ fn applyValues(out: *Computed, p: Prop, vals_in: []const css.Value, parent: *con
             if (p == .border_spacing_x) out.border_spacing_x = x else out.border_spacing_y = x;
         },
         .border_collapse => out.border_collapse = keyword(BorderCollapse, v) orelse return error.Invalid,
+        .scroll_snap_stop => {
+            const w = ident(v) orelse return error.Invalid;
+            if (std.ascii.eqlIgnoreCase(w, "always")) out.scroll_snap_always = true else if (std.ascii.eqlIgnoreCase(w, "normal")) out.scroll_snap_always = false else return error.Invalid;
+        },
+        .overscroll_behavior_x => out.overscroll[0] = keyword(Overscroll, v) orelse return error.Invalid,
+        .overscroll_behavior_y => out.overscroll[1] = keyword(Overscroll, v) orelse return error.Invalid,
         .fill => {
             if (ident(v)) |w| if (std.ascii.eqlIgnoreCase(w, "none")) {
                 out.fill = .none;
@@ -5674,7 +5946,7 @@ fn applyValues(out: *Computed, p: Prop, vals_in: []const css.Value, parent: *con
                 .current => .current,
             };
         },
-        .transform, .transform_origin, .clip_path, .overflow_clip_margin, .transition_property, .transition_duration, .transition_delay, .transition_timing_function, .animation_name, .animation_duration, .animation_delay, .animation_timing_function, .animation_iteration_count, .animation_direction, .animation_fill_mode, .animation_play_state, .mask_image, .mask_position_x, .mask_position_y, .mask_size, .mask_repeat, .grid_template_columns, .grid_template_rows, .grid_template_areas, .grid_auto_columns, .grid_auto_rows, .grid_auto_flow, .grid_row_start, .grid_column_start, .grid_row_end, .grid_column_end => unreachable,
+        .transform, .transform_origin, .clip_path, .overflow_clip_margin, .filter, .backdrop_filter, .contain, .scroll_snap_type, .scroll_snap_align, .transition_property, .transition_duration, .transition_delay, .transition_timing_function, .animation_name, .animation_duration, .animation_delay, .animation_timing_function, .animation_iteration_count, .animation_direction, .animation_fill_mode, .animation_play_state, .mask_image, .mask_position_x, .mask_position_y, .mask_size, .mask_repeat, .grid_template_columns, .grid_template_rows, .grid_template_areas, .grid_auto_columns, .grid_auto_rows, .grid_auto_flow, .grid_row_start, .grid_column_start, .grid_row_end, .grid_column_end => unreachable,
         .justify_items => out.justify_items = keyword(AlignItems, v) orelse return error.Invalid,
         .justify_self => out.justify_self = keyword(AlignSelf, v) orelse return error.Invalid,
         .content, .background_image, .background_size, .background_repeat, .background_attachment, .background_position_x, .background_position_y, .border_top_left_radius, .border_top_right_radius, .border_bottom_right_radius, .border_bottom_left_radius => unreachable,

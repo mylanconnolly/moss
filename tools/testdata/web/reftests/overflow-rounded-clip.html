@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<title>overflow: hidden with border-radius clips every descendant to the rounded padding box: in flow, scaled, absolutely positioned</title>
+<style>
+body { margin: 0; }
+.c { overflow: hidden; border-radius: 20px; width: 100px; height: 60px; margin: 10px; }
+.fill { height: 100%; background: green; }
+.scaled { height: 100%; background: green; transform: scale(2); }
+.rel { position: relative; }
+.abs { position: absolute; left: -30px; top: -30px; right: -30px; bottom: -30px; background: green; }
+</style>
+<div class="c"><div class="fill"></div></div>
+<div class="c"><div class="scaled"></div></div>
+<div class="c rel"><div class="abs"></div></div>

@@ -2946,10 +2946,11 @@ not fix, each verified by reading:
   light-DOM children unrendered; 550 px of the feed missing; why its
   component leaves them unslotted is not yet known); (2) a text post's
   body is taller than Chrome's: `-webkit-line-clamp` is not built (60 px
-  at 1280); (3) the carousel's pagination dots sit at the left, not
-  centred (an absolutely placed flex row); (4) the blurred backdrop
-  behind a gallery photo is not drawn (`filter: blur()` with a
-  `scale()` transform and opacity); (5) the sign-in card's 1 px outline
+  at 1280); ~~(3) the carousel's pagination dots sit at the left, not
+  centred~~ and ~~(4) the blurred backdrop behind a gallery photo is
+  not drawn~~ (2026-12-18, DESIGN "Reddit's gallery: clips, stacking,
+  filters and scrollers"; what is left there is the entry of that
+  name below); (5) the sign-in card's 1 px outline
   is missing; (6) the Join and menu cluster is 7 px wide of Chrome's, and
   buttons 1–3 px (padding from `calc()` of variables, or the text);
   (7) a text field's value ignores `text-align` (only the placeholder
@@ -2967,11 +2968,43 @@ not fix, each verified by reading:
   reserves it nor honours `scrollbar-color: transparent`, so it draws
   its grey bar there). The sign-in panel in the left column is the
   saved page's own, in Chrome too at these widths.
+- **Reddit's gallery, what is left (2026-12-18; DESIGN, "Reddit's
+  gallery: clips, stacking, filters and scrollers").** Built: the clip
+  of absolute boxes by the overflow boxes above their containing block,
+  z-indexed flex and grid items and the hoisting of z-indexed boxes out
+  of `z-index: auto` units, rounded overflow clips, `contain: paint`,
+  every `filter` and `backdrop-filter` function, kept filtered surfaces,
+  auto margins of an absolute box, transformed `getBoundingClientRect`,
+  horizontal scroll offsets with `scrollLeft`/`scrollTo`/`scrollBy`/
+  `scrollIntoView`/`scrollWidth`, scroll snapping for programmatic and
+  wheel scrolls. Not built: `url()` filters (SVG filter elements);
+  `clip-path: path()` and anti-aliased clip-path edges (the shapes are
+  hard-edged); `isolation: isolate` as a stacking context of its own
+  (it is one in Chrome; the gallery's card did not need it); a user's
+  horizontal scroll (the page domain's wheel is vertical: no shift-wheel,
+  no horizontal trackpad delta, no drag) and so snapping at the end of a
+  user's horizontal gesture; `scroll-behavior: smooth` and `behavior:
+  'smooth'` (instant here); `scroll-snap-stop: always` is parsed and
+  read only by the direction rule; `overscroll-behavior` is parsed and
+  not acted on (the wheel already stops at a container's end without
+  chaining unless it is at its end); `scrollIntoView` aligns with a
+  container's border box, not its scroll-padding'd snapport; a backdrop
+  filter under a transformed box takes its untransformed border box; a
+  layer over a million pixels (a full-screen blurred scrim at 1920x902
+  is 1.7 MP) paints unfiltered and the page says so; the compositing of
+  a layer samples its nearest pixel (a scaled backdrop's edges are
+  stairs before the blur; bilinear is the next step). Against Chrome,
+  the gallery's box still differs where the main picture's `srcset`
+  choice differs. The site's carousel component reads `IntersectionObserver`
+  entries with its list as the root to set each slide's visibility;
+  that works because its `translateX` is a translation the layout
+  carries, and a carousel that scrolls instead is now observed with its
+  `scroll_left` too.
 - **What the observers leave (2026-12-17; DESIGN, "The page reads its
   own layout").** Intersection and resize observers read the real
   layout now; not taken into account: transforms beyond a box's
-  translation, `clip-path`, and a container's horizontal scroll (the
-  layout keeps no `scroll_left`). A frame's document is not laid out, so
+  translation, `clip-path` (~~a container's horizontal scroll~~: the
+  layout keeps `scroll_left` since 2026-12-18). A frame's document is not laid out, so
   its observers answer "not in view" and "no size". An observer holds
   its targets strongly until `unobserve`/`disconnect` (a browser keeps
   the registration on the target): a page that drops observed nodes
@@ -3059,7 +3092,8 @@ not fix, each verified by reading:
   4. **Small**: tables 3 px narrower (`#mwJQ`; Google's search table
      4 px), `#simpleSearch` 3 px, `.mw-footer-container` 7.5 px taller,
      `a.mw-logo` 4 px.
-  Not measurable here, still open below: CSS `filter` (6 elements in
+  Not measurable here, still open below: CSS `filter` (built
+  2026-12-18 but for `url()` references; 6 elements in
   the dark portal), the Persian glyphs, hit testing by depth, dotted
   outlines.
 
@@ -3067,7 +3101,8 @@ not fix, each verified by reading:
   "Wikipedia's portal, lower half").** Fixed that round: positioned
   inlines in the layer, `outline`, a float's `clear`, transparent text,
   SVG clip paths, hit testing past `visibility` and overflow clips.
-  Still open, each seen on that page: CSS `filter` (the dark sheet's
+  Still open, each seen on that page: CSS `filter: url()` (the
+  functions are built, 2026-12-18; the dark sheet's
   `filter: url(data:…#filter)` inverts the wordmark and the Wikimedia
   logo; they stay black); a hit test by box depth
   rather than paint order, with no `pointer-events` and no transforms;
