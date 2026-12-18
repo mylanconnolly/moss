@@ -1830,10 +1830,11 @@ pub const Page = struct {
         _ = try vm.defineNative(g, "__flate", 3, flateNative);
         _ = try vm.defineNative(g, "__utf8", 2, utf8Native);
         _ = try vm.defineNative(g, "__u8", 1, u8Native);
+        _ = try vm.defineNative(g, "__digest", 2, digestNative);
+        _ = try vm.defineNative(g, "__mediaMatches", 1, mediaMatchesNative);
         p.runSource(@import("script_prelude.zig").source, "the web APIs prelude");
         if (frame_owner == null) p.stamp(3);
         if (frame_owner == null) p.scripts_run = 0; // the page's own count starts at its scripts
-        _ = try vm.defineNative(g, "matchMedia", 1, matchMedia);
         try p.installDomException();
         _ = try vm.defineNative(g, "open", 0, windowOpen);
         _ = try vm.defineNative(g, "close", 0, noopNative);
@@ -8373,15 +8374,41 @@ fn scrollByNative(vm: *Vm, this: Value, args: []const Value, nt: Value) Error!Va
     return Value.undefined_;
 }
 
-fn matchMedia(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
-    const o = try vm.newObject();
-    try vm.defineValue(o, "matches", Value.false_, .default);
-    try vm.defineValue(o, "media", try vm.toStringValue(arg(args, 0)), .default);
-    _ = try vm.defineNative(o, "addListener", 1, noopNative);
-    _ = try vm.defineNative(o, "removeListener", 1, noopNative);
-    _ = try vm.defineNative(o, "addEventListener", 2, noopNative);
-    _ = try vm.defineNative(o, "removeEventListener", 2, noopNative);
-    return o.asValue();
+/// `matchMedia(q).matches`: the query against the viewport now, by the
+/// style engine's own media queries (CSSOM View §4.2). It had answered
+/// false to every query, `(min-width: 1px)` included.
+fn mediaMatchesNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const text = try strArg(vm, arg(args, 0), sc.a());
+    const q = @import("media.zig").Query.parseText(sc.a(), text) catch return error.OutOfMemory;
+    return Value.fromBool(q.matches(.{ .width = @floatFromInt(p.viewport_w), .height = @floatFromInt(p.viewport_h) }));
+}
+
+/// `crypto.subtle.digest`'s hash (WebCrypto §14.3.5): SHA-1 and the
+/// SHA-2 family, std's, the whole input at once; a byte string out.
+fn digestNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const name = try strArg(vm, arg(args, 0), sc.a());
+    const data = try viewBytes(vm, arg(args, 1));
+    const sha = std.crypto.hash;
+    var out: [64]u8 = undefined;
+    const n: usize = if (std.mem.eql(u8, name, "SHA-1")) blk: {
+        sha.Sha1.hash(data, out[0..20], .{});
+        break :blk 20;
+    } else if (std.mem.eql(u8, name, "SHA-256")) blk: {
+        sha.sha2.Sha256.hash(data, out[0..32], .{});
+        break :blk 32;
+    } else if (std.mem.eql(u8, name, "SHA-384")) blk: {
+        sha.sha2.Sha384.hash(data, out[0..48], .{});
+        break :blk 48;
+    } else if (std.mem.eql(u8, name, "SHA-512")) blk: {
+        sha.sha2.Sha512.hash(data, out[0..64], .{});
+        break :blk 64;
+    } else return throwDom(vm, .NotSupportedError, "Algorithm: Unrecognized name");
+    return Value.fromCell((try vm.strings.fromLatin1(out[0..n])).cell());
 }
 
 fn locationToString(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
@@ -14029,5 +14056,35 @@ test "script: console arguments are formatted as a devtools console shows them" 
             "log:default: 1\nlog:default: 2\nlog:k: 1\nlog:default: 1\n" ++
             "err:not equal\n" ++
             "log:[1]\nlog:{ z: 1 }\nlog:G\nlog:t: 0.000 ms\nlog:t: 0.000 ms\nwarn:Timer 'none' does not exist\n",
+    );
+}
+
+test "script: the globals a framework bundle expects are there and work" {
+    // The sweep of 2026-12-17: every name here was looked up by a
+    // mainstream bundle (a site's cached bundles, and the common set a
+    // framework's runtime touches). A name that is absent by decision is
+    // in `absent_ok`; anything else missing fails the test with its name.
+    try expectPageLog(
+        \\<body><script>
+        \\  var need = ['AbortController', 'AbortSignal', 'AggregateError', 'Attr', 'Blob', 'BroadcastChannel', 'ByteLengthQueuingStrategy', 'CSS', 'CSSStyleSheet', 'CompressionStream', 'CountQueuingStrategy', 'CustomEvent', 'DOMException', 'DOMMatrix', 'DOMParser', 'DOMPoint', 'DOMRect', 'DecompressionStream', 'Document', 'DocumentFragment', 'Element', 'ErrorEvent', 'Event', 'EventTarget', 'File', 'FileReader', 'FinalizationRegistry', 'FocusEvent', 'FormData', 'HTMLElement', 'Headers', 'History', 'Image', 'InputEvent', 'IntersectionObserver', 'IntersectionObserverEntry', 'Intl', 'KeyboardEvent', 'Location', 'MessageChannel', 'MessageEvent', 'MouseEvent', 'MutationObserver', 'NamedNodeMap', 'Node', 'NodeFilter', 'Notification', 'Performance', 'PerformanceObserver', 'PointerEvent', 'PromiseRejectionEvent', 'Range', 'ReadableStream', 'Request', 'ResizeObserver', 'Response', 'ShadowRoot', 'Text', 'TextDecoder', 'TextDecoderStream', 'TextEncoder', 'TextEncoderStream', 'TransformStream', 'URL', 'URLSearchParams', 'WeakRef', 'WebSocket', 'Worker', 'WritableStream', 'XMLHttpRequest', 'XMLSerializer', 'atob', 'btoa', 'cancelAnimationFrame', 'cancelIdleCallback', 'clearInterval', 'clearTimeout', 'crypto', 'customElements', 'fetch', 'getComputedStyle', 'matchMedia', 'performance', 'queueMicrotask', 'reportError', 'requestAnimationFrame', 'requestIdleCallback', 'setInterval', 'setTimeout', 'structuredClone', 'visualViewport'];
+        \\  var missing = need.filter(function (n) { return typeof window[n] === 'undefined'; });
+        \\  var o = ['missing:' + missing.join(',')];
+        \\  var check = function (name, f) { try { var r = f(); o.push(name + ':' + r); } catch (e) { o.push(name + ':threw ' + e.name + ' ' + e.message); } };
+        \\  check('AbortSignal.timeout/any', function () { return typeof AbortSignal.timeout + typeof AbortSignal.any; });
+        \\  check('structuredClone', function () { var d = new Date(5), m = new Map([[1, { a: [1] }]]), c = structuredClone({ d: d, m: m, s: new Set([2]), u: new Uint8Array([3]), r: /x/g, big: 2n, und: undefined }); return (c.d instanceof Date) + ',' + c.d.getTime() + ',' + c.m.get(1).a[0] + ',' + c.s.has(2) + ',' + c.u[0] + ',' + c.r.flags + ',' + (c.big === 2n) + ',' + ('und' in c); });
+        \\  check('structuredClone-cycle', function () { var a = { n: 1 }; a.self = a; var c = structuredClone(a); return c.self === c; });
+        \\  check('structuredClone-fn', function () { try { structuredClone(function () {}); return 'no throw'; } catch (e) { return e.name; } });
+        \\  check('crypto', function () { var a = crypto.getRandomValues(new Uint8Array(4)); return a.length + ',' + /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(crypto.randomUUID()) + ',' + typeof crypto.subtle; });
+        \\  check('performance', function () { performance.mark('a'); performance.mark('b'); var m = performance.measure('ab', 'a', 'b'); return performance.getEntriesByType('mark').length + ',' + performance.getEntriesByName('ab').length + ',' + (m && m.name) + ',' + typeof PerformanceObserver.supportedEntryTypes; });
+        \\  check('navigator', function () { return [typeof navigator.sendBeacon, typeof navigator.userAgentData, typeof navigator.clipboard, typeof navigator.locks, typeof navigator.serviceWorker].join(','); });
+        \\  check('intl', function () { return [new Intl.NumberFormat('en-US').format(1234567.891), new Intl.DateTimeFormat('en-US', { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' }).format(new Date(0)), new Intl.PluralRules('en').select(1), new Intl.PluralRules('en').select(2), new Intl.ListFormat('en').format(['a', 'b', 'c']), (1234.5).toLocaleString('en-US')].join('|'); });
+        \\  check('lang', function () { return [Symbol.asyncIterator.toString(), [1, 2, 3].at(-1), [1, 2, 3].findLast(function (x) { return x < 3; }), [3, 1].toSorted().join(''), typeof Object.groupBy, typeof Promise.withResolvers, typeof Promise.allSettled, typeof Promise.any, 'aXa'.replaceAll('a', 'b'), 'ab'.at(-1), new Error('x', { cause: 7 }).cause].join(','); });
+        \\  check('dom', function () { var r = new DOMRect(1, 2, 3, 4); return r.right + ',' + new DOMMatrix().isIdentity + ',' + new DOMPoint(1).x + ',' + typeof new CSSStyleSheet().replaceSync + ',' + CSS.escape('a.b') + ',' + matchMedia('(min-width: 1px)').matches; });
+        \\  check('events', function () { var t = new EventTarget(), got = 0; t.addEventListener('x', function (e) { got = e.detail; }); t.dispatchEvent(new CustomEvent('x', { detail: 3 })); return got + ',' + new PromiseRejectionEvent('unhandledrejection', { promise: Promise.resolve(), reason: 1 }).reason; });
+        \\  check('filereader', function () { var fr = new FileReader(); return typeof fr.readAsText + ',' + FileReader.DONE; });
+        \\  console.log(o.join(' | '));
+        \\</script></body>
+    ,
+        "log:missing: | AbortSignal.timeout/any:functionfunction | structuredClone:true,5,1,true,3,g,true,true | structuredClone-cycle:true | structuredClone-fn:DataCloneError | crypto:4,true,object | performance:2,1,ab,object | navigator:function,undefined,object,object,undefined | intl:1,234,567.891|Jan 1, 1970|one|other|a, b, and c|1,234.5 | lang:Symbol(Symbol.asyncIterator),3,2,13,function,function,function,function,bXb,b,7 | dom:4,true,1,function,a\\.b,true | events:3,1 | filereader:function,2\n",
     );
 }

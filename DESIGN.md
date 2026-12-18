@@ -24755,6 +24755,61 @@ panic on the first error whose message (or, briefly, stack) was over
 - A diagnostic that runs code can change what it diagnoses: the console
   reads values, it does not call them.
 
+### The globals a framework bundle expects: a sweep (as built, 2026-12-17)
+
+What a mainstream bundle looks up as a bare global was counted from a
+site's cached bundles (read in place; the names only) and joined with
+the set every framework runtime touches; a host test
+(`script: the globals a framework bundle expects…`) checks each name and
+exercises the ones that had been stand-ins. Before the round, missing:
+`ErrorEvent`, `PromiseRejectionEvent`, `PointerEvent`, `FileReader`,
+`Location`, `History`, `Performance` (and the streams and `Attr`, built
+above). Stand-ins that answered wrongly: `structuredClone` (JSON's round
+trip: no Date, Map, Set, BigInt, cycles, and a function was silently
+dropped), `performance.mark`/`measure` (did nothing), `matchMedia`
+(false for every query, `(min-width: 1px)` included), `Intl.NumberFormat`
+(no grouping), `Intl.DateTimeFormat` (the date's `toString`),
+`Intl.PluralRules` (`other` for 1), `crypto.subtle.digest` (rejected).
+
+*As built.* `structuredClone` is HTML's StructuredSerialize within one
+realm: primitives and BigInt, wrapper objects, Date, RegExp, ArrayBuffer
+and its views, Map, Set, Errors, Blob and File, arrays and plain objects,
+cycles and shared references kept, a function, symbol, node or other
+platform object a `DataCloneError`. The event interfaces a bundle builds
+or tests (`ErrorEvent`, `PromiseRejectionEvent`, `PointerEvent`,
+`WheelEvent`, `TouchEvent`, `SubmitEvent`, `ProgressEvent`, `StorageEvent`,
+`PopStateEvent`, `HashChangeEvent`, `PageTransitionEvent`, `CloseEvent`,
+`AnimationEvent`, `TransitionEvent`, `DragEvent`) are Events of their type
+with their init members. `FileReader` reads the prelude's text Blobs as
+text, an ArrayBuffer, a binary string or a data URL, settling as a task
+with its progress events. The window's single objects have their
+interfaces (`location instanceof Location`). User Timing is real: marks
+and measures are entries `getEntries*` read, delivered to a
+`PerformanceObserver` of their type as a task. `crypto.subtle.digest` is
+std's SHA-1/256/384/512 (`__digest`); SubtleCrypto's other methods reject
+with NotSupportedError. `matchMedia` evaluates against the viewport with
+the style engine's media queries, every time `matches` is read. And
+`Intl` is a third chunk (`script_lazy.zig`, installed on the first read
+of `Intl` or a `toLocale…` method, with RelativeTimeFormat moved out of
+the prelude into it): NumberFormat (decimal, percent, currency, unit;
+grouping, fraction and significant digits, compact notation, sign
+display, `formatToParts`), PluralRules (CLDR en's cardinal and ordinal
+rules), DateTimeFormat (en-US's patterns, the options and the four
+styles, in UTC), Collator (sensitivity and `numeric`), ListFormat,
+Segmenter (graphemes by code point), DisplayNames (the code), Locale,
+and `Number`'s and `Date`'s `toLocale…` through them — English
+whatever the locale.
+
+*The table* (present before / built now / absent, the absent ranked by
+how likely a mainstream site needs one):
+
+| | names |
+|---|---|
+| present and real before | AbortController, AbortSignal (+timeout, any), queueMicrotask, TextEncoder/TextDecoder, URLSearchParams, FormData, Headers/Request/Response, Blob/File, MessageChannel, CustomEvent, EventTarget, DOMParser, XMLSerializer, DOMRect/DOMMatrix/DOMPoint (2D), CSSStyleSheet (constructable, replaceSync), MutationObserver, IntersectionObserver, ResizeObserver, requestIdleCallback, crypto.getRandomValues/randomUUID, WeakRef/FinalizationRegistry, Symbol.asyncIterator, Array at/findLast/toSorted, Object.groupBy, Promise.withResolvers/allSettled/any, String replaceAll/at, Error cause |
+| built now | ReadableStream and the Streams Standard, TextEncoderStream/TextDecoderStream, CompressionStream/DecompressionStream, Attr/NamedNodeMap, structuredClone (real), ErrorEvent, PromiseRejectionEvent, PointerEvent and the other event interfaces, FileReader, Location/History/Performance/Navigator/Screen/Crypto as interfaces, performance.mark/measure/getEntriesByType and PerformanceObserver, crypto.subtle.digest, matchMedia (real), CSS.supports (real), CSS.escape (CSSOM's), Intl NumberFormat/PluralRules/DateTimeFormat/Collator/ListFormat/Segmenter (English), Error stack, console.* |
+| stand-ins kept | BroadcastChannel (delivers nothing: one page, one context), Worker/SharedWorker (never start; workers are their own arc), WebSocket (fails at once), Notification (denied), navigator.clipboard (rejects NotAllowedError, as a page without permission does), navigator.locks (grants at once), navigator.sendBeacon (answers true, sends nothing) |
+| absent, by likelihood a site needs it | (1) `indexedDB`: storage; a site that needs it fails at open. (2) `navigator.serviceWorker`: absent is what a browser without it says; pages feature-test it. (3) `window.navigation` (the Navigation API): Chrome only; routers test for it. (4) `trustedTypes`: absent is the non-Chrome answer. (5) `crypto.subtle` beyond digest (keys, signing). (6) `navigator.userAgentData`: Chrome only. (7) `caches` (Cache Storage). (8) `ElementInternals`/`attachInternals` (form-associated elements). (9) `cookieStore`. (10) `Intl` beyond English; DOMMatrix in 3D. |
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

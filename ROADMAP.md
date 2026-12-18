@@ -2757,6 +2757,21 @@ not fix, each verified by reading:
   transfer through `postMessage`. A Blob holds text, so a Blob of bytes
   that are not UTF-8 is lossy; `FormData` is sent url-encoded, not
   multipart.
+- **The web APIs a mainstream site may need that are absent
+  (2026-12-17; DESIGN, "The globals a framework bundle expects"),
+  ranked by how likely a site needs one.** (1) `indexedDB` (a site that
+  stores fails at open); (2) `navigator.serviceWorker` (absent is a real
+  browser's answer, but offline sites lean on it); (3) the Navigation
+  API, `window.navigation` (Chrome's; routers test for it); (4)
+  `trustedTypes`; (5) `crypto.subtle` beyond `digest` (keys, signing,
+  ciphers); (6) `navigator.userAgentData`; (7) Cache Storage (`caches`);
+  (8) `ElementInternals`/`attachInternals` and form-associated custom
+  elements; (9) `cookieStore`; (10) `Intl` beyond English, `DOMMatrix`
+  in 3D. Stand-ins kept that a site could notice: `BroadcastChannel`
+  delivers nothing, `Worker` never starts (workers are an arc of their
+  own), `WebSocket` fails at once, `navigator.sendBeacon` sends nothing,
+  `navigator.locks` grants at once, a MediaQueryList never fires
+  `change`.
 - **blob: URLs elsewhere (2026-12-17).** A script's `src` and an
   `import` of a `blob:` URL read the Blob; `fetch`, XMLHttpRequest, an
   image, a frame and a worker of one do not yet. A Blob holds text
@@ -2867,10 +2882,10 @@ not fix, each verified by reading:
   from boot, webshot's fake one from the epoch), so Reddit's "time ago"
   reads "58 years"~~ — `Date` reads the wall clock and
   `Intl.RelativeTimeFormat` is real for English since 2026-12-17 (DESIGN,
-  "A page's dates"); the rest of `Intl` (`DateTimeFormat`,
-  `NumberFormat`, `PluralRules`, `Collator`, `ListFormat`) is still
-  the prelude's plain stand-in, and relative time is English whatever
-  the locale asks for.
+  "A page's dates"); ~~the rest of `Intl` is the
+  prelude's plain stand-in~~ — `Intl` is real for English since
+  2026-12-17 (DESIGN, "The globals a framework bundle expects"); every
+  locale is still English.
   bar)~~ — its colour is cascaded since 2026-12-17 (Landed, "Reddit's
   logged-out page against Chrome"). A page's `Date.now` is not the wall clock (the page domain's counts
   from boot, webshot's fake one from the epoch), so Reddit's "time ago"

@@ -54,6 +54,11 @@ pub const source =
     \\  lazyGetter(1, Element.prototype, 'attributes');
     \\  lazyMethod(1, Element.prototype, ['getAttributeNode', 'getAttributeNodeNS', 'setAttributeNode', 'setAttributeNodeNS', 'removeAttributeNode']);
     \\  lazyMethod(1, Document.prototype, ['createAttribute', 'createAttributeNS']);
+    \\  // Intl in English (chunk 2), and the language's locale methods through it.
+    \\  lazyGlobal(2, ['Intl']);
+    \\  var lazyOverride = function (i, P, k) { var stub = function () { lazy(i); var f = P[k]; if (f === stub) throw new TypeError(k + ' is not available'); return f.apply(this, arguments); }; def(P, k, stub); };
+    \\  lazyOverride(2, Number.prototype, 'toLocaleString');
+    \\  ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString'].forEach(function (k) { lazyOverride(2, Date.prototype, k); });
     \\  // The Streams Standard (chunk 0), and the compression streams over
     \\  // std's flate (`__flate`), which the chunk defines when it finds these.
     \\  def(g, '__inflate', function (u8, f) { return __u8(__flate(u8, f, false)); });
@@ -367,7 +372,6 @@ pub const source =
     \\    };
     \\    def(g, 'XMLSerializer', XS);
     \\  }
-    \\  if (miss('structuredClone')) def(g, 'structuredClone', function (v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); });
     \\  if (miss('requestIdleCallback')) {
     \\    def(g, 'requestIdleCallback', function (cb, o) { return setTimeout(function () { cb({ didTimeout: false, timeRemaining: function () { return 50; } }); }, (o && o.timeout) ? Math.min(o.timeout, 1) : 1); });
     \\    def(g, 'cancelIdleCallback', function (id) { clearTimeout(id); });
@@ -407,7 +411,6 @@ pub const source =
     \\    RO.prototype = { constructor: RO, observe: function (el) { if (this._t.indexOf(el) < 0) this._t.push(el); }, unobserve: function (el) { this._t = this._t.filter(function (x) { return x !== el; }); }, disconnect: function () { this._t = []; } };
     \\    def(g, 'ResizeObserver', RO);
     \\  }
-    \\  if (miss('PerformanceObserver')) { var PO = function PerformanceObserver() {}; PO.prototype = { observe: function () {}, disconnect: function () {}, takeRecords: function () { return []; } }; PO.supportedEntryTypes = []; def(g, 'PerformanceObserver', PO); }
     \\  if (miss('ReportingObserver')) { var RpO = function ReportingObserver() {}; RpO.prototype = { observe: function () {}, disconnect: function () {}, takeRecords: function () { return []; } }; def(g, 'ReportingObserver', RpO); }
     \\  if (miss('crypto')) {
     \\    def(g, 'crypto', { getRandomValues: function (a) { for (var i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 4294967296); return a; }, randomUUID: function () { var h = '0123456789abcdef', s = ''; for (var i = 0; i < 36; i++) s += (i === 8 || i === 13 || i === 18 || i === 23) ? '-' : i === 14 ? '4' : i === 19 ? h[8 + Math.floor(Math.random() * 4)] : h[Math.floor(Math.random() * 16)]; return s; }, subtle: { digest: function () { return Promise.reject(new Error('NotSupportedError')); } } });
@@ -592,46 +595,147 @@ pub const source =
     \\  if (miss('reportError')) def(g, 'reportError', function (e) { console.error(String(e)); });
     \\  if (miss('queueMicrotask')) def(g, 'queueMicrotask', function (f) { Promise.resolve().then(f); });
     \\  if (miss('SharedArrayBuffer')) def(g, 'SharedArrayBuffer', ArrayBuffer);
-    \\  // Intl.RelativeTimeFormat (ECMA-402 §17) in English, whatever the
-    \\  // locale asked for: the forms CLDR's en locale has (its release in
-    \\  // third_party/cldr/README.md), long, short and narrow, and numeric
-    \\  // 'auto''s words. A site's "5 hr. ago" read "58 years" (2026-12-17:
-    \\  // this stand-in said "<n> <unit>", and the page's clock said 1970).
-    \\  var RTF = (function () {
-    \\    var long = { second: ['second', 'seconds'], minute: ['minute', 'minutes'], hour: ['hour', 'hours'], day: ['day', 'days'], week: ['week', 'weeks'], month: ['month', 'months'], quarter: ['quarter', 'quarters'], year: ['year', 'years'] };
-    \\    var short = { second: ['sec.', 'sec.'], minute: ['min.', 'min.'], hour: ['hr.', 'hr.'], day: ['day', 'days'], week: ['wk.', 'wk.'], month: ['mo.', 'mo.'], quarter: ['qtr.', 'qtrs.'], year: ['yr.', 'yr.'] };
-    \\    var narrow = { second: ['s', 's'], minute: ['m', 'm'], hour: ['h', 'h'], day: ['d', 'd'], week: ['w', 'w'], month: ['mo', 'mo'], quarter: ['q', 'q'], year: ['y', 'y'] };
-    \\    var autoLong = { second: { 0: 'now' }, minute: { 0: 'this minute' }, hour: { 0: 'this hour' }, day: { '-1': 'yesterday', 0: 'today', 1: 'tomorrow' }, week: { '-1': 'last week', 0: 'this week', 1: 'next week' }, month: { '-1': 'last month', 0: 'this month', 1: 'next month' }, quarter: { '-1': 'last quarter', 0: 'this quarter', 1: 'next quarter' }, year: { '-1': 'last year', 0: 'this year', 1: 'next year' } };
-    \\    var autoShort = { second: { 0: 'now' }, minute: { 0: 'this minute' }, hour: { 0: 'this hour' }, day: { '-1': 'yesterday', 0: 'today', 1: 'tomorrow' }, week: { '-1': 'last wk.', 0: 'this wk.', 1: 'next wk.' }, month: { '-1': 'last mo.', 0: 'this mo.', 1: 'next mo.' }, quarter: { '-1': 'last qtr.', 0: 'this qtr.', 1: 'next qtr.' }, year: { '-1': 'last yr.', 0: 'this yr.', 1: 'next yr.' } };
-    \\    var unitOf = function (u) { u = String(u); if (u.charAt(u.length - 1) === 's') u = u.slice(0, -1); if (!long[u]) throw new RangeError('Invalid unit argument for format() \'' + u + '\''); return u; };
-    \\    var digits = function (n) { var p = String(Math.abs(n)).split('.'); p[0] = p[0].replace(/\B(?=(\d{3})+(?!\d))/g, ','); return p.join('.'); };
-    \\    var parts = function (self, value, unit) {
-    \\      var v = Number(value);
-    \\      if (!isFinite(v)) throw new RangeError('Invalid value: ' + value);
-    \\      var u = unitOf(unit), o = self.__o;
-    \\      if (o.numeric === 'auto') {
-    \\        var w = (o.style === 'long' ? autoLong : autoShort)[u][Object.is(v, -0) ? 0 : v];
-    \\        if (w !== undefined) return [{ type: 'literal', value: w }];
+    \\  // structuredClone (HTML §2.7.3 StructuredSerialize, within one realm):
+    \\  // primitives and BigInt, Boolean/Number/String objects, Date, RegExp,
+    \\  // ArrayBuffer and its views, Map, Set, Error, Blob and File, arrays and
+    \\  // plain objects (own enumerable string keys), cycles and shared
+    \\  // references kept; a function, a symbol, a node or another platform
+    \\  // object is a DataCloneError. (It had been JSON's round trip.)
+    \\  (function () {
+    \\    var tag = function (v) { return Object.prototype.toString.call(v).slice(8, -1); };
+    \\    var fail = function (what) { throw new DOMException(what + ' could not be cloned.', 'DataCloneError'); };
+    \\    var clone = function (v, memo) {
+    \\      if (v === null || (typeof v !== 'object' && typeof v !== 'function')) { if (typeof v === 'symbol') fail(String(v)); return v; }
+    \\      if (typeof v === 'function') fail('function ' + (v.name || ''));
+    \\      if (memo.has(v)) return memo.get(v);
+    \\      var out, t = tag(v), i;
+    \\      if (g.Node && v instanceof g.Node) fail('A node');
+    \\      switch (t) {
+    \\        case 'Boolean': case 'Number': case 'String': case 'BigInt': out = Object(v.valueOf()); memo.set(v, out); return out;
+    \\        case 'Date': out = new Date(v.getTime()); memo.set(v, out); return out;
+    \\        case 'RegExp': out = new RegExp(v.source, v.flags); memo.set(v, out); return out;
+    \\        case 'ArrayBuffer': out = v.slice(0); memo.set(v, out); return out;
+    \\        case 'DataView': out = new DataView(clone(v.buffer, memo), v.byteOffset, v.byteLength); memo.set(v, out); return out;
+    \\        case 'Map': out = new Map(); memo.set(v, out); v.forEach(function (val, k) { out.set(clone(k, memo), clone(val, memo)); }); return out;
+    \\        case 'Set': out = new Set(); memo.set(v, out); v.forEach(function (k) { out.add(clone(k, memo)); }); return out;
+    \\        case 'Error': { var C = { EvalError: EvalError, RangeError: RangeError, ReferenceError: ReferenceError, SyntaxError: SyntaxError, TypeError: TypeError, URIError: URIError }[v.name] || Error; out = new C(v.message); memo.set(v, out); if ('cause' in v) out.cause = clone(v.cause, memo); if (typeof v.stack === 'string') Object.defineProperty(out, 'stack', { value: v.stack, writable: true, configurable: true }); return out; }
+    \\        case 'Promise': case 'WeakMap': case 'WeakSet': case 'WeakRef': fail(t);
     \\      }
-    \\      var names = o.style === 'long' ? long : o.style === 'short' ? short : narrow;
-    \\      var name = names[u][Math.abs(v) === 1 ? 0 : 1], num = { type: 'integer', value: digits(v), unit: u };
-    \\      if (o.style !== 'narrow') name = ' ' + name;
-    \\      return v < 0 || Object.is(v, -0) ? [num, { type: 'literal', value: name + ' ago' }] : [{ type: 'literal', value: 'in ' }, num, { type: 'literal', value: name }];
+    \\      if (ArrayBuffer.isView(v)) { out = new v.constructor(clone(v.buffer, memo), v.byteOffset, v.length); memo.set(v, out); return out; }
+    \\      if (g.File && v instanceof g.File) { out = new g.File([v._p], v.name, { type: v.type, lastModified: v.lastModified }); memo.set(v, out); return out; }
+    \\      if (g.Blob && v instanceof g.Blob) { out = new g.Blob([v._p], { type: v.type }); memo.set(v, out); return out; }
+    \\      if (Array.isArray(v)) { out = new Array(v.length); memo.set(v, out); for (i in v) if (Object.prototype.hasOwnProperty.call(v, i)) out[i] = clone(v[i], memo); return out; }
+    \\      if (t !== 'Object' && t !== 'Arguments') fail(t);
+    \\      out = {}; memo.set(v, out);
+    \\      var ks = Object.keys(v); for (i = 0; i < ks.length; i++) out[ks[i]] = clone(v[ks[i]], memo);
+    \\      return out;
     \\    };
-    \\    var F = function RelativeTimeFormat(locales, options) {
-    \\      if (!(this instanceof F)) throw new TypeError("Constructor Intl.RelativeTimeFormat requires 'new'");
-    \\      var o = options || {}, style = o.style === undefined ? 'long' : String(o.style), numeric = o.numeric === undefined ? 'always' : String(o.numeric);
-    \\      if (style !== 'long' && style !== 'short' && style !== 'narrow') throw new RangeError('Value ' + style + ' out of range for Intl.RelativeTimeFormat options property style');
-    \\      if (numeric !== 'always' && numeric !== 'auto') throw new RangeError('Value ' + numeric + ' out of range for Intl.RelativeTimeFormat options property numeric');
-    \\      def(this, '__o', { style: style, numeric: numeric });
-    \\    };
-    \\    def(F.prototype, 'format', function (value, unit) { return parts(this, value, unit).map(function (p) { return p.value; }).join(''); });
-    \\    def(F.prototype, 'formatToParts', function (value, unit) { return parts(this, value, unit); });
-    \\    def(F.prototype, 'resolvedOptions', function () { return { locale: 'en', style: this.__o.style, numeric: this.__o.numeric, numberingSystem: 'latn' }; });
-    \\    def(F, 'supportedLocalesOf', function () { return ['en']; });
-    \\    return F;
+    \\    def(g, 'structuredClone', function structuredClone(v) { if (!arguments.length) throw new TypeError("Failed to execute 'structuredClone' on 'Window': 1 argument required, but only 0 present."); return (v === null || typeof v !== 'object') && typeof v !== 'function' && typeof v !== 'symbol' ? v : clone(v, new Map()); });
     \\  })();
-    \\  if (miss('Intl')) def(g, 'Intl', { DateTimeFormat: function () { return { format: function (d) { return String(d); }, resolvedOptions: function () { return { timeZone: 'UTC', locale: 'en' }; }, formatToParts: function () { return []; } }; }, NumberFormat: function () { return { format: function (n) { return String(n); }, resolvedOptions: function () { return { locale: 'en' }; }, formatToParts: function () { return []; } }; }, Collator: function () { return { compare: function (a, b) { return a < b ? -1 : a > b ? 1 : 0; } }; }, PluralRules: function () { return { select: function () { return 'other'; } }; }, RelativeTimeFormat: RTF, ListFormat: function () { return { format: function (l) { return l.join(', '); } }; }, Segmenter: function () { return { segment: function (s) { return [{ segment: s, index: 0 }]; } }; }, getCanonicalLocales: function (l) { return [].concat(l || []); }, supportedValuesOf: function () { return []; } });
+    \\  // Event interfaces a bundle constructs or tests with instanceof: each
+    \\  // an Event of its type with its init dictionary's members.
+    \\  var evIface = function (name, Base, fields) {
+    \\    if (!miss(name)) return;
+    \\    var C = function (type, init) { if (!(this instanceof C)) throw new TypeError("Failed to construct '" + name + "': Please use the 'new' operator"); if (!arguments.length) throw new TypeError("Failed to construct '" + name + "': 1 argument required, but only 0 present."); init = init || {}; var e = new Base(type, init); Object.setPrototypeOf(e, C.prototype); for (var k in fields) Object.defineProperty(e, k, { value: init[k] === undefined ? fields[k] : init[k], enumerable: true, configurable: true }); return e; };
+    \\    C.prototype = Object.create(Base.prototype, { constructor: { value: C, writable: true, configurable: true } });
+    \\    Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    \\    def(g, name, C);
+    \\  };
+    \\  evIface('ErrorEvent', Event, { message: '', filename: '', lineno: 0, colno: 0, error: undefined });
+    \\  evIface('PromiseRejectionEvent', Event, { promise: undefined, reason: undefined });
+    \\  evIface('PointerEvent', MouseEvent, { pointerId: 0, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0, pointerType: '', isPrimary: false });
+    \\  evIface('PageTransitionEvent', Event, { persisted: false });
+    \\  evIface('HashChangeEvent', Event, { oldURL: '', newURL: '' });
+    \\  evIface('PopStateEvent', Event, { state: null });
+    \\  evIface('ProgressEvent', Event, { lengthComputable: false, loaded: 0, total: 0 });
+    \\  evIface('StorageEvent', Event, { key: null, oldValue: null, newValue: null, url: '', storageArea: null });
+    \\  evIface('TouchEvent', UIEvent, { touches: [], targetTouches: [], changedTouches: [], altKey: false, metaKey: false, ctrlKey: false, shiftKey: false });
+    \\  evIface('SubmitEvent', Event, { submitter: null });
+    \\  evIface('AnimationEvent', Event, { animationName: '', elapsedTime: 0, pseudoElement: '' });
+    \\  evIface('TransitionEvent', Event, { propertyName: '', elapsedTime: 0, pseudoElement: '' });
+    \\  evIface('WheelEvent', MouseEvent, { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0 });
+    \\  evIface('DragEvent', MouseEvent, { dataTransfer: null });
+    \\  evIface('CloseEvent', Event, { wasClean: false, code: 0, reason: '' });
+    \\  // FileReader (File API §6) over the prelude's text Blobs: each read
+    \\  // settles as a task (`loadstart`, `progress`, `load`, `loadend`).
+    \\  if (miss('FileReader')) {
+    \\    var FR = function FileReader() { var t = new EventTarget(); Object.setPrototypeOf(t, FR.prototype); t.readyState = 0; t.result = null; t.error = null; t.onload = t.onloadend = t.onloadstart = t.onprogress = t.onerror = t.onabort = null; return t; };
+    \\    FR.prototype = Object.create(EventTarget.prototype, { constructor: { value: FR, writable: true, configurable: true } });
+    \\    FR.EMPTY = FR.prototype.EMPTY = 0; FR.LOADING = FR.prototype.LOADING = 1; FR.DONE = FR.prototype.DONE = 2;
+    \\    var frFire = function (r, type) { var ev = new g.ProgressEvent(type); var h = r['on' + type]; if (typeof h === 'function') h.call(r, ev); r.dispatchEvent(ev); };
+    \\    var frRead = function (how) { return function (blob) { if (!(blob instanceof g.Blob)) throw new TypeError("Failed to execute 'read' on 'FileReader': parameter 1 is not of type 'Blob'."); if (this.readyState === 1) throw new DOMException('The object is already busy reading Blobs.', 'InvalidStateError'); var r = this; r.readyState = 1; r.result = null; __postTask(function () { frFire(r, 'loadstart'); var text = blob._p; if (how === 'text') r.result = text; else if (how === 'buffer') r.result = new TextEncoder().encode(text).buffer; else if (how === 'binary') r.result = __bin(new TextEncoder().encode(text)); else r.result = 'data:' + (blob.type || 'application/octet-stream') + ';base64,' + btoa(__bin(new TextEncoder().encode(text))); r.readyState = 2; frFire(r, 'progress'); frFire(r, 'load'); frFire(r, 'loadend'); }); }; };
+    \\    var __bin = function (u) { var s = ''; for (var i = 0; i < u.length; i += 4096) s += String.fromCharCode.apply(null, u.subarray(i, i + 4096)); return s; };
+    \\    def(FR.prototype, 'readAsText', frRead('text'));
+    \\    def(FR.prototype, 'readAsArrayBuffer', frRead('buffer'));
+    \\    def(FR.prototype, 'readAsBinaryString', frRead('binary'));
+    \\    def(FR.prototype, 'readAsDataURL', frRead('url'));
+    \\    def(FR.prototype, 'abort', function abort() { this.readyState = 2; this.result = null; });
+    \\    def(g, 'FileReader', FR);
+    \\  }
+    \\  // Interfaces whose one object the window already has: named, so that
+    \\  // `location instanceof Location` holds and a bundle's check finds them.
+    \\  [['Location', 'location'], ['History', 'history'], ['Navigator', 'navigator'], ['Screen', 'screen'], ['Performance', 'performance'], ['Crypto', 'crypto'], ['VisualViewport', 'visualViewport'], ['CustomElementRegistry', 'customElements']].forEach(function (p) {
+    \\    if (!miss(p[0]) || !g[p[1]] || typeof g[p[1]] !== 'object') return;
+    \\    var C = function () { throw new TypeError('Illegal constructor'); };
+    \\    Object.defineProperty(C, 'name', { value: p[0] });
+    \\    var proto = Object.getPrototypeOf(g[p[1]]);
+    \\    if (proto === Object.prototype) { proto = Object.create(Object.prototype); Object.setPrototypeOf(g[p[1]], proto); }
+    \\    def(proto, 'constructor', C); Object.defineProperty(proto, Symbol.toStringTag, { value: p[0], configurable: true });
+    \\    C.prototype = proto;
+    \\    def(g, p[0], C);
+    \\  });
+    \\  // User timing (User Timing 3): marks and measures as entries, read by
+    \\  // `getEntries*` and delivered to PerformanceObservers of their type.
+    \\  (function (perf) {
+    \\    if (!perf || perf.__timing) return;
+    \\    def(perf, '__timing', true);
+    \\    var entries = [], observers = [];
+    \\    var PE = function PerformanceEntry() { throw new TypeError('Illegal constructor'); };
+    \\    def(PE.prototype, 'toJSON', function () { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, detail: this.detail }; });
+    \\    var mk = function (C, name, type, start, dur, detail) { var e = Object.create(C.prototype); e.name = name; e.entryType = type; e.startTime = start; e.duration = dur; e.detail = detail === undefined ? null : detail; return e; };
+    \\    var PM = function PerformanceMark(name, o) { o = o || {}; return mk(PM, String(name), 'mark', o.startTime === undefined ? perf.now() : +o.startTime, 0, o.detail); };
+    \\    PM.prototype = Object.create(PE.prototype, { constructor: { value: PM, writable: true, configurable: true } });
+    \\    var PMe = function PerformanceMeasure() { throw new TypeError('Illegal constructor'); };
+    \\    PMe.prototype = Object.create(PE.prototype, { constructor: { value: PMe, writable: true, configurable: true } });
+    \\    var notify = function (e) { observers.forEach(function (ob) { if (ob._types.indexOf(e.entryType) >= 0) { ob._q.push(e); if (!ob._sched) { ob._sched = true; __postTask(function () { ob._sched = false; var q = ob._q; ob._q = []; if (q.length) ob._cb(list(q), ob); }); } } }); };
+    \\    var list = function (q) { return { getEntries: function () { return q.slice(); }, getEntriesByType: function (t) { return q.filter(function (e) { return e.entryType === t; }); }, getEntriesByName: function (n, t) { return q.filter(function (e) { return e.name === n && (!t || e.entryType === t); }); } }; };
+    \\    var at = function (v) { if (v === undefined) return undefined; if (typeof v === 'number') return v; for (var i = entries.length - 1; i >= 0; i--) if (entries[i].entryType === 'mark' && entries[i].name === v) return entries[i].startTime; if (v in perf.timing) return 0; throw new DOMException("The mark '" + v + "' does not exist.", 'SyntaxError'); };
+    \\    def(perf, 'mark', function mark(name, o) { var e = new PM(name, o); entries.push(e); notify(e); return e; });
+    \\    def(perf, 'measure', function measure(name, a, b) { var start, end, detail; if (a && typeof a === 'object') { start = at(a.start); end = a.end !== undefined ? at(a.end) : a.duration !== undefined ? start + a.duration : undefined; detail = a.detail; } else { start = at(a); end = at(b); } if (start === undefined) start = 0; if (end === undefined) end = perf.now(); var e = mk(PMe, String(name), 'measure', start, end - start, detail); entries.push(e); notify(e); return e; });
+    \\    def(perf, 'getEntries', function getEntries() { return entries.slice(); });
+    \\    def(perf, 'getEntriesByType', function getEntriesByType(t) { return entries.filter(function (e) { return e.entryType === t; }); });
+    \\    def(perf, 'getEntriesByName', function getEntriesByName(n, t) { return entries.filter(function (e) { return e.name === n && (!t || e.entryType === t); }); });
+    \\    def(perf, 'clearMarks', function clearMarks(n) { entries = entries.filter(function (e) { return e.entryType !== 'mark' || (n !== undefined && e.name !== n); }); });
+    \\    def(perf, 'clearMeasures', function clearMeasures(n) { entries = entries.filter(function (e) { return e.entryType !== 'measure' || (n !== undefined && e.name !== n); }); });
+    \\    var PO = function PerformanceObserver(cb) { if (typeof cb !== 'function') throw new TypeError("Failed to construct 'PerformanceObserver': The callback provided as parameter 1 is not a function."); this._cb = cb; this._types = []; this._q = []; this._sched = false; };
+    \\    def(PO.prototype, 'observe', function observe(o) { o = o || {}; var ts = o.entryTypes ? o.entryTypes.slice() : o.type ? [o.type] : []; var self = this; ts.forEach(function (t) { if (self._types.indexOf(t) < 0) self._types.push(t); }); if (observers.indexOf(this) < 0) observers.push(this); if (o.buffered) entries.forEach(function (e) { if (self._types.indexOf(e.entryType) >= 0) notify(e); }); });
+    \\    def(PO.prototype, 'disconnect', function disconnect() { var i = observers.indexOf(this); if (i >= 0) observers.splice(i, 1); this._q = []; });
+    \\    def(PO.prototype, 'takeRecords', function takeRecords() { var q = this._q; this._q = []; return q; });
+    \\    PO.supportedEntryTypes = Object.freeze(['mark', 'measure']);
+    \\    def(g, 'PerformanceObserver', PO); def(g, 'PerformanceEntry', PE); def(g, 'PerformanceMark', PM); def(g, 'PerformanceMeasure', PMe);
+    \\  })(g.performance);
+    \\  // crypto.subtle.digest (WebCrypto §14.3.5) is std's SHA family; the
+    \\  // rest of SubtleCrypto (keys, signing, ciphers) is not built and says
+    \\  // so by rejecting with NotSupportedError.
+    \\  if (g.crypto && g.crypto.subtle && !g.crypto.subtle.__real) {
+    \\    var sub = {}, nope = function (k) { return function () { return Promise.reject(new DOMException('SubtleCrypto.' + k + ' is not supported in this browser', 'NotSupportedError')); }; };
+    \\    ['encrypt', 'decrypt', 'sign', 'verify', 'generateKey', 'deriveKey', 'deriveBits', 'importKey', 'exportKey', 'wrapKey', 'unwrapKey'].forEach(function (k) { def(sub, k, nope(k)); });
+    \\    def(sub, 'digest', function digest(alg, data) { try { var name = String(typeof alg === 'object' && alg ? alg.name : alg).toUpperCase(); var u = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null; if (!u) throw new TypeError("Failed to execute 'digest' on 'SubtleCrypto': parameter 2 is not of type 'BufferSource'."); return Promise.resolve(__u8(__digest(name, u)).buffer); } catch (e) { return Promise.reject(e); } });
+    \\    def(sub, '__real', true);
+    \\    def(g.crypto, 'subtle', sub);
+    \\  }
+    \\  // matchMedia (CSSOM View §4.2): the query against the viewport now,
+    \\  // read when asked (`__mediaMatches`, the style engine's own media
+    \\  // queries); a listener hears nothing yet (the viewport rarely changes).
+    \\  if (typeof __mediaMatches === 'function') {
+    \\    var MQL = function MediaQueryList() { throw new TypeError('Illegal constructor'); };
+    \\    MQL.prototype = Object.create(EventTarget.prototype, { constructor: { value: MQL, writable: true, configurable: true } });
+    \\    Object.defineProperty(MQL.prototype, 'matches', { configurable: true, enumerable: true, get: function () { return __mediaMatches(this.media); } });
+    \\    def(MQL.prototype, 'addListener', function addListener(f) { this.addEventListener('change', f); });
+    \\    def(MQL.prototype, 'removeListener', function removeListener(f) { this.removeEventListener('change', f); });
+    \\    def(g, 'MediaQueryList', MQL);
+    \\    def(g, 'matchMedia', function matchMedia(q) { if (!arguments.length) throw new TypeError("Failed to execute 'matchMedia' on 'Window': 1 argument required, but only 0 present."); var m = new EventTarget(); Object.setPrototypeOf(m, MQL.prototype); Object.defineProperty(m, 'media', { value: String(q), enumerable: true }); m.onchange = null; return m; });
+    \\  }
     \\})();
 ;
 
