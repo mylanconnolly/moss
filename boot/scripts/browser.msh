@@ -12,7 +12,12 @@
 # State: { tabs: [{ id, url, title, state, code, hover, nav, back, node,
 # fwd, skip, here_back, here_fwd, step, step_nav, exact, insecure }], active: the shown tab's id, next: the next tab number,
 # bookmarks: [{ url, title }], show: "" | "bookmarks" | "site", finding,
-# find, find_nav, fgen (the find field's number), zoom, note }. A tab's address field follows its `url`
+# find, find_nav, fgen (the find field's number), zoom, note, omni (the
+# address being typed and its suggestions, below), urev (the address
+# field's revision: a change puts the page's URL back in it), history
+# and hseq (the history read once at open, and its last visit's number),
+# settings (the user's, below), sgen, snote }. A tab's `warn` is a
+# navigation held at the known-bad sites' warning. A tab's address field follows its `url`
 # (`follow: true`: the field takes the URL the page reports unless the
 # person is typing there); `nav` is a nonce that makes the page reload the same URL;
 # `back`/`fwd` are its history, `skip` marks a history move so the URL
@@ -46,7 +51,7 @@ let home = (load-home)
 # `node` is the fabric node that hosts the tab's page, `exit` the node
 # whose network its fetches leave through (0: this machine, for both).
 def new-tab [id, url, node, exit] {
-  { id: $id, url: $url, title: "", state: (match $url { "" => "empty"; _ => "loading" }), code: 0, hover: "", nav: 0, back: [], fwd: [], skip: false, here_back: 0, here_fwd: 0, step: 0, step_nav: 0, node: $node, exit: $exit, exact: false, insecure: "" }
+  { id: $id, url: $url, title: "", state: (match $url { "" => "empty"; _ => "loading" }), code: 0, hover: "", nav: 0, back: [], fwd: [], skip: false, here_back: 0, here_fwd: 0, step: 0, step_nav: 0, node: $node, exit: $exit, exact: false, insecure: "", warn: nothing, said: "" }
 }
 
 # The policy's default node for a key (`render`, `exit`), else this
@@ -88,6 +93,11 @@ def set-tab [state, id, changes] {
 # Close the tab at `index` (the strip's close glyph, or the menu's item
 # for the one shown). The one shown goes to its neighbour, the next if
 # there is one, else the one before.
+def set-https [state, mode] {
+  log ("browser: HTTPS mode is " + $mode)
+  keep-settings $state { https: $mode }
+}
+
 def close-tab [state, index] {
   match ((len $state.tabs) < 2) {
     true => $state
@@ -128,10 +138,60 @@ def explicit-http [url] {
 }
 
 # Navigate the active tab to a URL the user chose: the page it shows
-# joins the back list, and forward is forgotten.
-def go [state, url] {
+# joins the back list, and forward is forgotten. `exact`: the user wrote
+# `http://` out (typed it, or a bookmark of one): loaded as asked. A
+# host the known-bad sites seam answers for is held at its warning
+# instead (the tab's `warn`); the page is not asked to load it.
+def go [state, url, exact] {
   let cur = (active-tab $state)
-  set-tab $state $cur.id { url: (normalize $url), exact: (explicit-http $url), nav: ($cur.nav + 1), state: "loading", hover: "", back: ($cur.back + [$cur.url]), fwd: [], skip: false, here_back: 0, here_fwd: 0 }
+  # The field takes the address gone to at once (`urev`), even one the
+  # tab already had: what was typed in it is done with.
+  let st = ((close-omni $state) | merge { urev: ($state.urev + 1) })
+  let to = (normalize $url)
+  match (known-bad $to) {
+    nothing => (set-tab $st $cur.id { url: $to, exact: $exact, nav: ($cur.nav + 1), state: "loading", hover: "", back: ($cur.back + [$cur.url]), fwd: [], skip: false, here_back: 0, here_fwd: 0, warn: nothing })
+    $v => {
+      log ("browser: " + $v.host + " is listed (" + $v.why + ", " + $v.list + "); the warning is shown, nothing loaded")
+      set-tab $st $cur.id { warn: { url: $to, exact: $exact, host: $v.host, why: $v.why, list: $v.list } }
+    }
+  }
+}
+
+# The known-bad sites seam. Another domain is being built to answer "is
+# this URL listed" (ROADMAP Open, "Known bad sites": a list service the
+# browser asks over a channel, lookups on the machine). Until it is
+# joined, `known-bad` asks only `known-bad-test`, a fixed list of names
+# under the reserved `.test` domain (no real site can have one), which
+# the browser drill navigates to. The join replaces the body of
+# `known-bad` with the service's question; its answer is nothing, or
+# `{ host, why, list }`, and `warning-view` shows it.
+def known-bad [url] {
+  let host = (url-shown $url).host
+  match ((known-bad-test) | find (fn [e] { $e.host == $host })) {
+    nothing => nothing
+    $e => { host: $host, why: $e.why, list: $e.list }
+  }
+}
+
+def known-bad-test [] {
+  [{ host: "phish.moss.test", why: "phishing", list: "the built-in test list" }]
+}
+
+# The warning a held navigation shows in the page's place: what the
+# list says and where it came from, Go Back (the default, the tab
+# stays where it was) and Continue (loads it, said in the log).
+def warning-view [tab] {
+  let w = $tab.warn
+  { kind: "column", grow: true, gap: 12, children: [
+      { kind: "row", gap: 8, children: [{ kind: "icon", name: "warning", size: 32 } { kind: "label", role: "title", text: ("This site is reported as " + $w.why) }] }
+      { kind: "label", wrap: true, text: ($w.host + " is on " + $w.list + " of sites reported for " + $w.why + ". A page there may try to take your passwords or other details, or harm this machine. Nothing has been loaded from it.") }
+      { kind: "label", wrap: true, muted: true, text: $w.url }
+      { kind: "row", gap: 8, children: [
+          { kind: "button", id: "warn-back", label: "Go Back", variant: "primary" }
+          { kind: "button", id: "warn-go", label: "Continue to the site anyway", variant: "danger" }
+        ] }
+      { kind: "column", grow: true, children: [] }
+    ] }
 }
 
 # A page's URL, as it reports it: how it came is the code's low byte
@@ -141,27 +201,42 @@ def go [state, url] {
 # there. Until 2026-12-14 every report was a new entry, and the page
 # leaf loaded the ones it had not seen the page settle on (app.html's
 # pushState then back, for ever).
-def on-url [state, ev] {
+def on-url [before, ev] {
+  let state = (say-who $before $ev.id $ev.text ($ev.code % 256))
   let t = ($state.tabs | find (fn [t] { $t.id == $ev.id }))
   match ($ev.code % 256) {
-    1 => {
-      note-history $ev.text
-      set-tab $state $ev.id { url: $ev.text, back: ($t.back + [$t.url]), fwd: [], here_back: ($t.here_back + 1), here_fwd: 0, skip: false }
-    }
+    1 => (set-tab $state $ev.id { url: $ev.text, back: ($t.back + [$t.url]), fwd: [], here_back: ($t.here_back + 1), here_fwd: 0, skip: false })
     2 => (set-tab $state $ev.id { url: $ev.text })
     3 => (step-to $state $t $ev.text (($ev.code / 256) - $t.here_back))
     _ => (match ($t.url == $ev.text) {
         # The same URL reported again (a failed load reports it on
         # every retry) changes nothing.
         true => (set-tab $state $ev.id { skip: false, here_back: 0, here_fwd: 0 })
-        _ => {
-          note-history $ev.text
-          match $t.skip {
+        _ => (match $t.skip {
             true => (set-tab $state $ev.id { url: $ev.text, skip: false, here_back: 0, here_fwd: 0 })
             _ => (set-tab $state $ev.id { url: $ev.text, back: ($t.back + [$t.url]), fwd: [], here_back: 0, here_fwd: 0 })
-          }
-        }
+          })
       })
+  }
+}
+
+# A tab's address reported for the first time since it changed (`said`):
+# who it talks to, in the log, as the cue and the address at rest show
+# it; and, for a document loaded or an entry pushed (`how` 0 or 1), a
+# visit in the history. Until 2026-12-17 a visit was noted only when the
+# reported URL differed from the tab's, which an address typed (and so
+# already the tab's) never did: the history held the pages reached by
+# links and redirects, and none of those typed.
+def say-who [state, id, url, how] {
+  let t = ($state.tabs | find (fn [x] { $x.id == $id }))
+  match ($t.said == $url) {
+    true => $state
+    _ => {
+      let s = (url-shown $url)
+      log ("browser: " + $id + " is " + $s.host + " (" + $s.site + ", " + $s.cue + (match $s.userinfo { "" => ""; $u => (", user name " + $u + " hidden") }) + (match $s.idn { "none" => ""; $i => (", " + $i) }) + ")")
+      let st = (match ($how < 2) { true => (remember $state $url); _ => $state })
+      set-tab $st $id { said: $url }
+    }
   }
 }
 
@@ -262,20 +337,34 @@ def ruled-by-policy [policy, origin] {
   (in-list (list-of $policy "deny") $origin) or (in-list (list-of $policy "allow") $origin)
 }
 
-# The HTTPS mode, read here and nowhere else: the administrator's
-# `https` ("upgrade", "strict" or "off"), else `upgrade`. There are no
-# browser settings yet; when there are, the mode is one of them.
-def https-mode [policy] {
-  match (field-or $policy "https" "upgrade") {
+# The HTTPS mode, read here and nowhere else: the user's setting
+# (Settings, Privacy and security), else the administrator's `https`
+# ("upgrade", "strict" or "off") in conf/app/web.msh, else `upgrade`.
+def https-mode [policy, settings] {
+  let chosen = (match (field-or $settings "https" "") {
+      "" => (field-or $policy "https" "upgrade")
+      $m => $m
+    })
+  match $chosen {
     "strict" => "strict"
     "off" => "off"
     _ => "upgrade"
   }
 }
 
-def scripts-for [policy, noscript, url] {
+# Whether sites run scripts when no list names them: the user's setting,
+# else the administrator's `scripts`, else on.
+def scripts-default [policy, settings] {
+  let chosen = (match (field-or $settings "scripts" "") {
+      "" => (field-or $policy "scripts" "on")
+      $m => $m
+    })
+  match $chosen { "off" => false; _ => true }
+}
+
+def scripts-for [policy, settings, noscript, url] {
   let origin = (origin-of $url)
-  let default_on = (match (field-or $policy "scripts" "on") { "off" => false; _ => true })
+  let default_on = (scripts-default $policy $settings)
   match (in-list (list-of $policy "deny") $origin) {
     true => false
     _ => (match (in-list (list-of $policy "allow") $origin) {
@@ -285,30 +374,82 @@ def scripts-for [policy, noscript, url] {
   }
 }
 
-def note-history [url] {
-  let old = (match (cat "history.msh") { ok $t => $t; _ => "" })
-  save "history.msh" ($old + $url + "\n")
+# The history: history.msh in this app's folder, a line a visit (the
+# URL alone, as the file always had) and a line for a title learned
+# after its visit (`history-line`). It is read once, when the window
+# opens (`history-read`: a row a page, the most frecent first, at most
+# a thousand), and written down to its rows when the file has grown to
+# twice that many lines; from then on each visit appends its line and
+# updates the rows in memory, which the suggestions are made from.
+def load-history [] {
+  match (cat "history.msh") {
+    ok $text => {
+      let r = (history-read $text)
+      if $r.lines > 2000 {
+        match (save "history.msh" (history-write $r.entries)) {
+          ok _ => { log ("browser: history written down to " + (str (len $r.entries)) + " pages from " + (str $r.lines) + " lines") }
+          err $e => { log ("browser: history not written down: " + $e) }
+        }
+      }
+      $r
+    }
+    _ => { entries: [], lines: 0 }
+  }
+}
+
+def remember [state, url] {
+  match (append "history.msh" (history-line $url "" 1)) {
+    _ => ""
+  }
+  let seq = ($state.hseq + 1)
+  let hist = (match ($state.history | any (fn [h] { $h.url == $url })) {
+      true => ($state.history | map (fn [h] { match ($h.url == $url) { true => ($h | merge { visits: ($h.visits + 1), last: $seq }); _ => $h } }))
+      _ => ([{ url: $url, title: "", visits: 1, last: $seq }] + $state.history)
+    })
+  $state | merge { history: ([] + $hist), hseq: $seq }
+}
+
+# A page's title, for its row in the history (and the file, its visit
+# count 0: a title is not a visit).
+def remember-title [state, id, title] {
+  let t = ($state.tabs | find (fn [x] { $x.id == $id }))
+  match (($title == "") or ($t.url == "")) {
+    true => $state
+    _ => (match ($state.history | any (fn [h] { $h.url == $t.url and $h.title == $title })) {
+        true => $state
+        _ => {
+          match (append "history.msh" (history-line $t.url $title 0)) {
+            _ => ""
+          }
+          $state | merge { history: ([] + ($state.history | map (fn [h] { match ($h.url == $t.url) { true => ($h | merge { title: $title }); _ => $h } }))) }
+        }
+      })
+  }
 }
 
 # The line under the page: where a link goes while the pointer is on
 # it, else how the page stands and the window's last word (a find's
 # count, a bookmark), joined as the other apps join theirs.
+# What the connection is, in words: the cue's glyph said plainly.
+def connection-words [url] {
+  let s = (url-shown $url)
+  let said = (match $s.cue {
+      "secure" => "Secure connection"
+      "insecure" => "Not secure: plain http, what you type can be read on the way"
+      "exception" => "A certificate accepted by exception"
+      "file" => "A file on this machine"
+      _ => ""
+    })
+  match $s.userinfo {
+    "" => $said
+    $u => ("The address carried the user name " + $u + " before the site, " + $s.site + " · " + $said)
+  }
+}
+
 def status-line [state, tab] {
-  let verdict = (match $tab.state {
-      "loading" => "Loading…"
-      "empty" => "Type an address and press Enter"
-      # A page loaded over http because its https try failed says so
-      # in plain words: the fallback is never silent.
-      "done" => (match $tab.insecure {
-          "" => (match ($tab.url | split "https://" | len) {
-              2 => "Secure connection"
-              _ => "Not secure (http)"
-            })
-          $host => ($host + " has no working HTTPS; loaded without it")
-        })
-      "failed" => ("Could not load the page (" + (str $tab.code) + ")")
-      "crashed" => "The page crashed; reload to try again"
-      _ => $tab.state
+  let verdict = (match ($tab.warn != nothing) {
+      true => ("Not loaded: " + $tab.warn.host + " is reported as " + $tab.warn.why)
+      _ => (tab-verdict $tab)
     })
   match $tab.hover {
     "" => (match $state.note {
@@ -316,6 +457,22 @@ def status-line [state, tab] {
         _ => ($verdict + " · " + $state.note)
       })
     _ => $tab.hover
+  }
+}
+
+def tab-verdict [tab] {
+  match $tab.state {
+    "loading" => "Loading…"
+    "empty" => "Type an address and press Enter"
+    # A page loaded over http because its https try failed says so
+    # in plain words: the fallback is never silent.
+    "done" => (match $tab.insecure {
+        "" => (connection-words $tab.url)
+        $host => ($host + " has no working HTTPS; loaded without it: not secure")
+      })
+    "failed" => ("Could not load the page (" + (str $tab.code) + ")")
+    "crashed" => "The page crashed; reload to try again"
+    _ => $tab.state
   }
 }
 
@@ -442,7 +599,7 @@ def on-transfer [state, ev] {
 def site-panel [state, tab] {
   let info = (page-info $tab.id)
   let origin = ($tab.url | split "/" | first 3 | join "/")
-  let on = (scripts-for $state.policy $state.noscript $tab.url)
+  let on = (scripts-for $state.policy $state.settings $state.noscript $tab.url)
   let user_off = (in-list $state.noscript $origin)
   let ruled = (ruled-by-policy $state.policy $origin)
   { kind: "section", title: "Site", children: [
@@ -464,6 +621,366 @@ def site-panel [state, tab] {
     ] }
 }
 
+# Search engines. Presets with their public query URLs (`%s` is where
+# the words go), and the user's own, added in Settings (https and one
+# `%s`: `search-engine-check`). A keyword before the words searches
+# with that engine (`w moss` asks Wikipedia). The default is the user's
+# choice, else the administrator's `search` in conf/app/web.msh (a
+# preset's id), else DuckDuckGo, which Settings says was not chosen.
+def presets [] {
+  [
+    { id: "kagi", name: "Kagi", template: "https://kagi.com/search?q=%s", keyword: "k" }
+    { id: "duckduckgo", name: "DuckDuckGo", template: "https://duckduckgo.com/?q=%s", keyword: "d" }
+    { id: "brave", name: "Brave Search", template: "https://search.brave.com/search?q=%s", keyword: "b" }
+    { id: "startpage", name: "Startpage", template: "https://www.startpage.com/do/search?q=%s", keyword: "s" }
+    { id: "google", name: "Google", template: "https://www.google.com/search?q=%s", keyword: "g" }
+    { id: "bing", name: "Bing", template: "https://www.bing.com/search?q=%s", keyword: "bing" }
+    { id: "ecosia", name: "Ecosia", template: "https://www.ecosia.org/search?q=%s", keyword: "e" }
+    { id: "qwant", name: "Qwant", template: "https://www.qwant.com/?q=%s", keyword: "q" }
+    { id: "wikipedia", name: "Wikipedia", template: "https://en.wikipedia.org/wiki/Special:Search?search=%s", keyword: "w" }
+  ]
+}
+
+def all-engines [settings] {
+  [] + (presets) + (field-or $settings "engines" [])
+}
+
+def engine-id [settings, policy] {
+  match (field-or $settings "engine" "") {
+    "" => (field-or $policy "search" "duckduckgo")
+    $id => $id
+  }
+}
+
+def engine-of [settings, policy] {
+  let id = (engine-id $settings $policy)
+  match ((all-engines $settings) | find (fn [e] { $e.id == $id })) {
+    nothing => ((presets) | find (fn [e] { $e.id == "duckduckgo" }))
+    $e => $e
+  }
+}
+
+# A keyword and its words (`w moss`): the engine and the words, or
+# nothing.
+def keyword-search [settings, typed] {
+  let words = ([] + ($typed | split " " | filter (fn [w] { $w != "" })))
+  match ((len $words) > 1) {
+    true => {
+      let k = ($words | first 1 | join "")
+      match ((all-engines $settings) | find (fn [e] { $e.keyword == $k })) {
+        nothing => nothing
+        $e => { engine: $e, query: ($words | last ((len $words) - 1) | join " ") }
+      }
+    }
+    _ => nothing
+  }
+}
+
+# The browser's settings: settings.msh in this app's folder, a record
+# of what the user chose ({ engine, engines, https, scripts }; an empty
+# word is "not chosen", and the administrator's default or the
+# browser's own applies). Each change is kept at once and takes effect
+# at once: the next search, the next load.
+def load-settings [] {
+  let blank = { engine: "", engines: [], https: "", scripts: "" }
+  match (cat "settings.msh") {
+    ok $text => (match ($text | from-data) {
+        ok $v => ($blank | merge $v)
+        _ => $blank
+      })
+    _ => $blank
+  }
+}
+
+def keep-settings [state, changes] {
+  let s = ($state.settings | merge $changes)
+  match (save "settings.msh" (to-data $s)) {
+    ok _ => ""
+    err $e => { log ("browser: settings not kept: " + $e) }
+  }
+  $state | merge { settings: $s }
+}
+
+# The address being typed (`omni`): what was there when typing began
+# (`base`, which the field keeps while the page reports others), the
+# rows under the field, the one chosen with the arrows (-1: none, Enter
+# takes the text), and the inline completion of the first page found.
+def omni-closed [] {
+  { open: false, base: "", typed: "", rows: [], sel: -1, complete: "", complete_url: "" }
+}
+
+def close-omni [state] {
+  match $state.omni.open {
+    true => ($state | merge { omni: (omni-closed) })
+    _ => $state
+  }
+}
+
+# Every event a person causes that is not the address's own closes the
+# suggestions; a page's or a download's news does not.
+def omni-settle [state, ev] {
+  let mine = (match $ev.id {
+      "go" => true
+      "omni" => true
+      "omni-cancel" => true
+      "omni-leave" => true
+      _ => (match ($ev.id | split "-") { ["url", $_] => true; _ => false })
+    })
+  let news = ($ev | keys | any (fn [k] { $k == "kind" }))
+  match ($mine or $news or (not $state.omni.open)) {
+    true => $state
+    _ => (close-omni $state)
+  }
+}
+
+def search-row [engine, query] {
+  { go: (url-search $engine.template $query), exact: false, icon: "magnifying-glass", text: ("Search " + $engine.name + " for “" + $query + "”") }
+}
+
+# What was typed, and the rows for it. The first is what Enter does with
+# the text by `url-typed`'s rule: a search with the engine, or the
+# address; for a single word both, the search first and the address on
+# this network beside it, never one chosen silently. Then the history's
+# pages and the bookmarks that match (`url-suggest`), the first of which
+# may complete the typing inline. Nothing is sent anywhere while
+# typing: the rows are made from what this window holds.
+def omni-for [state, typed, base] {
+  match ($typed == "") {
+    true => (close-omni $state)
+    _ => {
+      let eng = (engine-of $state.settings $state.policy)
+      let kw = (keyword-search $state.settings $typed)
+      let g = (url-typed $typed)
+      let lead = (match $kw {
+          nothing => (match $g.kind {
+              "url" => [{ go: $g.url, exact: (explicit-http $typed), icon: "globe", text: ("Go to " + $g.url) }]
+              "both" => [(search-row $eng $g.query) { go: $g.url, exact: false, icon: "globe", text: ("Go to the site " + $g.url + " on this network") }]
+              "search" => [(search-row $eng $g.query)]
+              _ => []
+            })
+          $k => [(search-row $k.engine $k.query)]
+        })
+      let found = (url-suggest $typed $state.history $state.bookmarks 6)
+      let pages = ([] + ($found | map (fn [f] { { go: $f.url, exact: (explicit-http $f.url), icon: (match $f.from { "bookmark" => "bookmark-simple"; _ => "arrow-clockwise" }), text: (match $f.title { "" => $f.url; $t => ($t + " — " + $f.url) }) } })))
+      let numbered = (([] + $lead + $pages) | reduce { i: 0, rows: [] } { { i: ($acc.i + 1), rows: ($acc.rows + [($it | merge { id: ("s" + (str $acc.i)) })]) } })
+      let top = ([] + ($found | first 1))
+      let completes = (($kw == nothing) and ((len $top) == 1))
+      $state | merge { omni: { open: true, base: $base, typed: $typed, rows: $numbered.rows, sel: -1, complete: (match $completes { true => ($top | map { $it.complete } | join ""); _ => "" }), complete_url: (match $completes { true => ($top | map { $it.complete_url } | join ""); _ => "" }) } }
+    }
+  }
+}
+
+# The address field's own event (`live`): what is typed is the text less
+# a completion's selection.
+def omni-typed [state, ev] {
+  let cur = (active-tab $state)
+  let fid = ("url-" + $cur.id)
+  let car = (field-or $ev.carets $fid { before: "", selected: "", after: "" })
+  let base = (match $state.omni.open { true => $state.omni.base; _ => $cur.url })
+  omni-for ($state | merge { note: "" }) ($car.before + $car.after) $base
+}
+
+def go-row [state, row] {
+  match ($state.omni.rows | find (fn [r] { $r.id == $row })) {
+    nothing => $state
+    $r => {
+      log ("browser: suggestion " + $row + " taken: " + $r.go)
+      go $state $r.go $r.exact
+    }
+  }
+}
+
+# Enter with no row chosen: the text by `url-typed`'s rule (a keyword's
+# engine first), or the inline completion's page when the text is it.
+def go-typed [state, typed] {
+  match (($state.omni.complete != "") and ($typed == $state.omni.complete)) {
+    true => {
+      log ("browser: completed to " + $state.omni.complete_url)
+      go $state $state.omni.complete_url (explicit-http $state.omni.complete_url)
+    }
+    _ => (match (keyword-search $state.settings $typed) {
+        nothing => {
+          let g = (url-typed $typed)
+          match $g.kind {
+            "url" => (go $state $g.url (explicit-http $typed))
+            "nothing" => (close-omni $state)
+            _ => {
+              let eng = (engine-of $state.settings $state.policy)
+              log ("browser: search " + $eng.name + " for " + $g.query)
+              go $state (url-search $eng.template $g.query) false
+            }
+          }
+        }
+        $k => {
+          log ("browser: search " + $k.engine.name + " (keyword " + $k.engine.keyword + ") for " + $k.query)
+          go $state (url-search $k.engine.template $k.query) false
+        }
+      })
+  }
+}
+
+# The address at rest, as `url-shown` has it: from its scheme, its
+# registrable domain in the text's ink and the rest muted.
+def rest-of [tab] {
+  match $tab.url {
+    "" => ({ text: "" })
+    _ => {
+      let s = (url-shown $tab.url)
+      ({ text: $s.text, strong: [$s.strong_from, $s.strong_to] })
+    }
+  }
+}
+
+# The cue at the address's start: what the connection is, as a glyph
+# (never a colour alone; its label is its name), the Site panel when
+# pressed. The words are the line under the page's (`status-line`): a
+# cue that grew to "Not secure" pushed the title row under itself at
+# 1.5x, and the window, sized when it opened, overflowed.
+def cue-button [state, tab] {
+  let quiet = { kind: "button", id: "site", variant: "quiet", icon_only: true }
+  match ($state.show == "settings") {
+    true => ($quiet | merge { label: "Settings", icon: "gear-six" })
+    _ => (match ($tab.warn != nothing) {
+        true => ($quiet | merge { label: "Reported site", icon: "warning" })
+        _ => {
+          let s = (url-shown $tab.url)
+          match ($s.userinfo != "") {
+            true => ($quiet | merge { label: "User name in address", icon: "warning" })
+            _ => (match $s.cue {
+                "secure" => ($quiet | merge { label: "Secure connection", icon: "lock-simple" })
+                "insecure" => ($quiet | merge { label: "Not secure", icon: "warning" })
+                "exception" => ($quiet | merge { label: "Certificate exception", icon: "warning" })
+                "file" => ($quiet | merge { label: "File", icon: "file-text" })
+                "internal" => ($quiet | merge { label: "Web", icon: "moss" })
+                _ => ($quiet | merge { label: "Site", icon: "info" })
+              })
+          }
+        }
+      })
+  }
+}
+
+def template-words [why] {
+  match $why {
+    "not_https" => "The query URL must start with https://, so the words are not sent in the clear."
+    "no_placeholder" => "Put %s in the query URL where the words go."
+    "more_than_one_placeholder" => "The query URL may have only one %s."
+    "no_host" => "The query URL needs a site's name, with no %s or user name in it."
+    _ => "That query URL is too long."
+  }
+}
+
+def add-engine [state, name, key, url] {
+  match (($name == "") or ((len ($key | split " ")) > 1)) {
+    true => ($state | merge { snote: "Give the engine a name, and a keyword of one word or none." })
+    _ => (match (search-engine-check $url) {
+        err $why => ($state | merge { snote: (template-words $why) })
+        ok $t => (match ((all-engines $state.settings) | any (fn [e] { ($e.name == $name) or (($key != "") and ($e.keyword == $key)) })) {
+            true => ($state | merge { snote: "There is an engine of that name or keyword already." })
+            _ => {
+              let id = ("custom-" + $name)
+              let st = (keep-settings $state { engines: ([] + (field-or $state.settings "engines" []) + [{ id: $id, name: $name, template: $t, keyword: $key }]), engine: $id })
+              log ("browser: search engine " + $name + " added and made the default")
+              $st | merge { sgen: ($state.sgen + 1), snote: ("Added " + $name + "; searches go to it now.") }
+            }
+          })
+      })
+  }
+}
+
+def https-words [mode] {
+  match $mode {
+    "strict" => "HTTPS only: every http:// address, even one written out, is tried over https first."
+    "off" => "Off: addresses load as they are written."
+    _ => "HTTPS first: an http:// address is tried over https, and loaded without it only when that fails, said in the line under the page. An http:// written out loads as asked."
+  }
+}
+
+def version-words [] {
+  match (build-info) {
+    ok $t => (match ($t | from-data) {
+        ok $b => (", build " + (field-or $b "version" "unknown"))
+        _ => ""
+      })
+    _ => ""
+  }
+}
+
+# Settings: a pane of the window in the page's place (File > Settings…),
+# this window's own chrome. Not a page: a page that showed them would
+# need a way to reach this window's state, which no page has.
+def settings-view [state] {
+  let eng = (engine-of $state.settings $state.policy)
+  let chosen = ((field-or $state.settings "engine" "") != "")
+  let admin = (field-or $state.policy "search" "")
+  let custom = (eng-custom $state.settings $eng.id)
+  let mode = (https-mode $state.policy $state.settings)
+  let g = (str $state.sgen)
+  let which = (match $chosen {
+      true => "."
+      _ => (match $admin {
+          "" => ", the browser's default: no engine has been chosen. Choose one below."
+          _ => ", the administrator's default."
+        })
+    })
+  { kind: "column", gap: 12, children: [
+      { kind: "section", title: "Search", children: ([
+            { kind: "label", wrap: true, text: ("Words typed in the address bar are searched with " + $eng.name + $which) }
+            { kind: "list", id: "engines", key: "engines", lines: 5, fit: true, pick: true, selected: $eng.id, cols: [{ title: "Engine", w: 3 } { title: "Keyword", w: 1 } { title: "Query", w: 7 }], rows: ((all-engines $state.settings) | map (fn [e] { { id: $e.id, cells: [$e.name, $e.keyword, $e.template] } })) }
+          ] + (match $custom {
+              true => [{ kind: "button", id: "engine-remove", label: ("Remove " + $eng.name) }]
+              _ => []
+            }) + [
+            { kind: "label", muted: true, wrap: true, text: "A keyword before the words searches with that engine: “w moss” asks Wikipedia." }
+            { kind: "row", gap: 6, children: [
+                { kind: "field", id: ("engine-name-" + $g), flex: 2, label: "Name" }
+                { kind: "field", id: ("engine-key-" + $g), flex: 1, label: "Keyword" }
+                { kind: "field", id: ("engine-url-" + $g), flex: 5, label: "Query URL, %s for the words", submit: "engine-add" }
+              ] }
+            { kind: "row", gap: 8, children: [{ kind: "button", id: "engine-add", label: "Add Engine" } { kind: "label", flex: 1, wrap: true, muted: true, text: $state.snote }] }
+            { kind: "label", wrap: true, muted: true, text: "Suggestions under the address come from this window's history and bookmarks. Nothing typed there is sent anywhere until Enter is pressed: asking a search engine for suggestions as you type would send it every letter, and is not offered." }
+          ]) }
+      { kind: "section", title: "Privacy and security", children: [
+          { kind: "row", gap: 6, children: [
+              { kind: "label", text: "Connections" }
+              { kind: "button", id: "https-upgrade", label: "HTTPS First", variant: (match $mode { "upgrade" => "primary"; _ => "quiet" }) }
+              { kind: "button", id: "https-strict", label: "HTTPS Only", variant: (match $mode { "strict" => "primary"; _ => "quiet" }) }
+              { kind: "button", id: "https-off", label: "Off", variant: (match $mode { "off" => "primary"; _ => "quiet" }) }
+            ] }
+          { kind: "label", wrap: true, muted: true, text: (https-words $mode) }
+          { kind: "toggle", id: "scripts-default", label: "Run sites' scripts", on: (scripts-default $state.policy $state.settings) }
+          { kind: "label", wrap: true, muted: true, text: "A site's own setting (the Site panel) and the administrator's rules come first." }
+          { kind: "row", gap: 8, children: [{ kind: "button", id: "clear-history", label: "Clear History" } { kind: "label", flex: 1, wrap: true, muted: true, text: "Deletes the list of pages visited and the suggestions made from it. Bookmarks stay." }] }
+          { kind: "row", gap: 8, children: [{ kind: "button", id: "clear-storage", label: "Clear Site Storage" } { kind: "label", flex: 1, wrap: true, muted: true, text: "Deletes what sites kept on this machine (localStorage). A page open now keeps its own until it is loaded again." }] }
+          { kind: "label", wrap: true, muted: true, text: "Cookies: none are kept (moss has no cookie jar yet), so there are none to clear." }
+          { kind: "label", wrap: true, muted: true, text: "Known-bad sites: not available yet. The list service is not built; a built-in test list of reserved .test names stands in for it." }
+        ] }
+      { kind: "section", title: "About", children: [
+          { kind: "label", wrap: true, text: ("Web, moss's browser" + (version-words)) }
+          { kind: "label", wrap: true, muted: true, text: ("It tells sites it is " + (web-agent)) }
+        ] }
+    ] }
+}
+
+def eng-custom [settings, id] {
+  (field-or $settings "engines" []) | any (fn [e] { $e.id == $id })
+}
+
+# Clear Site Storage: every file of storage/ (a page's localStorage, one
+# a site), and how many went.
+def clear-storage [] {
+  let names = (match (ls "storage") {
+      ok $rows => ([] + ($rows | filter (fn [r] { $r.type == "file" }) | map (fn [r] { $r.name })))
+      _ => []
+    })
+  $names | reduce 0 {
+    match (rm ("storage/" + $it)) {
+      ok _ => ($acc + 1)
+      _ => $acc
+    }
+  }
+}
+
 # The window's menus, carried by the view so they follow the state:
 # everything the title row holds is here too, so what the title row
 # leaves out when it is short (the `optional` glyphs) is never out of
@@ -476,6 +993,8 @@ def browser-menus [state, cur] {
       { text: "Close Tab", id: "closetab", disabled: ((len $state.tabs) < 2) }
       "-"
       { text: "Find…", id: "findbar", shortcut: "Cmd F" }
+      "-"
+      { text: (match ($state.show == "settings") { true => "Close Settings"; _ => "Settings…" }), id: "settings" }
     ]
     View: [
       { text: "Zoom In", id: "zoomin", disabled: ($state.zoom >= 300) }
@@ -496,8 +1015,9 @@ def browser-menus [state, cur] {
   }
 }
 
+let hist = (load-history)
 let final = (gui {
-    init:  { tabs: [(new-tab "t1" $home (node-default (load-policy) "render") (node-default (load-policy) "exit"))], active: "t1", next: 2, bookmarks: (load-bookmarks), show: "", finding: false, find: "", find_nav: 0, fgen: 0, zoom: 100, note: "", noscript: (load-noscript), policy: (load-policy), downloads: [] }
+    init:  { tabs: [(new-tab "t1" $home (node-default (load-policy) "render") (node-default (load-policy) "exit"))], active: "t1", next: 2, bookmarks: (load-bookmarks), show: "", finding: false, find: "", find_nav: 0, fgen: 0, zoom: 100, note: "", noscript: (load-noscript), policy: (load-policy), downloads: [], omni: (omni-closed), urev: 0, history: $hist.entries, hseq: $hist.lines, settings: (load-settings), sgen: 0, snote: "" }
     title: "Web"
     width: 1000
     view: (fn [state] {
@@ -521,13 +1041,20 @@ let final = (gui {
               { kind: "button", id: "back", label: "Back", icon: "caret-left", icon_only: true, variant: "quiet", disabled: ((len $cur.back) == 0) }
               { kind: "button", id: "forward", label: "Forward", icon: "caret-right", icon_only: true, variant: "quiet", disabled: ((len $cur.fwd) == 0) }
               { kind: "button", id: "reload", label: "Reload", icon: "arrow-clockwise", icon_only: true, variant: "quiet", disabled: ($cur.url == "") }
+              # The connection's cue, at the address's start (the Site
+              # panel when pressed).
+              (cue-button $state $cur)
               # The address follows the tab's URL as the page reports it,
               # but not under the person's hands; a new tab's takes the
               # keyboard. Enter goes (there is no Go button: Enter is it).
-              { kind: "field", id: ("url-" + $cur.id), min: 8, value: $cur.url, follow: true, autofocus: ($cur.url == ""), submit: "go" }
+              # At rest it shows the URL from its start, who it talks to
+              # standing out (`rest`); a click or Tab selects it all.
+              # Each edit (`live`) makes the suggestions, which the
+              # arrows step (`drives`); the first may complete the
+              # typing inline; Escape and leaving put the URL back.
+              { kind: "field", id: ("url-" + $cur.id), min: 7, value: (match $state.omni.open { true => $state.omni.base; _ => $cur.url }), follow: true, autofocus: ($cur.url == ""), submit: "go", live: true, cancel: "omni-cancel", leave: "omni-leave", drives: "omni", focus_select: true, rev: $state.urev, complete: $state.omni.complete, rest: (rest-of $cur) }
               { kind: "button", id: "bookmark", label: "Bookmark", icon: "bookmark-simple", icon_only: true, variant: "quiet", optional: true, disabled: ($cur.url == "") }
               { kind: "button", id: "bookmarks", label: "Bookmarks", icon: "bookmarks-simple", icon_only: true, variant: "quiet", optional: true }
-              { kind: "button", id: "site", label: "Site", icon: "info", icon_only: true, variant: "quiet", optional: true }
             ] + $zoom + [
               { kind: "button", id: "findbar", label: "Find", icon: "magnifying-glass", icon_only: true, variant: "quiet" }
               { kind: "button", id: "newtab", label: "New Tab", icon: "plus", icon_only: true, variant: "quiet" }
@@ -546,6 +1073,20 @@ let final = (gui {
                   { kind: "button", id: "closefind", label: "Close Find", icon: "x", icon_only: true, variant: "quiet" }
                 ] }]
             _ => []
+          })
+        # The suggestions, under the title row while the address is
+        # being typed into: one click on a row goes there.
+        let omni = (match $state.omni.open {
+            true => [{ kind: "list", id: "omni", key: "omni", h: 196, pick: true, empty: "", active: ($state.omni.sel >= 0), selected: (match ($state.omni.sel >= 0) { true => ("s" + (str $state.omni.sel)); _ => "" }), rows: ([] + ($state.omni.rows | map (fn [r] { { id: $r.id, cells: [$r.text], icon: $r.icon } }))) }]
+            _ => []
+          })
+        # Settings, or a held navigation's warning, in the page's place.
+        let main = (match ($state.show == "settings") {
+            true => [{ kind: "scroll", id: "settings-pane", h: 400, grow: true, child: (settings-view $state) }]
+            _ => (match ($cur.warn != nothing) {
+                true => [(warning-view $cur)]
+                _ => []
+              })
           })
         let panel = (match $state.show {
             "bookmarks" => [{ kind: "list", id: "bmlist", key: "bookmarks", h: 120, cols: [{ title: "Title", w: 2 } { title: "URL", w: 3 }], rows: ($state.bookmarks | map { { id: $it.url, cells: [$it.title, $it.url] } }), empty: "No bookmarks yet." }]
@@ -567,15 +1108,21 @@ let final = (gui {
         # did not fit went below the window's edge with the status line,
         # behind a scrollbar.
         let strip = (match (len $state.downloads) { 0 => 0; _ => 160 })
-        let run = (match ($state.finding or $state.show != "") { true => 40; _ => 0 })
+        let run = (match ($state.finding or ($state.show != "" and $state.show != "settings") or $state.omni.open) { true => 40; _ => 0 })
         let bar = (match $many { true => 48; _ => 0 })
-        let above = ((match $state.finding { true => 64; _ => 0 }) + (match $state.show { "bookmarks" => 128; "site" => 340; _ => 0 }) + $run + $bar)
+        let above = ((match $state.finding { true => 64; _ => 0 }) + (match $state.show { "bookmarks" => 128; "site" => 340; _ => 0 }) + (match $state.omni.open { true => 204; _ => 0 }) + $run + $bar)
         let page_h = (match $strip { 0 => (520 - $above); _ => (520 - $above - $strip - 48) })
-        let pages = ($state.tabs | map (fn [t] { { kind: "page", id: $t.id, url: $t.url, nav: $t.nav, step: $t.step, step_nav: $t.step_nav, visible: ($t.id == $state.active), h: $page_h, grow: true, zoom: $state.zoom, find: $state.find, find_nav: $state.find_nav, scripts: (scripts-for $policy $noscript $t.url), node: $t.node, exit: $t.exit, https: (https-mode $policy), exact: $t.exact } }))
+        let pages = ($state.tabs | map (fn [t] { { kind: "page", id: $t.id, url: $t.url, nav: $t.nav, step: $t.step, step_nav: $t.step_nav, visible: (($t.id == $state.active) and ((len $main) == 0)), h: $page_h, grow: true, zoom: $state.zoom, find: $state.find, find_nav: $state.find_nav, scripts: (scripts-for $policy $state.settings $noscript $t.url), node: $t.node, exit: $t.exit, https: (https-mode $policy $state.settings), exact: $t.exact } }))
         # The status line runs under the page edge to edge, a slim line
         # inset by a few pixels of its own (`bleed: 4`), not the
         # window's whole inset.
-        let status = [{ kind: "label", muted: true, bleed: 4, text: (status-line $state $cur) }]
+        # With it, the page's title, which nothing else shows while there
+        # is one tab (the window's own name stays "Web": a page never
+        # names the window the top bar and the dock show).
+        let status = [{ kind: "row", bleed: 4, gap: 12, children: [
+              { kind: "label", flex: 2, trunc: true, text: $cur.title }
+              { kind: "label", flex: 3, align: "end", muted: true, trunc: true, text: (status-line $state $cur) }
+            ] }]
         # The downloads, a row each, between the page and the status
         # line: offers first (Save… is what the user is asked), then
         # those under way in the order they began, then those ended.
@@ -591,21 +1138,92 @@ let final = (gui {
         # under the title row (or the tab bar), with no frame of the
         # window's ground around it; the find bar, the panels and the
         # downloads keep the window's inset.
-        { kind: "column", gap: 8, header: $toolbar, menus: (browser-menus $state $cur), children: ((match $many { true => [$tabs]; _ => [] }) + $findbar + $panel + [{ kind: "column", gap: 0, grow: true, bleed: true, children: ([] + $pages) }] + $downloads + $status) }
+        { kind: "column", gap: 8, header: $toolbar, menus: (browser-menus $state $cur), children: ((match $many { true => [$tabs]; _ => [] }) + $omni + $findbar + $panel + $main + [{ kind: "column", gap: 0, grow: ((len $main) == 0), bleed: true, children: ([] + $pages) }] + $downloads + $status) }
       })
     # The pages' localStorage: the storage/ folder of this app's view.
     storage: "storage"
-    update: (fn [state, ev] {
+    update: (fn [before, ev] {
+        let state = (omni-settle $before $ev)
         match $ev.id {
           "go" => {
-            # The address as typed (the field is the tab's, by its id);
-            # none, the address stands.
+            # The address as typed (the field is the tab's, by its id),
+            # or the suggestion chosen with the arrows; none, the address
+            # stands.
             let cur = (active-tab $state)
             let typed = (field-or $ev.fields ("url-" + $cur.id) $cur.url)
-            match $typed {
-              "" => $state
-              _ => (go ($state | merge { note: "" }) $typed)
+            match ($state.omni.sel >= 0) {
+              true => (go-row ($state | merge { note: "" }) ("s" + (str $state.omni.sel)))
+              _ => (match $typed {
+                  "" => $state
+                  _ => (go-typed ($state | merge { note: "" }) $typed)
+                })
             }
+          }
+          # The arrows in the address (or a click on a row): a row
+          # chosen, or none (`row` empty); a click goes.
+          "omni" => (match $ev.activated {
+              true => (go-row $state $ev.row)
+              _ => ($state | merge { omni: ($state.omni | merge { sel: (match $ev.row { "" => -1; _ => (match (int ($ev.row | split "s" | last 1 | join "")) { ok $n => $n; _ => -1 }) }) }) })
+            })
+          # Escape in the address, or the focus leaving it: the page's
+          # URL is put back.
+          "omni-cancel" => ($state | merge { omni: (omni-closed), urev: ($state.urev + 1) })
+          "omni-leave" => ($state | merge { omni: (omni-closed), urev: ($state.urev + 1) })
+          "settings" => {
+            let open = ($state.show != "settings")
+            log ("browser: settings " + (match $open { true => "shown"; _ => "closed" }))
+            $state | merge { show: (match $open { true => "settings"; _ => "" }), snote: "" }
+          }
+          # Settings: the engine (a click on its row), a custom one added
+          # or removed, the HTTPS mode, scripts, clearing.
+          "engines" => (match (($ev.col < 0) and ($ev.row != "")) {
+              true => {
+                let st = (keep-settings $state { engine: $ev.row })
+                log ("browser: search engine is " + (engine-of $st.settings $st.policy).name)
+                $st | merge { snote: "" }
+              }
+              _ => $state
+            })
+          "engine-add" => {
+            let g = (str $state.sgen)
+            add-engine $state (field-or $ev.fields ("engine-name-" + $g) "") (field-or $ev.fields ("engine-key-" + $g) "") (field-or $ev.fields ("engine-url-" + $g) "")
+          }
+          "engine-remove" => {
+            let gone = (engine-of $state.settings $state.policy)
+            log ("browser: search engine " + $gone.name + " removed")
+            keep-settings ($state | merge { snote: ("Removed " + $gone.name + ".") }) { engines: ([] + ((field-or $state.settings "engines" []) | filter (fn [e] { $e.id != $gone.id }))), engine: "" }
+          }
+          "https-upgrade" => (set-https $state "upgrade")
+          "https-strict" => (set-https $state "strict")
+          "https-off" => (set-https $state "off")
+          "scripts-default" => {
+            let on = (not (scripts-default $state.policy $state.settings))
+            log ("browser: scripts " + (match $on { true => "on"; _ => "off" }) + " by default")
+            keep-settings $state { scripts: (match $on { true => "on"; _ => "off" }) }
+          }
+          "clear-history" => {
+            match (rm "history.msh") {
+              _ => ""
+            }
+            log ("browser: history cleared (" + (str (len $state.history)) + " pages)")
+            $state | merge { history: [], hseq: 0, snote: "" }
+          }
+          "clear-storage" => {
+            let n = (clear-storage)
+            log ("browser: site storage cleared (" + (str $n) + " files)")
+            $state
+          }
+          # The warning: back (the tab stays where it was), or on.
+          "warn-back" => {
+            let cur = (active-tab $state)
+            log ("browser: stayed away from " + $cur.warn.host)
+            set-tab $state $cur.id { warn: nothing }
+          }
+          "warn-go" => {
+            let cur = (active-tab $state)
+            let w = $cur.warn
+            log ("browser: continuing to " + $w.host + " past the warning")
+            set-tab $state $cur.id { url: $w.url, exact: $w.exact, nav: ($cur.nav + 1), state: "loading", hover: "", back: ($cur.back + [$cur.url]), fwd: [], skip: false, here_back: 0, here_fwd: 0, warn: nothing }
           }
           # An entry of the document shown is the page's to step to
           # (popstate, no load); the page's report moves the lists.
@@ -665,7 +1283,7 @@ let final = (gui {
           "bmlist" => (match ($ev.col >= 0) {
               true => $state
               _ => (match $ev.activated {
-                  true => (go ($state | merge { show: "", note: "" }) $ev.row)
+                  true => (go ($state | merge { show: "", note: "" }) $ev.row (explicit-http $ev.row))
                   _ => $state
                 })
             })
@@ -729,9 +1347,11 @@ let final = (gui {
                 $state
               }
               ["dismiss", $r] => (drop-download $state $r)
+              # The address field's own id: an edit (`live`).
+              ["url", $_] => (omni-typed $state $ev)
               _ => (match $ev.kind {
                   "transfer" => (on-transfer $state $ev)
-                  "title" => (set-tab $state $ev.id { title: $ev.text })
+                  "title" => (remember-title (set-tab $state $ev.id { title: $ev.text }) $ev.id $ev.text)
                   "url" => (on-url $state $ev)
                   # A new load starts with no fallback said; the broker's
                   # word for this one, if any, follows.

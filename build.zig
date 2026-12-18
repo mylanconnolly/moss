@@ -2300,7 +2300,7 @@ pub fn build(b: *std.Build) void {
     // Rows that are another drill's kernel with a profile of their own
     // (the kernel watches the boot the same way; what runs is the
     // profile's): the notice preferences drill on the notices kernel.
-    const reuse_rows = [_][2][]const u8{ .{ "gfx", "guishell" }, .{ "noticeprefs", "notices" }, .{ "noticehub", "notices" }, .{ "noticefab", "notices" }, .{ "noticetime", "notices" }, .{ "flipfake", "gui" }, .{ "flipbare", "gui" }, .{ "flipstand", "gui" }, .{ "fliplate", "gui" }, .{ "trial", "update" }, .{ "keys", "terminal" }, .{ "alttab", "desktop" } };
+    const reuse_rows = [_][2][]const u8{ .{ "gfx", "guishell" }, .{ "noticeprefs", "notices" }, .{ "noticehub", "notices" }, .{ "noticefab", "notices" }, .{ "noticetime", "notices" }, .{ "flipfake", "gui" }, .{ "flipbare", "gui" }, .{ "flipstand", "gui" }, .{ "fliplate", "gui" }, .{ "trial", "update" }, .{ "keys", "terminal" }, .{ "alttab", "desktop" }, .{ "webbar", "browser" } };
     for (reuse_rows) |row| {
         if (!check_filter.selected(only, row[0])) continue;
         _ = Variant.add(b, run_check, row[1], row[0], optimize, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);

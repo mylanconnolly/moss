@@ -252,7 +252,10 @@ fn ensureHost(it: *mshl.Interp) bool {
         tlscmds.warmRoots(); // before the first page's handshake
         host_ready = true;
     }
-    if (stage == null) stage = loader.Stage.init(loader.Stage.default_pages) orelse return refuse("no memory for the program stage");
+    if (stage == null) stage = loader.Stage.init(loader.Stage.default_pages) orelse {
+        webhost.logf(log_h, "page host: the program stage was refused ({s})", .{loader.Stage.last_refusal});
+        return refuse("no memory for the program stage");
+    };
     if (!staged) {
         _ = progload.loadImage(it, "webpage", stores, &stage.?) orelse return refuse(progload.last_refusal);
         staged = true;

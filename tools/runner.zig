@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab, noticetime, gfx, flipfake, flipstand, fliplate, trial, keys, alttab, restricted };
+const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webbar, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab, noticetime, gfx, flipfake, flipstand, fliplate, trial, keys, alttab, restricted };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -320,6 +320,9 @@ const specs = [_]Spec{
     .{ .name = "acid3", .kind = .web, .pass = "acid3-test: PASS", .extra = "mshrun: script: acid3 done", .append = "profile=acid3", .timeout_s = 150 },
     .{ .name = "web", .kind = .web, .pass = "web-test: PASS", .extra = "mshrun: script: web fixtures ok", .append = "profile=web" },
     .{ .name = "browser", .kind = .browser, .pass = "browser-test: PASS", .extra = "browser: closed tabs=1", .always_extra = "page t1: load done", .extra2 = "topbar: exit note=logging out", .append = "profile=browser", .timeout_s = 270 },
+    // The address bar, its suggestions, Settings and the known-bad
+    // warning: the browser's kernel and profile, a drive of its own.
+    .{ .name = "webbar", .kind = .webbar, .pass = "browser-test: PASS", .extra = "browser: closed tabs=1", .always_extra = "browser: search Fixture for moss rocks", .extra2 = "topbar: exit note=logging out", .append = "profile=browser", .timeout_s = 270 },
     .{ .name = "webfab", .kind = .webfab, .pass = "webfab-test: PASS", .extra = "browser: closed tabs=1", .always_extra = "page t1: hosted on node 2", .extra2 = "topbar: exit note=logging out", .append = "profile=webfab", .timeout_s = 240 },
     .{ .name = "webexit", .kind = .webexit, .pass = "webexit-test: PASS", .extra = "browser: closed tabs=1", .always_extra = "page t1: fetching through node 2", .extra2 = "topbar: exit note=logging out", .append = "profile=webfab", .timeout_s = 240 },
     .{ .name = "webpage", .kind = .web, .pass = "webpage-test: PASS", .extra = "webpagecli: page domains ok", .extra2 = "webpagecli: the page that read past its arena died, as it should", .extra3 = "webpage: reclaimed ", .extra4 = "webpage: click on <button #langs>", .extra5 = "webpage: animation ran ", .extra6 = "webhost: face IBMPlexSansHebrew-Regular.ttf read for the pages", .extra7 = "webhost: face IBMPlexSansKR-Regular.ttf read for the pages", .extra8 = "webhost: face NotoSansMyanmar-Regular.ttf read for the pages", .extra9 = "webhost: face IBMPlexSansArabic-Regular.ttf read for the pages", .absent = "characters had no glyph", .append = "profile=webpage", .timeout_s = 200 },
@@ -893,7 +896,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .noticefab) return runNoticeFab(spec, bin, polls);
 
     const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
-    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .restricted or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .keys or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring or spec.kind == .notices or spec.kind == .noticeprefs or spec.kind == .noticehub or spec.kind == .noticetime or spec.kind == .gfx or spec.kind == .flipfake) try makeDisk(disk);
+    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .restricted or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .keys or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .webbar or spec.kind == .keptring or spec.kind == .notices or spec.kind == .noticeprefs or spec.kind == .noticehub or spec.kind == .noticetime or spec.kind == .gfx or spec.kind == .flipfake) try makeDisk(disk);
 
     if (spec.kind == .sysvol or spec.kind == .passform) try makeSysvolDisk(disk);
 
@@ -1159,7 +1162,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // The post-login GUI shell: like the front door, but the shell runs
         // on the pointer-capable compositor, so a tablet (input index 1,
         // after the keyboard) rides along for a working cursor.
-        .guishell, .guishellro, .display, .largetext, .power, .restart, .explorer, .terminal, .keys, .editor, .browser, .help, .notices, .noticeprefs, .noticehub, .noticetime, .gfx => {
+        .guishell, .guishellro, .display, .largetext, .power, .restart, .explorer, .terminal, .keys, .editor, .browser, .webbar, .help, .notices, .noticeprefs, .noticehub, .noticetime, .gfx => {
             try args.appendSlice(gpa, &.{
                 "-device", gpuDevice(),
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
@@ -1181,7 +1184,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
                 "-netdev", "user,id=n0",
                 "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
             });
-            if (spec.kind == .browser) try args.appendSlice(gpa, &.{
+            if (spec.kind == .browser or spec.kind == .webbar) try args.appendSlice(gpa, &.{
                 "-netdev", "user,id=n0",
                 "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
                 "-device", "virtio-rng-pci,disable-legacy=on,iommu_platform=on",
@@ -1341,6 +1344,9 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     }
     if (spec.kind == .browser) {
         if (!try browserDrive(spec, log_path, polls)) return false;
+    }
+    if (spec.kind == .webbar) {
+        if (!try webbarDrive(spec, log_path, polls)) return false;
     }
     if (spec.kind == .flipfake) {
         if (!try flipfakeDrive(spec, log_path, polls)) return false;
@@ -2923,6 +2929,297 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
             if (std.mem.indexOf(u8, held, name) == null) return sfail(spec, log_path, "the Browser's folder lacks its bookmarks, history or page storage");
         }
     }
+    sleepMs(300);
+    return try desktopLogout(spec, log_path, polls, &q);
+}
+
+/// Type into the browser's address field: a click (which selects it all,
+/// `focus_select`, or keeps the caret where it is when it already has
+/// the focus), everything selected, then the text.
+fn webbarType(spec: Spec, log_path: []const u8, q: *Qmp, field: [2]u32, text: []const u8) bool {
+    if (!clickScanout(q, field[0], field[1])) return sfail(spec, log_path, "click the address field");
+    sleepMs(250);
+    if (!q.chord("meta_l", "a")) return sfail(spec, log_path, "select the address");
+    sleepMs(50);
+    if (!q.typeText(text)) return sfail(spec, log_path, "type into the address field");
+    return true;
+}
+
+/// A control of the browser's Settings pane, wheeled into view: the
+/// pane is wheeled to its top, then down a notch at a time until the
+/// control's logged centre is inside the window, below the title row
+/// and above the line under the page (a control scrolled out of the
+/// pane is logged at its edge). Its centre, or null.
+fn webbarReveal(q: *Qmp, log_path: []const u8, id: []const u8) ?[2]u32 {
+    const log = readLog(log_path);
+    const at = std.mem.lastIndexOf(u8, log, "[browser] gui: placed y=") orelse return null;
+    const line = log[at .. std.mem.indexOfScalarPos(u8, log, at, '\n') orelse log.len];
+    const wy = parseAfter(line, "y=") orelse return null;
+    const wh = parseAfter(line, " h=") orelse return null;
+    const wx = parseAfter(line, " x=") orelse return null;
+    const site = widgetCenter(log, "site") orelse return null;
+    const top = site[1] + 50;
+    const bottom = wy + wh - 70;
+    if (!moveScanout(q, wx + 30, bottom - 40)) return null;
+    for (0..30) |_| {
+        if (!q.sendButton("wheel-up", true) or !q.sendButton("wheel-up", false)) return null;
+        sleepMs(20);
+    }
+    sleepMs(500);
+    for (0..40) |_| {
+        // A place read while a notch was still being drawn is stale:
+        // the same place twice, half a second apart, is where it is.
+        if (widgetCenter(readLog(log_path), id)) |w| if (w[1] > top and w[1] < bottom) {
+            sleepMs(500);
+            const again = widgetCenter(readLog(log_path), id) orelse return null;
+            if (again[0] == w[0] and again[1] == w[1]) return w;
+            continue;
+        };
+        const scrolled = countOccurrences(readLog(log_path), "[browser] gui: wheel scrolled");
+        if (!q.sendButton("wheel-down", true) or !q.sendButton("wheel-down", false)) return null;
+        var waited: u32 = 0;
+        while (countOccurrences(readLog(log_path), "[browser] gui: wheel scrolled") == scrolled and waited < 3000) : (waited += 100) sleepMs(100);
+        sleepMs(300);
+    }
+    return null;
+}
+
+/// The address bar drill (`webbar`, the browser's kernel and profile):
+/// the address shown from its start with who it talks to standing out,
+/// the cue for each kind of address, suggestions from the history as
+/// the address is typed (inline completion, the arrows, a click,
+/// Escape), the rule for what is a search, the browser's Settings
+/// (engines preset and custom, a keyword, HTTPS mode, scripts, clearing
+/// the history and the site storage) and the known-bad sites' warning.
+fn webbarDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
+    var q = qmpConnect(qmpPort()) catch {
+        reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
+        return false;
+    };
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    if (!try desktopSignIn(spec, log_path, polls, &q, "alice", "alice-pass")) return false;
+    if (!try waitLogN(log_path, "topbar: ready", 1, "the desktop top bar never came up", spec, polls)) return false;
+    if (!try waitLogN(log_path, "dock: ready", 1, "the desktop dock never came up", spec, polls)) return false;
+    if (!try waitLogN(log_path, "webfix: serving https", 1, "the TLS fixture never came up", spec, polls)) return false;
+    const pill = try waitDockItem(spec, log_path, polls, 5, 1, "could not parse the dock's Web pill") orelse return false;
+    if (!clickScanout(&q, pill[0], pill[1])) return sfail(spec, log_path, "click the Web pill");
+    if (!try waitLogN(log_path, "gui: widget url-t1 at", 1, "the first tab's address field never appeared", spec, polls)) return false;
+    sleepMs(500);
+    var field = widgetCenter(readLog(log_path), "url-t1") orelse return sfail(spec, log_path, "find the address field");
+
+    // Two pages, for the history: the TLS front page and the form.
+    if (!webbarType(spec, log_path, &q, field, "https://www.moss.test:8443/") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "page t1: load done", 1, "the front page did not load", spec, polls)) return false;
+    if (!try waitLogN(log_path, "browser: t1 is www.moss.test (moss.test, secure)", 1, "the window did not say who the secure page is", spec, polls)) return false;
+    // At rest (the focus on the page), the address from its start, the
+    // registrable domain marked: "https://www." is 12 bytes.
+    {
+        const r = pageRect(readLog(log_path), "t1") orelse return sfail(spec, log_path, "the front page's rect");
+        if (!clickScanout(&q, r[0] + r[2] / 2, r[1] + r[3] - 20)) return sfail(spec, log_path, "click into the page");
+        if (!try waitLogN(log_path, "gui: field url-t1 at rest: https://www.moss.test:8443/ (strong 12..21)", 1, "the address at rest is not its start with moss.test marked", spec, polls)) return false;
+    }
+    field = widgetCenter(readLog(log_path), "url-t1") orelse return false;
+    if (!webbarType(spec, log_path, &q, field, "http://www.moss.test:8080/form.html") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "page t1: title \"moss fixture: form\"", 1, "the form page did not load", spec, polls)) return false;
+    if (!try waitLogN(log_path, "browser: t1 is www.moss.test (moss.test, insecure)", 1, "the window did not call the http page insecure", spec, polls)) return false;
+    // A long address at rest: its start, not its tail.
+    field = widgetCenter(readLog(log_path), "url-t1") orelse return false;
+    if (!webbarType(spec, log_path, &q, field, "http://www.moss.test:8080/submit?name=a-long-name-that-goes-on-and-on-past-the-field&agree=yes&colour=green&go=Send") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "page t1: title \"moss fixture: submitted\"", 1, "the long address did not load", spec, polls)) return false;
+    {
+        const r = pageRect(readLog(log_path), "t1") orelse return false;
+        if (!clickScanout(&q, r[0] + r[2] / 2, r[1] + r[3] - 20)) return sfail(spec, log_path, "click into the page");
+        if (!try waitLogN(log_path, "gui: field url-t1 at rest: http://www.moss.test:8080/submit?name=a-long-name", 1, "the long address at rest is not shown from its start", spec, polls)) return false;
+        sleepMs(300);
+        _ = q.screendump(check_dir ++ "/webbar-long-at-rest.ppm");
+    }
+    // A user name before the host is not shown as the host.
+    field = widgetCenter(readLog(log_path), "url-t1") orelse return false;
+    if (!webbarType(spec, log_path, &q, field, "http://bank.example@www.moss.test:8080/about.html") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "user name bank.example hidden", 1, "the user name before the host was not called out", spec, polls)) return false;
+    {
+        sleepMs(300);
+        const r = pageRect(readLog(log_path), "t1") orelse return false;
+        if (!clickScanout(&q, r[0] + r[2] / 2, r[1] + r[3] - 20)) return sfail(spec, log_path, "click into the page");
+    }
+    if (!try waitLogN(log_path, "gui: field url-t1 at rest: http://www.moss.test:8080/about.html", 1, "the user name was shown at rest", spec, polls)) return false;
+    // Punycode: a Latin name is shown as it reads; an all-Cyrillic one
+    // (the reader's locale is Latin) stays ASCII. Neither resolves; the
+    // address is what is shown.
+    field = widgetCenter(readLog(log_path), "url-t1") orelse return false;
+    if (!webbarType(spec, log_path, &q, field, "http://xn--bcher-kva.moss.test:8080/") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "browser: t1 is b\u{fc}cher.moss.test (moss.test, insecure, unicode)", 1, "a Latin IDN was not shown decoded", spec, polls)) return false;
+    field = widgetCenter(readLog(log_path), "url-t1") orelse return false;
+    if (!webbarType(spec, log_path, &q, field, "http://xn--80ak6aa92e.moss.test:8080/") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "browser: t1 is xn--80ak6aa92e.moss.test (moss.test, insecure, ascii)", 1, "a Cyrillic look-alike was not kept in its ASCII form", spec, polls)) return false;
+    sleepMs(500);
+
+    // Suggestions: the history's pages as the address is typed. "www.mo"
+    // completes inline to the front page's host, and Enter goes there.
+    // The focus in the page first, so the click gives the address the
+    // focus: it selects it all, and the typing replaces it.
+    {
+        const r = pageRect(readLog(log_path), "t1") orelse return false;
+        if (!clickScanout(&q, r[0] + r[2] / 2, r[1] + r[3] - 20)) return sfail(spec, log_path, "click into the page");
+        sleepMs(400);
+    }
+    field = widgetCenter(readLog(log_path), "url-t1") orelse return false;
+    const selected = countOccurrences(readLog(log_path), "gui: field url-t1 selected on focus");
+    if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the address field");
+    if (!try waitLogN(log_path, "gui: field url-t1 selected on focus", selected + 1, "a click on the address did not select it all", spec, polls)) return false;
+    sleepMs(200);
+    if (!q.typeText("www.mo")) return false;
+    if (!try waitLogN(log_path, "gui: field url-t1 completes 6+", 1, "the address was not completed inline", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: list omni ", 1, "the suggestions were not shown", spec, polls)) return false;
+    sleepMs(300);
+    _ = q.screendump(check_dir ++ "/webbar-suggestions.ppm");
+    const loads = countOccurrences(readLog(log_path), "page t1: load done");
+    if (!q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "browser: completed to http", 1, "Enter did not take the completion", spec, polls)) return false;
+    if (!try waitLogN(log_path, "page t1: load done", loads + 1, "the completed address did not load", spec, polls)) return false;
+    // The arrows: "form" is a word (a search, and the intranet name
+    // beside it), then the form page by its path and title; Down three
+    // times and Enter goes to it.
+    sleepMs(500);
+    field = widgetCenter(readLog(log_path), "url-t1") orelse return false;
+    if (!webbarType(spec, log_path, &q, field, "form")) return false;
+    if (!try waitLogN(log_path, "gui: action url-t1", 1, "typing did not reach the browser", spec, polls)) return false;
+    sleepMs(400);
+    for (0..3) |_| {
+        if (!q.sendKey("down")) return false;
+        sleepMs(150);
+    }
+    if (!q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "browser: suggestion s2 taken: http://www.moss.test:8080/form.html", 1, "the third row (the form page) was not taken", spec, polls)) return false;
+    if (!try waitLogN(log_path, "page t1: title \"moss fixture: form\"", 2, "the suggestion's page did not load", spec, polls)) return false;
+    // Escape puts the page's URL back.
+    sleepMs(400);
+    field = widgetCenter(readLog(log_path), "url-t1") orelse return false;
+    if (!webbarType(spec, log_path, &q, field, "abc")) return false;
+    sleepMs(300);
+    const put_back = countOccurrences(readLog(log_path), "gui: field url-t1 put back");
+    if (!q.sendKey("esc")) return false;
+    if (!try waitLogN(log_path, "gui: field url-t1 put back", put_back + 1, "Escape did not put the page's URL back", spec, polls)) return false;
+    // A click on a row goes (one click: the rows are choices).
+    sleepMs(300);
+    field = widgetCenter(readLog(log_path), "url-t1") orelse return false;
+    const listed = countOccurrences(readLog(log_path), "gui: list omni ");
+    if (!webbarType(spec, log_path, &q, field, "moss")) return false;
+    if (!try waitLogN(log_path, "gui: list omni ", listed + 1, "the suggestions for a word were not shown", spec, polls)) return false;
+    sleepMs(400);
+    {
+        const g = parseListGeom(readLog(log_path), "omni") orelse return sfail(spec, log_path, "the suggestions' geometry");
+        // Row 0 searches, row 1 is the intranet name, row 2 a page.
+        if (!clickScanout(&q, g[0], g[1] + g[2] * 2 + g[2] / 2)) return sfail(spec, log_path, "click a suggestion");
+        if (!try waitLogN(log_path, "browser: suggestion s2 taken: ", 1, "a click on a suggestion did not go", spec, polls)) return false;
+    }
+    sleepMs(800);
+
+    // Settings, from the File menu: a preset engine, then one of the
+    // drill's own (the TLS fixture's /search, keyword fx), the HTTPS
+    // mode, scripts, the site storage.
+    if (!try waitLogN(log_path, "topbar: menu File cx=", 1, "the browser's File menu was not published", spec, polls)) return false;
+    if (!try openAppMenu(spec, log_path, polls, &q, "File", screenW(), screenH())) return false;
+    if (!q.sendKey("end") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "browser: settings shown", 1, "File > Settings did not show the settings", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: list engines ", 1, "the engines were not listed", spec, polls)) return false;
+    sleepMs(500);
+    _ = q.screendump(check_dir ++ "/webbar-settings.ppm");
+    {
+        const g = parseListGeom(readLog(log_path), "engines") orelse return sfail(spec, log_path, "the engines' geometry");
+        if (!clickScanout(&q, g[0], g[1] + g[2] / 2)) return sfail(spec, log_path, "click Kagi");
+        if (!try waitLogN(log_path, "browser: search engine is Kagi", 1, "a click on Kagi did not make it the engine", spec, polls)) return false;
+    }
+    // The form under the list, by the keyboard: Tab from the list (the
+    // focus scrolls the pane to it) to the name, the keyword and the
+    // query URL; Enter in the last adds it.
+    for ([_][]const u8{ "Fixture", "fx", "https://www.moss.test:8443/search?q=%s" }) |text| {
+        if (!q.sendKey("tab")) return false;
+        sleepMs(250);
+        if (!q.typeText(text)) return false;
+        sleepMs(100);
+    }
+    if (!q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "browser: search engine Fixture added and made the default", 1, "the custom engine was not added", spec, polls)) return false;
+    sleepMs(400);
+    // The rest is further down the pane: each wheeled into view.
+    for ([_][2][]const u8{ .{ "https-strict", "browser: HTTPS mode is strict" }, .{ "https-upgrade", "browser: HTTPS mode is upgrade" }, .{ "scripts-default", "browser: scripts off by default" }, .{ "scripts-default", "browser: scripts on by default" }, .{ "clear-storage", "browser: site storage cleared (" } }) |bl| {
+        const w = webbarReveal(&q, log_path, bl[0]) orelse return sfail(spec, log_path, "wheel a settings control into view");
+        if (!clickScanout(&q, w[0], w[1])) return false;
+        if (!try waitLogN(log_path, bl[1], 1, "a setting did not take effect", spec, polls)) return false;
+        sleepMs(400);
+    }
+    if (!try openAppMenu(spec, log_path, polls, &q, "File", screenW(), screenH())) return false;
+    if (!q.sendKey("end") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "browser: settings closed", 1, "File > Close Settings did not close them", spec, polls)) return false;
+    sleepMs(500);
+    // Words search with the engine; a keyword picks one.
+    field = widgetCenter(readLog(log_path), "url-t1") orelse return false;
+    if (!webbarType(spec, log_path, &q, field, "moss rocks") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "browser: search Fixture for moss rocks", 1, "words did not search with the chosen engine", spec, polls)) return false;
+    if (!try waitLogN(log_path, "page t1: title \"moss fixture: search q=moss+rocks\"", 1, "the engine's page did not get the words", spec, polls)) return false;
+    sleepMs(400);
+    field = widgetCenter(readLog(log_path), "url-t1") orelse return false;
+    if (!webbarType(spec, log_path, &q, field, "fx garden moss") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "browser: search Fixture (keyword fx) for garden moss", 1, "a keyword did not search with its engine", spec, polls)) return false;
+    if (!try waitLogN(log_path, "page t1: title \"moss fixture: search q=garden+moss\"", 1, "the keyword's search did not load", spec, polls)) return false;
+    sleepMs(400);
+    _ = q.screendump(check_dir ++ "/webbar-title.ppm");
+
+    // Clear the history: no page is suggested any more.
+    if (!try openAppMenu(spec, log_path, polls, &q, "File", screenW(), screenH())) return false;
+    if (!q.sendKey("end") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "browser: settings shown", 2, "the settings did not show again", spec, polls)) return false;
+    sleepMs(500);
+    {
+        const w = webbarReveal(&q, log_path, "clear-history") orelse return sfail(spec, log_path, "wheel Clear History into view");
+        if (!clickScanout(&q, w[0], w[1])) return false;
+        if (!try waitLogN(log_path, "browser: history cleared (", 1, "Clear History did not clear it", spec, polls)) return false;
+    }
+    if (!try openAppMenu(spec, log_path, polls, &q, "File", screenW(), screenH())) return false;
+    if (!q.sendKey("end") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "browser: settings closed", 2, "the settings did not close again", spec, polls)) return false;
+    sleepMs(500);
+    field = widgetCenter(readLog(log_path), "url-t1") orelse return false;
+    if (!webbarType(spec, log_path, &q, field, "www.mo")) return false;
+    if (!waitListCount(spec, log_path, polls, "omni", 1)) return sfail(spec, log_path, "after Clear History pages were still suggested");
+    const put_back2 = countOccurrences(readLog(log_path), "gui: field url-t1 put back");
+    if (!q.sendKey("esc")) return false;
+    if (!try waitLogN(log_path, "gui: field url-t1 put back", put_back2 + 1, "Escape did not put the URL back", spec, polls)) return false;
+    sleepMs(400);
+
+    // The known-bad sites seam: a name on the test list is held at the
+    // warning; Go Back stays, Continue loads it.
+    field = widgetCenter(readLog(log_path), "url-t1") orelse return false;
+    if (!webbarType(spec, log_path, &q, field, "http://phish.moss.test:8080/") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "browser: phish.moss.test is listed (phishing", 1, "the listed name was not held at the warning", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: widget warn-back at", 1, "the warning was not shown", spec, polls)) return false;
+    sleepMs(400);
+    _ = q.screendump(check_dir ++ "/webbar-warning.ppm");
+    if (countOccurrences(readLog(log_path), "page t1: url \"http://phish.moss.test") != 0) return sfail(spec, log_path, "the listed page was loaded before the warning was answered");
+    {
+        const w = widgetCenter(readLog(log_path), "warn-back") orelse return false;
+        if (!clickScanout(&q, w[0], w[1])) return false;
+        if (!try waitLogN(log_path, "browser: stayed away from phish.moss.test", 1, "Go Back did not stay away", spec, polls)) return false;
+    }
+    sleepMs(400);
+    field = widgetCenter(readLog(log_path), "url-t1") orelse return false;
+    if (!webbarType(spec, log_path, &q, field, "http://phish.moss.test:8080/") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "browser: phish.moss.test is listed (phishing", 2, "the listed name was not held the second time", spec, polls)) return false;
+    sleepMs(400);
+    {
+        const w = widgetCenter(readLog(log_path), "warn-go") orelse return sfail(spec, log_path, "find Continue");
+        if (!clickScanout(&q, w[0], w[1])) return false;
+        if (!try waitLogN(log_path, "browser: continuing to phish.moss.test past the warning", 1, "Continue did not go on", spec, polls)) return false;
+        if (!try waitLogN(log_path, "page t1: url \"http://phish.moss.test:8080/\"", 1, "the page past the warning did not load", spec, polls)) return false;
+    }
+    sleepMs(400);
+    // Quit through the window's close dot, then log out.
+    const c = parseDot(readLog(log_path), "close=") orelse return sfail(spec, log_path, "could not find the close dot");
+    if (!clickScanout(&q, c[0], c[1])) return sfail(spec, log_path, "click close");
+    if (!try waitLogN(log_path, "browser: closed tabs=1", 1, "the browser never closed", spec, polls)) return false;
     sleepMs(300);
     return try desktopLogout(spec, log_path, polls, &q);
 }
@@ -11180,6 +11477,7 @@ const Qmp = struct {
                 '*' => "8",
                 '^' => "6",
                 '%' => "5",
+                '@' => "2",
                 else => null,
             };
             if (shifted) |key| {
@@ -11880,8 +12178,9 @@ fn appendBaseX86(args: *std.ArrayList([]const u8), log_path: []const u8, bin: []
         // joined the image ("shm: refused 545 pages for gpusvc" with the
         // account at 78 of 128 MB: the frames, not the quota), and the
         // dialog that could not get a surface was "cancelled"
-        // (2026-12-17, `browser+1x`, twice in a row).
-        if (std.mem.endsWith(u8, label, "+6g")) "6G" else if (std.mem.startsWith(u8, label, "nodevm") or std.mem.startsWith(u8, label, "vmnode") or std.mem.eql(u8, label, "guest") or std.mem.startsWith(u8, label, "browser")) "768M" else "512M",
+        // (2026-12-17, `browser+1x`, twice in a row). The `webbar` row is
+        // the same desktop: at 512 MB its page stage was refused at open.
+        if (std.mem.endsWith(u8, label, "+6g")) "6G" else if (std.mem.startsWith(u8, label, "nodevm") or std.mem.startsWith(u8, label, "vmnode") or std.mem.eql(u8, label, "guest") or std.mem.startsWith(u8, label, "browser") or std.mem.startsWith(u8, label, "webbar")) "768M" else "512M",
         "-display",
         "none",
         "-monitor",

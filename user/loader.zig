@@ -56,9 +56,16 @@ pub const Stage = struct {
 
     pub fn init(pages: u64) ?Stage {
         const s = usys.shmCreate(pages);
-        if (s.err != .ok) return null;
+        if (s.err != .ok) {
+            last_refusal = @tagName(s.err);
+            return null;
+        }
         const m = usys.shmMap(s.data[0]);
-        if (m.err != .ok) return null;
+        if (m.err != .ok) {
+            last_refusal = @tagName(m.err);
+            _ = usys.capDrop(s.data[0]);
+            return null;
+        }
         return .{ .handle = s.data[0], .va = m.data[0], .bytes = m.data[1] * 4096 };
     }
 

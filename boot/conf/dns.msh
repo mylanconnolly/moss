@@ -13,12 +13,16 @@
 # `blocked` names are answered as a filtering resolver refuses one
 # (NXDOMAIN with an extended error of Blocked), and `zero` as one that
 # sinkholes (0.0.0.0): the dnsfilter drill's two kinds of "blocked".
+# `phish` is the name on the browser's built-in test list of known-bad
+# sites (the known-bad seam in boot/scripts/browser.msh): the fixture
+# again, reached past the warning.
 {
   zone: moss.test
   ttl:  300
   names: {
     www:   [::1]
     plain: [::1]
+    phish: [::1]
     node1: [10.77.0.1, fdcc::1]
     tls:   [10.0.2.2]
     zero:  [0.0.0.0]

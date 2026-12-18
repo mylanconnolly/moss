@@ -2427,15 +2427,23 @@ not fix, each verified by reading:
   draws it (the compositor's top layer, or resident chrome like the
   dock given the window list), and whether the dock's list and its
   order are the same thing.
-- **Browser settings: none yet; when they exist, the HTTPS mode
-  (upgrade / strict / off) is a setting there (asked 2026-12-15).**
-  Until then the mode is one value read in one place (`https-mode` in
-  `boot/scripts/browser.msh`): the administrator's `https:` in
-  `conf/app/web.msh`, else `upgrade`. The user agent is a setting
-  there too (asked the same day): an override of `lib/web/agent.zig`'s
-  one string, for requests and `navigator.userAgent` both; today it is
-  a constant. With one tab the page's title is shown nowhere in the
-  window (the tab bar is hidden; 2026-12-15). HTTPS first's own residuals:
+- **Browser settings (asked 2026-12-15).** ~~None yet; when they
+  exist, the HTTPS mode is a setting there~~ — built 2026-12-17
+  (DESIGN, "The address bar, search and the browser's Settings"): a
+  pane of the window (File > Settings…), the HTTPS mode one of its
+  settings (`https-mode`: the user's, else the administrator's
+  `https:`, else `upgrade`), and ~~with one tab the page's title is
+  shown nowhere~~ (it is on the line under the page). Left: the user
+  agent override (asked the same day: an override of
+  `lib/web/agent.zig`'s one string, for requests and
+  `navigator.userAgent` both). Settings' About shows the string
+  (`web-agent`), but the override is not a small change: the broker
+  could send another `User-Agent` alone, and `navigator.userAgent` is
+  the page engine's (`lib/web/script.zig`), which would need the page
+  protocol to carry it to the page domain; one without the other would
+  tell a site two things. Appearance has no section: nothing about a
+  page's look is the browser's to set yet beyond zoom, which is per
+  window. HTTPS first's own residuals:
   subresources (pictures, scripts, sheets, `fetch`/XHR) are not
   upgraded; through an exit node only a navigation's first hop is tried
   (the exit follows redirects with its own broker); the remembered
@@ -2541,15 +2549,27 @@ not fix, each verified by reading:
   times alone: the drill's second click or the list's activation under
   load, not yet found.
 - **The browser's address bar and its tools (asked for 2026-12-17;
-  after page correctness).**
-  - *The address shows its start.* A long URL is shown from its end
-    today; unfocused, the field shows the scheme and host first.
-  - *Who you are talking to.* The registrable domain stands out and the
-    rest is dimmed; https and plain http are told apart at a glance
-    (http is "not secure", more so on a page with a password field); a
-    host in mixed scripts or with look-alike letters is shown in its
-    punycode form; a URL carrying `user@` before the host is called
-    out; the site button shows the certificate's subject and issuer.
+  after page correctness).** Built 2026-12-17 (DESIGN, "The address
+  bar, search and the browser's Settings"; the `webbar` drill), struck
+  below; what is left is said in each.
+  - ~~*The address shows its start.*~~ At rest the field shows the URL
+    from its scheme (the toolkit's `rest`), focused it is selected
+    whole (`focus_select`).
+  - *Who you are talking to.* ~~The registrable domain stands out and
+    the rest is dimmed; https and plain http are told apart at a
+    glance; a host in mixed scripts or with look-alike letters is shown
+    in its punycode form; a URL carrying `user@` before the host is
+    called out~~ (lib/urlbar.zig, `url-shown`). Left: "more so on a
+    page with a password field": the page protocol's focus event names
+    a field (its `name`), not its kind, so the window cannot tell a
+    password field is on an http page; a word for it is the page
+    engine's to add (user/webpage.zig), and the cue then says "Not
+    secure: passwords". The site button does not show the
+    certificate's subject and issuer (the broker has them; the window
+    is not told). The IDN rule takes the reader's scripts as Latin: the
+    browser holds no locale view; given one, `url-shown`'s `scripts`
+    is the locale's. The registrable domain uses a partial built-in
+    table of public suffixes: see "The full Public Suffix List", below.
   - *Known bad sites (direction chosen by the owner, 2026-12-17).*
     Two layers. ~~First, Quad9 as a resolver preset beside the present
     one, and a refused name said as "blocked by the resolver", not as
@@ -2615,8 +2635,53 @@ not fix, each verified by reading:
   - *Suggestions as you type.* History and bookmarks first, then a
     search with the chosen engine; text that is not a URL searches.
   - *A search engine setting.* Presets (Kagi, DuckDuckGo, Google, Bing,
+    a name that does not exist. Second, a list service: one domain
+    that downloads public lists on a schedule (URLhaus and a phishing
+    feed; each list's terms read and credited before it is used) and
+    answers "is this URL listed" over a channel; the browser's host
+    asks before a navigation and shows a warning page with a way on.
+    Lookups stay on the machine. They must not scan: the service
+    canonicalizes each entry when a list arrives (lowercased host, no
+    fragment, the host alone for a domain entry and host plus path for
+    a URL entry), hashes it to 64 bits and keeps one sorted array per
+    list generation, built off the lookup path and swapped whole. A
+    question is the URL's host suffixes times its path prefixes (at
+    most a few dozen keys, as Safe Browsing forms them), each a binary
+    search: half a million entries are 4 MB and nineteen probes. A hit
+    on the hash is confirmed against the entry's text, kept beside the
+    array, so a collision never blocks a site. Exit: a measured lookup
+    time at a million entries and a drill with a fixture list.
+    Safe Browsing's hash-prefix service is not planned: it needs a key
+    and its terms are a decision of their own.
+  - ~~*Suggestions as you type.* History and bookmarks first, then a
+    search with the chosen engine; text that is not a URL searches.~~
+    Suggestions from a search engine as you type are not built, and
+    are to stay off unless the user turns them on (each letter would go
+    to the engine): an option to decide with the user, not a default.
+  - ~~*A search engine setting.* Presets (Kagi, DuckDuckGo, Google, Bing,
     Brave, Startpage, Wikipedia) and a custom one given as a URL with a
-    query placeholder. This needs a settings page for the browser.
+    query placeholder. This needs a settings page for the browser.~~
+    Ecosia and Qwant too; the default is DuckDuckGo until the user
+    chooses (the owner will set Kagi). Wikipedia's preset is the
+    English one; the locale's language would choose it, given a locale.
+  - *Known bad sites: the browser's side.* The seam is there:
+    `known-bad` in boot/scripts/browser.msh asks before a navigation the
+    user starts (typed, a suggestion, a bookmark) and `warning-view`
+    shows the answer with Go Back and Continue; until the list service
+    is joined a built-in test list of reserved `.test` names answers.
+    A link followed inside a page, a redirect and a form's submit are
+    the page's own navigations, which the window hears of only after
+    they load: the check for those belongs in the broker
+    (user/webhost.zig) when the service is joined.
+- **The full Public Suffix List as an asset (a decision for the owner,
+  2026-12-17).** The address bar's registrable domain (lib/urlbar.zig,
+  `registrable`) uses a partial table of about a hundred common
+  multi-label suffixes; a suffix not in it counts as the host's last
+  label, so `a.example.co.zz` names `co.zz` (too short a site, never a
+  longer one). The list itself (publicsuffix.org, MPL-2.0, about 250 KB)
+  was not downloaded: approve the download, and it goes under
+  `third_party/publicsuffix/` with its licence, compiled to a sorted
+  table the same function reads.
   - *A developer console.* The page's console lines and errors with
     their sources, an expression prompt in the page's realm, the
     requests a page made with status and timing, and the DOM as a tree:

@@ -23596,6 +23596,198 @@ What is left, ranked, is ROADMAP's Open entry of the same name.
   the socket pool); a host that must not be tried is blocked in the
   renderer as well as by the namespace.
 
+### The address bar, search and the browser's Settings (as built, 2026-12-17)
+
+Asked for by the owner on 2026-12-17: the address showed the end of a
+long URL (the host scrolled off, as a phisher would want), nothing was
+suggested as an address was typed, words typed there went nowhere, and
+the browser had no settings at all. ROADMAP's "The browser's address
+bar and its tools" and "Browser settings" entries; the `webbar` drill.
+
+**Who owns what.** Everything here is the browser's own: its window
+(boot/scripts/browser.msh, an mshrun program), its state view
+(`state/browser/` in the home: `history.msh`, `bookmarks.msh`, and now
+`settings.msh`), and the conf view it was already given for the
+administrator's defaults (`conf/app/web.msh`: `https`, `scripts`, and
+now `search`). No new grant, no new channel, no syscall: the page domain
+learns nothing about suggestions or settings, and nothing typed in the
+address leaves the window until Enter. The pure parts are a library,
+lib/urlbar.zig (host-tested), reached through nine commands in every
+mshrun program (user/urlcmds.zig: `url-shown`, `url-typed`,
+`url-search`, `search-engine-check`, `history-read`, `history-write`,
+`history-line`, `url-suggest`, `web-agent`); what the window needed
+from the toolkit went into the runtime as general field and list
+properties, not as browser cases.
+
+**The toolkit's part** (user/guicmds.zig, lib/ui/paint.zig,
+docs/commands/gui.md):
+
+- `rest` on a field: at rest (not focused) it is painted from its start,
+  whatever its caret's scroll, cut with "…" (`paint.FieldStyle.rest_start`,
+  `restField`); `rest: { text, strong: [from, to] }` paints that text in
+  its place while the field holds what the view gave it, the bytes
+  `from..to` in the text's ink and the rest muted. The cause of the old
+  sight was ordinary: a `follow` field seeded with the page's URL puts
+  its caret at the end, and a field scrolls to keep its caret in view.
+  The runtime says what a field shows at rest when that changes
+  (`gui: field ID at rest: TEXT (strong A..B)`), which the drill reads.
+- `focus_select`: a click or Tab that gives the field the focus selects
+  all of it (`gui: field ID selected on focus`).
+- `rev`: a change makes `value` the text again under the person's
+  hands (Escape puts the address back: `gui: field ID put back`).
+  `follow` could not do it: the URL had not changed.
+- `complete`: inline completion. While typing at the end, a TEXT that
+  starts with what is there (case aside) has its rest appended,
+  selected, so the next letter replaces it and Enter takes it. A
+  deletion (any edit that typed nothing) turns it off until the next
+  letter, or Backspace would be undone by the next render.
+- `drives: LIST`: the arrows (and Tab, while the list has rows) step a
+  list from inside a field, firing the list's event; Up past the first
+  row leaves none chosen. `leave: ID` fires when the focus leaves the
+  field and nothing else fired.
+- `pick` on a list: one click opens a row (a list of choices).
+- `trunc` on a label: a line meant to be cut (a page's title) is not a
+  squeeze, which every drill fails on.
+- A `warning` glyph (lib/ui/branding/warning.svg, drawn for the project).
+
+**Shown.** `url-shown` splits the URL by hand (scheme, userinfo, host,
+port, the rest), lowercases the host, finds the registrable domain
+(`registrable`: the longest listed public suffix of two or three
+labels, else the last label, and one label before it), decodes
+punycode labels when the IDN rule allows (RFC 3492, `punycodeDecode`,
+round-tripped in the tests against lib/web/url.zig's encoder), elides
+subdomains past 24 bytes from the left, and drops the userinfo,
+reporting it. The rule for IDN: every label in one script (Common and
+Inherited count for any), and every such script in the reader's set;
+the browser passes Latin, as it holds no locale view. So `bücher` is
+shown, `аpple` (Cyrillic а) and `аррӏе` (all Cyrillic, to a Latin
+reader) stay `xn--`, and `gοogle` (a Greek omicron) too. The public
+suffix table is partial (about a hundred common second levels and
+hosting platforms, from the registries' published structure; not the
+Public Suffix List, whose download is the owner's to approve); its
+failure mode is a site named too short, never too long.
+
+The cue before the address is the Site panel's button (the optional
+`info` glyph is gone into it), a glyph whose label is its name: a
+padlock for https, a warning sign for http, for a user name in the
+address and for a reported site, a file, a gear while Settings are up;
+"Certificate exception" is ready for when moss makes such exceptions.
+The words are the line under the page's: "Not secure: this page came
+over plain http, and what you type in it can be read on the way", and
+the user name and the real site when the address carried one. Never a
+colour alone. The first cue carried "Not secure" as visible words: at
+1.5x the title row then wanted 822 px of 709 and went under itself,
+and the window, sized when it opened with a blank tab's narrower
+header, overflowed (the browser drill's click "into the page" landed
+below the window). A cue's width must not depend on the page: it is a
+glyph, the address's floor is seven control heights (was eight), and
+the row wants what it did before. A page with a password field on
+http is not called out yet: the page protocol's focus event names a
+field by its `name`, not its kind (ROADMAP).
+
+**Typed.** `url-typed`'s rule is in lib/urlbar.zig's head and the
+command's page; its points: a known scheme is an address as typed; a
+leading `?` and any space search; a user name (`a@b.example`) searches
+(an address with a user name is not made from typing); a dotted host
+needs a last label of letters or punycode (`1.5` searches); a single
+word is *both*, searched first with the intranet name offered as the
+second row. An address without a scheme is given `http://` and is not
+`exact`: HTTPS first upgrades it, as before. A keyword before the words
+(`w moss`) picks an engine.
+
+**Suggestions.** The history is read once when the window opens
+(`history-read`: a row a page, folded by URL, the most frecent first,
+at most 1000) and kept in the window's state; each visit appends its
+line (`history-line`) and updates the row. `url-suggest` is a native
+pass over those rows and the bookmarks for each keystroke: the
+hosts (with or without `www.`) or addresses that start with the
+typing, then the pages where each typed word starts a word of the URL
+or the title; bookmarks first, then frecency (visits, weighted by how
+many visits ago the last was: no clock needed). A thousand pages take
+well under a millisecond a keystroke on the host (the test bounds it).
+The rows are a list under the title row (the page gives up their room
+while they are up, as for the find bar); the first is what Enter does
+with the text, then the pages. The first page may complete the typing
+to its host and a `/`; Enter on exactly that text goes to that page's
+origin with its own scheme.
+
+The history file stays compatible: the old one was URLs a line, and
+those are still a visit each; a title learned after its visit is a
+line `URL TAB TITLE TAB 0`, and a compacted file's lines carry their
+counts. It is written down to its rows when it has twice as many lines.
+Until 2026-12-17 every visit read the whole file and wrote it back.
+
+**Settings** are a pane of the window, in the page's place, not an
+internal page: a page that showed them would need a channel from the
+page domain to the window's state, which is the thing a page must never
+have. Search (the engine list, preset and the user's own; add, remove),
+Privacy and security (HTTPS First / Only / Off, which was the
+administrator's alone; scripts by default; Clear History; Clear Site
+Storage, which deletes `storage/`'s files; cookies, none kept; known-bad
+sites, not available), About (the build, `web-agent`). The user's
+choice overrides the administrator's default for the HTTPS mode, the
+scripts default and the engine; the administrator's allow and deny
+lists still come first for scripts. Every change is saved at once and
+read at the next search or load.
+
+**Known-bad sites: the seam.** `known-bad URL` in browser.msh answers
+nothing or `{ host, why, list }`; `go` (a navigation the user starts:
+typed, a suggestion, a bookmark, a search) asks it and, listed, holds
+the navigation in the tab's `warn` and shows `warning-view` in the
+page's place (Go Back, the default; Continue, logged). Until the list
+service (another domain, being built) is joined, it asks only
+`known-bad-test`: `phish.moss.test`, a reserved `.test` name the drill's
+DNS serves. The page's own navigations (links, redirects, forms) are
+not checked from the window; that check belongs in the broker.
+
+**The page's title** is on the line under the page, at its left. The
+window's surface title stays "Web": the top bar and the dock show it as
+the application's name, and a page's title there would let a page name
+the window as another application.
+
+**The drill.** `webbar` (the browser kernel and profile, a drive of its
+own: tools/runner.zig `webbarDrive`): the secure front page and the
+form page said as `secure` and `insecure` with `moss.test` the site;
+the address at rest from its start with the site marked (12..21), a
+long URL at rest from its start; a user name before the host hidden
+and called out; `xn--bcher-kva` shown as `bücher`, `xn--80ak6aa92e`
+kept ASCII; a click selecting the address; "www.mo" completed inline
+and Enter taking it; "form" with three Downs and Enter taking the third
+row; Escape putting the URL back; a click on a row going; Settings by
+File > Settings…, Kagi chosen by a click, a custom engine on the TLS
+fixture's `/search` added from the keyboard, HTTPS Only and back,
+scripts off and on, Clear Site Storage; "moss rocks" searched with the
+custom engine and "fx garden moss" by its keyword (the fixture's title
+says the query); Clear History, after which "www.mo" suggests nothing
+but its own row; `phish.moss.test` held at the warning, Go Back, then
+Continue loading it.
+
+**Found on the way.**
+
+- *The history never held a typed address.* A visit was noted when the
+  page reported a URL other than the tab's; `go` makes the typed URL
+  the tab's before the page reports it, so only pages reached by links
+  and redirects were ever written. A visit is now noted the first time
+  a tab's page reports a URL since it changed (the tab's `said`), which
+  also says who it talks to in the log.
+- *The browser's code outgrew the interpreter's box pool.* Function
+  bodies are boxed: the window died at open, "box pool 3634/4096
+  chunks". A script of the archive over 32 KB gets a pool of 16384
+  chunks mapped for it (user/mshrun.zig `big_pool`), charged to it
+  alone, as it already got a larger statement arena; every other
+  mshrun keeps its static 4096.
+- *Going to the address already shown left the typing in the field.*
+  `follow` takes a changed value, and a suggestion for the tab's own
+  URL changes nothing; `go` bumps the field's `rev`.
+- *A cue in words moved the title row.* See above: the cue is a glyph.
+
+*Lessons.* The address showing its tail was not a browser bug but the
+field doing what every field does with a caret at the end: the fix is
+a property of the field at rest, which any field with a long value can
+use. And the first wish for suggestions — refilter the file per key —
+is the shape that does not survive a long history; the file is read
+once and the window keeps the rows.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

@@ -277,10 +277,11 @@ is in "What is not built".
 
 The window's controls are its title row, beside the close, minimize
 and maximize dots, as Settings' and Files' are: Back and Forward
-(carets) and Reload (a refresh arrow), the address field, which takes
-what the row has left, then a bookmark, the bookmarks list, an info
-glyph for the Site panel, the zoom while it is not 100% (a press puts
-it back), a magnifier for Find and a plus for a new tab. The glyphs'
+(carets) and Reload (a refresh arrow), the connection's glyph (a
+padlock or a warning sign: below; it opens the Site panel),
+the address field, which takes what the row has left, then a bookmark,
+the bookmarks list, the zoom while it is not 100% (a press puts it
+back), a magnifier for Find and a plus for a new tab. The glyphs'
 labels are their names for the keyboard and the drills (hover shows
 nothing yet). The address field follows the page: a redirect, a link
 or a form's result shows there as the page reports it, except while
@@ -289,7 +290,7 @@ to close it, and the page starts below them; with one tab there is no
 such bar and the page starts under the title row. The
 row keeps a stretch beside the address field free to drag the window
 by; when it is short (larger text, a narrow window) the bookmark
-glyphs, the Site glyph and the zoom leave it first, and when even the
+glyphs and the zoom leave it first, and when even the
 rest does not fit the whole row is the strip under the title row, above
 the tabs. Everything the row holds is also in the window's menus in the
 top bar: File (New Tab, Close Tab, Find… with Cmd F), View (Zoom In,
@@ -318,9 +319,9 @@ nothing is written down. Exempt, loaded as they are: IP addresses,
 port written out other than 80. The mode is one value: `upgrade` (the
 default) loads an `http://` you type out (or a bookmark of one) as
 written — that is the way to ask for http; `strict` tries that one too;
-`off` tries nothing. There are no browser settings yet, so an
-administrator chooses it with `https: "upgrade" | "strict" | "off"` in
-`conf/app/web.msh`. Only the top-level document is upgraded: a page's
+`off` tries nothing. It is a setting (Settings, Privacy and security);
+an administrator sets the default with `https: "upgrade" | "strict" |
+"off"` in `conf/app/web.msh`, and the user's choice overrides it. Only the top-level document is upgraded: a page's
 pictures, scripts, sheets and requests go where they say. The broker
 does the trying for the window that asked (its `page` leaf's `https`
 and `exact`); `web-render`, `fetch` and every other client of a broker
@@ -483,6 +484,91 @@ Three host commands serve the app: `save-as NAME DATA` (the Save
 dialog; answers with the chosen name), `page-info ID` (a page
 domain's memory and whether it is alive) and `log TEXT` (a line to the
 log from inside `update`, where `echo` waits for the window to close).
+
+### The address bar, search and Settings
+
+**Who you are talking to.** While you are not typing in it, the
+address shows its start: the scheme and the host, never the tail of a
+long URL with the host scrolled off (it is cut with "…" at its end
+instead). The site's registrable domain (`example.co.uk` of
+`www.shop.example.co.uk`) is in the text's colour and the rest of the
+address dimmed. A long chain of subdomains gives way to "…" from the
+left, never hiding the registrable domain. A user name before the host
+(`https://bank.example@evil.example/`) is not shown at all, and the
+cue says "User name in address". A host written in punycode is shown in
+its own letters only when each of its labels is in one script and that
+script is one your language uses (Latin, for now: the browser is not
+told the session's locale yet); `аpple` (a Cyrillic а) or a name all
+in Cyrillic look-alikes stays `xn--…`. Before the address, a glyph says
+what the connection is, never by colour alone: a padlock (secure,
+https), a warning sign (http, a user name in the address, a reported
+site), a file; the line under the page says it in words ("Not secure:
+this page came over plain http, and what you type in it can be read on
+the way"). The glyph is the Site panel's button. Click the address (or Tab to it)
+and the whole URL is selected, as typed text replaces it. The registrable
+domain comes from a short built-in table of the common multi-label
+public suffixes (`co.uk`, `com.au`, `github.io`, …): moss does not carry
+the full Public Suffix List, and a suffix it does not know counts as
+the host's last label.
+
+**Typing an address or a search.** What you type is read by one rule
+([`url-typed`](commands/url-typed.md)): a scheme, `localhost`, an IP
+address, a dotted name with a real-looking last part
+(`example.com/news`), or a name with a path or port (`intranet/wiki`)
+is an address; a leading `?` forces a search; anything with a space,
+or that looks like no address, is a search. A single word (`moss`) is
+both: Enter searches, and the row under it offers the site of that name
+on your network, so neither is guessed silently. A list under the
+title row shows, as you type, the history's pages and your bookmarks
+that match: those whose host starts with what you typed first, then
+those where each word you typed starts a word of the address or the
+title; bookmarks before history, then the pages you visit most and
+most lately. The first may complete what you type inline (the rest of
+its host, selected: type on to replace it, Backspace to drop it, Enter
+to go). Up and Down (or Tab) pick a row and Enter goes there; a click
+on a row goes; Escape, or clicking elsewhere, puts the page's address
+back. Nothing you type is sent anywhere until you press Enter: no
+search engine is asked for suggestions as you type (that would send it
+every letter), and there is no setting to turn that on.
+
+**Search engines.** Kagi, DuckDuckGo, Brave Search, Startpage, Google,
+Bing, Ecosia, Qwant and Wikipedia are there to choose in Settings, each
+with a keyword: `w moss` asks Wikipedia, `k`, `d`, `b`, `s`, `g`,
+`bing`, `e` and `q` the others. DuckDuckGo is the default until you
+choose (Settings says so); an administrator's `search: "kagi"` (a
+preset's id) in `conf/app/web.msh` is the default instead. You can add
+your own engine: a name, an optional keyword, and its query URL with
+`%s` where the words go, which must be https and have exactly one
+`%s`; adding one makes it the engine, and it can be removed.
+
+**Settings** (File > Settings…) are a pane of the window, in the
+page's place, not a web page: Search (the engine, the list, adding and
+removing your own); Privacy and security (HTTPS First, HTTPS Only or
+Off; whether sites run scripts unless one is blocked, under the
+administrator's rules and each site's own; Clear History, which deletes
+the pages visited and the suggestions made from them and keeps
+bookmarks; Clear Site Storage, which deletes what sites kept with
+localStorage; cookies, of which none are kept; known-bad sites, not
+available yet); and About (the build, and the user agent sites are
+told). Each takes effect at once: the next search, the next load. They
+are kept in `state/browser/settings.msh` in the home.
+
+**The page's title** is on the line under the page, at its left, beside
+what the connection is and where a link goes. The window's own name
+stays "Web": a page never names the window the top bar and the dock
+show.
+
+**Reported sites.** Before the browser goes to an address you chose,
+it asks whether the site is reported as harmful; a reported site is
+not loaded, and its place shows "This site is reported as …" with
+**Go Back** and **Continue to the site anyway**. The list service that
+will answer is not built yet; until then only a built-in test list of
+reserved `.test` names (which no real site can have) answers.
+
+**The history** is `state/browser/history.msh`: a line a visit (the
+address alone, as before) and a line for a page's title. It is read
+once when the window opens, a row a page, at most a thousand, and
+written down to those when it has grown to twice as many lines.
 
 ### A page on another node
 
