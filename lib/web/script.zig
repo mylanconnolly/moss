@@ -4656,6 +4656,7 @@ pub const Page = struct {
             old = try p.a.dupe(u8, o);
         };
         const tok = tokenKeys(p.doc.getAttr(id, name) orelse "", value, name);
+        try p.doc.takeStrings(id);
         try p.doc.setAttr(id, name, value);
         if (!same) {
             p.pend_keys = tok;
@@ -5253,6 +5254,7 @@ fn nodeOrText(vm: *Vm, v: Value) Error!NodeId {
     const p = pageOf(vm);
     if (p.adoptArg(v)) |id| return id;
     const text = try docStr(vm, v);
+    defer p.doc.a.free(text); // the node copies it
     return p.doc.createText(text);
 }
 
@@ -5435,6 +5437,7 @@ fn construct(vm: *Vm, this: Value, args: []const Value, new_target: Value) Error
         const id: NodeId = if (idx == I.document) dom.document_id else if (idx == I.fragment) try p.doc.createFragment() else blk: {
             const data = arg(args, 0);
             const text = if (data.isUndefined()) "" else try docStr(vm, data);
+            defer if (text.len > 0) p.doc.a.free(text);
             break :blk if (idx == I.text) try p.doc.createText(text) else try p.doc.createComment(text);
         };
         const o = try p.wrap(id);
@@ -5772,6 +5775,7 @@ fn setTextContent(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Val
             const v = arg(args, 0);
             if (!v.isNullish()) {
                 const text = try docStr(vm, v);
+                defer p.doc.a.free(text); // the text node copies it
                 if (text.len > 0) try insertNode(p, id, try p.doc.createText(text), null);
             }
             p.touchAt(.text, id, "");
@@ -6373,6 +6377,7 @@ fn setTitle(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     _ = try thisNode(vm, this);
     const text = try docStr(vm, arg(args, 0));
+    defer p.doc.a.free(text);
     const t = titleElement(p) orelse blk: {
         // No title yet: one in the head, if there is a head.
         var c = p.doc.get(dom.document_id).first_child;
@@ -6867,6 +6872,7 @@ fn createTextNode(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Val
     const p = pageOf(vm);
     _ = try thisNode(vm, this);
     const text = try docStr(vm, arg(args, 0));
+    defer p.doc.a.free(text);
     return p.wrapValue(try p.doc.createText(text));
 }
 
@@ -6874,6 +6880,7 @@ fn createComment(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Valu
     const p = pageOf(vm);
     _ = try thisNode(vm, this);
     const text = try docStr(vm, arg(args, 0));
+    defer p.doc.a.free(text);
     return p.wrapValue(try p.doc.createComment(text));
 }
 
@@ -8065,7 +8072,9 @@ fn insertAdjacentText(vm: *Vm, this: Value, args: []const Value, _: Value) Error
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
     const place = (try adjacentPlace(vm, id, arg(args, 0))) orelse return Value.undefined_;
-    const t = try p.doc.createText(try docStr(vm, arg(args, 1)));
+    const data = try docStr(vm, arg(args, 1));
+    defer p.doc.a.free(data);
+    const t = try p.doc.createText(data);
     try insertNode(p, place.parent, t, place.before);
     return Value.undefined_;
 }
@@ -10568,6 +10577,7 @@ fn scrollIntoView(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Val
             const v = try vm.get(Vm.asObject(a0), .{ .atom = try vm.atom(name) }, a0);
             if (!v.isString()) continue;
             const w = try docStr(vm, v);
+            defer pageOf(vm).doc.a.free(w);
             inline for (@typeInfo(Align).@"enum".fields) |fd| if (std.mem.eql(u8, w, fd.name)) {
                 al[k] = @enumFromInt(fd.value);
             };

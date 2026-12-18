@@ -3059,6 +3059,16 @@ not fix, each verified by reading:
   tables out of the arena so a statement's nodes can go back after
   it), and a top level and IIFE compiled a statement at a time after a
   declarations-only pass; each bounds the peak by a statement.
+- **A page's memory map, what is left (2026-12-18; DESIGN, "A page's
+  memory map").** The document heap now holds the document; the layout
+  region the stack and the rebuilt caches. Open: a damage snapshot is
+  still made and freed every frame (now in the layout heap, where its
+  churn cannot strand the document); the low-memory relief drops only
+  the kept snapshot (dropping the previous layout or the overlay would
+  need the frame in progress to know); `webshot` idles a page
+  (`WEBSHOT_IDLE_S`) but does not navigate one again (the host test in
+  `web/memory_test.zig` does); the board's census by owner is to be
+  read on the next run of the heavy site.
 - **Statics charged as they are touched (2026-12-17; for the user to
   decide).** A domain's .bss is charged whole at spawn and backed as it
   is touched, so every page costs its 276 MB (since 2026-12-18) in the

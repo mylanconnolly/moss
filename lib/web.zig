@@ -72,6 +72,7 @@ test {
     _ = sheetcache;
     _ = script;
     _ = observers;
+    _ = @import("web/memory_test.zig");
     _ = picstore;
     _ = boxes;
     _ = agent;

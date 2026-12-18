@@ -25503,6 +25503,99 @@ are out, and the image is 5,237,912 bytes — 5 KB under the stage. The
 next addition to the page must raise the stage (the loader's comment
 records each time it has: 768, 1,024, 1,280 pages); ROADMAP says so.
 
+### A page's memory map (as built, 2026-12-18)
+
+On the board a heavy site's front page (10,310 nodes) went from
+`document 24770 KB` to `reclaimed 2 of 10310 nodes: document 50011 KB`
+with no node added; a link to a second page of the site loaded at
+31,745 KB and the page stopped 20 s later, `out of memory while editing
+it (document 37736 KB and layout 11210 KB of 65536 KB …)`, the heap's
+top meeting the layout stack, 16.5 MB free in 21 blocks with the largest
+5.9 MB. The census named sites like "0x462570 holds 6032 KB in 1 block
+(asked for 71,310,045 KB in all)": return addresses inside the
+allocator's own frames.
+
+*What the document heap held that was not the document.* The one 64 MB
+region was the document heap growing up and the layout stack growing
+down, and since the incremental layout landed the document heap also
+carried: the incremental layouts' two arenas (each a layout's size, the
+new one built beside the old), the restyles' overlay (its limit, 4 MB,
+checked before a restyle that then adds a whole styles copy: 14.6 MB in
+6 arena chunks was this), and the damage snapshots — one per frame,
+taken, compared and freed (the 71 GB and 226 GB "asked" sites: a
+multi-megabyte block made again every frame) and up to three alive (the
+kept one, the owed one, the frame's). The sheet cache's kept parses
+(14 MB on this site, measured on the host from the cached page: 13,978 KB,
+flat over a minute of idle) are the document's and stay. So the
+"doubling" at idle was these caches filling to their working size, and
+the death was the holes they left between the document's own blocks.
+
+*Two leaks found on the way* (a host test of an idle page): a text set
+by `textContent`, a node made by `createTextNode`, `insertAdjacentText`,
+`new Text`/`Comment` and `document.title` copied the script's string into
+the document heap and then copied it again into the node, never freeing
+the first; and a parsed element's attribute set again kept every value
+it was ever given (a parsed node does not own its strings, so the
+replaced one was not freed). The temporaries are freed, and an element
+a script sets an attribute on is made to own its strings first
+(`dom.takeStrings`), so a value replaced or removed goes back. The
+test's page, a feed ticking at 50 ms (a list rebuilt, classes toggled, a
+mutation observer, a document made and dropped), went from 665 KB to
+1,867 KB of document over 900 turns; now 527 to 512.
+
+*As built.* Two regions:
+
+| region | from the bottom | from the top | MB |
+|---|---|---|---|
+| document | the document heap: fetched bytes, the tree, its strings, the sheet cache's parses | — | 64 |
+| layout | the layout heap: incremental layouts A and B, the restyles' overlay, damage snapshots | the layout stack: the whole cascade's styles and box tree, sheets being parsed | 128 |
+
+Each heap keeps a census (`Census`) whose holders are either a caller's
+return address or a named owner: the large, rebuilt owners take their
+memory through `docOwned(owner)` / `layOwned(owner)` and are printed by
+name ("layout heap: incremental layout A holds … KB"). When a block does
+not fit, the heap gives back what can be made again and says so
+(`webpage: memory low (layout heap, N KB wanted): dropped the kept damage
+snapshot (M KB)`), then the allocation is tried once more; an
+incremental layout or restyle that still runs out falls back to a whole
+one in the stack, as before; only then the page stops, with both
+censuses. A navigation starts both heaps over (`resetDocument`,
+`resetLayoutHeap`) and the script heaps are made afresh (`runScripts`
+initializes both; a realm's death gives the bookkeeping heap back whole,
+which the host test checks).
+
+*The arithmetic*, measured on the synthetic heavy page
+(`tools/testdata/web/perf/heavy.html` after its scripts: 5,255 nodes,
+2,864 elements, 4,991 boxes): a node 371 B of document, an element's
+style 184 B, a box 1.3 KB of layout (fragments included); the page's
+sheets 2.8 MB parsed (a site's: 14 MB). For a 20,000-node page: the
+document ~8 MB of nodes plus strings and kept sheets (Reddit's 10,300
+nodes: ~23 MB with 14 MB of sheets) fits 64; a layout ~25 MB, so the
+stack's whole cascade and layout ~30, two incremental layouts ~50, the
+overlay ~6, three snapshots ~36: ~122 of 128.
+
+*Budget*, at every level as before (MB): the page 276 -> 404 (arenas
+266.5 -> 394.5); the Web app, `webnode`, `webpagecli` 572 -> 828; Help
+(both units) 306 -> 434; the web and Acid3 drills' clients 298 -> 426; a
+person's session 620 -> 876; the users service 676 -> 932; init 764 ->
+1020; root 772 -> 1028. Accounts are charges; no row's `-m` changes.
+
+*Host checks.* `web/memory_test.zig`: the heavy page loaded five times
+in the same heaps (each load within 2% of the first, the bookkeeping heap
+back to zero when the realm dies); the idle feed above through 1,000
+turns (flat within 64 KB); and the per-node, per-style, per-box costs.
+`webshot` `WEBSHOT_IDLE_S=N` idles a scripted page N seconds of page time
+and prints the sheet cache and both script heaps every tenth (the cached
+heavy page: flat).
+
+*Lessons.*
+- A census by return address names the allocator when callers go
+  through `std.mem.Allocator`'s helpers; an owner that names itself is
+  the census that answers "what is this megabyte".
+- Caches that are rebuilt every frame and a document that lives for the
+  page do not share a free-list heap: the caches' holes are where the
+  document's next block could not go.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

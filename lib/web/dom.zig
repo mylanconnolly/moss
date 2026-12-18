@@ -294,8 +294,33 @@ pub const Document = struct {
         const n = d.node(id);
         for (n.attrs.items, 0..) |at, i| if (std.mem.eql(u8, at.name, name)) {
             _ = n.attrs.orderedRemove(i);
+            if (n.flags.owns_strings) {
+                d.a.free(at.name);
+                d.a.free(at.value);
+            }
             return;
         };
+    }
+
+    /// Make a node own its strings — copies of its name, its attributes'
+    /// names and values, its namespace and ids, in the document's
+    /// allocator — so a value set later frees the one it replaces and a
+    /// sweep frees them all. A parsed element's strings are the parser's,
+    /// never freed one by one: a script setting its class on every frame
+    /// kept every value it ever set (2026-12-18, a host test of an idle
+    /// page: 32 bytes a set, a heavy page's thousands of sets a minute).
+    pub fn takeStrings(d: *Document, id: NodeId) Error!void {
+        const n = d.node(id);
+        if (n.flags.owns_strings) return;
+        if (n.kind == .element or n.kind == .doctype or (n.kind == .comment and n.name.len > 0)) n.name = try d.a.dupe(u8, n.name);
+        for (n.attrs.items) |*at| {
+            at.name = try d.a.dupe(u8, at.name);
+            at.value = try d.a.dupe(u8, at.value);
+        }
+        if (n.ns_uri) |u| n.ns_uri = try d.a.dupe(u8, u);
+        if (n.public_id) |x| n.public_id = try d.a.dupe(u8, x);
+        if (n.system_id) |x| n.system_id = try d.a.dupe(u8, x);
+        n.flags.owns_strings = true;
     }
 
     pub fn hasAttr(d: *const Document, id: NodeId, name: []const u8) bool {
