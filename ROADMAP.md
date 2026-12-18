@@ -2845,11 +2845,16 @@ not fix, each verified by reading:
   reads "58 years".
 - **A compile's peak is the largest body's tree (2026-12-17; DESIGN, "A
   compile's memory, and a page's memory, sized").** Lazily compiled, a
-  bundle's compile peaks at 3 to 21 bytes of bookkeeping heap a source
+  bundle's compile peaks at 4 to 31 bytes of bookkeeping heap a source
   byte (measured on thirteen cached site bundles and TodoMVC with
   `JS_MEM=1 zig build js`): a dropped body is parsed whole before its
   summary is made, and the script's top level and an IIFE whole before
-  they compile. Open: a pre-parser that builds no tree for a body it
+  they compile. Two cuts were built and measured (an eighth to two
+  fifths off the peak: 40-byte nodes, the compiler's tables and the
+  analysis out of the arena) and not landed: either one alone made WPT's
+  `Range-deleteContents` run its nearly full 64 MB heap out and drop
+  below its floor, for a reason not yet found. Open: find it and land
+  them; then a pre-parser that builds no tree for a body it
   drops (the summary gathered as the tokens go, the parser's scope
   tables out of the arena so a statement's nodes can go back after
   it), and a top level and IIFE compiled a statement at a time after a
@@ -2862,7 +2867,9 @@ not fix, each verified by reading:
   when the account is full) would let the page's arenas be reserved
   large at no account cost; it is a kernel change (the fault path would
   charge, and a refused touch would need a clean end for the domain)
-  and is not made.
+  and is not made. Nor is raising the kernel's 128 MB bound on an
+  image's size (`domain.zig`), which caps a page's arenas at about 122
+  MB on x86_64 (120.5 since 2026-12-17).
 - **Reddit's logged-out page against Chrome, what is left (2026-12-17;
   DESIGN, "Reddit's logged-out page against Chrome").** Measured with
   `tools/webref --same-fonts --dark` on the owner's saved page (scripts

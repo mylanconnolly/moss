@@ -21,9 +21,6 @@ pub const ChunkArena = struct {
     top: ?*Header = null,
     /// The newest chunk's fill, header included.
     end: usize = 0,
-    /// Bytes held from the child, now and at the most.
-    held_now: usize = 0,
-    peak: usize = 0,
 
     const Header = struct { prev: ?*Header, len: usize };
     const header_len: usize = 32;
@@ -61,7 +58,6 @@ pub const ChunkArena = struct {
             const h = a.top.?;
             const prev = h.prev;
             const bytes: [*]align(16) u8 = @ptrCast(@alignCast(h));
-            a.held_now -= h.len;
             a.child.free(bytes[0..h.len]);
             a.top = prev;
         }
@@ -106,8 +102,6 @@ pub const ChunkArena = struct {
         const h: *Header = @ptrCast(@alignCast(chunk.ptr));
         h.* = .{ .prev = a.top, .len = size };
         a.top = h;
-        a.held_now += size;
-        a.peak = @max(a.peak, a.held_now);
         const start = alignment.forward(@intFromPtr(h) + header_len) - @intFromPtr(h);
         a.end = start + n;
         return chunk.ptr + start;

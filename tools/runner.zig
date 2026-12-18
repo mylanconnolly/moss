@@ -3409,7 +3409,15 @@ fn browserTabsMaximized(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) 
     if (!clickScanout(q, max_dot[0], max_dot[1])) return sfail(spec, log_path, "click the browser's maximize dot");
     if (!try waitLogN(log_path, "[browser] gui: maximized", maxed + 1, "the browser did not maximize", spec, polls)) return false;
     const one = browserNewPageRect(log_path, "t1", before) orelse return sfail(spec, log_path, "the maximized window did not lay its page out again");
-    sleepMs(500);
+    // New Tab where the maximized window logged it, not where the small
+    // one had (the widgets are logged a render after the page's leaf).
+    for (0..60) |_| {
+        const log = readLog(log_path);
+        const max_at = std.mem.lastIndexOf(u8, log, "[browser] gui: maximized") orelse 0;
+        if (std.mem.lastIndexOf(u8, log, "gui: widget newtab at ")) |w| if (w > max_at) break;
+        sleepMs(250);
+    }
+    sleepMs(300);
     const newtab = widgetCenter(readLog(log_path), "newtab") orelse return sfail(spec, log_path, "find New Tab in the maximized window");
     if (!clickScanout(q, newtab[0], newtab[1])) return sfail(spec, log_path, "click New Tab in the maximized window");
     const two = browserNewPageRect(log_path, "t3", null) orelse return sfail(spec, log_path, "the third tab's page was never laid out");
@@ -3418,7 +3426,16 @@ fn browserTabsMaximized(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) 
         reportFailure(spec.name, std.fmt.bufPrint(&b, "with two tabs the page is {d}x{d} at y={d}; alone it was {d}x{d} at y={d}: it should end where that one did", .{ two[2], two[3], two[1], one[2], one[3], one[1] }) catch "two tabs: the page's size", log_path);
         return false;
     }
-    sleepMs(500);
+    // The strip's tabs are logged where the maximized window put them
+    // after the new page's leaf: a tab line from before is the small
+    // window's (once, under load, the click went there).
+    for (0..60) |_| {
+        const log = readLog(log_path);
+        const page_at = std.mem.lastIndexOf(u8, log, "gui: page t3 at ") orelse 0;
+        if (std.mem.lastIndexOf(u8, log, "gui: tab tabs 1 at ")) |tab_at| if (tab_at > page_at) break;
+        sleepMs(250);
+    }
+    sleepMs(300);
     const first = tabCenter(readLog(log_path), "tabs", 0) orelse return sfail(spec, log_path, "find the first tab");
     if (!clickScanout(q, first[0], first[1])) return sfail(spec, log_path, "click the first tab");
     const back = browserNewPageRect(log_path, "t1", one) orelse return sfail(spec, log_path, "the first tab's page was not laid out under the strip");

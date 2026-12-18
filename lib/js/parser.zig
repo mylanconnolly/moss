@@ -213,13 +213,6 @@ pub const Parser = struct {
         return n;
     }
 
-    /// One of the larger forms, in the arena beside its node.
-    fn box(p: *Parser, v: anytype) Error!*@TypeOf(v) {
-        const b = try p.a.create(@TypeOf(v));
-        b.* = v;
-        return b;
-    }
-
     // ------------------------------------------------------- tokens
 
     fn advance(p: *Parser) Error!void {
@@ -926,7 +919,7 @@ pub const Parser = struct {
             const right = if (is_of) try p.parseAssignment(true) else try p.parseExpression(true);
             try p.expect(.rparen, "expected ')'");
             const body = try p.loopBody();
-            if (is_of) return p.node(pos, .{ .for_of = try p.box(ast.ForOf{ .left = left, .right = right, .body = body, .is_await = is_await }) });
+            if (is_of) return p.node(pos, .{ .for_of = .{ .left = left, .right = right, .body = body, .is_await = is_await } });
             return p.node(pos, .{ .for_in = .{ .left = left, .right = right, .body = body } });
         }
         if (is_await) return p.fail("'for await' needs 'of'", p.tok.start);
@@ -940,7 +933,7 @@ pub const Parser = struct {
         const update: ?*Node = if (p.at(.rparen)) null else try p.parseExpression(true);
         try p.expect(.rparen, "expected ')'");
         const body = try p.loopBody();
-        return p.node(pos, .{ .for_stmt = try p.box(ast.For{ .init = initial, .cond = cond, .update = update, .body = body }) });
+        return p.node(pos, .{ .for_stmt = .{ .init = initial, .cond = cond, .update = update, .body = body } });
     }
 
     fn parseReturn(p: *Parser) Error!*Node {
@@ -1016,7 +1009,7 @@ pub const Parser = struct {
         }
         if (try p.eatWord("finally")) finalizer = try p.parseBlockStatement();
         if (handler == null and finalizer == null) return p.fail("'try' needs 'catch' or 'finally'", pos);
-        return p.node(pos, .{ .try_stmt = try p.box(ast.Try{ .block = block, .param = param, .handler = handler, .finalizer = finalizer }) });
+        return p.node(pos, .{ .try_stmt = .{ .block = block, .param = param, .handler = handler, .finalizer = finalizer } });
     }
 
     fn parseSwitch(p: *Parser) Error!*Node {
@@ -1316,11 +1309,10 @@ pub const Parser = struct {
             stats.kept_called += 1;
             return;
         }
-        var sum = analysis.Summary.run(arena.child, p.a, f, is_decl, p.floor) catch |e| switch (e) {
+        const sum = analysis.Summary.run(p.a, f, is_decl, p.floor) catch |e| switch (e) {
             error.SyntaxError => return p.fail("too much nesting", f.start),
             else => return e,
         };
-        defer sum.deinit();
         if (sum.dynamic) {
             stats.kept_dynamic += 1;
             return;
@@ -1694,7 +1686,7 @@ pub const Parser = struct {
             imp.source = try p.moduleSpecifier();
             imp.type_attr = try p.parseImportAttributes();
             try p.consumeSemicolon();
-            return p.node(pos, .{ .import_decl = try p.box(imp) });
+            return p.node(pos, .{ .import_decl = imp });
         }
         var named: std.ArrayList(ast.Import.Named) = .empty;
         if (p.at(.identifier) and !p.atWord("from") or (p.atWord("from") and (try p.peek()).isWord("from"))) {
@@ -1707,7 +1699,7 @@ pub const Parser = struct {
                 imp.source = try p.moduleSpecifier();
                 imp.type_attr = try p.parseImportAttributes();
                 try p.consumeSemicolon();
-                return p.node(pos, .{ .import_decl = try p.box(imp) });
+                return p.node(pos, .{ .import_decl = imp });
             }
         }
         if (try p.eat(.star)) {
@@ -1749,7 +1741,7 @@ pub const Parser = struct {
         imp.named = named.items;
         imp.type_attr = try p.parseImportAttributes();
         try p.consumeSemicolon();
-        return p.node(pos, .{ .import_decl = try p.box(imp) });
+        return p.node(pos, .{ .import_decl = imp });
     }
 
     /// `with { type: "json" }` after a specifier (§16.2.1.3): the value of
@@ -1816,7 +1808,7 @@ pub const Parser = struct {
             const src = try p.moduleSpecifier();
             const type_attr = try p.parseImportAttributes();
             try p.consumeSemicolon();
-            return p.node(pos, .{ .export_decl = try p.box(ast.Export{ .all = .{ .as = as, .source = src, .type_attr = type_attr } }) });
+            return p.node(pos, .{ .export_decl = .{ .all = .{ .as = as, .source = src, .type_attr = type_attr } } });
         }
         if (try p.eatWord("default")) {
             try p.noteExport("default", pos);
@@ -1837,7 +1829,7 @@ pub const Parser = struct {
                     try p.declare(name.?, .function, npos);
                 }
                 const f = try p.parseFunctionRest(fpos, name, is_async, is_generator, .normal, true);
-                return p.node(pos, .{ .export_decl = try p.box(ast.Export{ .default = try p.node(fpos, .{ .function_decl = f }) }) });
+                return p.node(pos, .{ .export_decl = .{ .default = try p.node(fpos, .{ .function_decl = f }) } });
             }
             if (p.atWord("class")) {
                 const cpos = p.tok.start;
@@ -1849,11 +1841,11 @@ pub const Parser = struct {
                     try p.declare(name.?, .lexical, npos);
                 }
                 const cl = try p.parseClassRest(cpos, name);
-                return p.node(pos, .{ .export_decl = try p.box(ast.Export{ .default = try p.node(cpos, .{ .class_decl = cl }) }) });
+                return p.node(pos, .{ .export_decl = .{ .default = try p.node(cpos, .{ .class_decl = cl }) } });
             }
             const e = try p.parseAssignment(true);
             try p.consumeSemicolon();
-            return p.node(pos, .{ .export_decl = try p.box(ast.Export{ .default = e }) });
+            return p.node(pos, .{ .export_decl = .{ .default = e } });
         }
         if (p.at(.lbrace)) {
             try p.advance();
@@ -1891,7 +1883,7 @@ pub const Parser = struct {
                 for (locals.items) |l| try p.export_locals.append(p.a, l);
             }
             try p.consumeSemicolon();
-            return p.node(pos, .{ .export_decl = try p.box(ast.Export{ .named = .{ .specifiers = specs.items, .source = src, .type_attr = type_attr } }) });
+            return p.node(pos, .{ .export_decl = .{ .named = .{ .specifiers = specs.items, .source = src, .type_attr = type_attr } } });
         }
         // A declaration: its names are exported.
         var decl: *Node = undefined;
@@ -1910,7 +1902,7 @@ pub const Parser = struct {
             .class_decl => |c| try p.noteExport(c.name.?, decl.pos),
             else => {},
         }
-        return p.node(pos, .{ .export_decl = try p.box(ast.Export{ .declaration = decl }) });
+        return p.node(pos, .{ .export_decl = .{ .declaration = decl } });
     }
 
     // ---------------------------------------------------- expressions
@@ -2256,7 +2248,7 @@ pub const Parser = struct {
             if (p.at(.lparen)) {
                 if (!p.allow_super_call) return p.fail("'super()' only in a derived class constructor", pos);
                 const args = try p.parseArguments();
-                e = try p.node(pos, .{ .call = try p.box(ast.Call{ .callee = try p.node(pos, .super), .args = args, .optional = false }) });
+                e = try p.node(pos, .{ .call = .{ .callee = try p.node(pos, .super), .args = args, .optional = false } });
             } else if (p.at(.dot) or p.at(.lbracket)) {
                 if (!p.allow_super_property) return p.fail("'super.x' only in a method", pos);
                 e = try p.node(pos, .super);
@@ -2366,7 +2358,7 @@ pub const Parser = struct {
                 in_chain = true;
                 if (p.at(.lparen)) {
                     const args = try p.parseArguments();
-                    e = try p.node(pos, .{ .call = try p.box(ast.Call{ .callee = e, .args = args, .optional = true }) });
+                    e = try p.node(pos, .{ .call = .{ .callee = e, .args = args, .optional = true } });
                 } else if (p.at(.lbracket)) {
                     try p.advance();
                     const prop = try p.parseExpression(true);
@@ -2400,7 +2392,7 @@ pub const Parser = struct {
                     p.cover_init_at = cover_before;
                     return p.parseArrowBody(pos, params, true);
                 }
-                e = try p.node(pos, .{ .call = try p.box(ast.Call{ .callee = e, .args = args, .optional = false }) });
+                e = try p.node(pos, .{ .call = .{ .callee = e, .args = args, .optional = false } });
             } else if (p.at(.template) or p.at(.template_head)) {
                 if (in_chain) return p.fail("a tagged template cannot follow an optional chain", p.tok.start);
                 e = try p.parseTaggedTemplate(e);
@@ -2463,7 +2455,7 @@ pub const Parser = struct {
             t = p.lex.rescanTemplateContinuation(p.tok) catch |e| return p.failLex(e);
             p.tok = t;
         }
-        return p.node(pos, .{ .template = try p.box(ast.Template{ .cooked = cooked.items, .raws = raws.items, .exprs = exprs.items }) });
+        return p.node(pos, .{ .template = .{ .cooked = cooked.items, .raws = raws.items, .exprs = exprs.items } });
     }
 
     fn parsePrimary(p: *Parser) Error!*Node {
@@ -2492,7 +2484,7 @@ pub const Parser = struct {
                 try p.checkRegExpLiteral(re.text, re.raw, pos);
                 p.tok = re;
                 try p.advance();
-                return p.node(pos, .{ .regexp = try p.box(ast.RegExp{ .pattern = re.text, .flags = re.raw }) });
+                return p.node(pos, .{ .regexp = .{ .pattern = re.text, .flags = re.raw } });
             },
             .lparen => return p.parseParenthesized(),
             .lbracket => return p.parseArrayLiteral(),

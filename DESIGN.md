@@ -24053,45 +24053,50 @@ remained was where the transient memory went:
 - growth in the scratch arena: the compiler's instruction, constant and
   site lists, and the scope analysis's hash maps, grew by copying, and
   an arena never takes the old buffer back — every table cost two to
-  three times its final size; the per-function summary's analysis was
-  never freed until its body was;
+  three times its final size;
 - the peak is the tree of the largest body parsed whole: a dropped body
-  until its summary is made (a UMD factory: 3.3 MB of scratch for a
+  until its summary is made (a UMD factory: 4.4 MB of scratch for a
   354 KB file), or the script's top level or an IIFE compiled with it.
 
-*As built.* The larger forms of a node are boxed (`ast.Call`, `For`,
-`ForOf`, `Try`, `RegExp`, `Template`, `Import`, `Export`): a node is 40
-bytes. The compiler's tables (`Compiler.lists`) and the analysis's
-(`Analysis.initSplit`) come from the scratch's own allocator — the
-bookkeeping heap, which coalesces — so a table that moves gives its old
-buffer back; the analysis frees what it made (`deinit`, a binding a
-lazy compile removes too), names it makes up stay in the arena. The
-summary's analysis is freed as soon as the summary exists. Bytes of
-bookkeeping heap at the compile's peak (and kept) per source byte,
-before -> after, lazily compiled:
+*Tried, measured, and not landed.* Two cuts were built: the larger
+forms of a node boxed (`Call`, `For`, `ForOf`, `Try`, `RegExp`,
+`Template`, `Import`, `Export`: a node of 40 bytes), and the compiler's
+tables and the scope analysis's maps taken from the scratch's own
+coalescing allocator so a table that moves gives its old buffer back
+(and the analysis freed as it ends). Bytes of bookkeeping heap at the
+compile's peak per source byte, before -> with both, lazily compiled:
 
 | script | size | peak KB | peak B/B | kept KB | ms |
 |---|---|---|---|---|---|
-| bundle A (module) | 1,600,681 | 6,263 -> 4,550 | 3.9 -> 2.9 | 1,164 | 57-66 -> 63-66 |
-| bundle B (UMD factory) | 353,585 | 5,377 -> 4,002 | 15.2 -> 11.6 | 180 | 18 -> 18 |
-| bundle C | 283,390 | 2,112 -> 1,646 | 7.5 -> 5.9 | 186 | 11 -> 11 |
+| bundle A (module) | 1,600,681 | 6,263 -> 4,550 | 4.0 -> 2.9 | 1,164 | 57-66 -> 58-66 |
+| bundle B (UMD factory) | 353,585 | 5,377 -> 4,353 | 15.6 -> 12.6 | 180 | 18 -> 18 |
+| bundle C | 283,390 | 2,112 -> 1,728 | 7.6 -> 6.2 | 186 | 11 -> 10 |
 | TodoMVC Angular | 250,065 | 7,467 -> 5,129 | 30.6 -> 21.0 | 1,103 | 20-22 -> 21 |
-| TodoMVC React | 236,914 | 1,408 -> 1,030 | 6.1 -> 4.5 | 181 | 14-15 -> 14 |
-| bundle D | 111,554 | 704 -> 550 | 6.5 -> 5.1 | 78 | 5 -> 4-5 |
+| TodoMVC React | 236,914 | 1,408 -> 1,216 | 6.1 -> 5.3 | 181 | 14-15 -> 13 |
+| bundle D | 111,554 | 704 -> 576 | 6.5 -> 5.3 | 78 | 5 -> 4 |
 | TodoMVC Vue | 92,842 | 1,981 -> 1,435 | 21.9 -> 15.8 | 253 | 7 -> 7 |
-| jQuery | 89,795 | 1,088 -> 848 | 12.4 -> 9.7 | 53 | 5-6 -> 5-6 |
+| jQuery | 89,795 | 1,088 -> 896 | 12.4 -> 10.2 | 53 | 5-6 -> 5 |
 | bundle E | 71,279 | 2,199 -> 1,288 | 31.6 -> 18.5 | 191 | 4 -> 3 |
 
 What is kept did not change (the code, its constants and sites, the
 source once, LZ4-packed above 16 KB and shared by every function of the
-script, the stubs); the transient part fell by a quarter to a half. The
-board's script is not in the cache; at the measured 3 to 21 bytes a
-source byte its compile peaks at 2.5 to 18 MB. Not built: a body is
-still parsed whole before it is dropped, and the script's top level and
-an IIFE are parsed whole before they compile. A pre-parser that builds
-no tree for a dropped body, and a top level compiled a statement at a
-time, would bound the peak by a statement; ROADMAP's Open list has it,
-with these numbers. A test runs thirteen cases of functions compiled on
+script, the stubs); the peaks fell by an eighth to two fifths. But WPT's
+`dom/ranges/Range-deleteContents.html` fell below its floor with either
+cut alone: that page clones documents into its 64 MB bookkeeping heap
+until it holds 64,029 KB, and with either change it ran out instead
+(every later script "out of memory", the file incomplete, one subtest
+lost). The unchanged engine leaves it 1.5 MB; why a compile's smaller
+tree or its tables in the coalescing heap need more of that last 1.5 MB
+was not found (a table growing in the heap needs one free block of its
+whole size where the arena's chunks halve down into the holes; that is
+the likely half of it). A floor may not drop, so neither is in; both
+are in ROADMAP's Open list with these numbers. The board's script is
+not in the cache; at the measured 4 to 31 bytes a source byte its
+compile peaks at 3.5 to 27 MB. Not built either: a body is still parsed
+whole before it is dropped, and the script's top level and an IIFE are
+parsed whole before they compile; a pre-parser that builds no tree for a
+dropped body, and a top level compiled a statement at a time, would
+bound the peak by a statement. A test runs thirteen cases of functions compiled on
 their first call — closures over loop bindings, default-parameter
 scopes, `arguments` from an arrow, direct eval reaching outer locals, a
 `with`, generators, async functions, class fields and private names,
@@ -24123,32 +24128,42 @@ and every budget around it:
 |---|---|---|
 | document and layout | 40 | 40 |
 | script cells | 24 | 24 |
-| script bookkeeping (compiles' scratch too) | 32 | 40 |
-| picture store | 6 | 12 |
-| picture scratch | 6 | 10 |
+| script bookkeeping (compiles' scratch too) | 32 | 36 |
+| picture store | 6 | 10 |
+| picture scratch | 6 | 8 |
 | glyphs, user-agent sheet | 2.5 | 2.5 |
-| page arenas | 110.5 | 128.5 |
-| page budget (`webhost.page_user_kb`: arenas, 1 MB stack, ~4 MB image) | 118 | 136 |
-| Web app (`sessiongui/browser.msh`: two pages and the window) | 256 | 296 |
-| Help (one page and its window) | 148 | 166 |
-| `webnode`, `webpagecli` (two pages) | 256 | 296 |
-| a GUI session (`usersvc-*.msh`) | 360 | 400 |
-| init (`user/root.zig`) | 448 | 488 |
-| root (`kernel/main.zig`, the GUI boots) | 456 | 496 |
+| page arenas | 110.5 | 120.5 |
+| page budget (`webhost.page_user_kb`: arenas, 1 MB stack, ~4 MB image) | 118 | 130 |
+| Web app (`sessiongui/browser.msh`: two pages and the window) | 256 | 280 |
+| Help (one page and its window) | 148 | 160 |
+| `webnode`, `webpagecli` (two pages) | 256 | 280 |
+| `web-script`, `acid3-script` (one page, the drills' clients) | 128 | 152 |
+| a GUI session (`usersvc-*.msh`) | 360 | 384 |
+| init (`user/root.zig`) | 448 | 472 |
+| root (`kernel/main.zig`, the GUI boots) | 456 | 480 |
 
 All MB. The arithmetic: the bookkeeping heap holds what a site's
 scripts keep (20 MB live on the front page that failed) plus the
-largest compile's peak (2.5 to 18 MB for an 861 KB script at the
-measured rates): 40. The cells were not the heap that filled. The
-picture store holds a view covered edge to edge at drawn size — 1920 x
-1200 x 4 = 9.0 MB (the board's 1920 x 902: 6.6 MB) — with 3 MB for the
+largest compile's peak (3.5 to 27 MB for an 861 KB script at the
+measured rates). The cells were not the heap that filled. The picture
+store holds a view covered edge to edge at drawn size — 1920 x 1200 x 4
+= 9.0 MB; the board's 1920 x 902 is 6.6 MB, with 3.4 MB for the
 pictures near it; a 4K view so covered is 31.6 MB and does not fit (its
 pictures in view are halved until they do, and say so). The scratch
-holds a picture's file (fetches stop at 2 MB) and its pixels at the
-store's largest beside the decoder's 512 KB working set. Each level
-above adds the same 18 MB per page it hosts (two for the Web app),
-keeping its own headroom as it was: the window's 24 MB, the session's
-104 MB beside the Web app, init's 88 MB beside the session. The
+holds a picture's file (fetches stop at 2 MB) and its pixels beside the
+decoder's 512 KB working set. The ceiling is the kernel's: an image may
+not say it needs more than 128 MB (`domain.zig`'s sanity bound on
+`mem_size`), and the page's statics are its image. A first sizing of
+128.5 MB of arenas (bookkeeping 40, store 12, scratch 10) was refused
+at spawn (`BadImage`, every page drill failed), and 122.5 MB still was
+on x86_64, whose code is larger (the image there is 128.4 MB with it,
+127.8 on aarch64); 120.5 MB leaves both under the bound by 1.6 MB and
+more. So the bookkeeping is 36 (the largest share of the room: what
+failed on the board), the store 10, the scratch 8. Raising the bound is a kernel decision and is in
+ROADMAP's Open list. Each level above adds the same 12 MB per page it
+hosts (two for the Web app), keeping its own headroom as it was: the
+window's 20 MB, the session's 104 MB beside the Web app, init's 88 MB
+beside the session. The
 machines: the Pi 5 here has 8 GB; QEMU's rows have 512 MB, the browser
 and VM rows 768 MB, the `+6g` rows 6 GB. The limits were already above
 a 512 MB machine's RAM and are limits, not reservations; what a page
@@ -24158,8 +24173,10 @@ tens of MB.
 *Lessons.*
 - A tool that counts the allocator's peak per source byte, compile
   only, turned "out of memory compiling" into a table: the tree's node
-  size and an arena's growth garbage were the two largest terms, and
-  neither needed a new algorithm.
+  size and an arena's growth garbage were the two largest terms.
+- A heap that is nearly full is a different heap: a change that lowers
+  the peak of a compile can still fail where the old one fit, because
+  what it asks for is shaped differently. The floors caught it.
 - An arena is right for what dies together and wrong for what grows:
   a list that doubles in it costs the sum of its sizes.
 - A static arena's size is a budget at every level above it, because
@@ -24231,9 +24248,9 @@ icons and two far photographs, then a photograph in view — one
 photograph goes, no icon, and the long names make a whole line; and a
 refused picture not wanted until a pass leaves its room free.
 
-*Sized* in "A compile's memory, and a page's memory, sized" above: 12 MB
-holds a 1920x1200 view covered edge to edge at drawn size and 3 MB
-near it.
+*Sized* in "A compile's memory, and a page's memory, sized" above: 10 MB
+holds a 1920x1200 view covered edge to edge at drawn size (the board's
+1920x902 view with 3.4 MB near it).
 
 *Lessons.*
 - A store of mixed sizes freed in no order needs either one size or a
@@ -24249,7 +24266,7 @@ near it.
 
 The page domain's picture policy could be seen only on the board:
 `webshot` in page mode decoded every `img` at its file's size, once. Now
-`WEBSHOT_PAGE=1` gives it the page's store (12 MB) and scratch (10 MB)
+`WEBSHOT_PAGE=1` gives it the page's store (10 MB) and scratch (8 MB)
 and runs the page's passes over its pictures (`picturePass`, as
 `loadPictures` does: near is a screen above and two below, decoded to
 `decodeWant`, kept by `keepFitting`, refused ones waiting), printing the
@@ -24259,10 +24276,12 @@ N KB of M KB, K pictures kept, V in view, B in view below their drawn
 size, C compactions`). `tools/mkpictures.py DIR` writes synthetic pages
 for the three cases — a grid of twelve 720x480 photographs drawn
 300x200, sixty photographs under 300-byte URLs, two hundred icons
-above twenty photographs — all generated. On the host: the grid keeps
-all twelve at 360x240 (8.5 MB with their files), none below its drawn
-size; the long page lets the far ones go with whole lines and keeps
-nothing in view below its size; the icons go in two lines, not 368.
+above twenty photographs — all generated. On the host (10 MB store): the grid,
+and the same grid sized by CSS alone, keep all twelve at 360x240 (8.5
+MB with their files), none below its drawn size; the long page lets the
+far ones go with whole lines, compacting as it goes, and keeps nothing
+in view below its size; scrolled from the icons to the photographs and
+back, the store says eight let-go lines where it had said 368.
 Inline `svg`s and backgrounds still bypass the store in `webshot`, as
 backgrounds do in the page (their tile size is the paint's to work out).
 

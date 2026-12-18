@@ -239,12 +239,12 @@ fn resetDocument() void {
 /// atoms, compiled code, the wrapper table), both reset per navigation
 /// — a document's scripts die with the document.
 var js_region: [24 << 20]u8 align(16) = undefined;
-/// 40 MB (DESIGN, "A page's memory, sized"): a compile's scratch comes
+/// 36 MB (DESIGN, "A page's memory, sized"): a compile's scratch comes
 /// from here too (2 to 21 bytes a source byte at its peak since
 /// 2026-12-17, the tree of the largest body compiled with its script),
 /// beside what the page's scripts keep (shapes, atoms, code: 20 MB on a
 /// site's front page). 32 MB ran out compiling on the board.
-var js_meta_buf: [40 << 20]u8 align(16) = undefined;
+var js_meta_buf: [36 << 20]u8 align(16) = undefined;
 var js_meta: mosslib.heapalloc.Allocator = undefined;
 var vm: js.vm.Vm = undefined;
 var scripts: script.Page = undefined;
@@ -943,7 +943,7 @@ var pstore: web.picstore.Store = undefined;
 /// The background pictures' URLs, for the page.
 var bg_href_heap: [64 << 10]u8 = undefined;
 var bg_href_fba: std.heap.FixedBufferAllocator = undefined;
-var picture_scratch: [10 << 20]u8 = undefined;
+var picture_scratch: [8 << 20]u8 = undefined;
 var picture_scratch_fba: std.heap.FixedBufferAllocator = undefined;
 
 /// What the page is doing, for the out-of-memory line.
@@ -1202,16 +1202,17 @@ const max_highlights = 256;
 /// Pictures a page knows: a feed scrolled far has hundreds, each keeping
 /// its size (the store keeps the pixels of those near the view).
 const max_pictures = 512;
-/// The picture store: 12 MB, the decoded pixels of the pictures in view
+/// The picture store: 10 MB, the decoded pixels of the pictures in view
 /// and near it at the size they are drawn, and their files. A view
 /// covered edge to edge with pictures is 1920x1200x4 = 9.0 MB (the
-/// board's 1920x902, 6.6 MB), and the rest is for the pictures near it;
-/// a 4K view (31.6 MB) covered so does not fit, and its pictures in view
+/// board's 1920x902, 6.6 MB, leaving 3.4 for the pictures near it); a
+/// 4K view (31.6 MB) covered so does not fit, and its pictures in view
 /// are reduced. The page's budget is DESIGN's "A page's memory, sized":
-/// 128.5 MB of arenas (40 document and layout, 24 script cells, 40
-/// script bookkeeping, 12 picture store, 10 picture scratch, 2 glyphs,
-/// 0.5 sheet), the 1 MB stack and ~4 MB of image, under 136 MB.
-const max_picture_bytes: usize = 12 << 20;
+/// 120.5 MB of arenas (40 document and layout, 24 script cells, 36
+/// script bookkeeping, 10 picture store, 8 picture scratch, 2 glyphs,
+/// 0.5 sheet), the 1 MB stack and ~4 MB of image, under 130 MB — and
+/// the image under the kernel's 128 MB bound on an image's size.
+const max_picture_bytes: usize = 10 << 20;
 /// What a decoder holds beside the pixels it keeps: a PNG's inflate
 /// window (64 KB), its input buffer, two rows of samples and a row of
 /// sums (16 bytes a pixel for an 8,000-pixel-wide 16-bit picture).

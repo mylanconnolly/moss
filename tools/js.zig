@@ -227,13 +227,17 @@ fn memMain(init: std.process.Init) !u8 {
                 std.debug.print("{s}: {s} {s}\n", .{ path, @errorName(e), js.compiler.last_error });
                 continue;
             };
-        _ = code;
         const t1 = std.Io.Clock.awake.now(io).nanoseconds;
         const peak = counting.peak - base_live;
         const kept = counting.live - base_live;
         const cells = vm.heap.top - base_cells;
         const n = @max(src.len, 1);
         std.debug.print("{d} | {d} | {d} | {d} | {d} | {d} | {d:.1} | {d:.1}  {s}\n", .{ src.len, peak / 1024, kept / 1024, cells / 1024, js.compiler.stats.last_scratch / 1024, @divTrunc(t1 - t0, std.time.ns_per_ms), @as(f64, @floatFromInt(peak)) / @as(f64, @floatFromInt(n)), @as(f64, @floatFromInt(kept)) / @as(f64, @floatFromInt(n)), std.fs.path.basename(path) });
+        if (std.c.getenv("JS_MEM_RUN") != null) {
+            _ = js.interp.runScript(vm, code, vm.global.asValue(), null, null, Value.undefined_) catch {};
+            vm.heap.collect();
+            std.debug.print("  after running and a collection: {d} KB of bookkeeping live\n", .{(counting.live - base_live) / 1024});
+        }
         if (std.c.getenv("JS_MEM_STATS") != null) std.debug.print("  biggest {d} KB {any} {any}\n", .{ counting.biggest / 1024, js.compiler.stats, js.parser.stats });
     }
     return 0;

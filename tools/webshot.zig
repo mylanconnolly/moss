@@ -217,8 +217,8 @@ var store: ?web.picstore.Store = null;
 var store_pics: [512]web.picstore.Pic = undefined;
 /// The page's sizes (user/webpage.zig): the store, the picture scratch,
 /// and the decoder's working set beside a picture's pixels.
-const store_bytes: usize = 12 << 20;
-const scratch_bytes: usize = 10 << 20;
+const store_bytes: usize = 10 << 20;
+const scratch_bytes: usize = 8 << 20;
 const picture_working: usize = 512 << 10;
 
 fn storeName(_: ?*anyopaque, i: usize, buf: []u8) []const u8 {
@@ -348,7 +348,7 @@ fn histoFree(_: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ra: usize) 
 }
 const histo_vtable: std.mem.Allocator.VTable = .{ .alloc = histoAlloc, .resize = histoResize, .remap = histoRemap, .free = histoFree };
 
-/// The page domain's picture scratch (`user/webpage.zig`, 10 MB, reset
+/// The page domain's picture scratch (`user/webpage.zig`, 8 MB, reset
 /// per picture), which decodes under WEBSHOT_PAGE=1: a picture too big
 /// for it fails here as it does there.
 var picture_scratch: ?std.heap.FixedBufferAllocator = null;

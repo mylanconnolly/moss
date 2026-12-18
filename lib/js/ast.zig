@@ -26,9 +26,9 @@ pub const Node = struct {
         number: f64,
         bigint: []const u8,
         string: []const u8,
-        template: *Template,
+        template: Template,
         tagged_template: struct { tag: *Node, quasi: *Node },
-        regexp: *RegExp,
+        regexp: struct { pattern: []const u8, flags: []const u8 },
         null_lit,
         bool_lit: bool,
         this,
@@ -43,7 +43,7 @@ pub const Node = struct {
         logical: struct { op: LogicalOp, left: *Node, right: *Node },
         assign: struct { op: AssignOp, target: *Node, value: *Node },
         conditional: struct { cond: *Node, then: *Node, otherwise: *Node },
-        call: *Call,
+        call: struct { callee: *Node, args: []*Node, optional: bool },
         new: struct { callee: *Node, args: []*Node },
         member: struct { object: *Node, property: *Node, computed: bool, optional: bool },
         /// The end of an optional chain (`a?.b.c` is chain(member(member(a,b),c))).
@@ -69,34 +69,24 @@ pub const Node = struct {
         empty,
         expr_stmt: *Node,
         if_stmt: struct { cond: *Node, then: *Node, otherwise: ?*Node },
-        for_stmt: *For,
+        for_stmt: struct { init: ?*Node, cond: ?*Node, update: ?*Node, body: *Node },
         for_in: struct { left: *Node, right: *Node, body: *Node },
-        for_of: *ForOf,
+        for_of: struct { left: *Node, right: *Node, body: *Node, is_await: bool },
         while_stmt: struct { cond: *Node, body: *Node },
         do_while: struct { body: *Node, cond: *Node },
         return_stmt: ?*Node,
         break_stmt: ?[]const u8,
         continue_stmt: ?[]const u8,
         throw_stmt: *Node,
-        try_stmt: *Try,
+        try_stmt: struct { block: *Node, param: ?*Node, handler: ?*Node, finalizer: ?*Node },
         switch_stmt: struct { discriminant: *Node, cases: []Case },
         labeled: struct { label: []const u8, body: *Node },
         with_stmt: struct { object: *Node, body: *Node },
         debugger,
-        import_decl: *Import,
-        export_decl: *Export,
+        import_decl: Import,
+        export_decl: Export,
     };
 };
-
-// The larger forms are boxed, so a node is 40 bytes and not 96: an
-// identifier, the commonest node, had paid for an import declaration's
-// payload, and a big bundle's tree was 30 bytes a source byte
-// (2026-12-17).
-pub const RegExp = struct { pattern: []const u8, flags: []const u8 };
-pub const Call = struct { callee: *Node, args: []*Node, optional: bool };
-pub const For = struct { init: ?*Node, cond: ?*Node, update: ?*Node, body: *Node };
-pub const ForOf = struct { left: *Node, right: *Node, body: *Node, is_await: bool };
-pub const Try = struct { block: *Node, param: ?*Node, handler: ?*Node, finalizer: ?*Node };
 
 pub const Template = struct {
     /// Cooked strings between substitutions; null where an invalid

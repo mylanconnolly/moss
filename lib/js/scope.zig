@@ -105,25 +105,16 @@ pub const Summary = struct {
     /// A direct eval or a `with` in it or below it: the body stays.
     dynamic: bool = false,
 
-    pub fn deinit(k: *Summary) void {
-        k.free.deinit(k.a);
-        k.seen.deinit(k.a);
-    }
-
     pub fn add(k: *Summary, name: []const u8) Error!void {
         const r = try k.seen.getOrPut(k.a, name);
         if (!r.found_existing) try k.free.append(k.a, name);
     }
 
-    /// The analysis's tables come from `a` and go back before it
-    /// returns (from an arena they were left behind each time a table
-    /// grew); a name it makes up comes from `strs`, the parser's arena.
-    /// The summary's own lists are `a`'s: `deinit` gives them back.
-    pub fn run(a: std.mem.Allocator, strs: std.mem.Allocator, f: *ast.Function, is_decl: bool, floor: depth.Floor) Error!Summary {
+    /// Everything allocated comes from `a` (the parser's arena above
+    /// its mark) and goes with it.
+    pub fn run(a: std.mem.Allocator, f: *ast.Function, is_decl: bool, floor: depth.Floor) Error!Summary {
         var k: Summary = .{ .a = a };
-        errdefer k.deinit();
-        var an = Analysis.initSplit(a, strs);
-        defer an.deinit();
+        var an = Analysis.init(a);
         an.floor = floor;
         an.free_sink = &k;
         const root_func = try an.newFunc(null, null);
@@ -145,8 +136,6 @@ pub const Summary = struct {
 /// The analysis of one program (script, module, or eval code).
 pub const Analysis = struct {
     a: std.mem.Allocator,
-    /// Where a name the analysis makes up is copied (`.key0`, …).
-    strs: std.mem.Allocator,
     /// Scopes by the node that opens them (function nodes map to
     /// their var scope; blocks, loops, catch clauses, classes, switch
     /// and with statements to theirs).
@@ -183,13 +172,7 @@ pub const Analysis = struct {
     };
 
     pub fn init(a: std.mem.Allocator) Analysis {
-        return .{ .a = a, .strs = a };
-    }
-
-    /// Tables from `a`, which `deinit` gives back; a made-up name from
-    /// `strs` (an arena that outlives the analysis).
-    pub fn initSplit(a: std.mem.Allocator, strs: std.mem.Allocator) Analysis {
-        return .{ .a = a, .strs = strs };
+        return .{ .a = a };
     }
 
     pub fn deinit(an: *Analysis) void {
@@ -403,7 +386,7 @@ pub const Analysis = struct {
                     st = w.body;
                     continue;
                 },
-                .export_decl => |e| switch (e.*) {
+                .export_decl => |e| switch (e) {
                     .declaration => |d| try an.hoistStatement(s, d, direct),
                     .default => |d| {
                         if (d.data == .function_decl or d.data == .class_decl) {
@@ -567,7 +550,7 @@ pub const Analysis = struct {
                     an.markDynamic(s.func);
                 },
                 .import_decl => {},
-                .export_decl => |e| switch (e.*) {
+                .export_decl => |e| switch (e) {
                     .declaration => |d| try an.stmt(s, d),
                     .default => |d| {
                         if (d.data == .function_decl or d.data == .class_decl) try an.stmt(s, d) else try an.expr(s, d);
@@ -749,7 +732,7 @@ pub const Analysis = struct {
                 if (m.kind == .field) {
                     var buf: [16]u8 = undefined;
                     const nm = std.fmt.bufPrint(&buf, ".key{d}", .{key_n}) catch unreachable;
-                    const b = try an.declare(cs, try an.strs.dupe(u8, nm), .implicit);
+                    const b = try an.declare(cs, try an.a.dupe(u8, nm), .implicit);
                     b.captured = true;
                     cs.needs_env = true;
                     key_n += 1;

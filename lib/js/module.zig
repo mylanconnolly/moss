@@ -222,7 +222,7 @@ fn collectEntries(vm: *Vm, m: *Module, prog: *ast.Node) Error!void {
             if (im.namespace) |ns| try m.imports.append(vm.meta, .{ .request = req, .import_name = null, .local = try a.dupe(u8, ns) });
             for (im.named) |nm| try m.imports.append(vm.meta, .{ .request = req, .import_name = try a.dupe(u8, nm.imported), .local = try a.dupe(u8, nm.local) });
         },
-        .export_decl => |ex| switch (ex.*) {
+        .export_decl => |ex| switch (ex) {
             .declaration => |d| switch (d.data) {
                 .var_decl => |vd| for (vd.decls) |dc| try boundNames(vm, m, dc.target, .local),
                 .function_decl => |f| {

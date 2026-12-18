@@ -8,7 +8,7 @@
 {
   image:    users
   arg:      1
-  budget:   { kobj: 8mb, user: 400mb }
+  budget:   { kobj: 8mb, user: 384mb }
   grant:    [log, spawner, bootfs]
   profiles: [webfab]
   after:    apply
