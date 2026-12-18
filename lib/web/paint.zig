@@ -41,6 +41,23 @@ pub fn fieldOrigin(v: textrun.Visual, cx: f64, cw: f64) f64 {
     return if (v.rtl) cx + cw - v.width else cx;
 }
 
+/// Where a field's placeholder starts in its content box, `width` wide:
+/// by the field's `text-align` (CSS Text 3 §6.1), its start side by the
+/// line's direction; one too wide starts at the start. The value
+/// itself keeps to the start, where the editor's caret and hit test
+/// (`user/webpage.zig`) expect it.
+fn placeholderShift(st: *const style.Computed, cw: f64, width: f64, rtl: bool) f64 {
+    const room = cw - width;
+    if (room <= 0) return if (rtl) room else 0;
+    return switch (st.text_align) {
+        .center, ._webkit_center => room / 2,
+        .right => room,
+        .left => 0,
+        .end => if (rtl) 0 else room,
+        .start, .justify => if (rtl) room else 0,
+    };
+}
+
 /// A field's value (up to `fieldCut`) as a bidi line: resolved with
 /// `dir` as its base, each level run's stops in its direction, the
 /// clusters in display order into `out`. The resolve's scratch is on
@@ -1596,9 +1613,11 @@ const Painter = struct {
             const hi = @min(c.hi, value.len);
             if (hi > lo) q.fill(tx + stops.x(lo), baseline - m.ascent, stops.x(hi) - stops.x(lo), inner_h, c.color);
         }
-        // An empty field shows its placeholder, greyed.
+        // An empty field shows its placeholder, greyed, placed by the
+        // field's `text-align` (Reddit's search field centres it).
         if (value.len == 0 and (kind == .text or kind == .textarea or kind == .password)) if (doc.getAttr(node, "placeholder")) |ph| {
-            p.l.fonts.draw(&q.canvas, font, tx - p.dx, baseline - p.scroll, ph, 0x757575);
+            const at = tx + placeholderShift(st, cw, p.l.fonts.advance(font, ph), false);
+            p.l.fonts.draw(&q.canvas, font, at - p.dx, baseline - p.scroll, ph, 0x757575);
         };
         if (value.len > 0) p.l.fonts.draw(&q.canvas, font, tx - p.dx, baseline - p.scroll, value, st.color.word());
         if (kind == .select) p.l.fonts.draw(&q.canvas, font, cx + cw - p.l.fonts.advance(font, "v") - p.dx, baseline - p.scroll, "v", p.opts.frame);
@@ -1620,7 +1639,7 @@ const Painter = struct {
         if (value.len == 0) if (q.l.doc.getAttr(node, "placeholder")) |ph| {
             _ = kind;
             const pv = fieldVisual(q.l.fonts, font, ph, fdir, &cells);
-            const px0 = fieldOrigin(pv, cx, cw);
+            const px0 = cx + placeholderShift(st, cw, pv.width, pv.rtl);
             var j: usize = 0;
             while (pv.nextPiece(&j)) |pc| {
                 var f = font;
@@ -2029,6 +2048,40 @@ test "paint: transparent text draws nothing" {
     var inked = false;
     for (got.px[20 * w .. 40 * w]) |v| inked = inked or v & 0xffffff != 0xffffff;
     try std.testing.expect(inked);
+}
+
+// Reddit's search field (2026-12-17): `text-align: center` on the input
+// centres its placeholder; it was drawn at the start of the field.
+test "paint: a field's placeholder is placed by its text-align" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const w: usize = 200;
+    // The ink's columns, in the field's rows, for each alignment.
+    const Ink = struct {
+        fn span(px: []const u32, cols: usize, rows: [2]usize) [2]usize {
+            var lo: usize = cols;
+            var hi: usize = 0;
+            for (rows[0]..rows[1]) |y| for (4..cols - 4) |x| if (px[y * cols + x] & 0xffffff != 0xffffff) {
+                lo = @min(lo, x);
+                hi = @max(hi, x);
+            };
+            return .{ lo, hi };
+        }
+    };
+    const css = "<!DOCTYPE html><body style='margin:0;background:#fff'><input placeholder='XXXX' style='box-sizing:border-box;width:200px;height:30px;border:0;padding:0 10px;background:#fff;font-size:16px;text-align:";
+    const left = try paintSource(a, css ++ "left'>", w, 30);
+    const centre = try paintSource(a, css ++ "center'>", w, 30);
+    const right = try paintSource(a, css ++ "right'>", w, 30);
+    const l = Ink.span(left.px, w, .{ 2, 28 });
+    const c = Ink.span(centre.px, w, .{ 2, 28 });
+    const r = Ink.span(right.px, w, .{ 2, 28 });
+    try std.testing.expect(l[0] >= 10 and l[0] < 14);
+    try std.testing.expect(r[1] <= 190 and r[1] > 186);
+    // Centred: as far from each side of the content box.
+    const before: f64 = @as(f64, @floatFromInt(c[0])) - 10;
+    const after: f64 = 190 - @as(f64, @floatFromInt(c[1]));
+    try std.testing.expect(@abs(before - after) <= 3);
 }
 
 test "paint: the reftests, counted" {
