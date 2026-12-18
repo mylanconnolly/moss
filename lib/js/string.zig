@@ -13,6 +13,16 @@ const Heap = heap.Heap;
 
 pub const Error = error{OutOfMemory};
 
+/// A 32-bit hash as the standard library's hash maps want it: they take
+/// the top seven bits of the 64 as each entry's fingerprint, and a hash
+/// zero-extended from 32 bits gave every entry the same one, so every
+/// probe compared the keys themselves (an intern cost a microsecond on
+/// a heavy load, 2026-12-18). Multiplying by an odd constant carries
+/// every bit up and keeps the low bits a bijection of the hash's.
+pub inline fn widen(h: u32) u64 {
+    return @as(u64, h) *% 0x9E3779B97F4A7C15;
+}
+
 pub const String = extern struct {
     header: Cell,
     /// Code units.
@@ -111,10 +121,11 @@ pub const Strings = struct {
 
     pub const AtomContext = struct {
         pub fn hash(_: AtomContext, s: *String) u64 {
-            return s.hash();
+            return widen(s.hash());
         }
         pub fn eql(_: AtomContext, a: *String, b: *String) bool {
             if (a.len != b.len) return false;
+            if (a.form == .latin1 and b.form == .latin1) return std.mem.eql(u8, a.latin1().?, b.latin1().?);
             for (0..a.len) |i| if (a.unitAt(i) != b.unitAt(i)) return false;
             return true;
         }

@@ -162,7 +162,7 @@ pub const Table = struct {
 
 pub const KeyContext = struct {
     pub fn hash(_: KeyContext, k: Key) u64 {
-        return k.hash();
+        return string.widen(k.hash());
     }
     pub fn eql(_: KeyContext, a: Key, b: Key) bool {
         return a.eql(b);
