@@ -140,6 +140,12 @@ const Budget = struct { kobj_kb: u64 = 1 << 10, user_kb: u64 = 4 << 10, cpu_perm
 /// processor time (what conf/system.msh gives the drills' users).
 const person_budget: Budget = .{ .kobj_kb = 4 << 10, .user_kb = 620 << 10, .cpu_permille = 500 };
 
+/// What `person_budget.user_kb` was before (KB): a record holding one of
+/// these with the default's other numbers holds a default, not a limit
+/// someone chose (see `readRecord`).
+const earlier_person_user_kb = [_]u64{328 << 10};
+var earlier_default_said: bool = false;
+
 /// A record's or a description's `budget: { kobj, user, cpu, disk }`
 /// and `admin`, over what `budget` already says: read in one place,
 /// for a stored record and for conf/system.msh alike.
@@ -1359,6 +1365,20 @@ fn readRecord(name: []const u8, budget: *Budget) ?usercred.Record {
     }
     if (rec.kdf.memoryBytes() + (64 << 10) > kdf_heap_len) return null; // a cost this custodian cannot pay
     policyFrom(r, budget);
+    // A record made by a person holds the default of the day it was
+    // made, not anyone's decision: when the default grew (a page sized
+    // for the web, 2026-12-18) every existing user kept the old 328 MB
+    // and the Web app's second tab was refused for room. A record that
+    // holds exactly an earlier default is read as the present one, and
+    // said; a limit an administrator set to anything else stands.
+    for (earlier_person_user_kb) |old| if (budget.user_kb == old and budget.kobj_kb == person_budget.kobj_kb and budget.cpu_permille == person_budget.cpu_permille) {
+        budget.user_kb = person_budget.user_kb;
+        if (!earlier_default_said) {
+            earlier_default_said = true;
+            var line: [160]u8 = undefined;
+            _ = usys.log(glog, std.fmt.bufPrint(&line, "usersvc: {s}'s record holds an earlier default memory limit ({d} MB); the present default ({d} MB) is used", .{ name, old >> 10, person_budget.user_kb >> 10 }) catch "usersvc: an earlier default memory limit read as the present one");
+        }
+    };
     if (int(r.get("home"))) |h| budget.home_node = @intCast(@max(h, 0));
     return rec;
 }

@@ -424,6 +424,13 @@ pub fn slotDirty(s: *const Slot) bool {
     return c != s.blitted;
 }
 
+/// When a page's spawn here was last refused (0: not, or a page has
+/// closed since), how long before it is asked again, and what the leaf
+/// says meanwhile.
+var spawn_refused_at: u64 = 0;
+const spawn_retry_ms: u64 = 5000;
+const spawn_refused_why = "there is no room for another page: this session's memory account is full (close a tab, or another app)";
+
 pub fn slotById(id: []const u8) ?*Slot {
     for (&slots) |*s| if (s.used and std.mem.eql(u8, s.idText(), id)) return s;
     return null;
@@ -446,6 +453,7 @@ pub fn slotFor(it: *mshl.Interp, id: []const u8, node: u64) ?*Slot {
         }
         webhost.logf(log_h, "page {s}: moving from node {d} to node {d}", .{ s.idText(), s.node, node });
         host.destroy(s.page);
+        spawn_refused_at = 0;
         s.* = .{};
     }
     if (!ensureHost(it)) {
@@ -453,9 +461,23 @@ pub fn slotFor(it: *mshl.Interp, id: []const u8, node: u64) ?*Slot {
         return null;
     }
     for (&slots) |*s| if (!s.used) {
-        const page = if (node == 0) host.spawn(stage.?.handle, 0, 0) orelse {
-            last_refusal = "the page domain could not be spawned";
-            return null;
+        const page = if (node == 0) local: {
+            // A refused spawn is not asked again at once: the tree is
+            // built every frame, and a refusal for room (a session
+            // whose account two pages fill) was asked fifty times a
+            // second, each with the kernel's account dump in the log,
+            // until the machine answered nothing else (the Pi,
+            // 2026-12-18). It is asked again after a wait, or as soon as
+            // a page here is closed.
+            if (spawn_refused_at != 0 and usys.nowMs() -% spawn_refused_at < spawn_retry_ms) {
+                last_refusal = spawn_refused_why;
+                return null;
+            }
+            break :local host.spawn(stage.?.handle, 0, 0) orelse {
+                spawn_refused_at = @max(usys.nowMs(), 1);
+                last_refusal = spawn_refused_why;
+                return null;
+            };
         } else blk: {
             if (fab == 0) {
                 last_refusal = "this program holds no fabric";
@@ -484,6 +506,7 @@ pub fn beginRender() void {
 pub fn reap(present: *const fn (id: []const u8) bool) void {
     for (&slots) |*s| if (s.used and !present(s.idText())) {
         host.destroy(s.page);
+        spawn_refused_at = 0;
         webhost.logf(log_h, "page {s}: reaped", .{s.idText()});
         s.* = .{};
     };
@@ -492,6 +515,7 @@ pub fn reap(present: *const fn (id: []const u8) bool) void {
 pub fn reapAll() void {
     for (&slots) |*s| if (s.used) {
         host.destroy(s.page);
+        spawn_refused_at = 0;
         webhost.logf(log_h, "page {s}: reaped", .{s.idText()});
         s.* = .{};
     };
@@ -575,6 +599,7 @@ pub fn sync(s: *Slot, url: []const u8, nav: i64, w: u32, h: u32, scripts: bool, 
     // in the same slot: the dead one cannot take a command.
     if (s.ended_len > 0 and nav != s.nav and s.node == 0) if (stage) |st| {
         host.destroy(s.page);
+        spawn_refused_at = 0;
         if (host.spawn(st.handle, 0, 0)) |page| {
             webhost.logf(log_h, "page {s}: a fresh page domain after the last one stopped", .{s.idText()});
             const keep = s.*;
