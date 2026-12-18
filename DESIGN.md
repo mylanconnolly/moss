@@ -24700,6 +24700,61 @@ attributes 72 to 73, domparsing 230 to 231.
 - A platform object made of a Proxy keeps WebIDL's legacy rules in one
   place (the traps), where a snapshot array cannot be live.
 
+### Errors with a stack, and a console that says what it was given (as built, 2026-12-17)
+
+Two lines of the board's log said nothing: `console error: Error loading
+async bundle undefined` (a site's loader logs `e?.stack`, and the
+engine's errors had none) and, five times on another site, `console
+error: [object Object]`.
+
+*Stacks.* An Error keeps the frames running when it is made: its own
+site (`ErrorData.code`/`pos`, as before) and up to nine callers
+(`ErrorData.callers`, code and position each, traced by the collector) —
+`Vm.captureStack`, for every Error the engine or a script makes. Nothing
+is formatted then. `stack` is an accessor on `Error.prototype` (as the
+Error-stack proposal and SpiderMonkey have it) whose getter writes V8's
+shape from the kept frames — `TypeError: message`, then `    at fn
+(url:line:col)` or `    at url:line:col` per frame — and whose setter
+gives the object its own `stack`, so a library that rewrites one keeps
+what it wrote. `Error.captureStackTrace(obj)` gives `obj` an own `stack`
+of the frames running now, headed by its own name and message (a
+function argument does not hide frames here); `Error.stackTraceLimit`
+is an accessor over `Vm.stack_trace_limit` (at most 10, the frames an
+Error has room for; a non-number keeps only the site). The cost is 144
+bytes more per Error and a walk of at most ten frames at construction.
+The uncaught-error line still names one site, not the stack, and when
+the throw was inside the platform's own JavaScript (the prelude, a
+chunk) it names the page's frame that called in — a failed fetch had
+been reported at the prelude's line.
+
+*The console* formats its arguments as a devtools console does, bounded
+to 2,000 bytes a line (`ConsoleFmt`): a string raw at the top and quoted
+inside, numbers, `10n`, `Symbol(s)`, `[Function: name]`; an Error as its
+stack's header and first three frames; an array or plain object two
+levels deep with its first twelve entries and a count of the rest, its
+constructor's name before it when not `Object`, `[Circular]`; a node as
+`<div id="d" class="a b">`, `#text "…"`, `#document`; `Map(n) {…}`,
+`Promise {…}`, a date and a regular expression by their `toString`.
+It reads data properties only: an accessor is `[Getter]`, a proxy
+`Proxy {…}`, so logging never runs the page's code. The first string's
+`%s %d %i %f %o %O %c %%` take arguments in turn (`%c`'s style is
+dropped). `count`/`countReset`, `time`/`timeLog`/`timeEnd`, `table`,
+`dir`, `dirxml`, `group`/`groupCollapsed`/`groupEnd` (the label as a
+line), `trace` (the label and four frames) and `assert` are there and
+none of them throws.
+
+On the way, a fault the stacks uncovered: the uncaught line's text
+came from a 512-byte buffer whose overflow fell back to the bookkeeping
+heap, and the site was then written at an index past the buffer — a
+panic on the first error whose message (or, briefly, stack) was over
+512 bytes. The text is cut into the buffer now.
+
+*Lessons.*
+- Keep what is cheap to keep (ten pointers) and format what is
+  expensive to format (text) only when it is asked for.
+- A diagnostic that runs code can change what it diagnoses: the console
+  reads values, it does not call them.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

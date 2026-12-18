@@ -2824,13 +2824,9 @@ not fix, each verified by reading:
   1xx interim answer (`100 Continue`, `103 Early Hints`) is taken as
   the final one — its status goes to the page and the real answer is
   dropped with the connection; interim heads should be skipped.
-  (2) `console error: Error loading async bundle undefined`: the
-  site's async-bundle element logs `e?.stack` when its loader rejects,
-  and the engine's errors have no `stack` property, so the line says
-  "undefined" whatever failed; the same log's "SML - Failed to load
-  script" errors (its chunk loader) are the likely cause. A `stack`
-  (V8's `Name: message\n    at …` form, captured at construction) would
-  make it, and Sentry's reports, say what failed.
+  ~~(2) `console error: Error loading async bundle undefined`: the
+  engine's errors had no `stack`~~ — they have V8's since 2026-12-17
+  (DESIGN, "Errors with a stack"), so the line now says what failed.
 - **Web components, what Reddit's front page still lacks (2026-12-17;
   DESIGN, "A site built of web components").** ~~The 32 MB bookkeeping
   heap: the page's scripts leave 22 MB live with the heap's top at its

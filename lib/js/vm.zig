@@ -104,9 +104,18 @@ pub const ForInData = extern struct {
 pub const ErrorData = extern struct {
     /// The position and code of the throw site, for stack traces.
     pos: u32,
-    _pad: u32 = 0,
+    /// How many of `callers` hold a frame (`captureStack`).
+    ncallers: u32 = 0,
     code: ?*Code,
+    /// The frames that called the throw site's, innermost first: what
+    /// `stack` (`Error.prototype.stack`, V8's shape) lists after it.
+    /// Captured at construction, formatted only when read.
+    callers: [max_stack_frames - 1]StackFrame = undefined,
 };
+
+/// The most frames an Error keeps (V8's default `Error.stackTraceLimit`).
+pub const max_stack_frames = 10;
+pub const StackFrame = extern struct { code: ?*Code, pos: u32, _pad: u32 = 0 };
 
 pub const ArgumentsData = extern struct {
     /// The environment the parameters live in (mapped arguments objects
@@ -302,6 +311,9 @@ pub const Vm = struct {
     /// for a runaway script; RangeError when exceeded).
     steps: u64 = 0,
     step_limit: u64 = std.math.maxInt(u64),
+    /// `Error.stackTraceLimit`: how many frames a new Error keeps (at
+    /// most `max_stack_frames`); 0 keeps none.
+    stack_trace_limit: u32 = max_stack_frames,
     /// Values staged above the top frame's window (arguments awaiting
     /// their frame) that a nested call must not overwrite.
     sp_extra: u32 = 0,
@@ -522,6 +534,7 @@ pub const Vm = struct {
             .error_ => {
                 const e = o.internal(ErrorData);
                 if (e.code) |c| m.markCell(c.cell());
+                for (e.callers[0..e.ncallers]) |f| if (f.code) |c| m.markCell(c.cell());
             },
             .generator => {
                 const d = o.internal(CoroutineData);
@@ -731,6 +744,27 @@ pub const Vm = struct {
         return vm.throwError(.TypeError, msg);
     }
 
+    /// The running frames into an Error's record: the innermost as its
+    /// site, up to `stack_trace_limit - 1` callers after it.
+    pub fn captureStack(vm: *Vm, ed: *ErrorData) void {
+        ed.* = .{ .pos = 0, .code = null };
+        var i = vm.frames.items.len;
+        if (i == 0) return;
+        i -= 1;
+        const top = vm.frames.items[i];
+        ed.pos = top.code.data.posOf(top.pc);
+        ed.code = top.code;
+        const limit = @min(vm.stack_trace_limit, max_stack_frames);
+        var n: u32 = 0;
+        while (i > 0 and n + 1 < limit) {
+            i -= 1;
+            const f = vm.frames.items[i];
+            ed.callers[n] = .{ .code = f.code, .pos = f.code.data.posOf(f.pc) };
+            n += 1;
+        }
+        ed.ncallers = n;
+    }
+
     /// An Error object of `kind` with `msg`.
     pub fn newError(vm: *Vm, kind: ErrorKind, msg: []const u8) Error!*Object {
         const proto = switch (kind) {
@@ -744,13 +778,7 @@ pub const Vm = struct {
             .AggregateError => vm.intrinsics.aggregate_error_prototype,
         };
         const o = try vm.objects.create(proto.asValue(), .error_, @sizeOf(ErrorData));
-        const ed = o.internal(ErrorData);
-        ed.* = .{ .pos = 0, .code = null };
-        if (vm.frames.items.len > 0) {
-            const f = vm.frames.items[vm.frames.items.len - 1];
-            ed.pos = f.code.data.posOf(f.pc);
-            ed.code = f.code;
-        }
+        vm.captureStack(o.internal(ErrorData));
         const m = try vm.strings.fromUtf8(msg);
         _ = try vm.objects.defineOwn(o, .{ .atom = vm.atoms.message }, Value.fromCell(m.cell()), .hidden);
         return o;

@@ -2870,12 +2870,22 @@ pub const Page = struct {
         var text: []const u8 = undefined;
         if (ex.isObject()) {
             const o = Vm.asObject(ex);
-            const stack = vm.get(o, .{ .atom = vm.atom("stack") catch return "exception" }, ex) catch Value.undefined_;
+            // An Error's `stack` is many lines; the line names its site
+            // instead. Another object's own `stack` is what it says.
+            const stack = if (o.class == .error_) Value.undefined_ else vm.get(o, .{ .atom = vm.atom("stack") catch return "exception" }, ex) catch Value.undefined_;
             if (stack.isString()) {
                 text = js.builtins.utf8Buf(vm, Vm.asString(stack), buf) catch return "exception";
             } else {
                 const s = vm.toString(ex) catch return "exception";
                 text = js.builtins.utf8Buf(vm, s, buf) catch return "exception";
+            }
+            // A text longer than the buffer came back in the bookkeeping
+            // heap: cut it into the buffer, leaving room for the site.
+            if (text.len > 0 and text.ptr != buf.ptr) {
+                const keep = @min(text.len, buf.len -| 200);
+                @memcpy(buf[0..keep], text[0..keep]);
+                vm.meta.free(text);
+                text = buf[0..keep];
             }
             if (o.class == .error_) if (throwSite(o, buf[text.len..])) |site| return buf[0 .. text.len + site.len];
             return text;
@@ -2923,9 +2933,29 @@ pub const Page = struct {
     /// " at NAME:LINE:COL «source»" for an Error made while code ran.
     fn throwSite(o: *Object, buf: []u8) ?[]const u8 {
         const ed = o.internal(js.vm.ErrorData);
-        const code = ed.code orelse return null;
+        var code = ed.code orelse return null;
+        var at = ed.pos;
+        // Thrown inside the platform's own JavaScript (the prelude, a
+        // chunk): the page's frame that called it is the site to name.
+        if (isPlatformCode(code)) for (ed.callers[0..ed.ncallers]) |f| if (f.code) |c| if (!isPlatformCode(c)) {
+            code = c;
+            at = f.pos;
+            break;
+        };
+        return siteText(code, at, buf);
+    }
+
+    fn isPlatformCode(code: *js.bytecode.Code) bool {
+        const src = code.data.source orelse return false;
+        if (std.mem.eql(u8, src.name, "the web APIs prelude")) return true;
+        inline for (@typeInfo(lazy.Chunk).@"enum".fields) |fl| if (std.mem.eql(u8, src.name, fl.name)) return true;
+        return false;
+    }
+
+    /// " at NAME:LINE:COL «source»" for a position in a code's source.
+    fn siteText(code: *js.bytecode.Code, at: u32, buf: []u8) ?[]const u8 {
         const src = code.data.source orelse return null;
-        const pos: usize = @min(ed.pos, src.len);
+        const pos: usize = @min(at, src.len);
         const lc = src.lineCol(pos);
         const from = pos -| 60;
         const to = @min(src.len, pos + 60);
@@ -7955,16 +7985,285 @@ fn eventComposedPath(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Val
 
 // --------------------------------------------------------------- Window
 
+// --------------------------------------------------- console formatting
+
+/// A console argument as a devtools console shows it, bounded: a string
+/// raw at the top and quoted inside, an Error as its stack's first
+/// lines, an array or plain object two levels deep with its first
+/// entries, a node as `<tag id=… class=…>`. It reads data properties
+/// only — an accessor shows as `[Getter]`, a proxy as `Proxy {…}` — so
+/// logging a value never runs the page's code (`toString` of a date or
+/// a regular expression aside).
+const ConsoleFmt = struct {
+    vm: *Vm,
+    p: *Page,
+    a: std.mem.Allocator,
+    out: std.ArrayList(u8) = .empty,
+    seen: [6]*Object = undefined,
+    nseen: usize = 0,
+
+    const max_len = 2000;
+    const max_depth = 2;
+    const max_items = 12;
+
+    fn put(f: *ConsoleFmt, s: []const u8) Error!void {
+        const room = max_len -| f.out.items.len;
+        try f.out.appendSlice(f.a, s[0..@min(s.len, room)]);
+    }
+
+    fn full(f: *const ConsoleFmt) bool {
+        return f.out.items.len >= max_len;
+    }
+
+    fn str(f: *ConsoleFmt, s: *js.vm.String, quoted: bool) Error!void {
+        const u = try f.vm.utf8(s, f.a);
+        if (!quoted) return f.put(u);
+        try f.put("'");
+        try f.put(u[0..@min(u.len, 200)]);
+        if (u.len > 200) try f.put("…");
+        try f.put("'");
+    }
+
+    /// The value through the engine's ToString, an exception swallowed.
+    fn viaToString(f: *ConsoleFmt, v: Value) Error!void {
+        const s = f.vm.toString(v) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            error.Exception => {
+                f.vm.exception = Value.undefined_;
+                return f.put("[object]");
+            },
+        };
+        return f.str(s, false);
+    }
+
+    /// A data property found on `o` or its chain without calling anything.
+    fn dataProp(f: *ConsoleFmt, o: *Object, name: []const u8) Error!?Value {
+        const key: Key = .{ .atom = try f.vm.atom(name) };
+        var cur: ?*Object = o;
+        var hops: usize = 0;
+        while (cur) |c| : (hops += 1) {
+            if (hops > 32 or c.class == .proxy) return null;
+            if (try f.vm.objects.getOwn(c, key)) |own| return if (own.attrs.accessor) null else own.val;
+            const pr = c.shape.proto;
+            cur = if (pr.isObject()) Vm.asObject(pr) else null;
+        }
+        return null;
+    }
+
+    fn ctorName(f: *ConsoleFmt, o: *Object) Error!?[]const u8 {
+        const c = (try f.dataProp(o, "constructor")) orelse return null;
+        if (!c.isObject()) return null;
+        const n = (try f.dataProp(Vm.asObject(c), "name")) orelse return null;
+        if (!n.isString()) return null;
+        return try f.vm.utf8(Vm.asString(n), f.a);
+    }
+
+    fn value(f: *ConsoleFmt, v: Value, depth: usize, top: bool) Error!void {
+        if (f.full()) return;
+        if (v.isUndefined()) return f.put("undefined");
+        if (v.isNull()) return f.put("null");
+        if (v.isBool()) return f.put(if (v.asBool()) "true" else "false");
+        if (v.isString()) return f.str(Vm.asString(v), !top);
+        if (v.isSymbol()) {
+            const sym = Vm.asSymbol(v);
+            try f.put("Symbol(");
+            if (sym.description) |d| try f.str(d, false);
+            return f.put(")");
+        }
+        if (v.isBigInt()) {
+            try f.viaToString(v);
+            return f.put("n");
+        }
+        if (!v.isObject()) return f.viaToString(v);
+        const o = Vm.asObject(v);
+        for (f.seen[0..f.nseen]) |s| if (s == o) return f.put("[Circular]");
+        if (f.vm.isCallable(v)) {
+            const n = try f.dataProp(o, "name");
+            if (n != null and n.?.isString() and Vm.asString(n.?).len > 0) {
+                try f.put("[Function: ");
+                try f.str(Vm.asString(n.?), false);
+                return f.put("]");
+            }
+            return f.put("[Function (anonymous)]");
+        }
+        switch (o.class) {
+            .error_ => {
+                const s = js.builtins.errors.stackString(f.vm, o) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    error.Exception => {
+                        f.vm.exception = Value.undefined_;
+                        return f.put("Error");
+                    },
+                };
+                const u = try f.vm.utf8(s, f.a);
+                // The header and, at the top, the first three frames.
+                var lines = std.mem.splitScalar(u8, u, '\n');
+                var i: usize = 0;
+                while (lines.next()) |ln| : (i += 1) {
+                    if (i > (if (top) @as(usize, 3) else 0)) break;
+                    if (i > 0) try f.put("\n");
+                    try f.put(ln);
+                }
+                return;
+            },
+            .dom => {
+                const sl = o.internal(Slot);
+                if (sl.kind == slot_node and sl.doc < f.p.docs.items.len) {
+                    const d = f.p.docs.items[sl.doc].doc;
+                    if (sl.id >= d.nodes.len) return f.put("(a node gone)");
+                    const n = d.get(sl.id);
+                    switch (n.kind) {
+                        .element => {
+                            try f.put("<");
+                            try f.put(n.name);
+                            if (d.getAttr(sl.id, "id")) |x| {
+                                try f.put(" id=\"");
+                                try f.put(x[0..@min(x.len, 60)]);
+                                try f.put("\"");
+                            }
+                            if (d.getAttr(sl.id, "class")) |x| {
+                                try f.put(" class=\"");
+                                try f.put(x[0..@min(x.len, 80)]);
+                                try f.put("\"");
+                            }
+                            return f.put(">");
+                        },
+                        .text => {
+                            try f.put("#text \"");
+                            try f.put(n.text.items[0..@min(n.text.items.len, 60)]);
+                            return f.put("\"");
+                        },
+                        .comment => return f.put("<!--…-->"),
+                        .document => return f.put("#document"),
+                        else => return f.put("#node"),
+                    }
+                }
+            },
+            .date, .regexp => return f.viaToString(v),
+            .proxy => return f.put("Proxy {…}"),
+            .promise => return f.put("Promise {…}"),
+            .map, .set => {
+                try f.put(if (o.class == .map) "Map(" else "Set(");
+                if (try f.dataProp(o, "size")) |sz| try f.value(sz, depth + 1, false) else {
+                    // `size` is a getter on the prototype: ask the engine.
+                    const sz = f.vm.get(o, .{ .atom = try f.vm.atom("size") }, v) catch Value.undefined_;
+                    f.vm.exception = Value.undefined_;
+                    try f.value(sz, depth + 1, false);
+                }
+                return f.put(") {…}");
+            },
+            else => {},
+        }
+        const is_array = o.class == .array;
+        if (depth >= max_depth) return f.put(if (is_array) "[Array]" else "{…}");
+        if (f.nseen < f.seen.len) {
+            f.seen[f.nseen] = o;
+            f.nseen += 1;
+        }
+        defer f.nseen -|= 1;
+        var own_keys: std.ArrayList(Key) = .empty;
+        defer own_keys.deinit(f.vm.meta);
+        try f.vm.objects.ownKeys(o, &own_keys);
+        if (is_array) {
+            try f.put("[");
+        } else {
+            if (try f.ctorName(o)) |name| if (!std.mem.eql(u8, name, "Object")) {
+                try f.put(name);
+                try f.put(" ");
+            };
+            try f.put("{");
+        }
+        var shown: usize = 0;
+        var skipped: usize = 0;
+        for (own_keys.items) |k| {
+            if (k == .symbol) continue;
+            if (is_array and k == .atom and k.atom == f.vm.atoms.length) continue;
+            const own = (try f.vm.objects.getOwn(o, k)) orelse continue;
+            if (!own.attrs.enumerable) continue;
+            if (shown >= max_items or f.full()) {
+                skipped += 1;
+                continue;
+            }
+            try f.put(if (shown == 0) (if (is_array) "" else " ") else ", ");
+            if (!is_array or k != .index) {
+                switch (k) {
+                    .atom => |s| try f.str(s, false),
+                    .index => |i| try f.put(try std.fmt.allocPrint(f.a, "{d}", .{i})),
+                    .symbol => {},
+                }
+                try f.put(": ");
+            }
+            if (own.attrs.accessor) try f.put("[Getter]") else try f.value(own.val, depth + 1, false);
+            shown += 1;
+        }
+        if (skipped > 0) try f.put(try std.fmt.allocPrint(f.a, ", … {d} more", .{skipped}));
+        if (is_array) return f.put("]");
+        return f.put(if (shown > 0) " }" else "}");
+    }
+
+    /// The arguments as one line, the first's `%s %d %i %f %o %O %c %%`
+    /// taking arguments in turn (Console §2.2.1 Formatter).
+    fn line(f: *ConsoleFmt, args: []const Value) Error!void {
+        var next: usize = 0;
+        if (args.len > 0 and args[0].isString()) {
+            const fmt = try f.vm.utf8(Vm.asString(args[0]), f.a);
+            next = 1;
+            var i: usize = 0;
+            while (i < fmt.len) : (i += 1) {
+                if (fmt[i] != '%' or i + 1 >= fmt.len) {
+                    try f.out.append(f.a, fmt[i]);
+                    continue;
+                }
+                const c = fmt[i + 1];
+                switch (c) {
+                    '%' => try f.put("%"),
+                    's', 'd', 'i', 'f', 'o', 'O', 'c' => {
+                        if (next >= args.len) {
+                            try f.out.append(f.a, '%');
+                            try f.out.append(f.a, c);
+                        } else {
+                            const v = args[next];
+                            next += 1;
+                            switch (c) {
+                                's' => if (v.isString()) try f.str(Vm.asString(v), false) else try f.value(v, 1, false),
+                                'd', 'i' => {
+                                    const n = if (v.isNumber()) v.asNumber() else std.math.nan(f64);
+                                    if (std.math.isNan(n)) try f.put("NaN") else try f.put(try std.fmt.allocPrint(f.a, "{d}", .{@trunc(n)}));
+                                },
+                                'f' => try f.value(if (v.isNumber()) v else Value.fromF64(std.math.nan(f64)), 0, true),
+                                'o', 'O' => try f.value(v, 0, false),
+                                else => {}, // %c: a style, not shown
+                            }
+                        }
+                    },
+                    else => {
+                        try f.out.append(f.a, '%');
+                        try f.out.append(f.a, c);
+                    },
+                }
+                i += 1;
+            }
+        }
+        for (args[next..]) |v| {
+            if (f.out.items.len > 0) try f.put(" ");
+            try f.value(v, 0, true);
+        }
+        if (f.out.items.len > max_len) f.out.shrinkRetainingCapacity(max_len);
+    }
+};
+
 fn consoleLine(vm: *Vm, level: Level, args: []const Value) Error!Value {
     const p = pageOf(vm);
     var sc = Scratch.init(vm);
     defer sc.deinit();
-    var line: std.ArrayList(u8) = .empty;
-    for (args, 0..) |a, i| {
-        if (i > 0) try line.append(sc.a(), ' ');
-        try line.appendSlice(sc.a(), try strArg(vm, a, sc.a()));
-    }
-    p.log(level, line.items);
+    // Formatting reads values only; the budget is off so a long log of a
+    // runaway loop still says what it says.
+    const budget = vm.step_limit;
+    vm.step_limit = std.math.maxInt(u64);
+    defer vm.step_limit = budget;
+    var f: ConsoleFmt = .{ .vm = vm, .p = p, .a = sc.a() };
+    try f.line(args);
+    p.log(level, f.out.items);
     return Value.undefined_;
 }
 
@@ -13670,5 +13969,65 @@ test "script: streams come in on first touch and carry the platform's bodies" {
         \\</script></body>
     ,
         "log:types:function:function:function:function:function:function iter:ab fetched:true:false:application/json:false read:true,8:true again:TypeError json:7:8 made:h\u{e9}llo bytes:3:12 blob:in a blob decoded:\u{20ac}! gzip:31:139:hello hello hello corrupt:TypeError request:http://example.test:8080/post:POST:a=1:true aborted:AbortError timeout:false\n",
+    );
+}
+
+test "script: errors have a V8-shaped stack, kept when made and written when read" {
+    // Sites log `e?.stack` ("Error loading async bundle undefined" on the
+    // board); bundles call Error.captureStackTrace and set stackTraceLimit.
+    try expectPageLog(
+        \\<body><script>
+        \\  function inner() { return new Error('boom'); }
+        \\  function outer() { return inner(); }
+        \\  var e = outer(), l = e.stack.split('\n'), o = [];
+        \\  o.push(l[0], /^    at inner \(.+:2:\d+\)$/.test(l[1]), /^    at outer \(/.test(l[2]), l.length >= 4, Object.keys(e).length, 'stack' in e);
+        \\  var t; try { null.x; } catch (x) { t = x; }
+        \\  o.push(t.stack.split('\n')[0].slice(0, 10), t.stack.split('\n').length > 1);
+        \\  var c = { name: 'Custom', message: 'm' }; Error.captureStackTrace(c, outer);
+        \\  o.push(c.stack.split('\n')[0], /^    at /.test(c.stack.split('\n')[1]));
+        \\  Error.stackTraceLimit = 1; o.push(outer().stack.split('\n').length, Error.stackTraceLimit); Error.stackTraceLimit = Infinity; o.push(Error.stackTraceLimit);
+        \\  e.stack = 'mine'; o.push(e.stack);
+        \\  class Mine extends Error { constructor(m) { super(m); this.name = 'Mine'; } }
+        \\  o.push(new Mine('q').stack.split('\n')[0], typeof new DOMException('d', 'NotFoundError').stack);
+        \\  console.log(o.join('|'));
+        \\</script></body>
+    ,
+        "log:Error: boom|true|true|true|0|true|TypeError:|true|Custom: m|true|2|1|10|mine|Mine: q|string\n",
+    );
+}
+
+test "script: console arguments are formatted as a devtools console shows them" {
+    // The board's log said `[object Object]` five times on a site; an
+    // object, an Error and a node now say what they are.
+    try expectPageLog(
+        \\<body><div id="d" class="a b"></div><script>
+        \\  console.log('plain', 1.5, true, null, undefined, 10n, Symbol('s'));
+        \\  console.log({ a: 1, b: 'x', c: [1, 2, { d: { e: 1 } }], f: function named() {} });
+        \\  var cyc = { n: 1 }; cyc.self = cyc; console.log(cyc);
+        \\  console.error(new TypeError('it broke'));
+        \\  console.warn('%s is %d years and %o', 'Al', 41.9, { k: 'v' }, 'extra');
+        \\  console.log('%c styled', 'color: red');
+        \\  console.log(document.getElementById('d'), document.createTextNode('t'), document);
+        \\  console.log([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        \\  console.log(new Map([[1, 2]]), new Set(), Promise.resolve(1), new Date(0), /x/g);
+        \\  class Point { constructor() { this.x = 1; } } console.log(new Point(), Object.defineProperty({}, 'g', { get: function () { throw 1; }, enumerable: true }));
+        \\  console.count(); console.count(); console.count('k'); console.countReset(); console.count();
+        \\  console.assert(1 === 2, 'not equal'); console.assert(true, 'quiet');
+        \\  console.table([1]); console.dir({ z: 1 }); console.group('G'); console.groupEnd(); console.time('t'); console.timeLog('t'); console.timeEnd('t'); console.timeEnd('none');
+        \\</script></body>
+    ,
+        "log:plain 1.5 true null undefined 10n Symbol(s)\n" ++
+            "log:{ a: 1, b: 'x', c: [1, 2, {…}], f: [Function: named] }\n" ++
+            "log:{ n: 1, self: [Circular] }\n" ++
+            "err:TypeError: it broke\n    at inline script:5:3\n" ++
+            "warn:Al is 41 years and { k: 'v' } extra\n" ++
+            "log: styled\n" ++
+            "log:<div id=\"d\" class=\"a b\"> #text \"t\" #document\n" ++
+            "log:[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, … 2 more]\n" ++
+            "log:Map(1) {…} Set(0) {…} Promise {…} Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time) /x/g\n" ++
+            "log:Point { x: 1 } { g: [Getter] }\n" ++
+            "log:default: 1\nlog:default: 2\nlog:k: 1\nlog:default: 1\n" ++
+            "err:not equal\n" ++
+            "log:[1]\nlog:{ z: 1 }\nlog:G\nlog:t: 0.000 ms\nlog:t: 0.000 ms\nwarn:Timer 'none' does not exist\n",
     );
 }

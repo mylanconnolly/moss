@@ -21,6 +21,11 @@ pub fn install(vm: *Vm) Error!void {
     try vm.defineValue(proto, "message", strValue(vm.atoms.empty), .hidden);
     _ = try vm.defineNative(proto, "toString", 0, toString);
     _ = try vm.defineNative(ctor, "captureStackTrace", 1, captureStackTrace);
+    // V8's stack trace API, which bundles call (`Error.captureStackTrace`,
+    // `Error.stackTraceLimit`) and sites log (`e.stack`): the frames are
+    // kept when the error is made and written out when `stack` is read.
+    try vm.defineAccessor(ctor, .{ .atom = try vm.atom("stackTraceLimit") }, try vm.newNative("get stackTraceLimit", 0, getLimit, Value.undefined_), try vm.newNative("set stackTraceLimit", 1, setLimit, Value.undefined_), .{ .enumerable = true, .configurable = true });
+    try vm.defineAccessor(proto, .{ .atom = try vm.atom("stack") }, try vm.newNative("get stack", 0, getStack, Value.undefined_), try vm.newNative("set stack", 1, setStack, Value.undefined_), .{ .enumerable = false, .configurable = true });
     _ = try vm.defineNative(ctor, "isError", 1, isError);
     inline for (.{
         .{ "TypeError", Kind.TypeError, "type_error_prototype" },
@@ -60,13 +65,7 @@ fn defaultProto(vm: *Vm, kind: Kind) *Object {
 fn constructError(vm: *Vm, kind: Kind, message: Value, options: Value, new_target: Value, ctor_self: Value) Error!*Object {
     const nt = if (new_target.isUndefined()) ctor_self else new_target;
     const o = try vm.createFromConstructor(nt, defaultProto(vm, kind), .error_, @sizeOf(vmod.ErrorData));
-    const ed = o.internal(vmod.ErrorData);
-    ed.* = .{ .pos = 0, .code = null };
-    if (vm.frames.items.len > 0) {
-        const f = vm.frames.items[vm.frames.items.len - 1];
-        ed.pos = f.code.data.posOf(f.pc);
-        ed.code = f.code;
-    }
+    vm.captureStack(o.internal(vmod.ErrorData));
     if (!message.isUndefined()) {
         const m = try vm.toString(message);
         _ = try vm.createDataProperty(o, .{ .atom = vm.atoms.message }, strValue(m));
@@ -121,6 +120,88 @@ fn isError(_: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     return Value.fromBool(v.isObject() and asObject(v).class == .error_);
 }
 
-fn captureStackTrace(_: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
+fn getLimit(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
+    return Value.fromInt(@intCast(vm.stack_trace_limit));
+}
+
+fn setLimit(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const v = arg(args, 0);
+    // A limit that is not a number keeps no frames, as in V8.
+    if (!v.isNumber()) {
+        vm.stack_trace_limit = 0;
+        return Value.undefined_;
+    }
+    const d = v.asNumber();
+    vm.stack_trace_limit = if (std.math.isNan(d) or d <= 0) 0 else if (d >= vmod.max_stack_frames) vmod.max_stack_frames else @intFromFloat(d);
+    return Value.undefined_;
+}
+
+/// `Error.prototype.stack`'s getter: "Name: message", then a line per
+/// kept frame, `    at fn (url:line:col)` or `    at url:line:col`.
+fn getStack(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    if (!this.isObject() or asObject(this).class != .error_) return Value.undefined_;
+    return strValue(try stackString(vm, asObject(this)));
+}
+
+/// Setting `stack` gives the object its own `stack` (a library that
+/// rewrites it keeps what it wrote).
+fn setStack(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    if (!this.isObject()) return Value.undefined_;
+    _ = try vm.defineOwnProperty(asObject(this), .{ .atom = try vm.atom("stack") }, .{ .value = arg(args, 0), .writable = true, .enumerable = false, .configurable = true }, false);
+    return Value.undefined_;
+}
+
+/// The header (the error's `toString`, as V8 writes it) and its frames.
+pub fn stackString(vm: *Vm, o: *Object) Error!*vmod.String {
+    const header = toString(vm, o.asValue(), &.{}, Value.undefined_) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.Exception => blk: {
+            vm.exception = Value.undefined_;
+            break :blk strValue(try vm.atom("Error"));
+        },
+    };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(vm.meta);
+    const h = try vm.utf8(asString(header), vm.meta);
+    defer vm.meta.free(h);
+    try text.appendSlice(vm.meta, h);
+    const ed = o.internal(vmod.ErrorData);
+    if (ed.code) |c| try appendFrame(vm, &text, c, ed.pos);
+    for (ed.callers[0..ed.ncallers]) |f| if (f.code) |c| try appendFrame(vm, &text, c, f.pos);
+    return vm.strings.fromUtf8(text.items);
+}
+
+fn appendFrame(vm: *Vm, text: *std.ArrayList(u8), code: *vmod.Code, pos: u32) Error!void {
+    const d = code.data;
+    var nb: [128]u8 = undefined;
+    const name: []const u8 = if (d.name) |n| (b.utf8Buf(vm, n, &nb) catch "") else "";
+    const src = d.source orelse {
+        try text.print(vm.meta, "\n    at {s}", .{if (name.len > 0) name else "<anonymous>"});
+        return;
+    };
+    const lc = src.lineCol(@min(pos, src.len));
+    const file = if (src.name.len > 0) src.name else "<anonymous>";
+    if (name.len > 0)
+        try text.print(vm.meta, "\n    at {s} ({s}:{d}:{d})", .{ name, file, lc[0], lc[1] })
+    else
+        try text.print(vm.meta, "\n    at {s}:{d}:{d}", .{ file, lc[0], lc[1] });
+}
+
+/// `Error.captureStackTrace(obj)`: `obj` gets an own `stack` of the
+/// frames running now (the frames above an optional function argument
+/// are not hidden here).
+fn captureStackTrace(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const target = arg(args, 0);
+    if (!target.isObject()) return vm.throwTypeError("Invalid argument");
+    const o = asObject(target);
+    const tmp = try vm.objects.create(vm.intrinsics.error_prototype.asValue(), .error_, @sizeOf(vmod.ErrorData));
+    vm.captureStack(tmp.internal(vmod.ErrorData));
+    // The header is the target's own name and message.
+    const name_v = try vm.get(o, .{ .atom = vm.atoms.name }, target);
+    const msg_v = try vm.get(o, .{ .atom = vm.atoms.message }, target);
+    _ = try vm.objects.defineOwn(tmp, .{ .atom = vm.atoms.name }, if (name_v.isUndefined()) strValue(try vm.atom("Error")) else strValue(try vm.toString(name_v)), .hidden);
+    _ = try vm.objects.defineOwn(tmp, .{ .atom = vm.atoms.message }, if (msg_v.isUndefined()) strValue(vm.atoms.empty) else strValue(try vm.toString(msg_v)), .hidden);
+    const st = try stackString(vm, tmp);
+    _ = try vm.defineOwnProperty(o, .{ .atom = try vm.atom("stack") }, .{ .value = strValue(st), .writable = true, .enumerable = false, .configurable = true }, false);
     return Value.undefined_;
 }

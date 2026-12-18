@@ -30,6 +30,25 @@ pub const source =
     \\  var lazyGlobal = function (i, names) { names.forEach(function (n) { if (!miss(n)) return; Object.defineProperty(g, n, { configurable: true, enumerable: false, get: function () { lazy(i); var d = Object.getOwnPropertyDescriptor(g, n); return d && 'value' in d ? d.value : undefined; }, set: function (v) { def(g, n, v); } }); }); };
     \\  var lazyMethod = function (i, P, names) { names.forEach(function (k) { if (k in P) return; var stub = function () { lazy(i); var f = P[k]; if (f === stub) throw new TypeError(k + ' is not available'); return f.apply(this, arguments); }; def(P, k, stub); }); };
     \\  var lazyGetter = function (i, P, k) { if (k in P) return; var stub = function () { lazy(i); var d = Object.getOwnPropertyDescriptor(P, k); if (!d || d.get === stub) throw new TypeError(k + ' is not available'); return d.get.call(this); }; Object.defineProperty(P, k, { configurable: true, enumerable: true, get: stub }); };
+    \\  // The console's other members (Console §1): counters and timers by
+    \\  // label, a table and a directory as the value logged, a trace with
+    \\  // the stack's frames, groups as their label. None of them throws.
+    \\  (function (c) {
+    \\    var counts = {}, timers = {}, lab = function (l) { return l === undefined ? 'default' : String(l); };
+    \\    def(c, 'count', function count(l) { l = lab(l); counts[l] = (counts[l] || 0) + 1; c.log(l + ': ' + counts[l]); });
+    \\    def(c, 'countReset', function countReset(l) { counts[lab(l)] = 0; });
+    \\    def(c, 'time', function time(l) { timers[lab(l)] = performance.now(); });
+    \\    var since = function (l, end, rest) { l = lab(l); if (timers[l] === undefined) { c.warn("Timer '" + l + "' does not exist"); return; } c.log.apply(c, [l + ': ' + (performance.now() - timers[l]).toFixed(3) + ' ms'].concat(rest)); if (end) delete timers[l]; };
+    \\    def(c, 'timeEnd', function timeEnd(l) { since(l, true, []); });
+    \\    def(c, 'timeLog', function timeLog(l) { since(l, false, Array.prototype.slice.call(arguments, 1)); });
+    \\    def(c, 'table', function table(d) { c.log(d); });
+    \\    def(c, 'dir', function dir(d) { c.log('%o', d); });
+    \\    def(c, 'dirxml', function dirxml() { c.log.apply(c, arguments); });
+    \\    def(c, 'group', function group() { if (arguments.length) c.log.apply(c, arguments); });
+    \\    def(c, 'groupCollapsed', function groupCollapsed() { if (arguments.length) c.log.apply(c, arguments); });
+    \\    def(c, 'trace', function trace() { var st = (new Error().stack || '').split('\n').slice(2, 6).join('\n'); c.log.apply(c, ['Trace:'].concat(Array.prototype.slice.call(arguments), st ? ['\n' + st] : [])); });
+    \\    ['timeStamp', 'profile', 'profileEnd', 'clear'].forEach(function (k) { if (!c[k]) def(c, k, function () {}); });
+    \\  })(console);
     \\  // Attribute nodes and NamedNodeMap (chunk 1).
     \\  lazyGlobal(1, ['Attr', 'NamedNodeMap']);
     \\  lazyGetter(1, Element.prototype, 'attributes');
