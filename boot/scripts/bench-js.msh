@@ -1,0 +1,16 @@
+# bench's `script` group (docs/commands/bench.md): every program under
+# the boot archive's bench/js/, each run in a script domain of its own
+# (`js-run`, a fresh domain a program), timed from the call to its
+# answer, one line each in bench's format. A program that fails says so
+# on its line and the rest still run.
+let t0 = (now)
+let files = ((ls boot/bench/js)? | where type == file | sort-by name)
+for f in $files {
+  let src = (cat ("boot/bench/js/" + $f.name))?
+  let t = (now)
+  match (js-run $src) {
+    ok $v => { echo ("bench: script " + $f.name + " " + (str ((now) - $t)) + " ms") }
+    err $e => { echo ("bench: script " + $f.name + " failed"); echo $e }
+  }
+}
+echo ("bench: done " + (str ($files | len)) + " scripts in " + (str ((now) - $t0)) + " ms")

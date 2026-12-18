@@ -1,0 +1,4 @@
+# The bench drill: the two groups complete, and a shared buffer blends
+# as fast as the domain's own memory. Essential and oneshot: its exit
+# ends the boot.
+{ image: bench, arg: 2, grant: [log, introspect, bootfs], budget: { user: 16mb }, profiles: [bench], oneshot: true, essential: true }

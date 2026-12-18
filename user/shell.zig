@@ -880,11 +880,11 @@ fn consRead(max: u64) u64 {
 }
 
 const command_names = [_][]const u8{
-    "ls",    "tree",    "cat",    "open",         "write",    "save",     "stat",
-    "mkdir", "rm",      "mv",     "ln",           "readlink", "sync",     "df",
-    "ps",    "mem",     "svc",    "start",        "stop",     "nodes",    "rspawn",
-    "rand",  "run",     "help",   "exit",         "clear",    "source",   "install",
-    "share", "unshare", "shares", "accept-share",
+    "ls",    "tree",    "cat",    "open",         "write",    "save",   "stat",
+    "mkdir", "rm",      "mv",     "ln",           "readlink", "sync",   "df",
+    "ps",    "mem",     "svc",    "start",        "stop",     "nodes",  "rspawn",
+    "rand",  "run",     "help",   "exit",         "clear",    "source", "install",
+    "share", "unshare", "shares", "accept-share", "bench",
 } ++ acctcmds.command_names ++ calccmds.command_names ++ noticecmds.command_names;
 
 /// The commands this shell runs: its own, and those of the families it
@@ -1118,6 +1118,7 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
         return .{ .str = try a.dupe(u8, &hex) };
     }
     if (is(name, "run")) return try cmdRun(it, args[0].str, if (args.len > 1) args[1].str else "", if (args.len > 2) args[2..] else &.{});
+    if (is(name, "bench")) return try cmdBench(it, args);
     if (is(name, "install")) return try cmdInstall(it, args[0].str);
     if (is(name, "share")) return try cmdShare(it, args[0].str, args[1].str, args[2].str, args.len > 3);
     if (is(name, "unshare")) return try cmdUnshare(it, args[0].str);
@@ -1480,9 +1481,6 @@ fn cmdShare(it: *mshl.Interp, path: []const u8, name: []const u8, user: []const 
     return try okv(it, .nothing);
 }
 
-
-
-
 fn cmdUnshare(it: *mshl.Interp, name: []const u8) mshl.Error!Value {
     if (sess_chan == 0) return try errWord(it, "no_session");
     if (name.len == 0 or name.len > 16) return it.fail("unshare: NAME is at most 16 characters", .{});
@@ -1685,6 +1683,83 @@ fn cmdRun(it: *mshl.Interp, name: []const u8, path: []const u8, words: []const V
     if (n == 0) return try okv(it, .nothing);
     const text = try it.arena.dupe(u8, out_bytes[0..n]);
     return try okv(it, try mshl.tableize(it.arena, try it.parseData(text)));
+}
+
+/// `bench [GROUP...]`: the machine measured (docs/commands/bench.md).
+/// `machine` and `pixels` are the `bench` program, run as `run bench`
+/// runs it, handed this shell's figures for the cores and the memory
+/// (it holds no introspection of its own); its lines go to this
+/// console and the system log, and the whole result is kept in
+/// `state/bench/VERSION-TIME.txt`. `script` and `web` are units of
+/// their own (`benchjs`, `benchweb`: they spawn script and page domains,
+/// which this shell's budget could not hold), started through init as
+/// `start` starts one; their lines are the system log's.
+fn cmdBench(it: *mshl.Interp, args: []const Value) mshl.Error!Value {
+    var words: std.ArrayList(Value) = .empty;
+    var tool = args.len == 0;
+    for (args) |w| {
+        if (is(w.str, "script") or is(w.str, "web")) {
+            const unit = if (is(w.str, "script")) "benchjs" else "benchweb";
+            const r = try svcControl(it, "start", unit);
+            var l: tty.Line = .{};
+            _ = l.str("bench: ").str(w.str).str(if (r.result.ok) " started as the unit " else " could not be started as the unit ").str(unit).str("; its lines go to the system log");
+            l.flush();
+            continue;
+        }
+        tool = true;
+        try words.append(it.arena, w);
+    }
+    if (!tool) return try okv(it, .nothing);
+    const si = usys.sysInfo(spawner_h);
+    if (si.err == .ok) {
+        try words.append(it.arena, .{ .str = try std.fmt.allocPrint(it.arena, "--cores={d}", .{si.data[2]}) });
+        try words.append(it.arena, .{ .str = try std.fmt.allocPrint(it.arena, "--ram={d}", .{si.data[1] >> 20}) });
+    }
+    const r = try cmdRun(it, "bench", "", words.items);
+    if (r != .result or !r.result.ok or r.result.val != .record) return r;
+    const rec = r.result.val.record;
+    const start = rec.get("start") orelse return r;
+    const done = rec.get("done") orelse return r;
+    const results = rec.get("results") orelse return r;
+    if (start != .str or done != .str or results != .table) return r;
+    // The file: the lines as printed, under the build's version and the
+    // time (`state/bench/2026.12.18.1200-c7469ba-2026-12-18T12-00-01.txt`).
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(it.arena, start.str);
+    try text.append(it.arena, '\n');
+    for (results.table.rows) |row| {
+        if (row.len < 5 or row[4] != .str) continue;
+        try text.appendSlice(it.arena, row[4].str);
+        try text.append(it.arena, '\n');
+    }
+    try text.appendSlice(it.arena, done.str);
+    try text.append(it.arena, '\n');
+    var version: []const u8 = "dev";
+    var toks = std.mem.tokenizeScalar(u8, start.str, ' ');
+    _ = toks.next();
+    _ = toks.next();
+    if (toks.next()) |v| version = v;
+    var when_b: [32]u8 = undefined;
+    var when: []const u8 = "unknown-time";
+    if (usys.wallMs()) |ms| {
+        const iso = shared.civil.isoText(&when_b, @intCast(ms / 1000));
+        for (when_b[0..iso.len]) |*c| if (c.* == ':') {
+            c.* = '-';
+        };
+        when = when_b[0..iso.len -| 1];
+    }
+    const path = try std.fmt.allocPrint(it.arena, "state/bench/{s}-{s}.txt", .{ version, when });
+    _ = try fscmds.call(&fs_ctx, it, "mkdir", &.{.{ .str = "state" }}, null);
+    _ = try fscmds.call(&fs_ctx, it, "mkdir", &.{.{ .str = "state/bench" }}, null);
+    const w = try fscmds.call(&fs_ctx, it, "write", &.{ .{ .str = path }, .{ .str = text.items } }, null);
+    var l: tty.Line = .{};
+    if (w) |wv| {
+        if (wv == .result and wv.result.ok) {
+            _ = l.str("bench: kept in ").str(path);
+        } else _ = l.str("bench: could not keep the results in ").str(path);
+    }
+    l.flush();
+    return r;
 }
 
 /// Why `run NAME` found nothing, for the person at the console: which

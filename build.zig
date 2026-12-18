@@ -250,6 +250,11 @@ pub fn build(b: *std.Build) void {
         "sitecheck-test",
         "Run the list service drill: known-bad sites fetched, compiled and asked",
     ) orelse false;
+    const bench_test = b.option(
+        bool,
+        "bench-test",
+        "Run the bench drill: the machine and pixels groups complete, and a shared buffer blends as its own memory does",
+    ) orelse false;
     const desktop_test = b.option(
         bool,
         "desktop-test",
@@ -618,6 +623,7 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "localeupd_test", localeupd_test);
     build_opts.addOption(bool, "dnsfilter_test", dnsfilter_test);
     build_opts.addOption(bool, "sitecheck_test", sitecheck_test);
+    build_opts.addOption(bool, "bench_test", bench_test);
     build_opts.addOption(bool, "desktop_test", desktop_test);
     build_opts.addOption(bool, "topbar_test", topbar_test);
     build_opts.addOption(bool, "dock_test", dock_test);
@@ -742,6 +748,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "ramblk", .src = "user/ramblk.zig" },
         .{ .name = "rng200", .src = "user/rng200.zig" },
         .{ .name = "thermal", .src = "user/thermal.zig" },
+        .{ .name = "bench", .src = "user/bench.zig" },
         .{ .name = "dtsvc", .src = "user/dtsvc.zig" },
         .{ .name = "rp1pins", .src = "user/rp1pins.zig" },
         .{ .name = "pciebrcm", .src = "user/pciebrcm.zig" },
@@ -1134,6 +1141,9 @@ pub fn build(b: *std.Build) void {
         "conf/units/sitecheck.msh",          "conf/units/sitefix.msh",
         "conf/units/sitecheck-ask.msh",      "scripts/sitecheck-ask.msh",
         "conf/units/sitecheck-drill.msh",    "scripts/sitecheck-drill.msh",
+        "conf/units/bench.msh",              "conf/units/benchboot.msh",
+        "conf/units/bench-drill.msh",        "conf/units/benchjs.msh",
+        "scripts/bench-js.msh",
         "conf/sitecheck/lists.msh",          "conf/sitecheck/drill/lists.msh",
         "conf/units/dnsfilter.msh",          "scripts/dnsfilter.msh",
         "conf/keyboard.msh",                 "conf/keyboard-drill.msh",
@@ -1248,6 +1258,12 @@ pub fn build(b: *std.Build) void {
     }
     for (docPages(b, "docs/commands")) |f| {
         pack.addPrefixedFileArg(b.fmt("docs/commands/{s}=", .{f}), b.path(b.fmt("docs/commands/{s}", .{f})));
+    }
+    // bench's `script` group: the programs under bench/js/, as the
+    // archive's bench/js/ (the filesystem's boot/bench/js/), each run in
+    // a script domain of its own by the benchjs unit.
+    for (filesEnding(b, "bench/js", ".js")) |f| {
+        pack.addPrefixedFileArg(b.fmt("bench/js/{s}=", .{f}), b.path(b.fmt("bench/js/{s}", .{f})));
     }
     // The Raspberry Pi 5's Wi-Fi firmware, when fetched
     // (tools/fetch-wifi-firmware.sh into firmware/cypress, ignored by
@@ -1465,7 +1481,7 @@ pub fn build(b: *std.Build) void {
             "update_test",    "updkey_test",     "usb_test",       "usbhid_test",
             "firstboot_test", "passform_test",   "help_test",      "updgui_test",
             "keptring_test",  "notices_test",    "dnsfilter_test",
-            "sitecheck_test",
+            "sitecheck_test", "bench_test",
         }) |on| gopts.addOption(bool, on, false);
         gopts.addOption(bool, "guest_kernel", true);
         const gmod = b.createModule(.{
@@ -1942,6 +1958,21 @@ pub fn build(b: *std.Build) void {
             "Host baselines (native AES)").dependOn(&brun.step);
     }
 
+    // bench-host: moss's `bench` machine and pixels groups on the host
+    // (lib/perfloops.zig), in the lines the board prints; benchcmp: two
+    // result files (or serial logs) compared case by case.
+    {
+        const plib = b.createModule(.{ .root_source_file = b.path("lib/lib.zig"), .target = host_target, .optimize = .ReleaseSafe });
+        const pmod = b.createModule(.{ .root_source_file = b.path("tools/benchhost.zig"), .target = host_target, .optimize = .ReleaseSafe });
+        pmod.addImport("mosslib", plib);
+        const pexe = b.addExecutable(.{ .name = "benchhost", .root_module = pmod });
+        b.step("bench-host", "Run bench's machine and pixels groups on the host, in the board's format").dependOn(&b.addRunArtifact(pexe).step);
+        const crun = b.addRunArtifact(pexe);
+        crun.addArg("compare");
+        if (b.args) |args| crun.addArgs(args);
+        b.step("benchcmp", "Compare two bench result files: zig build benchcmp -- A B").dependOn(&crun.step);
+    }
+
     // webshot: render a real URL on the host with the page's pipeline
     // into a PPM (`zig build webshot -- URL OUT.ppm [W] [H] [ZOOM%]`);
     // resources cached under zig-out/webshot-cache.
@@ -2195,7 +2226,7 @@ pub fn build(b: *std.Build) void {
         "update_test",    "updkey_test",     "usb_test",       "usbhid_test",
         "firstboot_test", "passform_test",   "help_test",      "updgui_test",
         "keptring_test",  "notices_test",    "dnsfilter_test",
-            "sitecheck_test",
+            "sitecheck_test", "bench_test",
     };
     const variants = [_][]const u8{
         "panic",     "fault",     "sched",     "domain",   "ipc",        "init",
@@ -2213,7 +2244,7 @@ pub fn build(b: *std.Build) void {
         "browser",   "jsrun",     "acid3",     "webfab",   "webexit",    "sysvol",
         "install",   "update",    "updkey",    "usb",      "usbhid",     "firstboot",
         "passform",  "help",      "updgui",    "keptring", "notices",
-        "dnsfilter", "sitecheck",
+        "dnsfilter", "sitecheck", "bench",
     };
     // The same drills once more under a ReleaseSafe kernel (the `+rs`
     // rows): the optimizer reorders and merges what a Debug build leaves
@@ -2417,13 +2448,17 @@ fn boardScript(b: *std.Build, id: BoardId) std.Build.LazyPath {
 
 /// The documentation's pages in one folder: the names of its *.md, sorted.
 fn docPages(b: *std.Build, folder: []const u8) []const []const u8 {
+    return filesEnding(b, folder, ".md");
+}
+
+fn filesEnding(b: *std.Build, folder: []const u8, ending: []const u8) []const []const u8 {
     const io = b.graph.io;
     var found: std.ArrayList([]const u8) = .empty;
     var dir = b.build_root.handle.openDir(io, folder, .{ .iterate = true }) catch return &.{};
     defer dir.close(io);
     var it = dir.iterate();
     while (it.next(io) catch @panic("listing docs/")) |e| {
-        if (e.kind != .file or !std.mem.endsWith(u8, e.name, ".md")) continue;
+        if (e.kind != .file or !std.mem.endsWith(u8, e.name, ending)) continue;
         found.append(b.allocator, b.dupe(e.name)) catch @panic("OOM");
     }
     std.mem.sort([]const u8, found.items, {}, struct {

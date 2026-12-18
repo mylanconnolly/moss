@@ -44,6 +44,7 @@ pub const commands = [_]Entry{
     .{ .name = "append", .family = 2, .summary = "Add text at the end of a file." },
     .{ .name = "apps", .family = 11, .summary = "List the session's applications." },
     .{ .name = "await", .family = 4, .summary = "Wait for a dispatched worker and take its answer." },
+    .{ .name = "bench", .family = 1, .summary = "Measure this machine and print one line a result." },
     .{ .name = "bits", .family = 0, .summary = "Bytes, or one int, cut into fields by their widths in bits." },
     .{ .name = "boot-flags", .family = 4, .summary = "Show the flags set in the boot's arguments." },
     .{ .name = "boot-flags-next", .family = 4, .summary = "Set the boot flags for the next boot only." },

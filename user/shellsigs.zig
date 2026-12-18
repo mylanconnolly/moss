@@ -33,7 +33,7 @@ const svc_shape = mshl.shapeOf([]const Svc);
 const nodes_shape = mshl.shapeOf([]const Node);
 
 /// The names, for whoever lists them.
-pub const command_names = [_][]const u8{ "help", "exit", "clear", "ps", "mem", "svc", "start", "stop", "nodes", "rspawn", "rand", "run", "install", "share", "unshare", "shares", "accept-share", "limits" } ++ @import("acctcmds.zig").command_names;
+pub const command_names = [_][]const u8{ "help", "exit", "clear", "ps", "mem", "svc", "start", "stop", "nodes", "rspawn", "rand", "run", "bench", "install", "share", "unshare", "shares", "accept-share", "limits" } ++ @import("acctcmds.zig").command_names;
 
 pub fn signature(name: []const u8) ?mshl.Signature {
     if (is(name, "help")) return .{ .params = &.{.{ .name = "topic", .shape = .string, .optional = true }}, .ret = .string };
@@ -47,6 +47,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (is(name, "rspawn")) return .{ .params = &.{ .{ .name = "node", .shape = .int }, .{ .name = "image", .shape = .int } }, .ret = rspawn_result };
     if (is(name, "rand")) return .{ .ret = .string };
     if (is(name, "run")) return .{ .params = &.{ .{ .name = "program", .shape = .string }, .{ .name = "path", .shape = .string, .optional = true } }, .rest = .string, .ret = run_result };
+    if (is(name, "bench")) return .{ .rest = .string, .ret = run_result };
     if (is(name, "install")) return .{ .params = &.{.{ .name = "program", .shape = .string }}, .ret = install_result };
     if (is(name, "share")) return .{ .params = &.{ .{ .name = "path", .shape = .string }, .{ .name = "name", .shape = .string }, .{ .name = "user", .shape = .string }, .{ .name = "mode", .shape = .{ .word = "rw" }, .optional = true } }, .ret = sess_result };
     if (is(name, "unshare") or is(name, "accept-share")) return .{ .params = &.{.{ .name = "name", .shape = .string }}, .ret = sess_result };

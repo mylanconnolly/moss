@@ -16,6 +16,11 @@
 //! kernel gives figures and the firmware driver takes a number; the
 //! policy is here and nowhere else.
 //!
+//! Every change of the clock is said, with the busiest core's load,
+//! the clock the firmware measures and its throttle record: until
+//! 2026-12-18 only the first six were, and whether a page load's bursts
+//! ran at 1500 MHz or 2400 could not be read on the board.
+//!
 //! The numbers below are the devicetree's (bcm2712-rpi-5-b: the
 //! cpu-thermal zone and the cooling_fan node), written here as
 //! constants: a driver is handed a device, not the tree's properties.
@@ -129,6 +134,9 @@ fn busiest() ?u64 {
     return most;
 }
 
+/// The busiest core's load at the last reading, for a change's line.
+var last_load: u64 = 0;
+
 fn setCpu(fast: bool, why: []const u8) void {
     const want = if (fast) cpu_max else cpu_min;
     switch (usys.callTyped(shared.FwReq, shared.FwResp, firmware, .{ .set_cpu = .{ .hz = want } }, 0)) {
@@ -136,8 +144,24 @@ fn setCpu(fast: bool, why: []const u8) void {
             .cpu => |c| {
                 cpu_fast = fast;
                 changes += 1;
-                // The first few are worth reading; after that it is noise.
-                if (changes <= 6) logf("thermal: processor clock to {d} MHz ({s}); the firmware says {d} MHz", .{ want / 1_000_000, why, c.hz / 1_000_000 });
+                // What the firmware measures the clock at, and its
+                // throttle record (under-voltage, a capped clock):
+                // what was asked for is not always what runs.
+                var measured: u64 = 0;
+                var throttle: u64 = 0;
+                switch (usys.callTyped(shared.FwReq, shared.FwResp, firmware, .power, 0)) {
+                    .ok => |p| switch (p) {
+                        .power => |pw| {
+                            measured = pw.measured_hz;
+                            throttle = pw.throttled;
+                        },
+                        else => {},
+                    },
+                    .err => {},
+                }
+                // Every change for the first two hundred, then one in
+                // fifty.
+                if (changes <= 200 or changes % 50 == 0) logf("thermal: processor clock to {d} MHz ({s}, busiest core {d}%), change {d}; firmware says {d} MHz, measures {d}, throttle {x}", .{ want / 1_000_000, why, last_load / 10, changes, c.hz / 1_000_000, measured / 1_000_000, throttle });
             },
             else => if (changes == 0) {
                 changes = 1;
@@ -176,6 +200,7 @@ fn takeCpu(setup: *const boot.Setup) bool {
 
 fn govern() void {
     const load = busiest() orelse return;
+    last_load = load;
     if (milli_c >= hot) cpu_hot = true else if (milli_c < hot_clear) cpu_hot = false;
     if (cpu_hot) {
         if (cpu_fast) setCpu(false, "the SoC is hot");

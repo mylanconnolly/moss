@@ -82,6 +82,7 @@ Answered by the interactive shell itself: help, what is running, programs, and s
 | Command | What it does |
 |---|---|
 | [`accept-share`](accept-share.md) | Take a share another user offered and mount it as @NAME. |
+| [`bench`](bench.md) | Measure this machine and print one line a result. |
 | [`clear`](clear.md) | Clear the terminal. |
 | [`exit`](exit.md) | Leave the shell. |
 | [`help`](help.md) | List the commands, or show a page of the documentation. |

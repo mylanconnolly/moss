@@ -35,6 +35,8 @@ pub const markdown = @import("markdown.zig");
 pub const lz4 = @import("lz4.zig");
 pub const mshl = @import("mshl.zig");
 pub const pool = @import("pool.zig");
+/// The loops `bench` times, shared by moss and the host (`zig build bench-host`).
+pub const perfloops = @import("perfloops.zig");
 pub const heapalloc = @import("heapalloc.zig");
 pub const settings = @import("settings.zig");
 pub const sntp = @import("sntp.zig");
@@ -76,6 +78,7 @@ pub const sitelist = @import("sitelist.zig");
 pub const urlbar = @import("urlbar.zig");
 
 test {
+    _ = perfloops;
     _ = sitelist;
     _ = script;
     _ = shape;

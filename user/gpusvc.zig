@@ -1075,6 +1075,15 @@ fn presentNow() void {
     pstats.copy_us.add(cyclesToUs(t1 - t0));
     pstats.call_us.add(cyclesToUs(t2 - t1));
     pstats.written +|= bytes;
+    // The first two whole copies into the driver's buffers (uncached,
+    // written once, never read here), said once each: what a frame's
+    // worth of copy out costs on this machine.
+    if (px_n == @as(u64, fb_w) * fb_h and whole_copies_said < 2) {
+        whole_copies_said += 1;
+        var l: [128]u8 = undefined;
+        const us = cyclesToUs(t1 - t0);
+        _ = usys.log(comp_log, std.fmt.bufPrint(&l, "gpu: perf whole copy into the display driver's buffer {d} ({d}x{d}, {d} bits): {d} us, {d} MB/s", .{ back, fb_w, fb_h, scr.bytes * 8, us, bytes / @max(us, 1) }) catch "gpu: perf whole copy");
+    }
     flip_asked_us = absUs(t1);
     flip_ptr_us = flip_ptr_first_us;
     flip_ptr_first_us = 0;
@@ -2746,6 +2755,47 @@ fn tallyFrame(clip: Rect, cause: Cause, compose: u64, ship: u64) void {
     gfx.cause_px[@intFromEnum(cause)] += px;
     gfx.compose_cycles += compose;
     gfx.ship_cycles += ship;
+}
+
+/// Once at start, before anything is composed: what the composition
+/// target costs to read and to blend into, per pixel, said in the log
+/// (DESIGN "Measuring the machine: bench"). The blend mixes each pixel
+/// with itself, so the backing is unchanged. Cached memory blends at a
+/// nanosecond or two a pixel on the Raspberry Pi; uncached, many times
+/// that.
+var self_test_weights = [2]u32{ 128, 128 };
+var whole_copies_said: u32 = 0;
+
+fn backingSelfTest(log_h: u64) void {
+    const t0 = usys.cycles();
+    var sum: u32 = 0;
+    var px: u64 = 0;
+    for (0..n_chunks) |i| {
+        const p: [*]const u32 = @ptrFromInt(fb_va[i]);
+        const words = fb_chunk_pages[i] * 4096 / 4;
+        for (p[0..words]) |w| sum +%= w;
+        px += words;
+    }
+    std.mem.doNotOptimizeAway(sum);
+    // Two weights the compiler cannot see sum to 256: the mix is a real
+    // read, multiply and write, and comes back to the same pixel.
+    const wa: u32 = @as(*const volatile u32, &self_test_weights[0]).*;
+    const wb: u32 = @as(*const volatile u32, &self_test_weights[1]).*;
+    const t1 = usys.cycles();
+    for (0..n_chunks) |i| {
+        const p: [*]u32 = @ptrFromInt(fb_va[i]);
+        const words = fb_chunk_pages[i] * 4096 / 4;
+        for (p[0..words]) |*d| {
+            const v = d.*;
+            const rb = ((v & 0xff00ff) * wa + (v & 0xff00ff) * wb) >> 8 & 0xff00ff;
+            const ag = (((v >> 8) & 0xff00ff) * wa + ((v >> 8) & 0xff00ff) * wb) & 0xff00ff00;
+            d.* = rb | ag;
+        }
+    }
+    const t2 = usys.cycles();
+    var l: [128]u8 = undefined;
+    const blend_ns10 = cyclesToUs(t2 - t1) * 10_000 / @max(px, 1);
+    _ = usys.log(log_h, std.fmt.bufPrint(&l, "gpu: perf backing {d} MB: read {d} MB/s, blend {d}.{d} ns/px", .{ px * 4 >> 20, px * 4 / @max(cyclesToUs(t1 - t0), 1), blend_ns10 / 10, blend_ns10 % 10 }) catch "gpu: perf backing");
 }
 
 fn cyclesToUs(c: u64) u64 {
@@ -4793,8 +4843,13 @@ fn gpudrv(log_h: u64, chan_h: u64) noreturn {
         cursor_x = fb_w / 2;
         cursor_y = fb_h / 2;
         fillFb();
+        const t0 = usys.cycles();
         copyOut(.{ .x = 0, .y = 0, .w = fb_w, .h = fb_h });
+        const us = cyclesToUs(usys.cycles() - t0);
+        var l: [128]u8 = undefined;
+        _ = usys.log(log_h, std.fmt.bufPrint(&l, "gpu: perf whole copy to the firmware's screen ({d}x{d}): {d} us, {d} MB/s", .{ fb_w, fb_h, us, @as(u64, fb_w) * fb_h * plain_bytes / @max(us, 1) }) catch "gpu: perf copy");
     } else virtioStart(log_h);
+    backingSelfTest(log_h);
 
     if (!readbackOk()) {
         _ = usys.warn(log_h, "gpusvc: framebuffer readback mismatch");

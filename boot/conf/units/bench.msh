@@ -1,0 +1,5 @@
+# `bench` at msh (`run bench`): the machine measured, one line a result
+# (docs/commands/bench.md). A log, and the boot archive for the build's
+# version; no spawner and no introspection: the shell hands it the
+# figures for the cores and the memory as words.
+{ image: bench, grant: [log, bootfs] }

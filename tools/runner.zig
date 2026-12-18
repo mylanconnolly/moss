@@ -230,6 +230,9 @@ const specs = [_]Spec{
     // The list service: lists fetched from the fixture server on
     // loopback, compiled and asked, on the same restricted network.
     .{ .name = "sitecheck", .kind = .restricted, .pass = "sitecheck-test: PASS", .extra = "sitecheck: PASS", .always_extra = "sitecheck-ask: done", .extra2 = "sitecheck: big: 2000000 entries", .extra3 = "sitecheck: generation 2 replaced generation 1", .append = "profile=sitecheck", .timeout_s = 900 },
+    // bench: the machine and pixels groups complete on a quiet system,
+    // and a shared buffer blends as fast as the domain's own memory.
+    .{ .name = "bench", .pass = "bench-test: PASS", .extra = "bench: drill ok", .always_extra = "bench: pixels blend-8M-shm", .append = "profile=bench", .timeout_s = 240 },
     .{ .name = "localeupd", .kind = .localeupd, .pass = "localeupd-test: PASS", .extra = "localeupd: installed CLDR 48.2.0-upd", .append = "profile=localeupd", .timeout_s = 120 },
     .{ .name = "fontrescan", .kind = .blk, .pass = "fontrescan-test: PASS", .extra = "IBM Plex Serif' (fs)", .always_extra = "Source Code Pro' (fs)", .extra2 = "Source Code Pro ExtraLight' (fs)", .append = "profile=fontrescan", .timeout_s = 120 },
     .{ .name = "smmu", .kind = .blk, .pass = "smmu-test: PASS", .extra = "smmu: DMA refused", .extra_x86 = "vtd: DMA refused" },
@@ -9869,6 +9872,8 @@ const shell_script = [_]Step{
     .{ .send = "run ps? | where name == shell | get name", .expect = "shell" },
     .{ .send = "run ls data/smoke? | get name", .expect = "hi.txt" },
     .{ .send = "run nope", .expect = "err not_found" },
+    // bench: the groups named (the program, run with the shell's figures).
+    .{ .send = "bench list", .expect = "bench: groups machine pixels script web" },
     // The desired-state tool from the shell: users created once, then kept.
     .{ .send = "run apply? | where kind == user | len", .expect = "2" },
     // Two users and three settings (editor, locale, timezone).

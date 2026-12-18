@@ -1151,6 +1151,28 @@ fn eventText(kind: wire.Event, text: []const u8) void {
     event(kind, n, 0);
 }
 
+/// Once a page domain, before anything is painted: what a solid fill
+/// and a half-transparent fill of the real viewport cost a pixel, in
+/// the log (DESIGN "Measuring the machine: bench"). The buffer is shared
+/// with the host and mapped cached, as the page's own memory is; a
+/// figure several times the board's `bench: pixels fill50-8M-own` would
+/// say otherwise.
+fn viewportSelfTest() void {
+    const n = @as(usize, vw) * vh;
+    if (n == 0) return;
+    const view = px[0..n];
+    const t0 = usys.cycles();
+    @memset(view, 0xffffffff);
+    const fill_us = usSince(t0);
+    const t1 = usys.cycles();
+    mosslib.perfloops.blendFill(view, 0xffffffff, 128);
+    const blend_us = usSince(t1);
+    var line: [128]u8 = undefined;
+    const f = fill_us * 1_000_000 / n;
+    const b = blend_us * 1_000_000 / n;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: perf viewport {d}x{d}: fill {d}.{d:0>3} ns/px, fill 50% {d}.{d:0>3} ns/px", .{ vw, vh, f / 1000, f % 1000, b / 1000, b % 1000 }) catch "webpage: perf viewport");
+}
+
 fn attach() void {
     const d = callCap(.attach_data);
     if (d.rep != .data_buf or d.cap == 0) {
@@ -1176,6 +1198,7 @@ fn attach() void {
             vw = pp.w;
             vh = pp.h;
             attachBack();
+            viewportSelfTest();
         },
         else => {
             // Headless: a nominal viewport to lay out for, no pixels.

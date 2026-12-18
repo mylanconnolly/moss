@@ -308,6 +308,11 @@ export fn kmain(boot_arg: u64) noreturn {
             std.debug.panic("spawn boot-watch: {t}", .{e});
         };
     }
+    if (build_options.bench_test) {
+        _ = sched.spawn("boot-watch", benchTestWorker, 0, .{}) catch |e| {
+            std.debug.panic("spawn boot-watch: {t}", .{e});
+        };
+    }
     if (build_options.desktop_test) {
         _ = sched.spawn("boot-watch", desktopTestWorker, 0, .{}) catch |e| {
             std.debug.panic("spawn boot-watch: {t}", .{e});
@@ -1165,6 +1170,10 @@ fn dnsfilterTestWorker(_: u64) void {
 
 /// The list service's drill. Two million names are fetched and
 /// compiled under emulation: minutes, not one.
+fn benchTestWorker(_: u64) void {
+    systemDrill("bench");
+}
+
 fn sitecheckTestWorker(_: u64) void {
     systemDrillWithin("sitecheck", 600);
 }
