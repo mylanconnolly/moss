@@ -12356,7 +12356,11 @@ fn appendBaseX86(args: *std.ArrayList([]const u8), log_path: []const u8, bin: []
         // dialog that could not get a surface was "cancelled"
         // (2026-12-17, `browser+1x`, twice in a row). The `webbar` row is
         // the same desktop: at 512 MB its page stage was refused at open.
-        if (std.mem.endsWith(u8, label, "+6g")) "6G" else if (std.mem.startsWith(u8, label, "nodevm") or std.mem.startsWith(u8, label, "vmnode") or std.mem.eql(u8, label, "guest") or std.mem.startsWith(u8, label, "browser") or std.mem.startsWith(u8, label, "webbar")) "768M" else "512M",
+        // And `webpage`: its last step fills a page's document heap to
+        // hear it say "out of memory", and that heap is 64 MB now; at
+        // 512 MB the machine ran out of frames first ("no frame for a
+        // .bss page") and the page died without the word (2026-12-18).
+        if (std.mem.endsWith(u8, label, "+6g")) "6G" else if (std.mem.startsWith(u8, label, "nodevm") or std.mem.startsWith(u8, label, "vmnode") or std.mem.eql(u8, label, "guest") or std.mem.startsWith(u8, label, "browser") or std.mem.startsWith(u8, label, "webbar") or std.mem.startsWith(u8, label, "webpage")) "768M" else "512M",
         "-display",
         "none",
         "-monitor",
