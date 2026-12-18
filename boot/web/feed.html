@@ -6,40 +6,77 @@
 <style>
   body { margin: 0; font-family: sans-serif }
   .post { height: 300px; box-sizing: border-box; border-bottom: 1px solid rgb(200, 200, 200); padding: 8px }
-  #sentinel { height: 1px }
+  feed-part { display: block; height: 40px }
 </style>
 <script>
-  // An infinite feed, as a site builds one: a sentinel after the posts
-  // and an intersection observer that loads the next page when it comes
-  // within 200 px of the viewport; and a post far down that a lazy
-  // loader asks about. Nothing below the viewport may be called visible,
-  // so the feed loads nothing more until it is scrolled.
+  // An infinite feed built as a site of web components builds one
+  // (2026-12-17: Reddit's front page loaded its second page and never a
+  // third). The feed element's shadow tree has a slot for its "load
+  // after" part; when the slot's assigned part changes (`slotchange`)
+  // an intersection observer watches the new one, and when it comes
+  // within 200 px of the viewport the part fetches its source (an HTML
+  // reply: four posts and the next part), parses it in a template,
+  // serializes it as the site's library does (`XMLSerializer`), and
+  // puts the posts and the next part in its own place. And a post far
+  // down that a lazy loader asks about: nothing below the viewport may
+  // be called visible, so the feed loads nothing until it is scrolled;
+  // the document's `scroll` listener says when it was.
+  var loads = 0, far = "unknown", scrolled = false, failure = "";
+  var say = function () {
+    var feed = document.getElementById("feed");
+    document.title = "moss fixture: feed loads=" + loads + " posts=" + feed.querySelectorAll(".post").length + " far=" + far + (scrolled ? " scrolled" : "") + failure;
+  };
+  customElements.define("feed-part", class extends HTMLElement {
+    async load() {
+      var r = await fetch(this.getAttribute("src"));
+      var t = document.createElement("template");
+      t.innerHTML = await r.text();
+      var frag = document.createDocumentFragment();
+      Array.from(t.content.children).forEach(function (c) { frag.appendChild(c); });
+      var text = new XMLSerializer().serializeToString(frag).replace(/xmlns="[^"]*html[^"]*"/g, "");
+      if (text.indexOf("<feed-part") < 0) throw new Error("the serialized reply has no next part");
+      this.parentNode.insertBefore(frag, this);
+      this.remove();
+      var n = 0;
+      Array.from(document.querySelectorAll(".post")).forEach(function (p) { p.textContent = "Post " + (++n); });
+    }
+  });
+  customElements.define("feed-list", class extends HTMLElement {
+    constructor() {
+      super();
+      var root = this.attachShadow({ mode: "open" });
+      root.innerHTML = "<slot></slot><slot name=\"load-after\"></slot>";
+      var self = this;
+      this.io = new IntersectionObserver(function (es) {
+        es.forEach(function (e) {
+          if (!e.isIntersecting || e.target.started) return;
+          e.target.started = true;
+          self.io.unobserve(e.target);
+          loads++;
+          e.target.load().then(say, function (err) { failure = " failed: " + err; say(); });
+        });
+      }, { rootMargin: "0px 0px 200px 0px" });
+      root.querySelector("slot[name=load-after]").addEventListener("slotchange", function (ev) {
+        self.io.disconnect();
+        ev.target.assignedElements().forEach(function (el) { if (!el.started) self.io.observe(el); });
+      });
+    }
+  });
+  document.addEventListener("scroll", function () {
+    if (scrolled) return;
+    scrolled = true;
+    say();
+  });
   window.addEventListener("DOMContentLoaded", function () {
-    var feed = document.getElementById("feed"), loads = 0, far = "unknown";
-    var say = function () { document.title = "moss fixture: feed loads=" + loads + " posts=" + feed.children.length + " far=" + far; };
-    var add = function (n) {
-      for (var i = 0; i < n; i++) {
-        var d = document.createElement("div");
-        d.className = "post";
-        d.textContent = "Post " + (feed.children.length + 1);
-        feed.appendChild(d);
-      }
-    };
     new IntersectionObserver(function (es) {
       if (far === "unknown") far = String(es[0].isIntersecting);
       say();
     }).observe(document.getElementById("far"));
-    new IntersectionObserver(function (es) {
-      if (!es[es.length - 1].isIntersecting) return;
-      loads++;
-      add(4);
-      say();
-    }, { rootMargin: "0px 0px 200px 0px" }).observe(document.getElementById("sentinel"));
   });
 </script>
 </head>
 <body>
-<div id="feed">
+<feed-list id="feed">
 <div class="post">Post 1</div>
 <div class="post">Post 2</div>
 <div class="post">Post 3</div>
@@ -48,7 +85,7 @@
 <div class="post">Post 6</div>
 <div class="post">Post 7</div>
 <div class="post" id="far">Post 8</div>
-</div>
-<div id="sentinel"></div>
+<feed-part slot="load-after" src="feedpart.html" loading="programmatic"></feed-part>
+</feed-list>
 </body>
 </html>

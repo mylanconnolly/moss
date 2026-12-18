@@ -2669,17 +2669,23 @@ not fix, each verified by reading:
   ~5 µs a target on the host, most of it the JavaScript that builds
   entries; a page with thousands of targets would want that half native.
   `loading="lazy"` needs nothing: the page host fetches pictures only
-  near the viewport whatever the attribute says.
+  near the viewport whatever the attribute says. Scroll events (since
+  2026-12-17, DESIGN "A feed that loads page after page"): a frame's
+  document never hears one (frames are not laid out), there is no
+  horizontal scroll to report, and `scrollend` is a 150 ms pause, not
+  the end of a gesture the window knows about.
 - **The DOM-and-script layer against WPT, what still fails (2026-12-17;
   DESIGN, "WPT's script tests on the host").** `zig build wpt` passes
-  43,888 of 57,144 subtests over thirteen directories with no crash or
-  hang (floors in `tools/testdata/web/wpt-testharness.txt`). Left, by
+  49,719 of 63,855 subtests over thirteen directories with no crash or
+  hang (43,888 of 57,144 until the round of 2026-12-17's evening: an
+  XMLSerializer, scroll events, two bookkeeping-heap leaks gone) (floors in `tools/testdata/web/wpt-testharness.txt`). Left, by
   the feature each needs, with its failing subtests: **XML documents and
   namespaces** — an XML parser (`.xhtml` tests skipped, 53 files; XML
   and XHTML documents loaded in frames), prefixed elements and
   attributes in a namespace (`setAttributeNS` with one is refused),
-  `createDocument` content types, `XMLSerializer` (~1,550 in dom/nodes
-  and domparsing); **documents a script makes are never freed**
+  `createDocument` content types, `XMLSerializer`'s well-formedness
+  checks and namespace prefixes (the prelude's serializes an HTML
+  tree, 2026-12-17; ~1,550 in dom/nodes and domparsing); **documents a script makes are never freed**
   (`createHTMLDocument`, `new Document`, `DOMParser`: their arenas live
   as long as the page; the Range-mutations files make four a test and
   fill the 64 MB bookkeeping heap — 9 dom/ranges files incomplete; a

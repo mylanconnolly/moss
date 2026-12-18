@@ -7,15 +7,15 @@
 #
 # directory                                         passed  crashed+hung
 dom/nodes                                           5314    0
-dom/events                                          1659    0
-dom/ranges                                          24380   0
+dom/events                                          1678    0
+dom/ranges                                          30171   0
 dom/collections                                     15      0
 dom/lists                                           164     0
 custom-elements                                     2725    0
-shadow-dom                                          8360    0
-html/semantics/scripting-1/the-script-element       656     0
+shadow-dom                                          8370    0
+html/semantics/scripting-1/the-script-element       665     0
 html/semantics/scripting-1/the-template-element     293     0
 html/webappapis/timers                              15      0
 html/webappapis/microtask-queuing                   7       0
 html/dom/elements/global-attributes                 72      0
-domparsing                                          228     0
+domparsing                                          230     0

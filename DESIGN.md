@@ -23177,6 +23177,64 @@ ago" where it said "58 years".
   code's allocator and never freed, and a property site that saw a
   second shape held an entry no code's teardown freed.
 
+### A feed that loads page after page: XMLSerializer, and scroll events (as built, 2026-12-17)
+
+On the board Reddit's front page asked once for its feed's next part,
+some twelve seconds in, got the answer, and then — while the feed was
+scrolled thousands of pixels further — never again. The feed is web
+components. `shreddit-feed`'s shadow tree has a `<slot name=
+"load-after">`; on its `slotchange` a controller hands the slotted
+`faceplate-partial` to an IntersectionObserver whose root margin is
+twice the viewport's height, and when the part is seen it calls
+`load()`. The part fetches its `src` and renders the reply in its
+place: parsed in a template, its children moved into a fragment, and —
+before the fragment is inserted — the fragment serialized with
+`new XMLSerializer().serializeToString()` (the string is used only by
+the other render modes, but it is made in all of them). The engine had
+no `XMLSerializer`. The render threw a ReferenceError, which the
+partial's loader catches and turns into a `faceplate-error` event that
+nobody logs: the first reply was dropped in silence, its posts and its
+next part with it, and with no next part there was nothing left for the
+observer to see. Reading the same page showed a second hole: the feed
+also listens for `scroll` on the document, and no `scroll` event was
+ever fired — `Page.setScroll` only moved `scrollY`.
+
+*As built.* The prelude has an `XMLSerializer` (DOM Parsing's XML
+serialization, without the well-formedness checks): an element's
+namespace as a default `xmlns` where it differs from its parent's,
+`<p></p>` for an empty HTML element and `<br />` for a void one,
+`<x/>` for any other empty element, a template's contents, escaped text
+and attributes, comments, processing instructions, CDATA and doctypes.
+And the page fires scroll events as CSSOM View's scroll steps do: a move
+of the viewport (the user's or a script's) owes the document one
+`scroll`, which bubbles to the window; a scroll container moved by the
+wheel or by `scrollTop`/`scrollTo`/`scrollBy` owes itself one, not
+bubbling; however many steps a turn took, the events go once, at the
+page's next turn (`runDue`, which `nextDue` asks for at once while one
+is owed). When 150 ms pass with no more, `scrollend` follows at the
+same targets. The page host tells the page about a container the wheel
+moved (`Page.elementScrolled`).
+
+The fixture `feed.html` is now the feed of web components the site
+builds — a shadow tree slotting the part, an observer handed the part
+by `slotchange`, a part that fetches `feedpart.html`, serializes the
+reply and puts four posts and the next part in its own place — and its
+title says when the document heard a scroll; the browser drill wheels
+it two pages deep. The host test (`observers.zig`) runs the site's own
+shape over a real layout: a root margin of twice the viewport, five
+pages deep, one request a page and none until scrolled, one `scroll` a
+rendering opportunity at the document and the window, `scrollend` after
+the pause, and a container's own `scroll` that does not bubble.
+
+*Lessons.*
+- A library that catches every error and fires an event instead makes
+  a missing interface silent. When a site's feature stops without a
+  word, read what its loader swallows.
+- Each step of the first fix was right and the feed still stopped: the
+  observers were real, the slot changes fired, the fetch answered. The
+  next missing piece is found by following the reply all the way into
+  the document.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

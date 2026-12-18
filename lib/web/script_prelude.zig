@@ -6,7 +6,7 @@
 //! (2026-09-28): `URL` and `URLSearchParams` over the native parser,
 //! `performance`, base64, text encoding, `Headers`/`Request`/
 //! `Response`, `AbortController`, `Blob`/`File`/`FormData`,
-//! `DOMParser`, the observers for a frame's window (the page's own has
+//! `DOMParser`, `XMLSerializer`, the observers for a frame's window (the page's own has
 //! the real ones, `observers.zig`; a frame is not laid out, so nothing in
 //! it is in view and nothing has a size), `crypto`, a `WebSocket` and a
 //! `Worker` that
@@ -177,6 +177,52 @@ pub const source =
     \\    var DP = function DOMParser() {};
     \\    DP.prototype.parseFromString = function (s, type) { var d = document.implementation.createHTMLDocument(''); if (type && type.indexOf('xml') >= 0) { var r = d.createElement('div'); r.innerHTML = s; return d; } d.documentElement.innerHTML = s; return d; };
     \\    def(g, 'DOMParser', DP);
+    \\  }
+    \\  // XMLSerializer (DOM Parsing §3.2, the XML serialization, not
+    \\  // well-formed-checked): a site's partial loader serializes each reply
+    \\  // it inserts, and without the interface its feed never got past the
+    \\  // first reply (2026-12-17). An element keeps its namespace as a
+    \\  // default `xmlns` where it differs from its parent's; an HTML element
+    \\  // with no children is `<p></p>`, a void one `<br />`, any other empty
+    \\  // element `<x/>`; a template serializes its contents.
+    \\  if (miss('XMLSerializer')) {
+    \\    var XS = function XMLSerializer() {};
+    \\    var xesc = function (t, attr) {
+    \\      t = String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    \\      return attr ? t.replace(/"/g, '&quot;').replace(/\t/g, '&#9;').replace(/\n/g, '&#10;').replace(/\r/g, '&#13;') : t;
+    \\    };
+    \\    var xvoid = /^(area|base|basefont|bgsound|br|col|embed|frame|hr|img|input|keygen|link|menuitem|meta|param|source|track|wbr)$/;
+    \\    var xhtml = 'http://www.w3.org/1999/xhtml';
+    \\    var xser = function (n, ns, out) {
+    \\      var k, c;
+    \\      switch (n.nodeType) {
+    \\        case 1:
+    \\          var own = n.namespaceURI, local = n.localName, name = n.prefix ? n.prefix + ':' + local : local;
+    \\          out.push('<' + name);
+    \\          if (own !== ns) out.push(' xmlns="' + xesc(own || '', true) + '"');
+    \\          for (k = 0; k < n.attributes.length; k++) { var at = n.attributes[k]; out.push(' ' + at.name + '="' + xesc(at.value, true) + '"'); }
+    \\          var kids = own === xhtml && local === 'template' && n.content ? n.content.childNodes : n.childNodes;
+    \\          if (kids.length === 0) { out.push(own === xhtml ? (xvoid.test(local) ? ' />' : '></' + name + '>') : '/>'); return; }
+    \\          out.push('>');
+    \\          for (k = 0; k < kids.length; k++) xser(kids[k], own, out);
+    \\          out.push('</' + name + '>');
+    \\          return;
+    \\        case 3: out.push(xesc(n.data)); return;
+    \\        case 4: out.push('<![CDATA[' + n.data + ']]>'); return;
+    \\        case 7: out.push('<?' + n.target + ' ' + n.data + '?>'); return;
+    \\        case 8: out.push('<!--' + n.data + '-->'); return;
+    \\        case 10: out.push('<!DOCTYPE ' + n.name + (n.publicId ? ' PUBLIC "' + n.publicId + '"' : n.systemId ? ' SYSTEM' : '') + (n.systemId ? ' "' + n.systemId + '"' : '') + '>'); return;
+    \\        case 9: case 11: for (c = n.firstChild; c; c = c.nextSibling) xser(c, ns, out); return;
+    \\        default: return;
+    \\      }
+    \\    };
+    \\    XS.prototype.serializeToString = function (node) {
+    \\      if (!(node instanceof Node)) throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'.");
+    \\      var out = [];
+    \\      xser(node, null, out);
+    \\      return out.join('');
+    \\    };
+    \\    def(g, 'XMLSerializer', XS);
     \\  }
     \\  if (miss('structuredClone')) def(g, 'structuredClone', function (v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); });
     \\  if (miss('requestIdleCallback')) {

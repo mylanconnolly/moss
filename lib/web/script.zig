@@ -1031,6 +1031,17 @@ pub const Page = struct {
     viewport_h: u32 = 600,
     scroll_x: f64 = 0,
     scroll_y: f64 = 0,
+    /// The viewport moved since the scroll events last went (CSSOM View
+    /// §13.3 "run the scroll steps": one `scroll` a rendering
+    /// opportunity, however many steps the wheel took), and the
+    /// elements of the page's document whose own offset moved.
+    scroll_owed: bool = false,
+    scrolled_elements: std.ArrayList(NodeId) = .empty,
+    /// When `scrollend` is due (page time): this long after the last
+    /// `scroll`, the gesture is taken to be over; and at whom.
+    scrollend_at: ?f64 = null,
+    scrollend_doc: bool = false,
+    scrollend_elements: std.ArrayList(NodeId) = .empty,
     /// Node wrappers by (document, node).
     wrappers: std.AutoHashMapUnmanaged(u64, *Object) = .empty,
     /// The page's own document (the one `reclaim` sweeps), whatever
@@ -1221,6 +1232,8 @@ pub const Page = struct {
         p.iterators.deinit(p.a);
         p.pending_loads.deinit(p.a);
         p.pending_scripts.deinit(p.a);
+        p.scrolled_elements.deinit(p.a);
+        p.scrollend_elements.deinit(p.a);
         p.slot_seen.deinit(p.a);
         ceDeinit(p);
         if (p.import_map) |*m| {
@@ -1769,6 +1782,10 @@ pub const Page = struct {
 
     /// The viewport's scroll position, for `window.scrollX/Y`.
     pub fn setScroll(p: *Page, x: f64, y: f64) void {
+        // A move, the user's or a script's, owes the document a `scroll`
+        // (2026-12-17: none was ever fired, and a feed that counts on its
+        // document's `scroll` listener did nothing as it was scrolled).
+        if (x != p.scroll_x or y != p.scroll_y) p.scroll_owed = true;
         p.scroll_x = x;
         p.scroll_y = y;
         const g = p.vm.global;
@@ -1776,6 +1793,69 @@ pub const Page = struct {
         p.vm.defineValue(g, "scrollY", Value.fromF64(y), .hidden) catch {};
         p.vm.defineValue(g, "pageXOffset", Value.fromF64(x), .hidden) catch {};
         p.vm.defineValue(g, "pageYOffset", Value.fromF64(y), .hidden) catch {};
+    }
+
+    /// A scroll container of the page's document moved (the user's wheel
+    /// or a script): its `scroll` at the next rendering opportunity.
+    pub fn elementScrolled(p: *Page, id: NodeId) void {
+        for (p.scrolled_elements.items) |e| if (e == id) return;
+        p.scrolled_elements.append(p.a, id) catch {};
+    }
+
+    /// How long after the last `scroll` a `scrollend` follows: a wheel's
+    /// steps come tens of milliseconds apart, a gesture's end is a pause.
+    const scrollend_after_ms: f64 = 150;
+
+    /// CSSOM View's scroll steps, part of a rendering opportunity (the
+    /// host's turn, `runDue`): the owed `scroll` events — at each moved
+    /// element, not bubbling, then at the document, bubbling to the
+    /// window — and, once the scrolling has paused, `scrollend` likewise.
+    fn runScrollSteps(p: *Page, now_ms: f64) bool {
+        var ran = false;
+        if (p.scroll_owed or p.scrolled_elements.items.len > 0) {
+            ran = true;
+            p.switchTo(0);
+            const els = p.scrolled_elements.toOwnedSlice(p.a) catch &.{};
+            defer p.a.free(els);
+            for (els) |id| {
+                if (id >= p.doc.nodes.len or p.doc.get(id).kind != .element) continue;
+                const target = p.wrapValue(id) catch continue;
+                _ = p.fireSimple(target, "scroll", false, false);
+                p.runJobs();
+                p.resetDoc();
+                var seen = false;
+                for (p.scrollend_elements.items) |e| seen = seen or e == id;
+                if (!seen) p.scrollend_elements.append(p.a, id) catch {};
+            }
+            if (p.scroll_owed) {
+                p.scroll_owed = false;
+                p.scrollend_doc = true;
+                _ = p.fireSimple(p.document_obj.asValue(), "scroll", true, false);
+                p.runJobs();
+                p.resetDoc();
+            }
+            p.scrollend_at = now_ms + scrollend_after_ms;
+        } else if (p.scrollend_at) |at| if (at <= now_ms) {
+            ran = true;
+            p.scrollend_at = null;
+            p.switchTo(0);
+            const els = p.scrollend_elements.toOwnedSlice(p.a) catch &.{};
+            defer p.a.free(els);
+            for (els) |id| {
+                if (id >= p.doc.nodes.len or p.doc.get(id).kind != .element) continue;
+                const target = p.wrapValue(id) catch continue;
+                _ = p.fireSimple(target, "scrollend", false, false);
+                p.runJobs();
+                p.resetDoc();
+            }
+            if (p.scrollend_doc) {
+                p.scrollend_doc = false;
+                _ = p.fireSimple(p.document_obj.asValue(), "scrollend", true, false);
+                p.runJobs();
+                p.resetDoc();
+            }
+        };
+        return ran;
     }
 
     /// The document's URL: `location` and `document.URL` follow.
@@ -3356,10 +3436,10 @@ pub const Page = struct {
     /// true when any ran. Microtasks run after each.
     pub fn runDue(p: *Page, now_ms: f64) bool {
         p.resetDoc();
-        var ran = false;
-        const task_was = p.task;
+const task_was = p.task;
         defer p.task = task_was;
         p.task = .script;
+        var ran = p.runScrollSteps(now_ms);
         // Scripts a script inserted, in order.
         while (p.pending_scripts.items.len > 0) {
             const item = p.pending_scripts.orderedRemove(0);
@@ -3444,7 +3524,8 @@ pub const Page = struct {
     /// When the next timer is due, or null with none pending.
     pub fn nextDue(p: *Page) ?f64 {
         if (p.pending_loads.items.len > 0 or p.pending_scripts.items.len > 0 or p.posted.items.len > 0) return p.now();
-        var best: ?f64 = null;
+        if (p.scroll_owed or p.scrolled_elements.items.len > 0) return p.now();
+        var best: ?f64 = p.scrollend_at;
         for (p.timers.items) |t| if (best == null or t.when < best.?) {
             best = t.when;
         };
@@ -9286,8 +9367,16 @@ fn setScrollTop(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value
     const id = try thisElement(vm, this);
     const f = p.host.element_scroll orelse return Value.undefined_;
     const v = if (args.len > 0) (vm.toNumber(args[0]) catch 0) else 0;
-    _ = f(p.host.ctx, id, if (std.math.isNan(v)) 0 else v);
+    scrollElementTo(p, id, f, if (std.math.isNan(v)) 0 else v);
     return Value.undefined_;
+}
+
+/// Move an element's scroll offset through the host; a move owes it a
+/// `scroll` (`Page.elementScrolled`).
+fn scrollElementTo(p: *Page, id: NodeId, f: *const fn (ctx: *anyopaque, id: NodeId, set: ?f64) f64, top: f64) void {
+    const before = f(p.host.ctx, id, null);
+    const after = f(p.host.ctx, id, top);
+    if (after != before and p.doc == p.main_doc) p.elementScrolled(id);
 }
 
 /// CSSOM View §7 `element.scroll(x, y)` / `scroll({ left, top,
@@ -9311,7 +9400,7 @@ fn elementScrollTo(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Va
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
     const f = p.host.element_scroll orelse return Value.undefined_;
-    if (try elementScrollArgs(vm, args)) |top| _ = f(p.host.ctx, id, top);
+    if (try elementScrollArgs(vm, args)) |top| scrollElementTo(p, id, f, top);
     return Value.undefined_;
 }
 
@@ -9319,7 +9408,7 @@ fn elementScrollBy(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Va
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
     const f = p.host.element_scroll orelse return Value.undefined_;
-    if (try elementScrollArgs(vm, args)) |dy| _ = f(p.host.ctx, id, f(p.host.ctx, id, null) + dy);
+    if (try elementScrollArgs(vm, args)) |dy| scrollElementTo(p, id, f, f(p.host.ctx, id, null) + dy);
     return Value.undefined_;
 }
 

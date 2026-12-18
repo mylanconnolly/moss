@@ -629,6 +629,7 @@ const Harness = struct {
     gen: u64 = 0,
     layouts: u64 = 0,
     cache: boxes.Cache = .{},
+    requests: u32 = 0,
     scroll_y: f64 = 0,
     width: f64 = 400,
     height: f64 = 300,
@@ -644,7 +645,8 @@ const Harness = struct {
         h.vm = try ta.create(Vm);
         try h.vm.init(h.region, ta);
         h.doc = try html.parse(h.arena.allocator(), markup, .{ .scripting = true });
-        try h.page.init(h.vm, h.doc, ta, .{ .ctx = h, .log = log, .boxes = answer, .element_scroll = elementScroll });
+        try h.page.init(h.vm, h.doc, ta, .{ .ctx = h, .log = log, .boxes = answer, .element_scroll = elementScroll, .request = request });
+        try h.page.setUrl("http://feed.test/");
         h.page.setViewport(@intFromFloat(h.width), @intFromFloat(h.height));
         h.page.runScripts();
         return h;
@@ -703,6 +705,22 @@ const Harness = struct {
         h.layoutNow();
         const l = h.l orelse return;
         h.cache.answer(h.arena.allocator(), l, h.gen, .{ .scroll_y = h.scroll_y, .width = h.width, .height = h.height }, qs, out);
+    }
+
+    /// A feed's next part, whatever was asked for: four posts and the
+    /// part after them (as a site's server answers its partial loader).
+    fn request(ctx: *anyopaque, _: std.mem.Allocator, abs_url: []const u8, _: bool, _: []const u8, _: []const u8, out: *script.Response) bool {
+        const h: *Harness = @ptrCast(@alignCast(ctx));
+        h.requests += 1;
+        out.url = abs_url;
+        out.status = 200;
+        out.content_type = "text/html";
+        out.body =
+            \\<div class="post" style="height:300px">a post</div><div class="post" style="height:300px">a post</div>
+            \\<div class="post" style="height:300px">a post</div><div class="post" style="height:300px">a post</div>
+            \\<feed-part slot="load-after" src="/part?after=more" style="display:block;height:40px"></feed-part>
+        ;
+        return true;
     }
 
     fn elementScroll(ctx: *anyopaque, id: NodeId, set: ?f64) f64 {
@@ -958,4 +976,117 @@ test "observers: a sentinel at the end of a feed loads more as it comes into vie
     try std.testing.expectEqualStrings("load 3\n", try h.take());
     // The geometry was found once a layout, not once a target an update.
     try std.testing.expect(h.cache.passes <= h.layouts);
+}
+
+test "observers: a feed of web components loads page after page as it is scrolled, and the document hears the scroll" {
+    // As a site of web components builds its feed (2026-12-17: Reddit's
+    // front page asked for its second page and never a third): the
+    // feed's shadow tree slots its "load after" part, `slotchange` hands
+    // the part to an observer with a root margin of twice the viewport,
+    // and the part, when seen, fetches its source, parses the reply in a
+    // template, serializes it with XMLSerializer and puts the posts and
+    // the next part in its own place — whose `slotchange` starts over.
+    const h = try Harness.open(
+        \\<body style="margin:0"><feed-list id=feed><div class=post style="height:300px">a post</div><div class=post style="height:300px">a post</div><div class=post style="height:300px">a post</div><div class=post style="height:300px">a post</div>
+        \\<feed-part slot="load-after" src="/part?after=first" style="display:block;height:40px"></feed-part></feed-list>
+        \\<script>
+        \\  var loads = 0, scrolls = 0, ends = 0, onWindow = 0;
+        \\  customElements.define('feed-part', class extends HTMLElement {
+        \\    async load() {
+        \\      var r = await fetch(this.getAttribute('src'));
+        \\      var t = document.createElement('template');
+        \\      t.innerHTML = await r.text();
+        \\      var frag = document.createDocumentFragment();
+        \\      Array.from(t.content.children).forEach(function (c) { frag.appendChild(c); });
+        \\      var text = new XMLSerializer().serializeToString(frag).replace(/xmlns="[^"]*html[^"]*"/g, '');
+        \\      if (!/^<div  class="post" style="height:300px">a post<\/div>.*<feed-part  slot="load-after" src="\/part\?after=more" style="display:block;height:40px"><\/feed-part>$/.test(text)) throw new Error('serialized: ' + text);
+        \\      this.parentNode.insertBefore(frag, this);
+        \\      this.remove();
+        \\    }
+        \\  });
+        \\  customElements.define('feed-list', class extends HTMLElement {
+        \\    constructor() {
+        \\      super();
+        \\      var root = this.attachShadow({ mode: 'open' }), self = this;
+        \\      root.innerHTML = '<slot></slot><slot name="load-after"></slot>';
+        \\      this.io = new IntersectionObserver(function (es) {
+        \\        es.forEach(function (e) {
+        \\          if (!e.isIntersecting || e.target.started) return;
+        \\          e.target.started = true;
+        \\          self.io.unobserve(e.target);
+        \\          loads++;
+        \\          e.target.load().then(function () { console.log('loaded ' + loads + ': ' + document.querySelectorAll('.post').length + ' posts'); }, function (err) { console.log('failed ' + err); });
+        \\        });
+        \\      }, { rootMargin: window.innerHeight * 2 + 'px' });
+        \\      root.querySelector('slot[name=load-after]').addEventListener('slotchange', function (ev) {
+        \\        self.io.disconnect();
+        \\        ev.target.assignedElements().forEach(function (el) { if (!el.started) self.io.observe(el); });
+        \\      });
+        \\    }
+        \\  });
+        \\  document.addEventListener('scroll', function () { scrolls++; });
+        \\  document.addEventListener('scrollend', function () { ends++; });
+        \\  window.addEventListener('scroll', function (e) { if (e.target === document) onWindow++; });
+        \\</script>
+    );
+    defer h.close();
+    // 300 px of view, a margin of 600 above and below: the first part,
+    // at 1,200, is out of reach (1,200 > 300 + 600).
+    h.frame();
+    h.frame();
+    try std.testing.expectEqualStrings("", try h.take());
+    try std.testing.expectEqual(@as(u32, 0), h.requests);
+    // Each scroll brings the next part within the margin: one request,
+    // four more posts and a part 1,200 px further down.
+    var y: f64 = 400;
+    for (1..6) |n| {
+        h.scrollTo(y);
+        h.frame();
+        h.frame();
+        const want = try std.fmt.allocPrint(h.arena.allocator(), "loaded {d}: {d} posts\n", .{ n, 4 + 4 * n });
+        try std.testing.expectEqualStrings(want, try h.take());
+        try std.testing.expectEqual(@as(u32, @intCast(n)), h.requests);
+        y += 1200;
+    }
+    // Nothing more until it is scrolled again.
+    h.frame();
+    h.frame();
+    try std.testing.expectEqual(@as(u32, 5), h.requests);
+    // One `scroll` a rendering opportunity, at the document and through
+    // it to the window; `scrollend` once the scrolling pauses.
+    try h.run("console.log(scrolls + ' ' + onWindow + ' ' + ends)");
+    try std.testing.expectEqualStrings("5 5 0\n", try h.take());
+    h.scroll_y = y;
+    h.page.setScroll(0, y - 50);
+    h.page.setScroll(0, y);
+    _ = h.page.runDue(h.page.now());
+    try h.run("console.log(scrolls + ' ' + ends)");
+    try std.testing.expectEqualStrings("6 0\n", try h.take());
+    h.page.fake_now += 200;
+    _ = h.page.runDue(h.page.now());
+    try h.run("console.log(scrolls + ' ' + ends)");
+    try std.testing.expectEqualStrings("6 1\n", try h.take());
+    try std.testing.expect(h.page.nextDue() == null);
+}
+
+test "observers: a scroll container's own scroll is its event, not the document's" {
+    const h = try Harness.open(
+        \\<body style="margin:0"><div id=box style="height:100px;overflow:auto"><div style="height:1000px"></div></div>
+        \\<script>
+        \\  var log = [];
+        \\  var box = document.getElementById('box');
+        \\  box.addEventListener('scroll', function (e) { log.push('box ' + box.scrollTop + ' ' + e.bubbles); });
+        \\  box.addEventListener('scrollend', function () { log.push('end'); });
+        \\  document.addEventListener('scroll', function () { log.push('doc'); });
+        \\</script>
+    );
+    defer h.close();
+    h.frame();
+    try h.run("box.scrollTop = 40; box.scrollTop = 60; box.scrollBy(0, 0); console.log(log.length)");
+    try std.testing.expectEqualStrings("0\n", try h.take());
+    _ = h.page.runDue(h.page.now());
+    h.page.fake_now += 200;
+    _ = h.page.runDue(h.page.now());
+    try h.run("console.log(log.join(', '))");
+    try std.testing.expectEqualStrings("box 60 false, end\n", try h.take());
 }

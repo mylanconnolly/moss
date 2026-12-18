@@ -2426,6 +2426,8 @@ fn scrollWheel(dy: f64) void {
             if (want == top) continue; // at its end: the wheel goes on up
             scroll_stats.hit_us += usSince(t_hit);
             setContainerScroll(n, want);
+            // Its `scroll` event at the page's next turn.
+            if (scripts_up) scripts.elementScrolled(n);
             applyContainerScrolls();
             paintAll();
             return;

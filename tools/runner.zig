@@ -2597,13 +2597,19 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         reportFailure(spec.name, std.fmt.bufPrint(&b, "the shadow trees did not paint (host green {d} of ~40000, declarative blue {d} of 8000)", .{ comp_green, comp_blue }) catch "no shadow trees", log_path);
         return false;
     }
-    // An infinite feed (2026-12-17): a sentinel after eight 300 px posts
-    // and an intersection observer that adds four more when it comes
-    // within 200 px of the viewport; another asks about the last post.
-    // At load neither is in view, and the page must be told so (the old
-    // stand-in called every target visible: the feed loaded its next
-    // page at once and never another). Wheeled down, the feed loads
-    // twice — the second load is the case that never worked.
+    // An infinite feed of web components (2026-12-17): after eight 300 px
+    // posts a part the feed's shadow tree slots, which an intersection
+    // observer (handed the part by `slotchange`) loads when it comes
+    // within 200 px of the viewport: it fetches /feedpart.html, parses
+    // and serializes the reply (XMLSerializer) and puts four posts and
+    // the next part in its place; another observer asks about the last
+    // post. At load neither is in view, and the page must be told so
+    // (the old stand-in called every target visible: the feed loaded its
+    // next page at once and never another). Wheeled down, the feed loads
+    // twice — the second load is the case that never worked, on the
+    // fixture with a plain sentinel, and on Reddit's front page, whose
+    // partial loader serializes each reply — and the document's
+    // `scroll` listener hears the wheel (no scroll event was ever fired).
     if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the feed page");
     sleepMs(200);
     if (!q.chord("meta_l", "a")) return false;
@@ -2617,12 +2623,12 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     for (0..150) |_| {
         if (!q.sendButton("wheel-down", true) or !q.sendButton("wheel-down", false)) return false;
         sleepMs(100);
-        if (std.mem.indexOf(u8, readLog(log_path), "page t2: title \"moss fixture: feed loads=2 posts=16 far=false\"") != null) {
+        if (std.mem.indexOf(u8, readLog(log_path), "page t2: title \"moss fixture: feed loads=2 posts=16 far=false scrolled\"") != null) {
             feed_loaded = true;
             break;
         }
     }
-    if (!feed_loaded) return sfail(spec, log_path, "wheeling to the end of the feed did not load its next pages (its sentinel was never seen coming into view)");
+    if (!feed_loaded) return sfail(spec, log_path, "wheeling to the end of the feed did not load its next pages (its part never seen coming into view, its reply not put in place, or no scroll event)");
     // A page's own history is not a load: app.html's script pushes
     // `?step=1` and goes back, and the page reports both URLs. Until
     // 2026-12-14 the window loaded each reported URL it had not seen
