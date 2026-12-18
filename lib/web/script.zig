@@ -1242,6 +1242,16 @@ pub const Page = struct {
     /// `whenDefined` promises waiting on a name.
     ce_registry: Value = Value.undefined_,
     ce_defs: std.ArrayList(CeDef) = .empty,
+    /// The definitions by name, and how many are customized built-ins
+    /// (`ceLookup`: a page that defines 219 elements walked all 219 for
+    /// every element it inserted, and a define walked them per element
+    /// of the document; 60 ms of a heavy load, 2026-12-18).
+    ce_index: std.StringHashMapUnmanaged(u32) = .empty,
+    ce_customized: u32 = 0,
+    /// `ceDefine`'s candidates for an upgrade, valid at a tree epoch.
+    ce_candidates: std.ArrayList(NodeId) = .empty,
+    ce_candidates_epoch: u32 = 0,
+    ce_candidates_valid: bool = false,
     ce_reactions: std.ArrayList(CeReaction) = .empty,
     ce_waiting: std.ArrayList(CeWait) = .empty,
     ce_defining: bool = false,
@@ -9078,6 +9088,8 @@ fn ceDeinit(p: *Page) void {
         d.stack.deinit(p.a);
     }
     p.ce_defs.deinit(p.a);
+    p.ce_index.deinit(p.a);
+    p.ce_candidates.deinit(p.a);
     for (p.ce_reactions.items) |r| ceFreeReaction(p, r);
     p.ce_reactions.deinit(p.a);
     for (p.ce_waiting.items) |w| p.a.free(w.name);
@@ -9093,11 +9105,18 @@ fn ceFreeReaction(p: *Page, r: CeReaction) void {
 /// The definition for an element of `local` (with `is`), if any (§4.13.4
 /// "look up a custom element definition").
 fn ceLookup(p: *const Page, local: []const u8, is: ?[]const u8) ?u32 {
-    for (p.ce_defs.items, 0..) |d, i| {
-        if (!std.mem.eql(u8, d.local, local)) continue;
-        const autonomous = std.mem.eql(u8, d.name, d.local);
-        if (autonomous or (is != null and std.mem.eql(u8, d.name, is.?))) return @intCast(i);
+    // An autonomous one is defined under the element's own name; a
+    // customized built-in under its `is`, for its local name. A name is
+    // defined once, and a custom name is never a built-in's, so at most
+    // one of the two can answer.
+    if (p.ce_index.get(local)) |i| {
+        const d = p.ce_defs.items[i];
+        if (std.mem.eql(u8, d.local, local)) return i;
     }
+    if (is) |nm| if (p.ce_index.get(nm)) |i| {
+        const d = p.ce_defs.items[i];
+        if (std.mem.eql(u8, d.local, local) and !std.mem.eql(u8, d.name, d.local)) return i;
+    };
     return null;
 }
 
@@ -9110,7 +9129,8 @@ fn ceLookupCtor(p: *const Page, ctor: Value) ?u32 {
 fn ceDefOf(p: *Page, id: NodeId) ?u32 {
     const n = p.doc.get(id);
     if (n.kind != .element or n.namespace != .html) return null;
-    return ceLookup(p, n.name, p.doc.getAttr(id, "is"));
+    // `is` is read only when some definition is a customized built-in.
+    return ceLookup(p, n.name, if (p.ce_customized > 0) p.doc.getAttr(id, "is") else null);
 }
 
 fn ceEnqueue(p: *Page, r: CeReaction) void {
@@ -9357,8 +9377,8 @@ fn ceDefine(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     const ctor = arg(args, 1);
     if (!vm.isConstructor(ctor)) return vm.throwTypeError("customElements.define: the constructor is not a constructor");
     if (!dom.validCustomName(name)) return throwDom(vm, .SyntaxError, "customElements.define: not a valid custom element name");
+    if (p.ce_index.contains(name)) return throwDom(vm, .NotSupportedError, "customElements.define: the name has already been defined");
     for (p.ce_defs.items) |d| {
-        if (std.mem.eql(u8, d.name, name)) return throwDom(vm, .NotSupportedError, "customElements.define: the name has already been defined");
         if (d.ctor.eqlBits(ctor)) return throwDom(vm, .NotSupportedError, "customElements.define: the constructor has already been defined");
     }
     var local: []const u8 = name;
@@ -9412,13 +9432,30 @@ fn ceDefine(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     };
     try p.ce_defs.append(p.a, d);
     const di: u32 = @intCast(p.ce_defs.items.len - 1);
+    try p.ce_index.put(p.a, d.name, di);
+    if (!std.mem.eql(u8, d.name, d.local)) p.ce_customized += 1;
     // The elements already in the document, in shadow-including tree
     // order, upgrade (when `define` returns).
-    var it = ShadowWalk.init(p.doc, dom.document_id);
-    while (it.next()) |id| {
+    // The candidates — elements no definition has claimed whose name
+    // could be one's — are gathered by one walk and kept while the
+    // tree's shape is unchanged (`tree_epoch`): a site defining 219
+    // elements in one script walked its 10,000 nodes 219 times.
+    if (p.ce_candidates_epoch != p.doc.tree_epoch or !p.ce_candidates_valid) {
+        p.ce_candidates.clearRetainingCapacity();
+        var it = ShadowWalk.init(p.doc, dom.document_id);
+        while (it.next()) |id| {
+            const n = p.doc.get(id);
+            if (n.kind != .element or n.namespace != .html or n.flags.ce != .none) continue;
+            if (std.mem.indexOfScalar(u8, n.name, '-') == null and p.doc.getAttr(id, "is") == null) continue;
+            try p.ce_candidates.append(p.a, id);
+        }
+        p.ce_candidates_epoch = p.doc.tree_epoch;
+        p.ce_candidates_valid = true;
+    }
+    for (p.ce_candidates.items) |id| {
         const n = p.doc.get(id);
-        if (n.kind != .element or n.namespace != .html or n.flags.ce != .none) continue;
-        if (ceLookup(p, n.name, p.doc.getAttr(id, "is")) != di) continue;
+        if (n.flags.ce != .none) continue;
+        if (ceLookup(p, n.name, if (p.ce_customized > 0) p.doc.getAttr(id, "is") else null) != di) continue;
         ceEnqueue(p, .{ .doc = 0, .id = id, .def = di, .kind = .upgrade });
     }
     if (p.verbose) {
@@ -9446,7 +9483,7 @@ fn ceGet(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     var sc = Scratch.init(vm);
     defer sc.deinit();
     const name = try strArg(vm, arg(args, 0), sc.a());
-    for (p.ce_defs.items) |d| if (std.mem.eql(u8, d.name, name)) return d.ctor;
+    if (p.ce_index.get(name)) |i| return p.ce_defs.items[i].ctor;
     return Value.undefined_;
 }
 
