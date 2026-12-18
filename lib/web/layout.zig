@@ -1847,7 +1847,34 @@ fn layoutAbsolute(l: *Layout, id: BoxId, cb: BoxId) Error!void {
         b.x = ab.contentX() + sp.dx + sp.fx * (ab.contentW() - outer) + b.margin[3];
     };
     if (sp.anchor != null and top == null and bottom == null and sp.fy == 0) b.y = l.get(sp.anchor.?).contentY() + sp.dy + b.margin[0];
+    // The height, when the containing block gives it (CSS 2.1 §10.6.4):
+    // `top` and `bottom` both set and `height` auto leave it what is
+    // between them; a percentage `height` is of the containing block's
+    // height, not of the box's parent's. Either is definite for the
+    // box's own contents (`stretched_h`). An overlay link with `inset: 0`
+    // was 0 tall (Reddit's whole-card links, 2026-12-17).
+    var given_h: ?f64 = null;
+    if (!isReplacedBox(l, b)) switch (st.height) {
+        .auto => if (top != null and bottom != null) {
+            given_h = cb_h - top.? - bottom.? - b.margin[0] - b.margin[2] - verticalExtras(b);
+        },
+        .px => {},
+        .percent, .calc => given_h = resolveLA(st.height, cb_h).? - (if (st.box_sizing == .border_box) verticalExtras(b) else 0),
+    };
+    if (given_h) |gh| {
+        var h = gh;
+        switch (st.max_height) {
+            .none => {},
+            .px => |x| h = @min(h, x - (if (st.box_sizing == .border_box) verticalExtras(b) else 0)),
+            .percent => |pc| h = @min(h, cb_h * pc / 100 - (if (st.box_sizing == .border_box) verticalExtras(b) else 0)),
+            .calc => |m| h = @min(h, m.of(cb_h) - (if (st.box_sizing == .border_box) verticalExtras(b) else 0)),
+        }
+        h = @max(h, resolveLP(st.min_height, cb_h) - (if (st.box_sizing == .border_box) verticalExtras(b) else 0));
+        given_h = @max(0, h);
+        b.stretched_h = given_h;
+    }
     try layoutBlockContents(l, id, &inner, cb_w);
+    if (given_h) |h| l.box(id).h = h + verticalExtras(l.get(id));
     if (top == null and bottom != null) try moveBox(l, id, 0, cb_y + cb_h - bottom.? - b.margin[2] - l.get(id).h - l.get(id).y);
     if (sp.anchor) |an| if (top == null and bottom == null and sp.fy != 0) {
         // A share of the room left: known once the box has its height.

@@ -1,0 +1,10 @@
+<!DOCTYPE html><html><head><title>abspos-inset-height</title>
+<!-- An absolutely positioned box with `top` and `bottom` and an auto
+     height fills what is between them (CSS 2.1 §10.6.4); a percentage
+     height is of its containing block, not of its parent; max-height
+     still caps the first; and a percentage inside it resolves. -->
+<style>body{margin:0} .cb{position:relative;height:60px;margin-bottom:10px;background:#ccc;width:200px} .a{position:absolute;background:#f80}</style></head><body>
+<div class=cb><div class=a style='top:0;bottom:0;left:0;width:20px'></div><div class=a style='top:10px;bottom:20px;left:30px;right:120px;padding:5px;border:2px solid #00f'></div></div>
+<div class=cb><div style='height:10px'><div class=a style='top:0;left:0;width:20px;height:50%'></div></div><div class=a style='inset:0;left:40px;max-height:30px;width:20px'></div></div>
+<div class=cb><div class=a style='inset:0 auto 0 0;width:40px;background:none'><div style='height:50%;background:#0a0'></div></div></div>
+</body></html>
