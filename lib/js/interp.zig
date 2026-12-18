@@ -109,8 +109,16 @@ pub fn callValue(vm: *Vm, f: Value, this: Value, args: []const Value) Error!Valu
             return callValue(vm, b.target.asValue(), b.bound_this, list.items);
         },
         .proxy => return realm.proxyCall(vm, o, this, args),
-        else => return vm.throwTypeError("is not a function"),
+        else => return notAFunction(vm, f),
     }
+}
+
+/// "undefined is not a function" and its kin: the callee's kind named,
+/// since the site's snippet names the expression (the bare "is not a
+/// function" said nothing in a log, 2026-12-18).
+fn notAFunction(vm: *Vm, f: Value) Error {
+    const what: []const u8 = if (f.isUndefined()) "undefined" else if (f.isNull()) "null" else if (f.isBool()) "a boolean" else if (f.isNumber()) "a number" else if (f.isString()) "a string" else if (f.isSymbol()) "a symbol" else if (f.isBigInt()) "a bigint" else "an object";
+    return vm.throwTypeErrorFmt("{s} is not a function", .{what});
 }
 
 /// Construct with arguments from Zig.
@@ -2128,7 +2136,7 @@ const elements_gap_max: u32 = vmod.Objects.elements_gap_max;
 /// functions, class constructors (an error), generators, proxies.
 fn callSlow(vm: *Vm, f: Value, this: Value, args: []const Value, pc: u32) Error!Value {
     _ = pc;
-    if (!vm.isCallable(f)) return vm.throwTypeError("is not a function");
+    if (!vm.isCallable(f)) return notAFunction(vm, f);
     return callValue(vm, f, this, args);
 }
 

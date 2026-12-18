@@ -689,6 +689,12 @@ pub const interfaces = [_]Iface{
         .{ .name = "naturalHeight", .get = imageHeight },
         .{ .name = "complete", .get = trueNative },
     } },
+    // Media elements: the interfaces, whose members the prelude gives
+    // (this engine plays no media, and says so as a browser that cannot
+    // play a type does).
+    .{ .name = "HTMLMediaElement", .parent = "HTMLElement" },
+    .{ .name = "HTMLVideoElement", .parent = "HTMLMediaElement" },
+    .{ .name = "HTMLAudioElement", .parent = "HTMLMediaElement" },
     .{ .name = "HTMLOptionElement", .parent = "HTMLElement", .attrs = &.{
         .{ .name = "defaultSelected", .get = getSelectedAttr, .set = setSelectedAttr },
         .{ .name = "selected", .get = getSelectedAttr, .set = setSelectedAttr },
@@ -1819,14 +1825,21 @@ pub const Page = struct {
         _ = try vm.defineNative(g, "prompt", 0, promptNative);
         _ = try vm.defineNative(g, "getComputedStyle", 1, getComputedStyle);
         _ = try vm.defineNative(g, "__fetch", 3, fetchNative);
-        const hist = try vm.newObject();
-        _ = try vm.defineNative(hist, "pushState", 2, historyPushState);
-        _ = try vm.defineNative(hist, "replaceState", 2, historyReplaceState);
-        _ = try vm.defineNative(hist, "back", 0, historyBack);
-        _ = try vm.defineNative(hist, "forward", 0, historyForward);
-        _ = try vm.defineNative(hist, "go", 0, historyGoNative);
-        try vm.defineGetter(hist, "length", historyLength);
-        try vm.defineGetter(hist, "state", historyState);
+        // History's members are its prototype's (HTML §7.4.2), as a
+        // browser has them: a navigation polyfill reads `state`'s
+        // accessor off `History.prototype` to keep the original while it
+        // redefines the object's own, and with the accessor on the object
+        // its getter called itself until the stack ran out (a site's
+        // polyfill, 2026-12-18).
+        const hist_proto = try vm.newObject();
+        _ = try vm.defineNative(hist_proto, "pushState", 2, historyPushState);
+        _ = try vm.defineNative(hist_proto, "replaceState", 2, historyReplaceState);
+        _ = try vm.defineNative(hist_proto, "back", 0, historyBack);
+        _ = try vm.defineNative(hist_proto, "forward", 0, historyForward);
+        _ = try vm.defineNative(hist_proto, "go", 0, historyGoNative);
+        try vm.defineGetter(hist_proto, "length", historyLength);
+        try vm.defineGetter(hist_proto, "state", historyState);
+        const hist = try vm.objects.create(hist_proto.asValue(), .ordinary, 0);
         try vm.defineValue(hist, "scrollRestoration", try vm.str("auto"), .default);
         try vm.defineValue(g, "history", hist.asValue(), .hidden);
         const local = try vm.objects.create(p.protosOf()[I.storage].asValue(), .dom, @sizeOf(Slot));
@@ -2405,6 +2418,8 @@ pub const Page = struct {
         if (eq(u8, name, "template")) return I.template;
         if (eq(u8, name, "slot")) return I.slot;
         if (eq(u8, name, "meta")) return I.meta;
+        if (eq(u8, name, "video")) return comptime ifaceIndex("HTMLVideoElement");
+        if (eq(u8, name, "audio")) return comptime ifaceIndex("HTMLAudioElement");
         return I.html_element;
     }
 
@@ -2971,7 +2986,23 @@ pub const Page = struct {
         p.caught_shown += 1;
         var sb: [400]u8 = undefined;
         const site: []const u8 = if (code) |c| (siteText(c, pos, &sb) orelse "") else "";
-        p.logf(.log, "caught: {s}: {s}{s}", .{ kind, msg[0..@min(msg.len, 300)], site });
+        // Who called it, four frames up (the function and its line and
+        // column): a site deep in a library says little alone.
+        var cb: [320]u8 = undefined;
+        var cw = std.Io.Writer.fixed(&cb);
+        var shown: usize = 0;
+        while (i > 0 and shown < 4) {
+            i -= 1;
+            const f = vm.frames.items[i];
+            if (isPlatformCode(f.code)) continue;
+            const d = f.code.data;
+            var nb: [48]u8 = undefined;
+            const name: []const u8 = if (d.name) |n| js.builtins.utf8Clip(vm, n, &nb) else "";
+            const lc = if (d.source) |src| src.lineCol(d.posOf(f.pc)) else [2]usize{ 0, 0 };
+            cw.print(" ← {s}:{d}:{d}", .{ if (name.len > 0) name else "(anonymous)", lc[0], lc[1] }) catch break;
+            shown += 1;
+        }
+        p.logf(.log, "caught: {s}: {s}{s}{s}", .{ kind, msg[0..@min(msg.len, 300)], site, cw.buffered() });
     }
 
     fn exceptionText(p: *Page, buf: []u8) []const u8 {
@@ -12988,6 +13019,12 @@ test "script: fetch and XMLHttpRequest go through the host, same-origin only" {
     );
     defer tp.close();
     tp.page.runScripts();
+    // A fetch's response is delivered as a task (the network is not
+    // synchronous): run the loop's turns.
+    while (tp.page.nextDue()) |due| {
+        tp.page.fake_now = @max(tp.page.fake_now, due);
+        _ = tp.page.runDue(tp.page.fake_now);
+    }
     try std.testing.expect(std.mem.indexOf(u8, tp.host.lines.items, "err:script: XMLHttpRequest http://example.test:8080/refuse: policy") != null);
     const last = std.mem.lastIndexOf(u8, tp.host.lines.items, "log:").?;
     try std.testing.expectEqualStrings(
@@ -14334,4 +14371,63 @@ test "script: the caught-exception log says what failed even when the page swall
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "(reading 'x')"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "missing: navigator.userAgentData"));
     try std.testing.expect(std.mem.indexOf(u8, out, "ReferenceError: nope") == null);
+}
+
+test "script: the APIs a feed's partial loader uses on a reply, each as a browser answers" {
+    // A site's feed loads its next part by fetching markup and putting it
+    // in place; the loader catches every error, so each step is checked
+    // here against what a browser does.
+    try expectPageLog(
+        \\<body><div id="feed"></div><script>
+        \\  var o = [], log = function () { o.push(Array.prototype.join.call(arguments, ':')); };
+        \\  var upgraded = 0;
+        \\  customElements.define('x-post', class extends HTMLElement { connectedCallback() { upgraded++; } });
+        \\  var markup = '<x-post id="p1"><template shadowrootmode="open"><slot></slot><b>in</b></template>light</x-post><x-post id="p2">two</x-post>';
+        \\  var d = new DOMParser().parseFromString(markup, 'text/html');
+        \\  log('parse', d.body.children.length, !!d.getElementById('p1').shadowRoot, d.getElementById('p1').shadowRoot && d.getElementById('p1').shadowRoot.innerHTML, d.contentType);
+        \\  var u = Document.parseHTMLUnsafe(markup);
+        \\  log('unsafe', !!u.getElementById('p1').shadowRoot, u.getElementById('p1').getHTML({ serializableShadowRoots: true }).length > 0);
+        \\  var t = document.createElement('template'); t.innerHTML = markup;
+        \\  log('template', t.content.childNodes.length, t.content.firstChild.localName, t.content.firstChild.shadowRoot ? 'shadow' : 'no-shadow');
+        \\  var host = document.createElement('div'); host.setHTMLUnsafe(markup);
+        \\  log('setHTMLUnsafe', host.children.length, !!host.firstChild.shadowRoot);
+        \\  var imported = document.importNode(d.getElementById('p2'), true);
+        \\  log('import', imported.ownerDocument === document, imported.textContent, d.getElementById('p2') !== null);
+        \\  var adopted = document.adoptNode(d.getElementById('p2'));
+        \\  log('adopt', adopted.ownerDocument === document, adopted.parentNode, d.getElementById('p2'));
+        \\  var feed = document.getElementById('feed');
+        \\  var r = document.createRange(); r.selectNodeContents(feed);
+        \\  var frag = r.createContextualFragment('<x-post id="c1">ctx</x-post><span>s</span>');
+        \\  log('contextual', frag.childNodes.length, upgraded);
+        \\  feed.appendChild(frag);
+        \\  log('upgraded-after-insert', upgraded, document.getElementById('c1') instanceof HTMLElement);
+        \\  feed.insertAdjacentHTML('beforeend', '<x-post id="a1">adj</x-post>');
+        \\  log('adjacent', feed.lastElementChild.id, upgraded);
+        \\  var n1 = document.createElement('i'), n2 = document.createElement('u');
+        \\  feed.firstElementChild.after(n1, 'txt'); feed.firstElementChild.before(n2);
+        \\  log('after-before', Array.prototype.map.call(feed.childNodes, function (n) { return n.nodeName; }).join(','));
+        \\  n1.replaceWith(document.createElement('em')); feed.replaceChildren(document.createElement('p'), 'end');
+        \\  log('replace', feed.innerHTML);
+        \\  var x = new XMLSerializer().serializeToString(new DOMParser().parseFromString('<p a="1&amp;2">x<br>y</p>', 'text/html').body.firstChild);
+        \\  log('xml', x, new DOMParser().parseFromString(x, 'text/html').body.innerHTML);
+        \\  var sr = document.createElement('div'); var root = sr.attachShadow({ mode: 'open' }); root.innerHTML = '<slot name="after"></slot>';
+        \\  document.body.appendChild(sr);
+        \\  var slotted = 0; root.firstChild.addEventListener('slotchange', function () { slotted++; });
+        \\  var part = document.createElement('div'); part.slot = 'after'; sr.appendChild(part);
+        \\  var io = new IntersectionObserver(function () {}); io.observe(part);
+        \\  (async function () {
+        \\    await Promise.resolve();
+        \\    log('slotchange', slotted, part.assignedSlot === root.firstChild);
+        \\    var resp = await fetch('/api/data.json');
+        \\    log('fetch', resp.ok, resp.status, resp.url, resp.redirected, resp.headers.get('Content-Type'), (await resp.text()).length);
+        \\    var ac = new AbortController(); var p = fetch('/api/data.json', { signal: ac.signal }); ac.abort();
+        \\    try { var rr = await p; log('abort-late', rr.status); } catch (e) { log('abort-late', e.name); }
+        \\    var ac2 = new AbortController(); ac2.abort(new Error('mine'));
+        \\    try { await fetch('/api/data.json', { signal: ac2.signal }); } catch (e) { log('abort-reason', e.message); }
+        \\    console.log(o.join(' | '));
+        \\  })();
+        \\</script></body>
+    ,
+        "log:parse:2:false::text/html | unsafe:true:true | template:2:x-post:no-shadow | setHTMLUnsafe:2:true | import:true:two:true | adopt:true:: | contextual:2:0 | upgraded-after-insert:1:true | adjacent:a1:2 | after-before:U,X-POST,I,#text,SPAN,X-POST | replace:<p></p>end | xml:<p xmlns=\"http://www.w3.org/1999/xhtml\" a=\"1&amp;2\">x<br />y</p>:<p xmlns=\"http://www.w3.org/1999/xhtml\" a=\"1&amp;2\">x<br>y</p> | slotchange:1:true | fetch:true:200:http://example.test:8080/api/data.json:false:application/json:8 | abort-late:AbortError | abort-reason:mine\n",
+    );
 }

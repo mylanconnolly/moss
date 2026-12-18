@@ -6,7 +6,7 @@
 # Raise a floor with the number the run prints when a fix lands.
 #
 # directory                                         passed  crashed+hung
-dom/nodes                                           5380    0
+dom/nodes                                           5381    0
 dom/events                                          1679    0
 dom/ranges                                          33519   0
 dom/collections                                     18      0
@@ -18,4 +18,4 @@ html/semantics/scripting-1/the-template-element     293     0
 html/webappapis/timers                              15      0
 html/webappapis/microtask-queuing                   7       0
 html/dom/elements/global-attributes                 73      0
-domparsing                                          231     0
+domparsing                                          236     0

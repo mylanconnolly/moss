@@ -24868,6 +24868,64 @@ properties", a frame's function name, the uncaught message).
 - A buffer with a heap fallback is an allocation at every call site;
   a reader that only needs a prefix should never allocate.
 
+### What the log said on Reddit's host loop, and the feed loader's path (as built, 2026-12-18)
+
+The host loop (`webshot` over the cached replies, scripts on) with the
+caught-exception log, before this round's fixes, said beyond the
+network refusals the host makes on purpose: a `RangeError` (the call
+stack) in the site's navigation polyfill, a `TypeError` reading
+`handleEvent` of null in its error reporter's listener wrapper,
+`MediaError is not defined` (which also made a bundle's own console line
+read "Error loading async bundle ReferenceError: MediaError is not
+defined" — it had said "undefined" before errors had stacks), then
+"is not a function" twice in its video player, and which absent APIs
+the bundles read (`navigator.userAgentData`, `window.navigation`,
+`trustedTypes`, `navigator.connection`, `document.prerendering`,
+`navigator.serviceWorker`). The caught line now also names the four
+frames that called the site (`← fn:line:col`), which is what made the
+polyfill's recursion readable.
+
+*Fixed.*
+- History's members were the `history` object's own; a browser has
+  them on `History.prototype`. The navigation polyfill copies `state`'s
+  accessor off the prototype as `originalState` before redefining the
+  object's own `state` to read its navigation; with nothing on the
+  prototype the copy was empty and every read of `state` went round
+  through the polyfill. They are the prototype's now. (The recursion that
+  remains is the polyfill's own and is caught by it: with no native
+  Navigation API it reads its state through history's, which reads its
+  own; a browser without one does the same.)
+- `MediaError` and `TimeRanges` exist; video and audio elements are
+  `HTMLVideoElement`/`HTMLAudioElement` (they had been plain
+  `HTMLElement`s) over an `HTMLMediaElement` whose members say what an
+  engine that plays no media says: `canPlayType` is `''` for every type,
+  `play()` rejects with NotSupportedError, the element stays paused with
+  no data, the attributes reflect.
+- "is not a function" names the callee's kind ("undefined is not a
+  function"); the snippet names the expression.
+- The sentry wrapper's TypeError is its own, inside its own `try` (a
+  listener of null); the log is right to say it once.
+
+*The feed loader's path, checked against a browser's answers* (a host
+test, `script: the APIs a feed's partial loader uses…`): `DOMParser`
+(no declarative shadow roots, as specified), `Document.parseHTMLUnsafe`
+and `setHTMLUnsafe` (with them), `getHTML`, a template's content,
+`importNode`/`adoptNode` across documents, `createContextualFragment`
+(custom elements upgrade when connected), `insertAdjacentHTML`,
+`after`/`before`/`replaceWith`/`replaceChildren`, `XMLSerializer` and a
+reparse of its output, `slotchange` after insertion and
+`assignedSlot`, an IntersectionObserver given the slotted part, a
+fetch's `ok`/`status`/`url`/`redirected`/headers/`text()`. Two were
+wrong: a parsed document's `contentType` was empty (it is the type the
+DOMParser was asked for, and the page's document's `text/html`; a frame's
+or a created XML document's type is not kept, every document being
+parsed as HTML, so it stays undefined rather than wrong), and an AbortController aborted
+just after `fetch()` did not abort it — the response resolved at once,
+inside the call. A fetch's response is now delivered as a task of its
+own, as the network's is, and a signal aborted before then rejects
+with its reason. Why the feed's next page does not load on the board is
+not answered by any of these; the log on the board will say.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

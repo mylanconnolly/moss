@@ -279,7 +279,10 @@ pub const source =
     \\        res.status = r.status; res.ok = r.status >= 200 && r.status < 300; res.statusText = r.statusText; res.headers = new H(r.type ? { 'content-type': r.type } : undefined);
     \\        res.type = 'basic'; res.url = r.url; res.redirected = r.redirected;
     \\        bodies.set(res, { b: rq.method === 'HEAD' || r.status === 204 || r.status === 304 ? null : { bin: r.bytes }, used: false });
-    \\        resolve(res);
+    \\        // The response is delivered as a task of its own, as the network's
+    \\        // is: a signal aborted before then rejects the fetch with its
+    \\        // reason (the request itself went out at once; its body is here).
+    \\        __postTask(function () { if (rq.signal && rq.signal.aborted) reject(abortReason(rq.signal)); else resolve(res); });
     \\      });
     \\    });
     \\  }
@@ -322,7 +325,7 @@ pub const source =
     \\  }
     \\  if (miss('DOMParser')) {
     \\    var DP = function DOMParser() {};
-    \\    DP.prototype.parseFromString = function (s, type) { var d = document.implementation.createHTMLDocument(''); if (type && type.indexOf('xml') >= 0) { var r = d.createElement('div'); r.innerHTML = s; return d; } d.documentElement.innerHTML = s; return d; };
+    \\    DP.prototype.parseFromString = function (s, type) { var d = document.implementation.createHTMLDocument(''); def(d, '__contentType', type === undefined ? 'text/html' : String(type)); if (type && type.indexOf('xml') >= 0) { var r = d.createElement('div'); r.innerHTML = s; return d; } d.documentElement.innerHTML = s; return d; };
     \\    def(g, 'DOMParser', DP);
     \\  }
     \\  // XMLSerializer (DOM Parsing §3.2, the XML serialization, not
@@ -502,6 +505,11 @@ pub const source =
     \\  var dd = function (k, desc) { if (!(k in D) && !(k in document)) Object.defineProperty(D, k, desc); };
     \\  dd('cookie', { configurable: true, get: function () { var jar = this.__cookies || []; return jar.map(function (c) { return c[0] + '=' + c[1]; }).join('; '); }, set: function (v) { v = String(v); var parts = v.split(';'); var nv = parts[0].trim(); var i = nv.indexOf('='); if (i < 0) return; var name = nv.slice(0, i).trim(), value = nv.slice(i + 1).trim(); var gone = false; for (var j = 1; j < parts.length; j++) { var a = parts[j].trim().toLowerCase(); if (a.indexOf('max-age=') === 0 && parseInt(a.slice(8), 10) <= 0) gone = true; if (a.indexOf('expires=') === 0) { var t = Date.parse(a.slice(8)); if (!isNaN(t) && t < Date.now()) gone = true; } } var jar = this.__cookies || (this.__cookies = []); jar = jar.filter(function (c) { return c[0] !== name; }); if (!gone) jar.push([name, value]); this.__cookies = jar; } });
     \\  dd('currentScript', { configurable: true, get: function () { return __currentScript(this); } });
+    \\  // contentType (DOM §4.5) where it is known: the page's document and a
+    \\  // DOMParser's (the type it was asked for). A frame's or a created
+    \\  // XML document's type is not kept (every document is parsed as HTML
+    \\  // here), and says undefined rather than a wrong type.
+    \\  dd('contentType', { configurable: true, get: function () { var top = g.top; return this.__contentType || (top && this === top.document ? 'text/html' : undefined); } });
     \\  if (!Document.parseHTMLUnsafe) Object.defineProperty(Document, 'parseHTMLUnsafe', { configurable: true, writable: true, value: function parseHTMLUnsafe(html) { return __parseHTMLUnsafe(html); } });
     \\  dd('fonts', { configurable: true, get: function () { return { ready: Promise.resolve(this.fonts), status: 'loaded', size: 0, check: function () { return true; }, load: function () { return Promise.resolve([]); }, add: function () {}, addEventListener: function () {}, removeEventListener: function () {}, forEach: function () {} }; } });
     \\  dd('scrollingElement', { configurable: true, get: function () { return this.documentElement; } });
@@ -656,6 +664,48 @@ pub const source =
     \\  evIface('WheelEvent', MouseEvent, { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0 });
     \\  evIface('DragEvent', MouseEvent, { dataTransfer: null });
     \\  evIface('CloseEvent', Event, { wasClean: false, code: 0, reason: '' });
+    \\  // MediaError (HTML §4.8.11.1): a site's video bundle reads its codes
+    \\  // at load ("MediaError is not defined" stopped the bundle, 2026-12-18).
+    \\  if (miss('MediaError')) { var MErr = function MediaError() { throw new TypeError('Illegal constructor'); }; ['MEDIA_ERR_ABORTED', 'MEDIA_ERR_NETWORK', 'MEDIA_ERR_DECODE', 'MEDIA_ERR_SRC_NOT_SUPPORTED'].forEach(function (k, i) { Object.defineProperty(MErr, k, { value: i + 1, enumerable: true }); Object.defineProperty(MErr.prototype, k, { value: i + 1, enumerable: true }); }); def(g, 'MediaError', MErr); }
+    \\  if (miss('TimeRanges')) { var TR = function TimeRanges() { throw new TypeError('Illegal constructor'); }; def(g, 'TimeRanges', TR); }
+    \\  // HTMLMediaElement's members (HTML §4.8.11) for an engine that plays
+    \\  // no media: `canPlayType` says '' (cannot) for every type, `play()`
+    \\  // rejects with NotSupportedError, the element stays paused with no
+    \\  // data (readyState 0), and the attributes reflect. A site's video
+    \\  // player called canPlayType and pause and stopped at "is not a
+    \\  // function" (2026-12-18).
+    \\  if (g.HTMLMediaElement && !('canPlayType' in HTMLMediaElement.prototype)) (function (M) {
+    \\    var st = new WeakMap(), S = function (el) { var s = st.get(el); if (!s) { s = { paused: true, time: 0, volume: 1, muted: null, rate: 1 }; st.set(el, s); } return s; };
+    \\    var none = { length: 0, start: function () { throw new DOMException('The index is not in the allowed range.', 'IndexSizeError'); }, end: function () { throw new DOMException('The index is not in the allowed range.', 'IndexSizeError'); } };
+    \\    [['NETWORK_EMPTY', 0], ['NETWORK_IDLE', 1], ['NETWORK_LOADING', 2], ['NETWORK_NO_SOURCE', 3], ['HAVE_NOTHING', 0], ['HAVE_METADATA', 1], ['HAVE_CURRENT_DATA', 2], ['HAVE_FUTURE_DATA', 3], ['HAVE_ENOUGH_DATA', 4]].forEach(function (c) { Object.defineProperty(M, c[0], { value: c[1], enumerable: true }); Object.defineProperty(M.prototype, c[0], { value: c[1], enumerable: true }); });
+    \\    var P = M.prototype, acc = function (k, get, set) { Object.defineProperty(P, k, { configurable: true, enumerable: true, get: get, set: set }); };
+    \\    def(P, 'canPlayType', function canPlayType() { return ''; });
+    \\    def(P, 'play', function play() { return Promise.reject(new DOMException('The element has no supported sources.', 'NotSupportedError')); });
+    \\    def(P, 'pause', function pause() { var s = S(this); if (!s.paused) { s.paused = true; this.dispatchEvent(new Event('pause')); } });
+    \\    def(P, 'load', function load() { S(this).time = 0; });
+    \\    def(P, 'fastSeek', function fastSeek(t) { S(this).time = +t || 0; });
+    \\    def(P, 'addTextTrack', function addTextTrack(kind, label, lang) { return { kind: kind, label: label || '', language: lang || '', mode: 'hidden', cues: [], addCue: function () {}, removeCue: function () {} }; });
+    \\    def(P, 'setSinkId', function setSinkId() { return Promise.resolve(); });
+    \\    acc('paused', function () { return S(this).paused; });
+    \\    acc('ended', function () { return false; });
+    \\    acc('seeking', function () { return false; });
+    \\    acc('readyState', function () { return 0; });
+    \\    acc('networkState', function () { return this.hasAttribute('src') || this.querySelector('source') ? 3 : 0; });
+    \\    acc('error', function () { return null; });
+    \\    acc('duration', function () { return NaN; });
+    \\    acc('currentTime', function () { return S(this).time; }, function (v) { S(this).time = +v || 0; });
+    \\    acc('volume', function () { return S(this).volume; }, function (v) { v = +v; if (!(v >= 0 && v <= 1)) throw new DOMException('The volume provided is outside the range [0, 1].', 'IndexSizeError'); S(this).volume = v; });
+    \\    acc('muted', function () { var s = S(this); return s.muted === null ? this.hasAttribute('muted') : s.muted; }, function (v) { S(this).muted = !!v; });
+    \\    acc('playbackRate', function () { return S(this).rate; }, function (v) { S(this).rate = +v; });
+    \\    acc('defaultPlaybackRate', function () { return 1; }, function () {});
+    \\    acc('buffered', function () { return none; }); acc('played', function () { return none; }); acc('seekable', function () { return none; });
+    \\    acc('currentSrc', function () { return this.src || ''; });
+    \\    acc('textTracks', function () { return []; });
+    \\    acc('srcObject', function () { return S(this).obj || null; }, function (v) { S(this).obj = v; });
+    \\    ['src', 'preload', 'crossOrigin'].forEach(function (k) { if (k in P) return; var a = k === 'crossOrigin' ? 'crossorigin' : k; acc(k, function () { var v = this.getAttribute(a); return k === 'src' && v ? new URL(v, document.baseURI).href : (v === null ? (k === 'crossOrigin' ? null : '') : v); }, function (v) { if (v === null) this.removeAttribute(a); else this.setAttribute(a, v); }); });
+    \\    ['autoplay', 'loop', 'controls', 'defaultMuted', 'playsInline'].forEach(function (k) { var a = k === 'defaultMuted' ? 'muted' : k.toLowerCase(); acc(k, function () { return this.hasAttribute(a); }, function (v) { if (v) this.setAttribute(a, ''); else this.removeAttribute(a); }); });
+    \\    if (g.HTMLVideoElement) { var V = HTMLVideoElement.prototype; ['videoWidth', 'videoHeight'].forEach(function (k) { Object.defineProperty(V, k, { configurable: true, enumerable: true, get: function () { return 0; } }); }); Object.defineProperty(V, 'poster', { configurable: true, enumerable: true, get: function () { var v = this.getAttribute('poster'); return v ? new URL(v, document.baseURI).href : ''; }, set: function (v) { this.setAttribute('poster', v); } }); def(V, 'getVideoPlaybackQuality', function () { return { droppedVideoFrames: 0, totalVideoFrames: 0, creationTime: performance.now() }; }); def(V, 'requestVideoFrameCallback', function () { return 0; }); def(V, 'cancelVideoFrameCallback', function () {}); }
+    \\  })(HTMLMediaElement);
     \\  // FileReader (File API §6) over the prelude's text Blobs: each read
     \\  // settles as a task (`loadstart`, `progress`, `load`, `loadend`).
     \\  if (miss('FileReader')) {
