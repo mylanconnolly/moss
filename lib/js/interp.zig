@@ -2188,7 +2188,10 @@ fn getPropSlow(vm: *Vm, obj: Value, site: *bytecode.PropSite) Error!Value {
                 return own.val;
             }
             const p = cur.shape.proto;
-            if (!p.isObject()) return Value.undefined_;
+            if (!p.isObject()) {
+                if (site.key.watched) if (vm.on_watched_miss) |h| h(vm, o, site.key);
+                return Value.undefined_;
+            }
             cur = asObject(p);
         }
         return vm.get(o, key, obj);
@@ -2242,7 +2245,7 @@ fn getElem(vm: *Vm, obj: Value, key: Value) Error!Value {
         // The key named when it is a string (a number is what an index
         // usually is; a symbol has no cheap name).
         var buf: [96]u8 = undefined;
-        const name: []const u8 = if (key.isString()) (@import("builtins.zig").utf8Buf(vm, Vm.asString(key), &buf) catch "?") else "?";
+        const name: []const u8 = if (key.isString()) @import("builtins.zig").utf8Clip(vm, Vm.asString(key), &buf) else "?";
         return vm.throwTypeErrorFmt("Cannot read properties of {s} (reading '{s}')", .{ if (obj.isNull()) "null" else "undefined", name });
     }
     const k = try vm.toPropertyKey(key);

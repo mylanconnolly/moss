@@ -647,6 +647,7 @@ const Harness = struct {
         h.doc = try html.parse(h.arena.allocator(), markup, .{ .scripting = true });
         try h.page.init(h.vm, h.doc, ta, .{ .ctx = h, .log = log, .boxes = answer, .element_scroll = elementScroll, .request = request });
         try h.page.setUrl("http://feed.test/");
+        h.page.log_caught = false;
         h.page.setViewport(@intFromFloat(h.width), @intFromFloat(h.height));
         h.page.runScripts();
         return h;

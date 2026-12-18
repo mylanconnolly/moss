@@ -304,6 +304,8 @@ fn runOne(gpa: std.mem.Allocator, path_q: []const u8, stack_top: usize) !u8 {
     c.vm.step_limit = steps_m * 1_000_000;
     var dummy: u8 = 0;
     try c.page.init(&c.vm, c.doc, meta, .{ .ctx = @ptrCast(&dummy), .log = childLog, .fetch = childFetch, .request = childRequest, .computed = childComputed, .navigate = childNavigate, .ua_sheet = &c.ua, .scratch = childScratch });
+    // The tests throw on purpose; the caught-exception log is the board's.
+    c.page.log_caught = false;
     c.page.setViewport(800, 600);
     const href = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ origin, path_q });
     try c.page.setUrl(href);

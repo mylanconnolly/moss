@@ -190,7 +190,35 @@ pub fn relativeIndex(vm: *Vm, v: Value, len: f64, default: f64) Error!f64 {
     return @min(r, len);
 }
 
-/// The UTF-8 of a string in a stack-fallback buffer.
+/// The UTF-8 of a string cut to fit `buf`, never allocating: for a
+/// message or a log line. (`utf8Buf` falls back to the bookkeeping heap
+/// when the buffer is short, and that copy is the caller's to free: an
+/// event type of 18 bytes through a 16-byte buffer leaked one per
+/// `addEventListener('unhandledrejection')`.)
+pub fn utf8Clip(vm: *Vm, s: *String, buf: []u8) []const u8 {
+    const flat = vm.strings.flatten(s) catch return buf[0..0];
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < flat.len) : (i += 1) {
+        var cp: u21 = flat.unitAt(i);
+        if (cp >= 0xd800 and cp < 0xdc00 and i + 1 < flat.len) {
+            const lo: u21 = flat.unitAt(i + 1);
+            if (lo >= 0xdc00 and lo < 0xe000) {
+                cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                i += 1;
+            }
+        }
+        if (cp >= 0xd800 and cp < 0xe000) cp = 0xfffd;
+        const len = std.unicode.utf8CodepointSequenceLength(cp) catch 3;
+        if (n + len > buf.len) break;
+        _ = std.unicode.utf8Encode(cp, buf[n..]) catch break;
+        n += len;
+    }
+    return buf[0..n];
+}
+
+/// The UTF-8 of a string in a stack-fallback buffer; a result outside
+/// `buf` was allocated in `vm.meta` and is the caller's to free.
 pub fn utf8Buf(vm: *Vm, s: *String, buf: []u8) Error![]const u8 {
     var fba = std.heap.FixedBufferAllocator.init(buf);
     return vm.strings.toUtf8(fba.allocator(), s) catch |e| switch (e) {

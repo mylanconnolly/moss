@@ -1219,6 +1219,20 @@ pub const Page = struct {
     posted: std.ArrayList(Value) = .empty,
     /// The intersection and resize observers (`observers.zig`).
     obs: observers.State = .{},
+    /// The caught-exception log (`noteCaught`): the distinct (kind,
+    /// message, site) triples seen, how many were said, how many not;
+    /// `quiet` while the platform evaluates on its own behalf (setup,
+    /// describing a value) and nothing it raises is the page's.
+    caught_seen: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    caught_shown: u32 = 0,
+    caught_hidden: u32 = 0,
+    quiet: u32 = 0,
+    /// Whether the caught-exception log is kept (the host tests that
+    /// compare a page's log line for line turn it off).
+    log_caught: bool = true,
+    /// The atoms of `absent_apis`, kept alive while they are watched.
+    watched: std.ArrayList(*js.vm.String) = .empty,
+    navigator_obj: ?*Object = null,
 
     /// Install the bindings into `vm` for `doc`. The VM's `host_data`
     /// becomes this page and its embedder roots this page's tables.
@@ -1236,10 +1250,21 @@ pub const Page = struct {
         p.sym_style = try vm.newSymbol(try vm.strings.fromUtf8("style"));
         p.sym_selection = try vm.newSymbol(try vm.strings.fromUtf8("selection"));
         if (host.clock) |c| p.setup_t0 = c();
+        // What the setup raises is the platform's own (feature tests in
+        // the prelude), not the page's.
+        p.quiet += 1;
         try p.installInterfaces();
         p.stamp(0);
         try p.installWindow(null);
         p.stamp(4);
+        p.quiet -= 1;
+        vm.on_throw = engineThrow;
+        vm.on_watched_miss = watchedMiss;
+        for (absent_apis) |name| {
+            const at = try vm.atom(name);
+            at.watched = true;
+            try p.watched.append(a, at);
+        }
         vm.host_load = hostLoad;
         vm.host_import_meta = hostImportMeta;
         if (host.clock != null) {
@@ -1282,6 +1307,10 @@ pub const Page = struct {
         p.scrolled_elements.deinit(p.a);
         p.scrollend_elements.deinit(p.a);
         p.slot_seen.deinit(p.a);
+        p.caught_seen.deinit(p.a);
+        p.watched.deinit(p.a);
+        p.vm.on_throw = null;
+        p.vm.on_watched_miss = null;
         ceDeinit(p);
         if (p.import_map) |*m| {
             for (m.items) |e| {
@@ -1348,6 +1377,7 @@ pub const Page = struct {
         m.markValue(p.deliver_fn);
         m.markValue(p.slot_fn);
         observers.trace(&p.obs, m);
+        for (p.watched.items) |s| m.markCell(s.cell());
         for (p.docs.items) |d| m.markValue(d.view);
         // The live ranges are not roots: one nothing else holds goes
         // (`domFinalizer` drops it from the list), or every Range a page
@@ -1755,6 +1785,7 @@ pub const Page = struct {
             try vm.defineValue(g, "location", p.location_obj.asValue(), .hidden);
         }
         const nav = try vm.newObject();
+        if (frame_owner == null) p.navigator_obj = nav;
         try vm.defineValue(nav, "userAgent", try vm.str(@import("agent.zig").user_agent), .default);
         try vm.defineValue(nav, "language", try vm.str("en"), .default);
         try vm.defineValue(nav, "languages", (try vm.arrayFromList(&.{try vm.str("en")})).asValue(), .default);
@@ -2777,8 +2808,11 @@ pub const Page = struct {
         p.vm.runJobs() catch |e| p.reportError(e, "a promise job");
         // A promise rejected and left so: said, as an uncaught error is
         // (a TypeError inside an async listener was silent, 2026-12-17).
-        while (p.vm.takeUnhandled()) |reason| {
-            p.vm.exception = reason;
+        while (p.vm.takeUnhandledPromise()) |u| {
+            // HTML §8.1.4.7: `unhandledrejection` at the window first; a
+            // listener that cancels it has handled it (and is said).
+            if (p.fireRejection(u.promise, u.reason)) continue;
+            p.vm.exception = u.reason;
             p.reportError(error.Exception, "a promise nobody handled");
         }
         ceFlush(p);
@@ -2839,7 +2873,7 @@ pub const Page = struct {
                 vm.exception = Value.undefined_;
                 break :blk text;
             };
-            break :blk js.builtins.utf8Buf(vm, s, &sbuf) catch text;
+            break :blk js.builtins.utf8Clip(vm, s, &sbuf);
         };
         var mbuf: [600]u8 = undefined;
         const message = std.fmt.bufPrint(&mbuf, "Uncaught {s}", .{as_text}) catch "Uncaught exception";
@@ -2853,11 +2887,97 @@ pub const Page = struct {
         const saved_realm = vm.realm;
         defer vm.switchRealm(saved_realm);
         const go_on = p.dispatch(vm.global.asValue(), ev) catch return false;
+        if (!go_on and p.log_caught) p.logf(.log, "caught: {s} (an error event the page's listener handled)", .{text});
         return !go_on;
+    }
+
+    /// The `unhandledrejection` event (HTML §8.1.4.7) for a promise
+    /// rejected and left unhandled, a PromiseRejectionEvent at the window;
+    /// true when a listener canceled it.
+    fn fireRejection(p: *Page, promise: Value, reason: Value) bool {
+        const vm = p.vm;
+        if (p.reporting != null) return false;
+        const mark = vm.heap.tempMark();
+        defer vm.heap.tempRelease(mark);
+        if (promise.isCell()) vm.heap.tempPush(promise.asCell());
+        if (reason.isCell()) vm.heap.tempPush(reason.asCell());
+        // The page's own PromiseRejectionEvent (the prelude's), as a
+        // script would make one, cancelable, then marked trusted.
+        const ctor = vm.get(vm.global, .{ .atom = vm.atom("PromiseRejectionEvent") catch return false }, vm.global.asValue()) catch Value.undefined_;
+        if (!ctor.isObject()) {
+            vm.exception = Value.undefined_;
+            return false;
+        }
+        const ev_init = vm.newObject() catch return false;
+        vm.heap.tempPush(ev_init.cell());
+        vm.defineValue(ev_init, "cancelable", Value.true_, .default) catch return false;
+        vm.defineValue(ev_init, "promise", promise, .default) catch return false;
+        vm.defineValue(ev_init, "reason", reason, .default) catch return false;
+        const ev_v = vm.construct(ctor, &.{ vm.str("unhandledrejection") catch return false, ev_init.asValue() }, ctor) catch {
+            vm.exception = Value.undefined_;
+            return false;
+        };
+        if (!ev_v.isObject()) return false;
+        const ev = Vm.asObject(ev_v);
+        vm.heap.tempPush(ev.cell());
+        if (ev.class == .dom) ev.internal(Slot).flags |= ev_trusted;
+        const saved_realm = vm.realm;
+        defer vm.switchRealm(saved_realm);
+        const go_on = p.dispatch(vm.global.asValue(), ev) catch |e| {
+            p.reportError(e, "an unhandledrejection listener");
+            return false;
+        };
+        if (!go_on and p.log_caught) {
+            var buf: [512]u8 = undefined;
+            vm.exception = reason;
+            const text = p.exceptionText(&buf);
+            vm.exception = Value.undefined_;
+            p.logf(.log, "caught: {s} (a rejection the page's unhandledrejection listener handled)", .{text});
+        }
+        return !go_on;
+    }
+
+    /// One line in the log for an exception the engine or a binding
+    /// raised, caught or not, once per distinct (kind, message, site) and
+    /// at most `caught_limit` a page (then a count): what a site's loader
+    /// swallows still shows.
+    pub fn noteCaught(p: *Page, kind: []const u8, msg: []const u8) void {
+        if (p.quiet > 0 or !p.log_caught) return;
+        const vm = p.vm;
+        var code: ?*js.bytecode.Code = null;
+        var pos: u32 = 0;
+        var i = vm.frames.items.len;
+        while (i > 0) {
+            i -= 1;
+            const f = vm.frames.items[i];
+            if (isPlatformCode(f.code)) continue;
+            code = f.code;
+            pos = f.code.data.posOf(f.pc);
+            break;
+        }
+        var h = std.hash.Wyhash.init(0);
+        h.update(kind);
+        h.update(msg);
+        h.update(std.mem.asBytes(&code));
+        h.update(std.mem.asBytes(&pos));
+        const seen_key = h.final();
+        if (p.caught_seen.contains(seen_key)) return;
+        if (p.caught_seen.count() < 4096) p.caught_seen.put(p.a, seen_key, {}) catch {};
+        if (p.caught_shown >= caught_limit) {
+            p.caught_hidden += 1;
+            if (p.caught_hidden == 1 or p.caught_hidden % 100 == 0) p.logf(.log, "caught: {d} more distinct exceptions not shown (the first {d} were)", .{ p.caught_hidden, caught_limit });
+            return;
+        }
+        p.caught_shown += 1;
+        var sb: [400]u8 = undefined;
+        const site: []const u8 = if (code) |c| (siteText(c, pos, &sb) orelse "") else "";
+        p.logf(.log, "caught: {s}: {s}{s}", .{ kind, msg[0..@min(msg.len, 300)], site });
     }
 
     fn exceptionText(p: *Page, buf: []u8) []const u8 {
         const vm = p.vm;
+        p.quiet += 1;
+        defer p.quiet -= 1;
         const ex = vm.exception;
         // Describing the value runs code (a getter, toString): past the
         // embedder's budget that would throw again and the message be
@@ -2907,7 +3027,7 @@ pub const Page = struct {
             const f = vm.frames.items[i];
             const d = f.code.data;
             var nb: [96]u8 = undefined;
-            const fname: []const u8 = if (d.name) |n| (js.builtins.utf8Buf(vm, n, &nb) catch "?") else "(anonymous)";
+            const fname: []const u8 = if (d.name) |n| js.builtins.utf8Clip(vm, n, &nb) else "(anonymous)";
             if (d.source) |src| {
                 const lc = src.lineCol(d.posOf(f.pc));
                 var sn: [96]u8 = undefined;
@@ -3533,6 +3653,7 @@ pub const Page = struct {
                     if (src.isString()) {
                         var buf: [4096]u8 = undefined;
                         const t = js.builtins.utf8Buf(vm, Vm.asString(src), &buf) catch "";
+                        defer if (t.len > 0 and t.ptr != &buf) vm.meta.free(t);
                         stale = !std.mem.eql(u8, t, text);
                     }
                     if (!stale) handler = try vm.get(Vm.asObject(cached), .{ .atom = try vm.atom("fn") }, cached);
@@ -3609,10 +3730,9 @@ pub const Page = struct {
                 var tbuf: [64]u8 = undefined;
                 const tv = try vm.get(ev, .{ .atom = try vm.atom("type") }, ev.asValue());
                 if (tv.isString()) {
-                    if (js.builtins.utf8Buf(vm, Vm.asString(tv), &tbuf)) |tn| {
-                        try p.setEventProp(ev, "currentTarget", target);
-                        try p.invokeHandlerAttribute(target, ev, tn);
-                    } else |_| {}
+                    const tn = js.builtins.utf8Clip(vm, Vm.asString(tv), &tbuf);
+                    try p.setEventProp(ev, "currentTarget", target);
+                    try p.invokeHandlerAttribute(target, ev, tn);
                 }
             }
         }
@@ -5176,7 +5296,7 @@ fn addEventListener(vm: *Vm, this: Value, args: []const Value, _: Value) Error!V
     const passive_given = opts.isObject() and !(try vm.get(Vm.asObject(opts), .{ .atom = try vm.atom("passive") }, opts)).isUndefined();
     if (!passive_given) {
         var tb: [16]u8 = undefined;
-        const tn = js.builtins.utf8Buf(vm, Vm.asString(type_v), &tb) catch "";
+        const tn = js.builtins.utf8Clip(vm, Vm.asString(type_v), &tb);
         const eq = std.mem.eql;
         if (eq(u8, tn, "touchstart") or eq(u8, tn, "touchmove") or eq(u8, tn, "wheel") or eq(u8, tn, "mousewheel")) {
             const node = p.nodeOfValue(o.asValue());
@@ -5206,6 +5326,26 @@ fn dispatchEventNative(vm: *Vm, this: Value, args: []const Value, _: Value) Erro
     _ = try thisTarget(vm, this);
     const ev = try thisEvent(vm, arg(args, 0));
     if (ev.internal(Slot).flags & ev_dispatching != 0) return throwDom(vm, .InvalidStateError, "the event is being dispatched");
+    // An error event a script dispatches at the window (a library's own
+    // reporting) is said, as the engine's own are.
+    if (p.log_caught and this.isObject() and Vm.asObject(this) == vm.global) {
+        var sc = Scratch.init(vm);
+        defer sc.deinit();
+        const t = try vm.get(ev, .{ .atom = try vm.atom("type") }, ev.asValue());
+        if (t.isString() and std.mem.eql(u8, try vm.utf8(Vm.asString(t), sc.a()), "error")) {
+            const m = try vm.get(ev, .{ .atom = try vm.atom("message") }, ev.asValue());
+            const e = try vm.get(ev, .{ .atom = try vm.atom("error") }, ev.asValue());
+            const text = if (m.isString()) try vm.utf8(Vm.asString(m), sc.a()) else "";
+            var buf: [512]u8 = undefined;
+            const etext: []const u8 = if (e.isUndefined()) "" else blk: {
+                vm.exception = e;
+                const x = p.exceptionText(&buf);
+                vm.exception = Value.undefined_;
+                break :blk x;
+            };
+            p.logf(.log, "caught: an error event dispatched at the window: {s}{s}{s}", .{ text, if (text.len > 0 and etext.len > 0) " — " else "", etext });
+        }
+    }
     ev.internal(Slot).flags &= ~ev_trusted;
     return Value.fromBool(try p.dispatch(this, ev));
 }
@@ -10686,6 +10826,65 @@ fn u8Native(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     return arr;
 }
 
+/// Most distinct exceptions the caught-exception log says a page.
+const caught_limit = 40;
+
+/// `Vm.on_throw`: an error the engine raised.
+fn engineThrow(vm: *Vm, kind: js.vm.ErrorKind, msg: []const u8) void {
+    const p: *Page = @ptrCast(@alignCast(vm.host_data orelse return));
+    p.noteCaught(@tagName(kind), msg);
+}
+
+/// Web APIs a mainstream page may read that this engine does not have:
+/// a script's read of one on a platform object (the window, the
+/// document, the navigator, an element or an interface's prototype)
+/// that finds nothing is said once (`watchedMiss`). A name the engine
+/// gains comes off the list; an ordinary miss is never said.
+const absent_apis = [_][]const u8{
+    // the window
+    "trustedTypes", "cookieStore", "navigation", "caches", "indexedDB", "launchQueue", "documentPictureInPicture", "showOpenFilePicker", "showSaveFilePicker", "showDirectoryPicker", "sharedStorage", "queryLocalFonts", "getScreenDetails", "EyeDropper", "Sanitizer", "ServiceWorker", "IDBFactory", "PaymentRequest", "Highlight", "CSSPropertyRule",
+    // the document
+    "fragmentDirective", "prerendering", "featurePolicy", "permissionsPolicy", "pictureInPictureElement", "pictureInPictureEnabled", "browsingTopics", "hasPrivateToken", "hasRedemptionRecord", "interestCohort", "requestStorageAccessFor", "fullscreenElement", "pointerLockElement",
+    // an element
+    "attachInternals", "computedStyleMap", "moveBefore", "setHTML", "requestPictureInPicture", "ariaActiveDescendantElement", "ariaControlsElements", "ariaDescribedByElements", "ariaLabelledByElements",
+    // the navigator
+    "userAgentData", "serviceWorker", "connection", "wakeLock", "share", "canShare", "credentials", "gpu", "xr", "bluetooth", "usb", "hid", "serial", "virtualKeyboard", "windowControlsOverlay", "mediaSession", "userActivation", "scheduling", "keyboard", "presentation", "login", "contacts", "setAppBadge", "clearAppBadge", "getGamepads", "requestMediaKeySystemAccess", "registerProtocolHandler",
+};
+
+/// `Vm.on_watched_miss`: a read of a name in `absent_apis` found nothing.
+fn watchedMiss(vm: *Vm, o: *Object, name: *js.vm.String) void {
+    const p: *Page = @ptrCast(@alignCast(vm.host_data orelse return));
+    if (p.quiet > 0 or !p.log_caught) return;
+    const who: []const u8 = if (o == vm.global) "window" else if (p.navigator_obj != null and o == p.navigator_obj.?) "navigator" else if (o.class == .dom) blk: {
+        const s = o.internal(Slot);
+        break :blk if (s.kind == slot_node and s.id == dom.document_id) "document" else if (s.kind == slot_node) "an element" else "a platform object";
+    } else for (p.protosOf().*, 0..) |pr, k| {
+        if (pr == o) break interfaceProtoName(k);
+    } else return;
+    var nb: [128]u8 = undefined;
+    const n = js.builtins.utf8Clip(vm, name, &nb);
+    var h = std.hash.Wyhash.init(1);
+    h.update(n);
+    const key = h.final();
+    if (p.caught_seen.contains(key)) return;
+    p.caught_seen.put(p.a, key, {}) catch {};
+    var code: ?*js.bytecode.Code = null;
+    var pos: u32 = 0;
+    if (vm.frames.items.len > 0) {
+        const f = vm.frames.items[vm.frames.items.len - 1];
+        code = f.code;
+        pos = f.code.data.posOf(f.pc);
+    }
+    var sb: [400]u8 = undefined;
+    const site: []const u8 = if (code) |c| (Page.siteText(c, pos, &sb) orelse "") else "";
+    p.logf(.log, "caught: missing: {s}.{s} is a web API this engine lacks (read as undefined){s}", .{ who, n, site });
+}
+
+fn interfaceProtoName(k: usize) []const u8 {
+    inline for (interfaces, 0..) |iface, i| if (i == k) return iface.name ++ ".prototype";
+    return "a prototype";
+}
+
 /// `__attrs(el)`: whether `el` is an HTML element in an HTML document
 /// (attribute names are matched lowercased there), then five entries per
 /// attribute — qualified name, local name, prefix, namespace, value —
@@ -10799,6 +10998,7 @@ fn domException(vm: *Vm, name: []const u8, msg: []const u8) Error!Value {
 }
 
 fn throwDom(vm: *Vm, err: DomError, msg: []const u8) Error {
+    pageOf(vm).noteCaught(@tagName(err), msg);
     const v = domException(vm, @tagName(err), msg) catch |e| return e;
     return vm.throwValue(v);
 }
@@ -12447,6 +12647,7 @@ const TestPage = struct {
         tp.host.page = &tp.page;
         try tp.page.init(tp.vm, tp.doc, ta, .{ .ctx = tp.host, .log = TestHost.log, .rect = TestHost.rect, .computed = TestHost.computed, .computed_pseudo = TestHost.computedPseudo, .scroll = TestHost.scroll, .request = TestHost.request, .fetch = TestHost.fetch, .navigate = TestHost.navigate, .changed = TestHost.changed, .submit = TestHost.submit, .activate = TestHost.activate, .storage = TestHost.storage, .ua_sheet = &tp.ua });
         try tp.page.setUrl("http://example.test:8080/dir/page.html?q=1#top");
+        tp.page.log_caught = false;
         return tp;
     }
 
@@ -14087,4 +14288,50 @@ test "script: the globals a framework bundle expects are there and work" {
     ,
         "log:missing: | AbortSignal.timeout/any:functionfunction | structuredClone:true,5,1,true,3,g,true,true | structuredClone-cycle:true | structuredClone-fn:DataCloneError | crypto:4,true,object | performance:2,1,ab,object | navigator:function,undefined,object,object,undefined | intl:1,234,567.891|Jan 1, 1970|one|other|a, b, and c|1,234.5 | lang:Symbol(Symbol.asyncIterator),3,2,13,function,function,function,function,bXb,b,7 | dom:4,true,1,function,a\\.b,true | events:3,1 | filereader:function,2\n",
     );
+}
+
+test "script: the caught-exception log says what failed even when the page swallows it" {
+    // A site's feed loader caught every exception and turned it into an
+    // event nobody logged; the log now says each distinct one once.
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  try { undefinedThing(); } catch (e) {}
+        \\  for (var i = 0; i < 5; i++) try { null.x; } catch (e) {}
+        \\  try { document.createElement(''); } catch (e) {}
+        \\  var t = typeof nope, plain = ({}).userAgentData;
+        \\  var a = navigator.userAgentData, b = navigator.userAgentData, c = document.body.attachInternals;
+        \\  window.addEventListener('unhandledrejection', function (e) { console.log('heard', e instanceof PromiseRejectionEvent, e.reason.message); if (e.reason.message === 'handled') e.preventDefault(); });
+        \\  Promise.reject(new Error('handled'));
+        \\  Promise.reject(new Error('left'));
+        \\  window.dispatchEvent(new ErrorEvent('error', { message: 'a library says' }));
+        \\  for (var j = 0; j < 60; j++) try { undefined['p' + j]; } catch (e) {}
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.log_caught = true;
+    tp.page.runScripts();
+    const out = tp.host.lines.items;
+    const want = [_][]const u8{
+        "log:caught: ReferenceError: undefinedThing is not defined at inline script:2:",
+        "log:caught: TypeError: ",
+        "log:caught: InvalidCharacterError: ",
+        "log:caught: missing: navigator.userAgentData is a web API this engine lacks",
+        "log:caught: missing: an element.attachInternals is a web API",
+        "log:heard true handled",
+        "log:caught: Error: handled",
+        "log:heard true left",
+        "err:script: uncaught Error: left",
+        "log:caught: an error event dispatched at the window: a library says",
+        "log:caught: 1 more distinct exceptions not shown (the first 40 were)",
+    };
+    for (want) |w| if (std.mem.indexOf(u8, out, w) == null) {
+        std.debug.print("missing {s} in:\n{s}\n", .{ w, out });
+        return error.TestUnexpectedResult;
+    };
+    // Each distinct one once: the loop's TypeError and the second read
+    // of the same missing API are not said again; `typeof` and a plain
+    // object's miss are never said.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "(reading 'x')"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "missing: navigator.userAgentData"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "ReferenceError: nope") == null);
 }

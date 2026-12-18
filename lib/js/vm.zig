@@ -314,6 +314,13 @@ pub const Vm = struct {
     /// `Error.stackTraceLimit`: how many frames a new Error keeps (at
     /// most `max_stack_frames`); 0 keeps none.
     stack_trace_limit: u32 = max_stack_frames,
+    /// The embedder hears every error the engine itself raises (a
+    /// ReferenceError for a name, "x is not a function", a binding's
+    /// TypeError), whether or not script catches it.
+    on_throw: ?*const fn (vm: *Vm, kind: ErrorKind, msg: []const u8) void = null,
+    /// A script's property read that found nothing, by a name whose atom
+    /// is `watched` (an embedder's list of APIs it knows it lacks).
+    on_watched_miss: ?*const fn (vm: *Vm, o: *Object, name: *String) void = null,
     /// Values staged above the top frame's window (arguments awaiting
     /// their frame) that a nested call must not overwrite.
     sp_extra: u32 = 0,
@@ -721,6 +728,7 @@ pub const Vm = struct {
             else => unreachable,
         };
         vm.exception = e.asValue();
+        if (vm.on_throw) |h| h(vm, kind, msg);
         return error.Exception;
     }
 
@@ -2058,6 +2066,16 @@ pub const Vm = struct {
 
     /// The next promise that was rejected and is still unhandled, with
     /// its reason; null when none is left. Call after `runJobs`.
+    /// The next promise rejected and still unhandled, and its reason.
+    pub fn takeUnhandledPromise(vm: *Vm) ?struct { promise: Value, reason: Value } {
+        // In the order they were rejected (HTML §8.1.4.7's list).
+        while (vm.rejected.items.len > 0) {
+            const pr = vm.rejected.orderedRemove(0);
+            if (builtins.promise.unhandledReason(pr)) |reason| return .{ .promise = pr, .reason = reason };
+        }
+        return null;
+    }
+
     pub fn takeUnhandled(vm: *Vm) ?Value {
         while (vm.rejected.pop()) |pr| {
             if (builtins.promise.unhandledReason(pr)) |reason| return reason;

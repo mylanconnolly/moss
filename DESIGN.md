@@ -24810,6 +24810,64 @@ how likely a mainstream site needs one):
 | stand-ins kept | BroadcastChannel (delivers nothing: one page, one context), Worker/SharedWorker (never start; workers are their own arc), WebSocket (fails at once), Notification (denied), navigator.clipboard (rejects NotAllowedError, as a page without permission does), navigator.locks (grants at once), navigator.sendBeacon (answers true, sends nothing) |
 | absent, by likelihood a site needs it | (1) `indexedDB`: storage; a site that needs it fails at open. (2) `navigator.serviceWorker`: absent is what a browser without it says; pages feature-test it. (3) `window.navigation` (the Navigation API): Chrome only; routers test for it. (4) `trustedTypes`: absent is the non-Chrome answer. (5) `crypto.subtle` beyond digest (keys, signing). (6) `navigator.userAgentData`: Chrome only. (7) `caches` (Cache Storage). (8) `ElementInternals`/`attachInternals` (form-associated elements). (9) `cookieStore`. (10) `Intl` beyond English; DOMMatrix in 3D. |
 
+### Saying what failed when the page swallows it (as built, 2026-12-17)
+
+A site's feed loader catches every exception and turns it into an event
+nobody logs; the last fault there (no `XMLSerializer`) cost a whole
+board round to find, and the feed's next page still did not load with
+no error line at all. The page now says what failed whether or not the
+page catches it.
+
+*The caught-exception log.* The engine tells its embedder of every error
+it raises itself (`Vm.on_throw`, called from `throwError`: a
+ReferenceError for a name, "x is not a function", "Cannot read
+properties of undefined", a binding's TypeError, a failed `import()`'s
+error), and every DOMException a binding throws goes the same way
+(`throwDom`). `Page.noteCaught` writes one line per distinct (kind,
+message, site), at most 40 a page and then a count every hundred:
+`webpage: console: caught: TypeError: Cannot read properties of null
+(reading 'x') at url:line:col «snippet»`, the site the innermost frame
+that is the page's (not the prelude's or a chunk's). Errors a script
+makes with `new Error` are not the engine's and are not said; `typeof x`
+throws nothing; the platform's own evaluations (the setup, describing a
+value for a log line) are `quiet`.
+
+*Known absent APIs.* A short list of web APIs a mainstream page may
+read that the engine does not have (`absent_apis`: `indexedDB`,
+`navigator.userAgentData`, `element.attachInternals`, `window.navigation`,
+…) has its atoms marked `watched`; the interpreter's slow property read,
+on a miss whose key is watched, calls `Vm.on_watched_miss` (one flag
+test on a path that already walked the whole chain), and the page says
+it once if the receiver is a platform object — the window, the
+navigator, the document, an element, an interface's prototype:
+`caught: missing: navigator.userAgentData is a web API this engine lacks
+(read as undefined) at …`. An ordinary miss is never said, and an `in`
+test is not a read.
+
+*Events.* `unhandledrejection` is fired at the window as a
+`PromiseRejectionEvent` (HTML §8.1.4.7; it had only been logged): a
+listener that cancels it has handled the rejection, and the log says so
+(`caught: … (a rejection the page's unhandledrejection listener
+handled)`); one not canceled is the old uncaught line. Rejections are
+reported in the order they happened (they had been the reverse). An
+error event at the window that a listener cancels is said as caught,
+and an `error` event a script dispatches at the window (a library's own
+reporting) is said with its message. `webshot` prints these lines as
+every console line.
+
+*A leak found on the way.* `addEventListener('unhandledrejection')`
+leaked eighteen bytes: the event type was read into a 16-byte buffer
+whose overflow `utf8Buf` puts on the bookkeeping heap, for the caller to
+free, and no caller did. `utf8Clip` cuts into the buffer instead; the
+log, message and type readers use it (a property name in "Cannot read
+properties", a frame's function name, the uncaught message).
+
+*Lessons.*
+- A library that turns errors into events makes the engine the only
+  witness: the engine has to say it.
+- A buffer with a heap fallback is an allocation at every call site;
+  a reader that only needs a prefix should never allocate.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

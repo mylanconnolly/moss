@@ -381,6 +381,7 @@ const Load = struct {
         const page_url = try std.fmt.bufPrint(&l.url_buf, origin ++ "/{s}/{s}", .{ app.dir, app.index });
         l.host.page_url = page_url;
         try l.page.setUrl(page_url);
+        l.page.log_caught = false;
     }
 
     fn close(l: *Load) void {

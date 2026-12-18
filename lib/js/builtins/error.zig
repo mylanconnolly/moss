@@ -174,7 +174,7 @@ pub fn stackString(vm: *Vm, o: *Object) Error!*vmod.String {
 fn appendFrame(vm: *Vm, text: *std.ArrayList(u8), code: *vmod.Code, pos: u32) Error!void {
     const d = code.data;
     var nb: [128]u8 = undefined;
-    const name: []const u8 = if (d.name) |n| (b.utf8Buf(vm, n, &nb) catch "") else "";
+    const name: []const u8 = if (d.name) |n| b.utf8Clip(vm, n, &nb) else "";
     const src = d.source orelse {
         try text.print(vm.meta, "\n    at {s}", .{if (name.len > 0) name else "<anonymous>"});
         return;

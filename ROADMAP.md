@@ -2784,7 +2784,8 @@ not fix, each verified by reading:
   (2026-12-17; DESIGN, "A site's entry page that awaits, fills a form
   and submits").** ~~A promise rejected with no handler prints
   nothing~~ (said in the log once the jobs drain, 2026-12-17; the
-  `unhandledrejection` event itself is not fired yet). ~~An input's live value is its `value` attribute, so
+  `unhandledrejection` event is fired since 2026-12-17, DESIGN "Saying
+  what failed when the page swallows it"). ~~An input's live value is its `value` attribute, so
   `defaultValue` and `form.reset()` lose the markup's value once it is
   changed: keep the live value apart from the attribute in the DOM
   (not on the script wrapper), read by paint, the page host and
@@ -2993,8 +2994,7 @@ not fix, each verified by reading:
   iframe); **customized built-ins** (`is=`, ~380); **scoped custom
   element registries** (`new CustomElementRegistry`, ~320);
   **ElementInternals and form-associated custom elements** (~85);
-  **`moveBefore`** (~115); **`unhandledrejection`** (logged, not
-  fired); **layout in the runner** (`elementFromPoint`, offsets,
+  **`moveBefore`** (~115); ~~`unhandledrejection`~~ (fired since 2026-12-17); **layout in the runner** (`elementFromPoint`, offsets,
   `caretPositionFromPoint`, ~100: the runner has no layout); the
   **streaming and positional HTML insertion proposals**
   (`domparsing/tentative`, ~1,050) and **`<template for>`** partial

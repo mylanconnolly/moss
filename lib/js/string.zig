@@ -20,7 +20,10 @@ pub const String = extern struct {
     form: Form,
     /// An atom (interned): identity is content.
     atom: bool = false,
-    _pad: [6]u8 = @splat(0),
+    /// An atom the embedder asked to hear about when a property read by
+    /// this name finds nothing (`Vm.on_watched_miss`).
+    watched: bool = false,
+    _pad: [5]u8 = @splat(0),
     /// `.latin1`/`.utf16`: a pointer to the units, which follow the
     /// struct in the same cell; `.rope`: the two halves.
     data: extern union {
