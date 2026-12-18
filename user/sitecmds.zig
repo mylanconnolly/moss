@@ -99,6 +99,9 @@ pub const List = struct {
     checked_s: i64,
     next_s: i64,
     failures: u64,
+    /// Fetches finished since the service started, whatever came of
+    /// each: an update asked for is done when this has moved.
+    fetches: u64,
     last_error: []const u8,
     licence: []const u8,
 };
@@ -152,6 +155,7 @@ fn readLists(it: *mshl.Interp, e: *End) mshl.Error!?[]List {
                     .checked_s = r.checked_s,
                     .next_s = r.next_s,
                     .failures = r.failures,
+                    .fetches = r.fetches,
                     .last_error = try copyText(it, &r.last_error),
                     .licence = try copyText(it, &r.licence),
                 });

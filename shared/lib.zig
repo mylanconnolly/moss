@@ -4540,6 +4540,10 @@ pub const SiteListStatus = struct {
     /// A fetch is running now.
     fetching: bool = false,
     failures: u32 = 0,
+    /// Fetches finished since the service started, whatever came of
+    /// each (a new generation swapped in, not modified, failed): what a
+    /// caller that asked for an update waits to see move.
+    fetches: u32 = 0,
     /// Distinct entries answering now, lines read and lines skipped (in
     /// the generation loaded).
     entries: u64 = 0,
@@ -4569,6 +4573,7 @@ pub const SiteListStatus = struct {
         out[516] = @intFromBool(r.custom);
         out[517] = @intFromBool(r.fetching);
         std.mem.writeInt(u32, out[520..524], r.failures, .little);
+        std.mem.writeInt(u32, out[524..528], r.fetches, .little);
         std.mem.writeInt(u64, out[528..536], r.entries, .little);
         std.mem.writeInt(u64, out[536..544], r.lines, .little);
         std.mem.writeInt(u64, out[544..552], r.skipped, .little);
@@ -4589,6 +4594,7 @@ pub const SiteListStatus = struct {
         r.custom = b[516] != 0;
         r.fetching = b[517] != 0;
         r.failures = std.mem.readInt(u32, b[520..524], .little);
+        r.fetches = std.mem.readInt(u32, b[524..528], .little);
         r.entries = std.mem.readInt(u64, b[528..536], .little);
         r.lines = std.mem.readInt(u64, b[536..544], .little);
         r.skipped = std.mem.readInt(u64, b[544..552], .little);
@@ -4628,7 +4634,7 @@ pub const SiteListDef = struct {
 };
 
 test "site list records round-trip" {
-    var st: SiteListStatus = .{ .format = .urls, .category = .phishing, .state = .loaded, .enabled = true, .entries = 2_000_000, .lines = 2_000_001, .skipped = 1, .fetched_s = 1_797_000_000, .checked_s = 1_797_000_100, .next_s = 1_797_086_400, .failures = 3 };
+    var st: SiteListStatus = .{ .format = .urls, .category = .phishing, .state = .loaded, .enabled = true, .entries = 2_000_000, .lines = 2_000_001, .skipped = 1, .fetched_s = 1_797_000_000, .checked_s = 1_797_000_100, .next_s = 1_797_086_400, .failures = 3, .fetches = 9 };
     @memcpy(st.name[0..7], "urlhaus");
     @memcpy(st.last_error[0..7], "timeout");
     var b: [SiteListStatus.size]u8 = undefined;

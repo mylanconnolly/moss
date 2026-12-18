@@ -115,6 +115,9 @@ const Src = struct {
     want_now: bool = false,
     fetching: bool = false,
     failures: u32 = 0,
+    /// Fetches finished, whatever came of them; moves after the state
+    /// they left is in place (a swap done, a 304 noted, a failure said).
+    fetches: u32 = 0,
     checked_s: i64 = 0,
     err: [64]u8 = @splat(0),
     err_len: u8 = 0,
@@ -250,6 +253,7 @@ fn statusOf(s: *const Src) shared.SiteListStatus {
         .custom = s.def.custom,
         .fetching = s.fetching,
         .failures = s.failures,
+        .fetches = s.fetches,
         .checked_s = s.checked_s,
     };
     if (s.loaded) {
@@ -855,6 +859,7 @@ fn update(id: u32) void {
             defer unlock();
             const s = byId(id) orelse return;
             s.fetching = false;
+            s.fetches +%= 1;
             s.failures += 1;
             s.setErr(m);
             const wait_s = @min(retry_first_s << @intCast(@min(s.failures - 1, 16)), s.interval());
@@ -871,6 +876,7 @@ fn update(id: u32) void {
             defer unlock();
             const s = byId(id) orelse return;
             s.fetching = false;
+            s.fetches +%= 1;
             s.failures = 0;
             s.err_len = 0;
             s.checked_s = now_s;
@@ -891,6 +897,10 @@ fn update(id: u32) void {
                 return;
             };
             s.fetching = false;
+            // Counted once the swap below is done (or the list was turned
+            // off while it was fetched): the lock is held throughout, so
+            // nobody sees the count move before the answers do.
+            s.fetches +%= 1;
             if (!s.def.enabled) {
                 // Turned off while it was fetched: kept on disk, not loaded.
                 unlock();
@@ -939,6 +949,9 @@ fn loadAll() void {
         lock();
         defer unlock();
         const s = byId(id) orelse continue;
+        // Turned off while its file was read (an administrator at the
+        // first moment of the service): it stays off, unloaded.
+        if (!s.def.enabled) continue;
         if (hdr) |h| {
             installBlock(s, build_at, @intCast(h.count), &h);
             const age: u64 = if (now_s > h.fetched_s and h.fetched_s > 0) @intCast(now_s - h.fetched_s) else 0;

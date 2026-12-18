@@ -28,6 +28,17 @@ def wait-row [name, secs, done] {
   $r
 }
 
+# A fetch asked for, and its outcome in place: `site-lists-update` answers
+# once the service has the request, and the list's `fetches` moves only
+# after what the fetch came to answers (a swap done, a 304 noted, a
+# failure said). Waiting on that, not on `fetching` or `checked_s`,
+# which a fetch not yet begun leaves as the last one left them.
+def update-done [name] {
+  let before = (row $name).fetches
+  update $name
+  wait-row $name 60 (fn [r] { $r.fetches > $before })
+}
+
 # The first fetch of a list: the fixture starts beside this script, and
 # a connection it refused is asked again here rather than after the
 # service's five minutes.
@@ -78,6 +89,13 @@ def update [name] {
   }
 }
 
+# A disk an earlier boot of this drill left (a run the runner tries
+# again) may have lists on: everything off first, so each step starts
+# from the state it names.
+for name in ["phish", "hosts", "urls", "adblock", "big"] {
+  match (site-list-enable $name false) { ok _ => { }; err $e => { (fail ("disable " + $name + ": " + $e))? } }
+}
+
 # Lists exist, none is on: unavailable, not clean.
 let c0 = (ask "phish-one.example")
 if ($c0.verdict != "unavailable") { (fail ("nothing on, and " + $c0.verdict))? }
@@ -103,15 +121,15 @@ echo "sitecheck: generation 1 answers"
 
 # Not modified: the same generation keeps answering, and says when it
 # was last asked.
-update "phish"
-let p2 = (wait-row "phish" 60 (fn [r] { ($r.checked_s > 0) and (not $r.fetching) and ($r.failures == 0) }))
-if ($p2.fetched_s != $p1.fetched_s and $p2.entries != 2) { (fail "a 304 replaced the list")? }
+let p2 = (update-done "phish")
+if ($p2.failures != 0) { (fail ("the not-modified fetch failed: " + $p2.last_error))? }
+if (($p2.fetched_s != $p1.fetched_s) or ($p2.entries != 2)) { (fail "a 304 replaced the list")? }
 listed "phish-one.example" "phish" "phishing"
 echo "sitecheck: not modified, generation 1 answers on"
 
 # Generation 2 replaces it whole.
-update "phish"
-let p3 = (wait-row "phish" 60 (fn [r] { (not $r.fetching) and ((ask "phish-two.example").verdict == "listed") }))
+let p3 = (update-done "phish")
+if ($p3.failures != 0) { (fail ("generation 2's fetch failed: " + $p3.last_error))? }
 clean "phish-one.example"
 listed "phish-two.example" "phish" "phishing"
 listed "login-verify.test" "phish" "phishing"
@@ -119,8 +137,8 @@ if ($p3.skipped != 1) { (fail ("generation 2 skipped " + (str $p3.skipped) + " l
 echo "sitecheck: generation 2 replaced generation 1"
 
 # A fetch cut short: the update fails, generation 2 answers on.
-update "phish"
-let p4 = (wait-row "phish" 60 (fn [r] { ($r.failures == 1) and (not $r.fetching) }))
+let p4 = (update-done "phish")
+if ($p4.failures != 1) { (fail ("a fetch cut short counted " + (str $p4.failures) + " failures"))? }
 if ($p4.state != "loaded") { (fail ("after a failed fetch the list is " + $p4.state))? }
 listed "phish-two.example" "phish" "phishing"
 clean "phish-three.example"

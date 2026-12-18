@@ -4469,6 +4469,24 @@ the worker into one call. Give the result of a `@min` with a constant
 its type when arithmetic follows; the fixture's count of names a
 chunk (a `u11`) had the same fault the same day.
 
+The drill flaked once under the whole gate (2026-12-18), and the fault
+was the drill's: after asking for an update it waited on `checked_s`
+and `fetching`, which a fetch not yet begun leaves as the last one left
+them, so a loaded machine let it ask before the 304 had come, its next
+request coalesced into the same fetch, and the fixture's script of
+answers fell one behind. Each list's status now counts `fetches`
+finished, moved under the lock only once the outcome answers (a swap
+done, a 304 noted, a failure said), and the drill waits for the count
+to move. The failure's second half (`not-loaded-yet` from the asking
+step) was root starting init again on the same disk, with the first
+run's lists still on: the drill turns every list off first, and the
+asking step allows for lists an earlier boot left on. And one real
+fault on the way: a list turned off while its file was being loaded at
+start was loaded anyway; it stays off now. Soaked: 40 of 40 on aarch64
+at four copies, and on x86_64 under KVM. Lesson: a status a waiter reads
+must change because of the event it waits for, not merely be true
+after it.
+
 ## GUI text editing and keyboard ownership
 
 Plain Tab belongs to the focused window: the GUI runtime traverses widgets,
