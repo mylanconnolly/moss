@@ -4715,14 +4715,22 @@ fn contentOf(a: std.mem.Allocator, vals: []const css.Value) ParseFail!Content {
 }
 
 fn applyValues(out: *Computed, p: Prop, vals_in: []const css.Value, parent: *const Computed, font_size: f64, env: Env, a: std.mem.Allocator) ParseFail!bool {
+    // The value without its whitespace: on the stack when it is short,
+    // from the arena when it is not. A value past sixteen tokens used to
+    // be invalid, which dropped any font list of nine families (Reddit's
+    // has ten, 2026-12-17) and any long shadow, transition or grid list.
     var scratch: [16]css.Value = undefined;
+    var count: usize = 0;
+    for (vals_in) |v| if (!isWs(v)) {
+        count += 1;
+    };
+    const buf: []css.Value = if (count <= scratch.len) scratch[0..count] else a.alloc(css.Value, count) catch return error.OutOfMemory;
     var n: usize = 0;
     for (vals_in) |v| if (!isWs(v)) {
-        if (n == scratch.len) return error.Invalid;
-        scratch[n] = v;
+        buf[n] = v;
         n += 1;
     };
-    const vals = scratch[0..n];
+    const vals = buf[0..n];
     if (vals.len == 0) {
         // An empty value from a shorthand means "the initial value".
         resetProp(out, p);
@@ -5998,4 +6006,21 @@ test "style: noscript is not rendered when the document was parsed with scriptin
         const ns = (selectors.Selector.parse(a, "noscript") catch unreachable).queryFirst(doc, dom.document_id).?;
         try std.testing.expectEqual(if (on) Display.none else Display.@"inline", styles.get(ns).display);
     }
+}
+
+test "style: a value of more than sixteen tokens is still a value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: Env = .{ .width = 1000, .height = 800, .dark = false };
+    // Ten families are nineteen tokens; through a custom property, as a
+    // site's theme gives its font.
+    const doc = try html.parse(a, "<!DOCTYPE html><style>:root{--f:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,'Apple Color Emoji','Segoe UI Emoji','Segoe UI Symbol',sans-serif}" ++
+        "p{font-family:var(--f)}</style><p>x</p>", .{ .scripting = false });
+    const styles = try compute(a, doc, try collectDocumentSheets(a, doc, env), env);
+    const p = (selectors.Selector.parse(a, "p") catch unreachable).queryFirst(doc, dom.document_id).?;
+    const fams = styles.get(p).font_family;
+    try std.testing.expectEqual(@as(usize, 10), fams.len);
+    try std.testing.expectEqualStrings("Arial", fams[5]);
+    try std.testing.expectEqualStrings("Segoe UI Symbol", fams[8]);
 }
