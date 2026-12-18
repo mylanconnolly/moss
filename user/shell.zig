@@ -1712,13 +1712,23 @@ fn cmdRun(it: *mshl.Interp, name: []const u8, path: []const u8, words: []const V
 fn cmdBench(it: *mshl.Interp, args: []const Value) mshl.Error!Value {
     var words: std.ArrayList(Value) = .empty;
     var tool = args.len == 0;
-    for (args) |w| {
+    var skip_to: usize = 0;
+    for (args, 0..) |w, wi| {
+        if (wi < skip_to) continue;
         if (is(w.str, "script")) {
             // The script group is the same program under a second
             // manifest (`benchjs`): a spawner for the script domains and
             // the memory they need, lent from this shell's. Its lines
-            // come to this console as the others' do.
-            const r = try cmdRun(it, "benchjs", "", &.{});
+            // come to this console as the others' do. The words after it
+            // that name no group name its programs (`bench script
+            // prop-mono json`); none runs them all.
+            var only: std.ArrayList(Value) = .empty;
+            for (args[wi + 1 ..]) |x| {
+                if (is(x.str, "machine") or is(x.str, "pixels") or is(x.str, "web") or is(x.str, "script") or std.mem.startsWith(u8, x.str, "-")) break;
+                try only.append(it.arena, x);
+            }
+            skip_to = wi + 1 + only.items.len;
+            const r = try cmdRun(it, "benchjs", "", only.items);
             if (r == .result and !r.result.ok) {
                 var l: tty.Line = .{};
                 _ = l.str("bench: the script group could not run (run benchjs: ").str(if (r.result.val == .str) r.result.val.str else "refused").str(")");

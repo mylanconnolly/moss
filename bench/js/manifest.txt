@@ -1,10 +1,14 @@
-# The engine's micro-benchmarks (DESIGN, "The engine's benchmarks").
-# One line each: name, file (under bench/js/), whether it needs a page
-# (yes: run in a page with a document; no: the plain script runner).
+# The engine's micro-benchmarks (DESIGN, "The engine's profiler, its
+# benchmarks, and the round they paid for"). One line each: name, file
+# (under bench/js/), whether it needs a page (yes: run in a page with a
+# document, and kept under bench/js/page/; no: the plain script runner).
 # Each file prints one line, `bench: script <name> <number> ms`, timed
-# with performance.now() around its measured loop after a warm-up; it
-# throws if its result is wrong. `zig build jsbench` reads this list, as
-# the machine's own `bench` command does: a benchmark is a file and a line.
+# with performance.now() around its measured loop after a warm-up, and
+# throws if its result is wrong. `zig build jsbench` reads this list;
+# the machine's `bench script` runs every bench/js/*.js the boot archive
+# carries (the files at this level: the page ones are not packed) each in
+# a script domain of its own (8 MB of cells, 12 of bookkeeping) and says
+# the line the program printed. A benchmark is a file and a line here.
 #
 # name          file                page
 prop-mono       prop-mono.js        no
@@ -25,6 +29,6 @@ try-catch       try-catch.js        no
 map-set         map-set.js          no
 json            json.js             no
 regexp          regexp.js           no
-dom-build       dom-build.js        yes
-dom-query       dom-query.js        yes
-dom-events      dom-events.js       yes
+dom-build       page/dom-build.js        yes
+dom-query       page/dom-query.js        yes
+dom-events      page/dom-events.js       yes

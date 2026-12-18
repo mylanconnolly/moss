@@ -121,7 +121,11 @@ var js: jshost.Host = undefined;
 /// order of name, in a script domain of its own (the jsrun image staged
 /// from the archive), timed from the spawn to its answer; one line each
 /// to the console and the log. A program that fails says so on its line.
-fn scripts(blob_va: u64, blob_len: u64, blob: []const u8, version: []const u8) noreturn {
+/// `only`: the program names (without `.js`) to run, NUL-separated as
+/// the arguments come; empty runs them all. A program that prints its
+/// own `bench:` line (the suite times its loop after a warm-up) is said
+/// by that line; the time from the spawn to the answer is said otherwise.
+fn scripts(blob_va: u64, blob_len: u64, blob: []const u8, version: []const u8, only: []const u8) noreturn {
     var b: [perf.line_max]u8 = undefined;
     say(std.fmt.bufPrint(&b, "bench: start {s}, the script group", .{version[0..@min(version.len, 40)]}) catch "bench: start");
     js.reset(glog, spawner_h);
@@ -136,6 +140,9 @@ fn scripts(blob_va: u64, blob_len: u64, blob: []const u8, version: []const u8) n
     const prefix = "bench/js/";
     while (it.next()) |e| {
         if (n == names.len or !std.mem.startsWith(u8, e.path, prefix) or !std.mem.endsWith(u8, e.path, ".js")) continue;
+        const stem = e.path[prefix.len .. e.path.len - 3];
+        if (std.mem.indexOfScalar(u8, stem, '/') != null) continue;
+        if (!wanted(only, stem)) continue;
         names[n] = e.path[prefix.len..];
         srcs[n] = e.data;
         n += 1;
@@ -157,7 +164,7 @@ fn scripts(blob_va: u64, blob_len: u64, blob: []const u8, version: []const u8) n
         switch (r.outcome) {
             .ok => {
                 ok += 1;
-                say(std.fmt.bufPrint(&b, "bench: script {s} {d} ms", .{ nm, ms }) catch "bench: script");
+                if (ownLine(r.output)) |line| say(line) else say(std.fmt.bufPrint(&b, "bench: script {s} {d} ms", .{ nm, ms }) catch "bench: script");
             },
             else => say(std.fmt.bufPrint(&b, "bench: script {s} failed ({s}): {s}", .{ nm, @tagName(r.outcome), r.text[0..@min(r.text.len, 40)] }) catch "bench: script failed"),
         }
@@ -165,6 +172,24 @@ fn scripts(blob_va: u64, blob_len: u64, blob: []const u8, version: []const u8) n
     const all_ms = (usys.cycles() - t_all) / @max(usys.cycleHz() / 1000, 1);
     say(std.fmt.bufPrint(&b, "bench: done {d} results in {d}.{d} s, {d} of {d} programs ran", .{ ok, all_ms / 1000, (all_ms % 1000) / 100, ok, n }) catch "bench: done");
     usys.exit(if (ok == n and n > 0) 0 else 5);
+}
+
+/// The `bench: ` line a program printed, if it printed one.
+fn ownLine(output: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, output, '\n');
+    while (it.next()) |l| if (std.mem.startsWith(u8, l, "bench: ")) return l[0..@min(l.len, perf.line_max)];
+    return null;
+}
+
+fn wanted(only: []const u8, stem: []const u8) bool {
+    var any = false;
+    var it = wordsIter(only);
+    while (it.next()) |w| {
+        if (w.len == 0) continue;
+        any = true;
+        if (std.mem.eql(u8, w, stem)) return true;
+    }
+    return !any;
 }
 
 fn fail(why: []const u8) noreturn {
@@ -238,7 +263,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     const blob: []const u8 = if (blob_va != 0) @as([*]const u8, @ptrFromInt(blob_va))[0..blob_len] else &.{};
     const rec = shared.marcFind(blob, "conf/build.msh") orelse "";
 
-    if (arg & mode_script != 0) scripts(blob_va, blob_len, blob, field(rec, "version"));
+    if (arg & mode_script != 0) scripts(blob_va, blob_len, blob, field(rec, "version"), setup.argWords());
     var want_machine = false;
     var want_pixels = false;
     var cores: u64 = 0;

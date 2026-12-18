@@ -1,7 +1,7 @@
 //! `zig build jsbench [-- NAME...]`: the engine's micro-benchmarks
 //! (bench/js/manifest.txt) on the host, ReleaseSafe as the page domain
-//! is built, each in a fresh engine over the page's heap sizes: a script
-//! benchmark in a bare realm (`print`, `console.log`, `performance.now`,
+//! is built, each in a fresh engine: a script benchmark over the script
+//! runner domain's heap sizes in a bare realm (`print`, `console.log`, `performance.now`,
 //! as the script runner domain has them), a page benchmark in a page
 //! with an empty document. Each file prints `bench: script NAME MS ms`;
 //! this prints a table of the best of `JSBENCH_RUNS` runs (3).
@@ -94,10 +94,13 @@ const Heaps = struct {
     meta: heapalloc.Allocator,
     doc_buf: []align(16) u8,
     doc: heapalloc.Allocator,
-    fn init() !Heaps {
+    /// A page's heaps for a page benchmark; the script runner domain's
+    /// (`user/jsrun.zig`: 8 MB of cells, 12 of bookkeeping) for the rest,
+    /// as the machine's `bench script` runs them.
+    fn init(page: bool) !Heaps {
         var h: Heaps = undefined;
-        h.region = try gpa.alignedAlloc(u8, .@"16", web.budget.script_cells);
-        h.meta_buf = try gpa.alignedAlloc(u8, .@"16", web.budget.script_bookkeeping);
+        h.region = try gpa.alignedAlloc(u8, .@"16", if (page) web.budget.script_cells else 8 << 20);
+        h.meta_buf = try gpa.alignedAlloc(u8, .@"16", if (page) web.budget.script_bookkeeping else 12 << 20);
         h.meta = heapalloc.Allocator.init(h.meta_buf);
         h.doc_buf = try gpa.alignedAlloc(u8, .@"16", 32 << 20);
         h.doc = heapalloc.Allocator.init(h.doc_buf);
@@ -121,7 +124,7 @@ const PageHost = struct {
 fn runOnce(b: Bench, src: []const u8, prof: ?*Prof) !void {
     result_ms = null;
     failure_len = 0;
-    var heaps = try Heaps.init();
+    var heaps = try Heaps.init(b.page);
     defer heaps.deinit();
     const vm = try gpa.create(Vm);
     defer gpa.destroy(vm);

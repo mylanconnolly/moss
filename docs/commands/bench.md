@@ -37,7 +37,7 @@ groups to run only those; `bench list` names them all.
 |---|---|
 | `machine` | The clock (from a chain of additions, before and after 200 ms of work), the counter's rate and step, a first touch of a fresh page, copying, filling and reading 64 KB, 8 MB and a large buffer, walks through memory that find the translation buffer's cost (`tlb-256p` against `tlb-4096p`) and memory's (`walk-rand-*`), and a system call. |
 | `pixels` | A fill, a half-transparent fill and a blend of 8 MB of pixels in the program's own memory and in a shared buffer, and a copy from one to the other: the loops a page paints and a compositor composes with. |
-| `script` | Each program under the system's `bench/js/`, in a script domain of its own, timed from its start to its answer. |
+| `script` | The JavaScript engine's micro-benchmarks: each program under the system's `bench/js/`, in a script domain of its own; each times its own loop after a warm-up and the line is the one it prints (`bench: script prop-poly 115.4 ms`). A program that prints none is timed from its start to its answer. Names after `script` run only those programs (`bench script json regexp`). |
 | `web` | A page's style, layout and paint. Not built yet: the line says so. |
 
 `script` is the same program run under a second manifest, `benchjs`,
