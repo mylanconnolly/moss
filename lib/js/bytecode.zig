@@ -322,6 +322,8 @@ pub const Source = struct {
     /// The text's length either way.
     len: usize = 0,
     blocks: ?Packed = null,
+    /// Made on the first view of a packed source (`viewCached`).
+    cache: ?*BlockCache = null,
 
     pub const block_bits = 14;
     pub const block: usize = 1 << block_bits;
@@ -333,6 +335,24 @@ pub const Source = struct {
         offsets: []u32,
         /// One bit per block: stored raw (LZ4 would not have made it smaller).
         raw: []u8,
+        /// Per block: the line feeds before it, and where the line that
+        /// holds its first byte starts. `lineCol` unpacks one block, not
+        /// every block before the position (an Error's `stack` on a
+        /// 1.6 MB bundle unpacked it whole per frame: 2.5 ms a getter).
+        lines: []u32,
+        line_start: []u32,
+    };
+
+    /// The last blocks a lazy compile unpacked, kept for the next one:
+    /// neighbouring functions compile in neighbouring calls, and a view
+    /// unpacked one to three 16 KB blocks every time (62 ms of a heavy
+    /// load's 277 in lazy compiles, 2026-12-18).
+    pub const BlockCache = struct {
+        index: [slots]u32 = @splat(std.math.maxInt(u32)),
+        used: [slots]u32 = @splat(0),
+        tick: u32 = 0,
+        bytes: [slots][block]u8 = undefined,
+        pub const slots = 4;
     };
 
     /// A view of `[lo, hi)` for a parser: the returned text is a slice
@@ -378,12 +398,29 @@ pub const Source = struct {
             }
         }
         offsets[n] = @intCast(op);
+        const lines = try a.alloc(u32, n);
+        errdefer a.free(lines);
+        const line_start = try a.alloc(u32, n);
+        errdefer a.free(line_start);
+        {
+            var nl: u32 = 0;
+            var ls: u32 = 0;
+            for (0..n) |i| {
+                lines[i] = nl;
+                line_start[i] = ls;
+                const plain = text[i * block .. @min(text.len, (i + 1) * block)];
+                for (plain, 0..) |ch, k| if (ch == '\n') {
+                    nl += 1;
+                    ls = @intCast(i * block + k + 1);
+                };
+            }
+        }
         if (a.resize(data, op)) data = data[0..op] else {
             const tight = try a.dupe(u8, data[0..op]);
             a.free(data);
             data = tight;
         }
-        s.blocks = .{ .data = data, .offsets = offsets, .raw = raw };
+        s.blocks = .{ .data = data, .offsets = offsets, .raw = raw, .lines = lines, .line_start = line_start };
         return s;
     }
 
@@ -392,7 +429,10 @@ pub const Source = struct {
             a.free(p.data);
             a.free(p.offsets);
             a.free(p.raw);
+            a.free(p.lines);
+            a.free(p.line_start);
         }
+        if (s.cache) |c| a.destroy(c);
         a.free(s.text);
         a.free(s.name);
         a.destroy(s);
@@ -423,6 +463,41 @@ pub const Source = struct {
         const buf = try a.alloc(u8, (b1 - b0 + 1) * block);
         var i = b0;
         while (i <= b1) : (i += 1) _ = s.unpackBlock(i, buf[(i - b0) * block ..]);
+        const base: [*]const u8 = @ptrFromInt(@intFromPtr(buf.ptr) - b0 * block);
+        return .{ .text = base[0..s.len], .buf = buf };
+    }
+
+    /// `view`, through the source's block cache (made in `keep`, the
+    /// allocator the source belongs to): a block a recent view unpacked
+    /// is copied, not unpacked again.
+    pub fn viewCached(s: *Source, lo: usize, hi: usize, a: std.mem.Allocator, keep: std.mem.Allocator) std.mem.Allocator.Error!View {
+        if (s.blocks == null) return .{ .text = s.text, .buf = &.{} };
+        if (s.cache == null) {
+            const c = keep.create(BlockCache) catch return s.view(lo, hi, a);
+            c.* = .{};
+            s.cache = c;
+        }
+        const c = s.cache.?;
+        const b0 = @min(lo, s.len -| 1) >> block_bits;
+        const last = @min(s.len, hi + 1024);
+        const b1 = @min(s.blockCount() - 1, (last -| 1) >> block_bits);
+        const buf = try a.alloc(u8, (b1 - b0 + 1) * block);
+        var i = b0;
+        while (i <= b1) : (i += 1) {
+            const dst = buf[(i - b0) * block ..][0..block];
+            c.tick +%= 1;
+            if (std.mem.indexOfScalar(u32, &c.index, @intCast(i))) |k| {
+                @memcpy(dst, &c.bytes[k]);
+                c.used[k] = c.tick;
+                continue;
+            }
+            _ = s.unpackBlock(i, dst);
+            // The least recently used slot takes it.
+            const k = std.mem.indexOfMin(u32, &c.used);
+            @memcpy(&c.bytes[k], dst);
+            c.index[k] = @intCast(i);
+            c.used[k] = c.tick;
+        }
         const base: [*]const u8 = @ptrFromInt(@intFromPtr(buf.ptr) - b0 * block);
         return .{ .text = base[0..s.len], .buf = buf };
     }
@@ -471,19 +546,21 @@ pub const Source = struct {
             }
             return .{ line, col };
         }
+        // The block that holds it, from the index: the line feeds before
+        // the block, then the block itself up to the position.
+        const p = s.blocks.?;
+        if (p.lines.len == 0) return .{ line, col };
+        const bi = @min(pos >> block_bits, p.lines.len - 1);
         var tmp: [block]u8 = undefined;
-        var at: usize = 0;
-        while (at < pos) {
-            const got = s.unpackBlock(at >> block_bits, &tmp);
-            if (got == 0) break;
-            for (tmp[0..@min(got, pos - at)]) |ch| {
-                if (ch == '\n') {
-                    line += 1;
-                    col = 1;
-                } else col += 1;
-            }
-            at += got;
-        }
+        const got = s.unpackBlock(bi, &tmp);
+        line = 1 + p.lines[bi];
+        var ls: usize = p.line_start[bi];
+        const upto = @min(got, pos - bi * block);
+        for (tmp[0..upto], 0..) |ch, k| if (ch == '\n') {
+            line += 1;
+            ls = bi * block + k + 1;
+        };
+        col = pos - ls + 1;
         return .{ line, col };
     }
 };
@@ -686,6 +763,28 @@ test "source: a big text packs in blocks and reads back by span, view and line" 
     const lc = s.lineCol(45_500);
     try std.testing.expectEqual(@as(usize, 46), lc[0]);
     try std.testing.expectEqual(@as(usize, 501), lc[1]);
+    // The index answers as a walk of the text from its start would, at
+    // block edges and the very end too.
+    for ([_]usize{ 0, 1, 998, 999, 1000, Source.block - 1, Source.block, Source.block + 1, 3 * Source.block + 7, n - 1, n }) |pos| {
+        var line: usize = 1;
+        var col: usize = 1;
+        for (text[0..pos]) |ch| if (ch == '\n') {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        };
+        const got = s.lineCol(pos);
+        try std.testing.expectEqual(line, got[0]);
+        try std.testing.expectEqual(col, got[1]);
+    }
+    // A view through the block cache: the same bytes, the second time
+    // from the cache, and after the cache has turned over.
+    for ([_]usize{ lo, lo, 5 * Source.block + 3, 2 * Source.block, 4 * Source.block, lo }) |at| {
+        const cv = try s.viewCached(at, at + 400, a, a);
+        defer a.free(cv.buf);
+        try std.testing.expectEqualStrings(text[at .. at + 400], cv.text[at .. at + 400]);
+    }
     // A small text stays plain and answers the same.
     const small_src = try Source.init(a, "let x = 1;\nlet y = 2;", "s.js");
     defer small_src.deinit(a);

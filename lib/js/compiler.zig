@@ -128,8 +128,14 @@ pub fn compileLazy(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings
     var arena = @import("scratch.zig").ChunkArena.init(scratch_opt orelse a, @min(scratch_chunk, @max(16 << 10, (d.end - d.start) * 8)));
     defer arena.deinit();
     const scratch = arena.allocator();
+    const prof = @import("profile.zig");
     // The text around the function, unpacked (a big script's is packed).
-    const view = try src.view(d.start, d.end, scratch);
+    const g_unpack = prof.enter(h.prof, "lazy compile: unpack", false);
+    const view = try src.viewCached(d.start, d.end, scratch, a);
+    g_unpack.leave();
+    const g_parse = prof.enter(h.prof, "lazy compile: parse", false);
+    var parsed = false;
+    defer if (!parsed) g_parse.leave();
     var p = parser.Parser.initAt(scratch, view.text, if (d.lazy_form == 2) d.lazy_params else d.start, .{
         .module = d.module != null,
         .strict = d.strict,
@@ -168,6 +174,8 @@ pub fn compileLazy(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings
         last_error_at = p.err_at;
         return e;
     };
+    parsed = true;
+    g_parse.leave();
     const f = if (is_decl) fnode.data.function_decl else fnode.data.function;
     const name_text: ?[]const u8 = if (d.name) |n| n.latin1() else null;
     // The analysis and the emitter want a program at the root: one
@@ -187,7 +195,11 @@ pub fn compileLazy(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings
     an.eval_mode = true;
     an.eval_ctx = .{ .has_this_function = true, .allow_new_target = true, .allow_super = true, .strict = d.strict, .global = false, .private_names = private_names };
     an.floor = p.floor;
-    an.analyzeProgram(prog) catch |e| return analysisFailed(e, prog.pos);
+    {
+        const g = prof.enter(h.prof, "lazy compile: analyse", false);
+        defer g.leave();
+        an.analyzeProgram(prog) catch |e| return analysisFailed(e, prog.pos);
+    }
     // A declaration's name is the enclosing scope's binding, on the
     // runtime chain: the root's own goes.
     if (is_decl) if (f.name) |n| {
@@ -200,6 +212,8 @@ pub fn compileLazy(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings
     defer fs.deinit(c.lists, scratch);
     c.fs = &fs;
     c.scope = an.root;
+    const g_emit = prof.enter(h.prof, "lazy compile: emit", false);
+    defer g_emit.leave();
     const built = try c.function(f, name_text orelse f.name);
     // The stub's record becomes the code; the fresh record takes the
     // stub's empty tables and goes with its own cell, unreferenced.

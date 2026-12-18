@@ -354,11 +354,15 @@ pub fn ensureCompiled(vm: *Vm, code: *Code, func: ?*Object) Error!void {
         for (privates.items) |n| vm.meta.free(n);
         privates.deinit(vm.meta);
     }
-    var cur: ?*Env = env;
-    while (cur) |e| : (cur = e.parent) {
-        for (e.info.names) |n| if (n.len > 0 and n.unitAt(0) == '#') {
-            try privates.append(vm.meta, try vm.utf8(n, vm.meta));
-        };
+    {
+        const gp = profile.enter(vm.heap.prof, "lazy compile: private names", false);
+        defer gp.leave();
+        var cur: ?*Env = env;
+        while (cur) |e| : (cur = e.parent) {
+            for (e.info.names) |n| if (n.len > 0 and n.unitAt(0) == '#') {
+                try privates.append(vm.meta, try vm.utf8(n, vm.meta));
+            };
+        }
     }
     compiler.compileLazy(vm.meta, &vm.heap, &vm.strings, code, env, privates.items, vm.compile_scratch) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
