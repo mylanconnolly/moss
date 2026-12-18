@@ -2733,6 +2733,16 @@ not fix, each verified by reading:
   and a decision: a leaner shape for a shared buffer's pages (a run
   list or a table allocated with the object, charged to the buffer's
   account) so the bound can be the machine's, not the table's.
+- **A desktop with a web page open does not fit a 512 MB machine.**
+  The drills that run one (`browser*`, `webbar`, `webpage`, `guishell*`)
+  have 768 MB machines since 2026-12-18; at 512 MB a domain's lazy page
+  found no frame and the domain died. Nothing says so to a user: the
+  minimum machine is not written down or checked at start, and running
+  out of frames kills whichever domain touches memory next. What used
+  the frames in `guishell` (no page is open when its Pictures viewer
+  dies) was not established. Owed: that account of who holds a small
+  machine's frames, the stated minimum, and a refusal that names the
+  cause before the kill.
 - **Shared memory is charged to one account for the whole machine.**
   `ipc.shm_account` (a quarter of the machine's memory since 2026-12-18,
   128 MB before and on small machines) is the only bound on shared

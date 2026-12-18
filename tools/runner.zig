@@ -12430,7 +12430,11 @@ fn appendBaseX86(args: *std.ArrayList([]const u8), log_path: []const u8, bin: []
         // hear it say "out of memory", and that heap is 64 MB now; at
         // 512 MB the machine ran out of frames first ("no frame for a
         // .bss page") and the page died without the word (2026-12-18).
-        if (std.mem.endsWith(u8, label, "+6g")) "6G" else if (std.mem.startsWith(u8, label, "nodevm") or std.mem.startsWith(u8, label, "vmnode") or std.mem.eql(u8, label, "guest") or std.mem.startsWith(u8, label, "browser") or std.mem.startsWith(u8, label, "webbar") or std.mem.startsWith(u8, label, "webpage")) "768M" else "512M",
+        // And `guishell`: the whole desktop with Help's page open; once
+        // layout had a region of its own the Pictures viewer found no
+        // frame for a .bss page at 512 MB (x86_64, every run). A desktop
+        // with a page wants more than 512 MB of machine: ROADMAP.
+        if (std.mem.endsWith(u8, label, "+6g")) "6G" else if (std.mem.startsWith(u8, label, "nodevm") or std.mem.startsWith(u8, label, "vmnode") or std.mem.eql(u8, label, "guest") or std.mem.startsWith(u8, label, "browser") or std.mem.startsWith(u8, label, "webbar") or std.mem.startsWith(u8, label, "webpage") or std.mem.startsWith(u8, label, "guishell")) "768M" else "512M",
         "-display",
         "none",
         "-monitor",
