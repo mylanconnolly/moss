@@ -2459,18 +2459,20 @@ not fix, each verified by reading:
   rect in place would make them one. A skewed or matrix-transformed
   pinned box, or a viewport-attached background, still paints whole (a
   turned or scaled one is bounded by its ink since 2026-12-17; DESIGN,
-  "A heavy page's scroll and its forced layouts"); fixed boxes that
-  overlap one another (Reddit's header over its sidebar) keep nothing,
-  so Reddit's step still paints 37% of the view; a pinned box
+  "A heavy page's scroll and its forced layouts"); ~~fixed boxes that
+  overlap one another keep nothing~~ (2026-12-18: a keep is cut around
+  what may not be kept, and a step's rows that stay are moved however
+  much else it paints: DESIGN, "Style and layout that cost what
+  changed"); Reddit's pinned columns are translucent over what passes
+  under them, so its step still paints ~90% of the view at 500 px and
+  half at 90 px — a compositor that scrolls a layer is the way past that
+  (below); a pinned box
   inside a positioned, clipping, floated or translucent box, or under a
   focus ring or a highlight, is repainted rather than kept; a kept pin
-  still repaints its 4 px edge each step. A hover on a page with
-  `:hover` rules restyles and lays out the whole page — now only when
-  some `:hover`/`:active` rule's compound meets an element whose state
-  changed, and painted only where it changed (DESIGN, "The portal's
-  language list") — but a hover that does matter still restyles and
-  lays out everything: restyling only the elements whose match changed
-  is the rest. A scroll
+  still repaints its 4 px edge each step. ~~A hover that does matter
+  still restyles and lays out everything~~ (2026-12-18: it restyles the
+  elements whose state changed and what their rules reach, and keeps the
+  layout when only paint changed). A scroll
   container's wheel still paints the page whole. Seen while testing
   the inks, not changed: `layout.clipAncestor` clips an absolutely
   positioned box by an overflow box between it and its containing
@@ -2498,8 +2500,10 @@ not fix, each verified by reading:
   subtree whose size changed and moving what follows is the next step.
   A change a script makes (a class) is painted by damage since
   2026-12-17 (the page records whether a change paints where no box
-  says, `script.Page.taken_unseen`), but still restyles and lays out the
-  whole document. A page's fetches are one
+  says, `script.Page.taken_unseen`), and ~~still restyles and lays out
+  the whole document~~ restyles only what it can reach since 2026-12-18
+  (laying out the whole document still when it moves a box: the
+  incremental layout entry below). A page's fetches are one
   connection at a time through one serving thread: a page with several
   scripts waits for each in turn (the portal's two came after its
   579 ms document on the board). A first touch of an origin's storage
@@ -2513,11 +2517,11 @@ not fix, each verified by reading:
 
 - **Reddit's front page after the sheet cache (2026-12-17; DESIGN, "A
   heavy page's scroll and its forced layouts").** A forced layout no
-  longer re-reads its sheets (27.5 ms of 62 on the host), but its
-  cascade (~22 ms) and layout (~24 ms) are still the whole document's:
-  restyling only the elements a change can reach and laying out only
-  the subtree whose size changed are the next step, on the board about
-  280 ms a forced layout. Not seen on the host, for the board's next
+  longer re-reads its sheets (27.5 ms of 62 on the host), ~~but its
+  cascade (~22 ms) and layout (~24 ms) are still the whole document's~~
+  (2026-12-18: the cascade is what the changes reach, and the layout is
+  kept when nothing moves; the layout of a change that moves a box is
+  still the whole document's — the next entry). Not seen on the host, for the board's next
   log to say: what the "3 relayouts between steps" were (`webpage: that
   scroll's first relayout: …` — pictures arriving and the `:hover`
   restyle are the candidates; both now paint by damage but still lay
@@ -2526,6 +2530,36 @@ not fix, each verified by reading:
   layouts (1.9 s and 0.9 s on the board) was not profiled: `perf` is
   not open to this host's user (`perf_event_paranoid` 2), and the
   bindings' hot spots wait for a profile.
+- **Style and layout that cost what changed: what is left (2026-12-18;
+  DESIGN of that name).** Ranked by what the board pays.
+  1. *The incremental layout* (the brief's step 4, designed, not built):
+     a change that moves one box lays out the whole document (the heavy
+     fixture's leaf padding, 9.7 ms on the host of a 25 ms forced layout
+     before; Reddit's layouts, 241 ms of its load's 432). The design is a
+     copying walk: a subtree whose element, styles, available size and
+     floats are unchanged is copied from the old layout, translated. It
+     needs the old layout kept while the new one is built (the arena
+     holds one), dirty bits from `style.restyle`'s `changed`, the
+     intrinsic-size caches carried over, and relayout boundaries.
+  2. *Broad restyles on Reddit*: a shadow sheet that joins a tree whose
+     host is near the root restyles that whole tree; a `:has()` anchor
+     near the root restyles its subtree; a batch of more than 512
+     changes is everything; insertions under a parent with a structural
+     pseudo-class restyle every child (each is counted and named in
+     `webpage: its forced layouts` and webshot's WEBSHOT_WHY). Finer:
+     key a shadow sheet's rules by what they can match, carry
+     `:nth-child` direction, raise the log's bound.
+  3. *A compositor that scrolls a layer*: the page hands over a surface
+     taller than the view (or its pinned boxes as layers) and the
+     compositor moves it, so a step costs only the band that came in —
+     the way past Reddit's translucent pinned columns, which no keep can
+     cover. A larger design: the window, the compositor and the page's
+     surface contract change.
+  4. *What the board must confirm*: the `webpage: its forced layouts:
+     … restyled N of M elements, K kept their layout` lines, `webpage:
+     scrolled … moved N` (was "0 px kept"), and the browser drill's
+     `-Dweb-check` run on hardware (it ran under QEMU: 40 compared, 0
+     mismatched).
 - **A desktop that runs out of frames (2026-12-17).** The x86_64
   browser drill's machine (512 MB, 413 usable, 277 free after boot)
   ran out of physical frames with three slow downloads, two tabs and a

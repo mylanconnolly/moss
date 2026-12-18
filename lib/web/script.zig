@@ -3696,22 +3696,28 @@ pub const Page = struct {
         if (p.cur != 0) return;
         if (node != dom.document_id and node < p.doc.nodes.len and !p.doc.isConnected(node)) return;
         // The record a host's restyle reads (`web.invalidate`).
-        var rec: invalidate.Change = .{ .node = node, .child = child, .next = if (next) |nx| nx else 0, .next_known = next != null, .kind = switch (kind) {
-            .attribute, .attribute_removed => .attribute,
-            .inserted => .inserted,
-            .removed => .removed,
-            .text => .text,
-            .focus => .focus,
-            .shadow_root => .shadow_root,
-            .defined => .defined,
-            .value => .value,
-            .checked => .checked,
-            // A sheet's change is read through the sheets (the host's
-            // list changes, and everything restyles); a document's title
-            // shows nowhere in it; reclaimed nodes were not in it.
-            .sheet, .title, .reclaim => .title,
-            .none, .form_reset, .document => .other,
-        } };
+        var rec: invalidate.Change = .{
+            .node = node,
+            .child = child,
+            .next = if (next) |nx| nx else 0,
+            .next_known = next != null,
+            .kind = switch (kind) {
+                .attribute, .attribute_removed => .attribute,
+                .inserted => .inserted,
+                .removed => .removed,
+                .text => .text,
+                .focus => .focus,
+                .shadow_root => .shadow_root,
+                .defined => .defined,
+                .value => .value,
+                .checked => .checked,
+                // A sheet's change is read through the sheets (the host's
+                // list changes, and everything restyles); a document's title
+                // shows nowhere in it; reclaimed nodes were not in it.
+                .sheet, .title, .reclaim => .title,
+                .none, .form_reset, .document => .other,
+            },
+        };
         if (kind == .attribute or kind == .attribute_removed) {
             rec.setName(name);
             rec.keys = pkeys;

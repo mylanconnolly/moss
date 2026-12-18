@@ -14,7 +14,9 @@
 //! came into view and what does not move with the page, skipping the
 //! boxes `cull` finds wholly outside what it paints, and `damage` finds
 //! where two layouts of one document differ, so a restyle or an animation
-//! frame paints only that; `fonts` sets the text in real faces with fallback;
+//! frame paints only that, and `invalidate` says which elements a change
+//! can restyle and whether it can move a box; `fonts` sets the text in
+//! real faces with fallback;
 //! `https_first` decides which `http://` navigations a browser tries
 //! over https first; `keys` makes a key event word a `KeyboardEvent`'s
 //! key, code and modifiers.

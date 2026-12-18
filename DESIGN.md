@@ -23787,6 +23787,203 @@ a property of the field at rest, which any field with a long value can
 use. And the first wish for suggestions — refilter the file per key —
 is the shape that does not survive a long history; the file is read
 once and the window keeps the rows.
+### Style and layout that cost what changed (as built, 2026-12-18)
+
+The board's log on Reddit's front page (build d1d8d62) after the sheet
+cache: every forced layout restyled and laid out the whole document,
+150-700 ms each (`its forced layouts: … styles 1588, layout 959`); a
+`<script>` inserted into `<head>` cost a full relayout; a `:hover` change
+under a still pointer during a scroll relaid everything; and a scroll
+step kept 0 px and painted 70-100% of the view (`whole: most`, `painted
+whole (by size 1)`). Four changes, each checked against the result from
+scratch.
+
+*Changes are records.* `script.Page.touchAt` already counted every
+mutation of the laid-out document; it now also logs a record of it
+(`web.invalidate.Change`): the element and attribute name, and for
+`class` and `id` a 256-bit filter of the tokens the change added or took
+away (`invalidate.tokenChange`); the node an insertion or removal moved
+and, for a removal, the sibling after it; the old and new focus. Up to
+512 are kept between a host's restyles (`Page.takenChanges`; more is
+"everything"). The host adds its own records for `:hover` and `:active`
+(`restyleState`) and merges the scripts' if they changed the document
+since (`withScriptChanges`), so the styles never fall behind it.
+
+*What the sheets depend on* (`invalidate.Deps`, built with the bucketed
+rules, `style.Cascade`, once per list of sheets): for every class, id,
+attribute, tag and state pseudo-class a selector names, where it stands
+relative to the subject — in the subject's compound (`subj`: the element
+restyles), left of a descendant or child combinator (`desc`: its
+subtree), left of a sibling combinator (`sib`: what follows it;
+`sibdesc`: and below those) — with the keys inside `:is()`/`:not()`
+taking the outer compound's place and every place left of their own
+subject. Structural pseudo-classes, `:empty`, the attribute-driven form
+states (`:checked`, `:disabled`, `:placeholder-shown`, `:link`, `:lang`)
+and `content: attr()` are flags of their own. A `:has()` is an *anchor*:
+its compound's other simple selectors, its place, and its argument; a
+change at E asks every anchor at E and its ancestors (and their earlier
+siblings, when an argument looks at siblings) whether the element meets
+the compound, and an insertion or removal only when the moved subtree
+(or its parent) meets the argument's subject.
+
+*Marking* (`invalidate.mark`): a byte per node (`style.Mark`: self,
+subtree, gone) and a `Plan` — the broadest fallback taken and why, the
+highest subtree marked (depth and cause), whether some change moves a
+box whatever the styles say, and the inserted elements whose own
+`display` decides that. An insertion or removal of an element restyles
+the moved subtree, what follows it when the sheets have a sibling
+combinator (its subtree too when a descendant combinator follows one),
+every child when a structural pseudo-class is used, the parent for
+`:empty`, and `dir=auto` ancestors; text only the last two. A new list
+of sheets is compared with the old by the sheet cache's entry serials
+(`Cache.serials`): a shadow tree's sheet that came or went restyles that
+tree, its host and what is slotted into it; an entry filtered again
+because a key a dropped rule waited for appeared (`Cache.appeared`)
+restyles the elements with that key in the subtrees the changes touched,
+as the new rules place it; a document-level sheet that came or went
+restyles everything.
+
+*Changes that cannot matter cost nothing.* An attribute no selector names
+that the layout does not read (`aria-*`, `data-*`, `role`, a framework's
+own; `invalidate.layout_attrs` lists what the layout reads), a comment,
+a node inserted where nothing shows (`invalidate.rendered`: outside the
+flat tree or under `display: none` — a `script` into `<head>`), text
+there, an inserted element whose own style is `display: none`: the node
+is cascaded (new nodes always are, so `getComputedStyle` reads right) and
+nothing is laid out or painted.
+
+*The restyle* (`style.restyle`): the flat tree in order, each node's
+ancestor filter and tree kept (`Cascader.enter`, cheap), a node cascaded
+(`Cascader.cascadeNode`, the one `compute` uses) when it is marked, new
+or never reached, or its parent's style came out different. A style
+equal to the old one (`style.computedEql`, field by field, slices and
+custom-property scopes by what they hold) keeps the old pointer, so its
+children are not visited: inheritance is all a child takes from its
+parent. The root's font size changing cascades everything after it
+(`rem`); a `display: contents` node passes its parent's change on (the
+blockification of its children reads the box-generating ancestor).
+Nothing marked and no node new: the old styles stand as they are. The
+pass interns equal styles as `compute` does, which stands for the
+sibling style-sharing cache.
+
+*Keeping the layout (the part of step 4 built).* When the plan asks for
+no relayout and every style that changed differs only in what paints
+(`invalidate.paint_fields` — colours, backgrounds, borders' colours,
+outlines, opacity, visibility, the transform list, radii, masks,
+transitions; a test holds the list against layout.zig), the layout
+stays: `layout.restyleBoxes` gives each box the style its element,
+generated box or anonymous parent now has (and a box no tree walk
+reaches the one a layout from scratch would give it), and the screen is
+painted by damage as before. A box whose style is a copy the layout made
+(the viewport's overflow) or an anonymous table part under a changed
+parent makes it lay out again.
+
+*Memory (the page domain).* The base styles of a whole restyle and its
+cascade live at the bottom of the layout arena (`style_mark`) as before;
+incremental restyles and a cascade rebuilt for a new list of sheets live
+in an arena over the document heap (`overlay`), freed with the layout
+arena (a whole restyle, a resize, a navigation — the navigation's reset
+of the document heap took it first: a free into a reset heap was a
+fault the drill caught). Past 4 MB the next restyle is whole. A reading
+of the sheets that parses parses below the layout that stands
+(`parse_mark`) so a restyle can start from it, unless fewer than 8 MB
+are free there (then the layout goes first, as before).
+
+*The check.* `WEBSHOT_CHECKINC=1` (webshot) and `-Dweb-check` (the page
+domain, a build option for a drill run) compare every incremental
+restyle with a cascade from scratch node for node, and its layout (kept
+or made) with one from scratch box for box (`layout.firstDifference`:
+the first box that differs, with both geometries and colours). Reddit's
+host loop: 13 layouts, 0 mismatched; the browser drill: 20 and 20, 0;
+the reftests changed twelve ways each (a test: a class a rule names, the
+hover, an element removed, one inserted): 1,252 restyles, 904 kept
+layouts, 0.
+
+*Scrolling keeps its rows.* "by size" in the board's scroll line was
+`whole_jump + whole_most`: steps of a view or more, or steps whose rects
+came to three quarters of the view, which `scrollTo` then painted whole.
+A 500 px step in a 902 px view with Reddit's fixed header and pinned
+columns always did. Now a step is painted whole only when every pixel
+needs paint; the rows that stay are moved and the rects painted (each
+walk cut short by the inks); the rects are joined only when that costs
+at most 4 rows (the loose join had made band, header and columns one
+rect over the moved rows); and a pin's keep is cut around what may not be
+kept (a fixed box's ink over a sticky one, a highlight, a moving rect)
+instead of dropped (`Pieces`). `scroll.Result.moved` and the page's
+`webpage: scrolled … moved N` say what a step took from the frame shown.
+
+**Measured** (host, ReleaseSafe, 1920x902; before is everything from
+scratch, `WEBSHOT_NOINC=1`, or the build before for the scroll):
+
+| the standing heavy fixture (`zig build perf`) | before | after |
+|---|---|---|
+| a class on a leaf (a colour) | 25.9 ms | 0.42 ms, layout kept |
+| a class on a leaf (its padding) | 24.9 ms | 9.7 ms: 1 element, 4,990 boxes laid out |
+| a class on `<html>` (`html.dark body`) | 24.4 ms | 18.1 ms: 2,863 elements, layout kept |
+| a `<script>` into `<head>` | 28.8 ms | 0.55 ms |
+| one item appended to a list of 500 | 25.0 ms | 13.3 ms: 503 elements (`:last-child`, `span + span`) |
+| an attribute no rule names | 24.2 ms | 0.005 ms |
+| the pointer to the next feed item | 24.5 ms | 0.65 ms: 38 elements, layout kept |
+| the load's 20 forced layouts (class toggled, `offsetHeight` read) | 557 ms (styles 348) | 219 ms (styles 24) |
+| a 20-step scroll, 100 px steps | 1.09 ms, 212,963 px painted | 0.94 ms, 213,232 px painted, 1,255,088 moved, 263,520 kept |
+
+| Reddit's front page (the host loop, from the cache) | before | after |
+|---|---|---|
+| the load's 13 forced layouts | 618 ms (styles 256, layout 312) | 432 ms (styles 125, layout 241) |
+| elements cascaded | 13 whole cascades | 6,259 of 21,649 (2 whole) |
+| a 500 px scroll step | 1,731,840 px, painted whole ("most") | 1,569,048 px in 5 rects, 162,792 moved |
+| a 90 px scroll step | 939,574 px in 4 rects | 909,174 px in 5 rects, 822,665 moved |
+
+(The host's numbers wander by a third between runs on a loaded machine;
+the counts do not.)
+
+*What is still broad, and how often* (Reddit's load): a new component's
+shadow sheet restyles its tree, and Reddit's app shell is a host near
+the root (two of the thirteen cascaded nearly everything for it); a
+`:has()` whose anchor compound meets an ancestor near the root restyles
+that anchor's subtree; one batch of
+more than 512 changes; insertions under a parent with a structural
+pseudo-class restyle every child (the fixture's list of 500). And the
+layout: any change that moves a box lays out the whole document.
+
+**Step 4, the incremental layout: designed, not built.** The choice is a
+per-subtree cache, not patching the flat `boxes` list: a full walk of
+the box tree that, at a box whose element, styles and available size
+(and the float context it enters) are what they were in the last layout,
+copies that subtree's boxes, lines and fragments from the old layout
+with their positions translated, instead of laying them out. Patching
+the list in place means every index in the layout (children, lines'
+fragment ranges, absolutes, floats, column pieces, the observers' and
+the damage snapshot's box ids) shifting; the copying walk keeps each
+pass a fresh, consistent list and is O(dirty) in real work, since a
+copied subtree costs its size in copies, not in measuring text. What it
+needs, and what made it the next round's rather than this one's: dirty
+bits per element from the restyle (`style.restyle`'s `changed` and the
+plan's structural changes, already there), the old layout kept while
+the new one is built (the page's arena holds one: the old must move to
+the overlay or the region split in two), keys for a subtree's inputs
+(the containing block's width, a definite height, the floats intruding
+into it — a block formatting context root has none), and the
+intrinsic-size caches (`preferred_widths`) carried over for clean boxes.
+What it leaves on the table: a change high in the tree (a class on
+`<html>` that moves a box) still lays out everything below it; a flex or
+grid container with one changed item lays out all its items (their
+sizes are each other's); the walk itself stays O(boxes) in visits.
+Relayout boundaries (a box of fixed size, `contain: size`) bound how far
+"a child needs layout" climbs; without them a size change climbs to the
+root and the cache is what keeps the siblings cheap.
+
+*Lessons.*
+- The cheapest restyle is the one a record proves unneeded: most of a
+  framework's attribute writes on Reddit name nothing a sheet asks about
+  (232 of 312 changes in one batch asked nothing).
+- Equality must be of values, not of where they are: two passes of the
+  cascade intern into lists of their own, so a style compared by pointer
+  is never equal and the cutoff never stops.
+- A check against the result from scratch finds what reasoning does not:
+  a box no tree walk reaches still has a style a scan by index reads.
+- "By size" read as a property of the step; it was a heuristic (three
+  quarters) that a page's pinned boxes alone could meet.
 
 ## Distribution: the fabric
 

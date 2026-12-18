@@ -67,6 +67,15 @@
 //! WEBSHOT_CHECKCACHE=1 checks each layout from the kept sheets box for
 //! box against one from sheets read afresh. The scroll bench names the
 //! box that makes every step whole, when one does.
+//!
+//! A script's layouts restyle only what its changes can reach
+//! (`web.invalidate`, `style.restyle`) and keep the layout when nothing
+//! moves a box (`layout.restyleBoxes`), as the page domain does;
+//! WEBSHOT_NOINC=1 restyles and lays out everything each time (as before
+//! 2026-12-18), WEBSHOT_CHECKINC=1 checks every one node for node and box
+//! for box against a cascade and a layout from scratch. WEBSHOT_PERF=1
+//! times the scenarios of a page with a `perf` object
+//! (tools/testdata/web/perf/heavy.html; `zig build perf`).
 const std = @import("std");
 const mosslib = @import("mosslib");
 const web = mosslib.web;

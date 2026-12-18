@@ -854,14 +854,14 @@ fn keysFlags(entries: []const KeyEntry, b: KeyBloom) u8 {
 /// new styles, `layout.restyleBoxes`). Checked against layout.zig by
 /// the test below: none of them is named there.
 pub const paint_fields = [_][]const u8{
-    "color",               "placeholder_color",  "background_color",  "background_image",    "background_base",
-    "background_position", "background_size",    "background_repeat", "background_attachment", "border_color",
-    "outline_width",       "outline_style",      "outline_color",     "outline_offset",      "text_decoration",
-    "z_index",             "object_fit",         "column_rule_width", "column_rule_style",   "column_rule_color",
-    "fill",                "transform_origin",   "transform_fns",     "clip_path",           "opacity",
-    "visibility",          "cursor",             "mask_image",        "mask_base",           "mask_position",
-    "mask_size",           "mask_repeat",        "border_radius",     "transition_property", "transition_none",
-    "transition_duration", "transition_delay",   "transition_timing", "customs",
+    "color",               "placeholder_color", "background_color",  "background_image",      "background_base",
+    "background_position", "background_size",   "background_repeat", "background_attachment", "border_color",
+    "outline_width",       "outline_style",     "outline_color",     "outline_offset",        "text_decoration",
+    "z_index",             "object_fit",        "column_rule_width", "column_rule_style",     "column_rule_color",
+    "fill",                "transform_origin",  "transform_fns",     "clip_path",             "opacity",
+    "visibility",          "cursor",            "mask_image",        "mask_base",             "mask_position",
+    "mask_size",           "mask_repeat",       "border_radius",     "transition_property",   "transition_none",
+    "transition_duration", "transition_delay",  "transition_timing", "customs",
 };
 
 /// The first node of `changed` (whose style `style.restyle` changed from
