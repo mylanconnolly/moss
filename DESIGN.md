@@ -24593,6 +24593,113 @@ they are touched" is about.
 - One set of constants for the page's heaps and its host stand-ins: a
   page that fits the runner fits the domain.
 
+### Streams, attribute nodes, and the platform's larger APIs on first touch (as built, 2026-12-17)
+
+The board's serial log on two big sites named two interfaces the
+engine did not have: `ReferenceError: ReadableStream is not defined`
+(and `TransformStream`), from a Next.js bootstrap that feeds the
+server's payload through `new ReadableStream({start(c){…}})`, and
+`Attr is not defined`. Both are large, and the prelude is paid by every
+page, so both arrive the same new way.
+
+*Chunks installed on first touch* (`lib/web/script_lazy.zig`). A chunk
+is a script whose completion value is `function (g) {…}`: called with
+the global, it defines its interfaces and returns what the rest of the
+platform needs from it. The prelude puts a getter on the global for
+each name a chunk defines (`lazyGlobal`), a stand-in on a prototype for
+each method (`lazyMethod`, `lazyGetter`); the first read runs the chunk
+through the native `__lazy(i)` in the realm that asked, the chunk
+replaces the getters with the real values, and every later read is a
+plain property. `typeof ReadableStream` is a read, so feature tests see
+`function`. A page that never names a stream or an attribute node pays
+nothing for them: the prelude's own cost did not move (6 ms of a 7 ms
+setup on the host, before and after). The first use logs `script: the
+streams chunk installed on first use: N ms, K KB`.
+
+*The Streams Standard* (`lib/web/script_streams.zig`, 1,527 lines of
+JavaScript written from the specification's algorithms, each abstract
+operation under its own name with its section): `ReadableStream` with
+default and BYOB readers, byte streams, `tee`, `pipeTo`, `pipeThrough`,
+async iteration and `ReadableStream.from`; `WritableStream` and its
+writer; `TransformStream`; both queuing strategies; `TextEncoderStream`
+and `TextDecoderStream` (a UTF-8 sequence split across chunks is held
+over); `CompressionStream` and `DecompressionStream` over std's flate
+(the inflate the PNG and WOFF decoders use), through a native that takes
+the whole input and gives the whole output (`__flate`; not incremental:
+the transform gathers its chunks and answers at `flush`). Internal state
+is in WeakMaps under the specification's slot names; nothing shows on an
+instance. Promises the specification marks handled are, so the page's
+unhandled-rejection log hears no stream internals. Not built: transferring
+a stream through `postMessage`.
+
+*The platform on streams.* `Headers`/`Request`/`Response`/`fetch` were
+rewritten as Fetch §5 has them. A body is kept as given (a string, the
+network's byte string, bytes, a Blob, `URLSearchParams`, `FormData`, a
+stream) and read once; `text`, `json`, `arrayBuffer`, `bytes`, `blob`
+and `formData` read it whole, `body` is a ReadableStream of its bytes
+made on first ask, and once a script holds that stream the other
+readers read through it (so `bodyUsed` and "already read" are the
+stream's being disturbed). `new Response(stream)`, `clone()` (a tee),
+`Request.body`, `Blob.stream()` work. `fetch` is now the prelude's over
+a native that answers a record (`__fetch`: status, final URL, whether a
+redirect led there, content type, the body as a byte string of one unit
+per byte, which `__utf8` decodes and `__u8` makes a Uint8Array); a
+fetch's response is a real `Response`, `instanceof` holds, and a signal
+already aborted rejects with its reason. The network's body still arrives
+whole underneath (the page's channel carries a resource at a time): the
+stream gives it as one chunk. `TextDecoder.decode` is the engine's
+decoder now (`__utf8`, fast, with `fatal`), not a loop in JavaScript.
+An `AbortSignal`'s default reasons are DOMExceptions (`AbortError`,
+`TimeoutError`). WPT's `streams/` directory is not in the fetched tree
+(`tools/fetch-wpt.sh testharness` does not take it), so the streams have
+host tests and no floor yet.
+
+*Attribute nodes* (DOM §4.9). An element keeps its attributes as
+records, not nodes, so an `Attr` is an object naming its element and
+qualified name, made once per pair (so `getAttributeNode(n)` is the same
+object each time); one whose attribute was removed is detached with the
+last value it had, and one `createAttribute` made holds its own value
+until `setAttributeNode` binds it (`InUseAttributeError` if another
+element has it). `element.attributes` is a live `NamedNodeMap`: a Proxy
+over an object of that prototype whose indexed properties (enumerable)
+and named properties (not enumerable, shadowed by the prototype's
+members, only all-lowercase ones on an HTML element) read the element as
+it is now, as WebIDL's legacy platform objects do. `getAttributeNode(NS)`,
+`setAttributeNode(NS)`, `removeAttributeNode`, `createAttribute(NS)`,
+the map's `item`/`getNamedItem(NS)`/`setNamedItem(NS)`/
+`removeNamedItem(NS)` and iteration are there; `__attrs(el)` is the
+native listing an element's attributes with prefix and namespace (the
+XMLSerializer reads it too, and now writes `xlink:href`, not `href`).
+`setAttribute`/`toggleAttribute` refuse an invalid name with
+`InvalidCharacterError` under DOM's relaxed rule (whatwg/dom#1079: no
+white space, NUL, `/`, `=` or `>` — `@click` stays a name). What the
+WPT attribute files still fail is attributes *in a namespace*: the
+store matches by local name and `setAttributeNS` with a namespace is
+refused, which is most of `attributes.html` and all of
+`namespaced-attribute-mutations.html`.
+
+*Two known faults closed on the way.* `querySelector(':scope > a')` was
+null: `:scope` parsed as a state nothing matches. It is the element the
+query, `matches` or `closest` was made on (`selectors.scope_element`,
+set around the match), and `:root` where there is none (a style sheet, a
+document's query). `CSS.supports()` answered false to everything: it is
+`__cssSupports`, the style parser's own `@supports` evaluation, which
+now also takes shorthands (a declaration is supported when it survives
+`expand`), `!important`, `selector()`, `not` inside a group, and the
+condition text wrapped in parentheses when it does not parse bare;
+`CSS.escape` is CSSOM §2.1.1's serialization.
+
+The WPT floors moved: dom/nodes 5,314 to 5,379, dom/collections 15 to
+18, custom-elements 2,725 to 2,759, shadow-dom 8,370 to 8,371, global
+attributes 72 to 73, domparsing 230 to 231.
+
+*Lessons.*
+- A missing interface on a real page is a ReferenceError the page
+  catches; the size of the fix is no reason to make every page carry it.
+  An API that most pages never touch belongs in a chunk.
+- A platform object made of a Proxy keeps WebIDL's legacy rules in one
+  place (the traps), where a snapshot array cannot be live.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

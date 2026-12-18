@@ -21,6 +21,25 @@ pub const source =
     \\  var g = window;
     \\  var def = function (o, k, v) { Object.defineProperty(o, k, { value: v, writable: true, configurable: true, enumerable: false }); };
     \\  var miss = function (k) { return typeof g[k] === 'undefined'; };
+    \\  // The larger APIs (`script_lazy.zig`) come in on first touch: a
+    \\  // getter on the global for each name a chunk defines, a stand-in on
+    \\  // a prototype for each method, and the first use runs the chunk
+    \\  // once in this realm (`__lazy`), which puts the real ones in place.
+    \\  var lz = [];
+    \\  var lazy = function (i) { if (lz[i] === undefined) { lz[i] = null; lz[i] = __lazy(i)(g) || {}; } return lz[i]; };
+    \\  var lazyGlobal = function (i, names) { names.forEach(function (n) { if (!miss(n)) return; Object.defineProperty(g, n, { configurable: true, enumerable: false, get: function () { lazy(i); var d = Object.getOwnPropertyDescriptor(g, n); return d && 'value' in d ? d.value : undefined; }, set: function (v) { def(g, n, v); } }); }); };
+    \\  var lazyMethod = function (i, P, names) { names.forEach(function (k) { if (k in P) return; var stub = function () { lazy(i); var f = P[k]; if (f === stub) throw new TypeError(k + ' is not available'); return f.apply(this, arguments); }; def(P, k, stub); }); };
+    \\  var lazyGetter = function (i, P, k) { if (k in P) return; var stub = function () { lazy(i); var d = Object.getOwnPropertyDescriptor(P, k); if (!d || d.get === stub) throw new TypeError(k + ' is not available'); return d.get.call(this); }; Object.defineProperty(P, k, { configurable: true, enumerable: true, get: stub }); };
+    \\  // Attribute nodes and NamedNodeMap (chunk 1).
+    \\  lazyGlobal(1, ['Attr', 'NamedNodeMap']);
+    \\  lazyGetter(1, Element.prototype, 'attributes');
+    \\  lazyMethod(1, Element.prototype, ['getAttributeNode', 'getAttributeNodeNS', 'setAttributeNode', 'setAttributeNodeNS', 'removeAttributeNode']);
+    \\  lazyMethod(1, Document.prototype, ['createAttribute', 'createAttributeNS']);
+    \\  // The Streams Standard (chunk 0), and the compression streams over
+    \\  // std's flate (`__flate`), which the chunk defines when it finds these.
+    \\  def(g, '__inflate', function (u8, f) { return __u8(__flate(u8, f, false)); });
+    \\  def(g, '__deflate', function (u8, f) { return __u8(__flate(u8, f, true)); });
+    \\  lazyGlobal(0, ['ReadableStream', 'ReadableStreamDefaultReader', 'ReadableStreamDefaultController', 'ReadableStreamBYOBReader', 'ReadableByteStreamController', 'ReadableStreamBYOBRequest', 'WritableStream', 'WritableStreamDefaultWriter', 'WritableStreamDefaultController', 'TransformStream', 'TransformStreamDefaultController', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'TextEncoderStream', 'TextDecoderStream', 'CompressionStream', 'DecompressionStream']);
     \\  // performance: a monotonic clock from the page's start.
     \\  if (miss('performance')) {
     \\    var t0 = __perfNow();
@@ -106,8 +125,10 @@ pub const source =
     \\    var TE = function TextEncoder() { this.encoding = 'utf-8'; };
     \\    TE.prototype.encode = function (s) { s = String(s === undefined ? '' : s); var out = []; for (var i = 0; i < s.length; i++) { var c = s.charCodeAt(i); if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) { var d = s.charCodeAt(i + 1); if (d >= 0xdc00 && d < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; } } if (c < 0x80) out.push(c); else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63)); else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63)); else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63)); } return new Uint8Array(out); };
     \\    TE.prototype.encodeInto = function (s, a) { var b = this.encode(s); var n = Math.min(b.length, a.length); a.set(b.subarray(0, n)); return { read: s.length, written: n }; };
-    \\    var TD = function TextDecoder(label, opts) { this.encoding = (label || 'utf-8').toLowerCase(); this.fatal = !!(opts && opts.fatal); this.ignoreBOM = !!(opts && opts.ignoreBOM); };
-    \\    TD.prototype.decode = function (buf) { if (buf === undefined) return ''; var b = buf instanceof ArrayBuffer ? new Uint8Array(buf) : (buf.buffer ? new Uint8Array(buf.buffer, buf.byteOffset || 0, buf.byteLength) : new Uint8Array(buf)); var out = '', i = 0; if (!this.ignoreBOM && b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) i = 3; while (i < b.length) { var c = b[i++]; if (c < 0x80) out += String.fromCharCode(c); else if (c < 0xe0) out += String.fromCharCode(((c & 31) << 6) | (b[i++] & 63)); else if (c < 0xf0) { out += String.fromCharCode(((c & 15) << 12) | ((b[i++] & 63) << 6) | (b[i++] & 63)); } else { var cp = ((c & 7) << 18) | ((b[i++] & 63) << 12) | ((b[i++] & 63) << 6) | (b[i++] & 63); out += String.fromCodePoint(cp); } } return out; };
+    \\    var TD = function TextDecoder(label, opts) { label = label === undefined ? 'utf-8' : String(label).trim().toLowerCase(); if (label === 'utf8' || label === 'unicode-1-1-utf-8') label = 'utf-8'; this.encoding = label; this.fatal = !!(opts && opts.fatal); this.ignoreBOM = !!(opts && opts.ignoreBOM); };
+    \\    // Decoding is the engine's (`__utf8`, Encoding §4's UTF-8 decoder):
+    \\    // a malformed sequence is U+FFFD, or a TypeError when `fatal`.
+    \\    TD.prototype.decode = function (buf) { if (buf === undefined || buf === null) return ''; var b = buf instanceof ArrayBuffer ? new Uint8Array(buf) : ArrayBuffer.isView(buf) ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : null; if (!b) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'."); if (!this.ignoreBOM && b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) b = b.subarray(3); var t = __utf8(b, this.fatal); if (t === null) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid."); return t; };
     \\    def(g, 'TextEncoder', TE); def(g, 'TextDecoder', TD);
     \\  }
     \\  // custom elements: a registry that remembers definitions.
@@ -115,27 +136,128 @@ pub const source =
     \\    var reg = {}, waits = {};
     \\    def(g, 'customElements', { define: function (n, c) { if (reg[n]) throw new Error("NotSupportedError: '" + n + "' has already been defined"); reg[n] = c; if (waits[n]) { waits[n].forEach(function (r) { r(c); }); delete waits[n]; } }, get: function (n) { return reg[n]; }, getName: function (c) { for (var k in reg) if (reg[k] === c) return k; return null; }, whenDefined: function (n) { if (reg[n]) return Promise.resolve(reg[n]); return new Promise(function (r) { (waits[n] = waits[n] || []).push(r); }); }, upgrade: function () {} });
     \\  }
-    \\  // Headers, Request, Response for scripts that build them.
+    \\  // Headers, Request, Response and fetch (Fetch §5, §6). A body is kept
+    \\  // as it was given — a string, a byte string from the network, bytes,
+    \\  // a Blob, a URLSearchParams, FormData or a ReadableStream — and read
+    \\  // once: `text()`, `json()`, `arrayBuffer()`, `bytes()`, `blob()` and
+    \\  // `formData()` read it whole; `body` is a ReadableStream of its bytes
+    \\  // (made on first ask, from the streams chunk), and once a script has
+    \\  // that stream the other readers read through it. The network's body
+    \\  // arrives whole underneath (the page's channel carries a resource at
+    \\  // a time); the stream gives it as one chunk.
     \\  if (miss('Headers')) {
-    \\    var H = function Headers(init) { this._m = []; if (init instanceof H) init._m.forEach(function (e) { this.append(e[0], e[1]); }, this); else if (Array.isArray(init)) init.forEach(function (e) { this.append(e[0], e[1]); }, this); else if (init && typeof init === 'object') for (var k in init) this.append(k, init[k]); };
-    \\    H.prototype = { constructor: H, append: function (k, v) { k = String(k).toLowerCase(); v = String(v).trim(); for (var i = 0; i < this._m.length; i++) if (this._m[i][0] === k) { this._m[i][1] += ', ' + v; return; } this._m.push([k, v]); }, set: function (k, v) { this['delete'](k); this._m.push([String(k).toLowerCase(), String(v).trim()]); }, get: function (k) { k = String(k).toLowerCase(); for (var i = 0; i < this._m.length; i++) if (this._m[i][0] === k) return this._m[i][1]; return null; }, has: function (k) { return this.get(k) !== null; }, 'delete': function (k) { k = String(k).toLowerCase(); this._m = this._m.filter(function (e) { return e[0] !== k; }); }, forEach: function (f, t) { this._m.forEach(function (e) { f.call(t, e[1], e[0], this); }, this); }, keys: function () { return this._m.map(function (e) { return e[0]; })[Symbol.iterator](); }, values: function () { return this._m.map(function (e) { return e[1]; })[Symbol.iterator](); }, entries: function () { return this._m.map(function (e) { return [e[0], e[1]]; })[Symbol.iterator](); }, getSetCookie: function () { return []; } };
+    \\    var H = function Headers(init) { this._m = []; if (init instanceof H) init._m.forEach(function (e) { this.append(e[0], e[1]); }, this); else if (init && typeof init[Symbol.iterator] === 'function') { for (var e of init) { e = Array.from(e); if (e.length !== 2) throw new TypeError("Failed to construct 'Headers': Invalid value"); this.append(e[0], e[1]); } } else if (init && typeof init === 'object') for (var k in init) this.append(k, init[k]); };
+    \\    H.prototype = { constructor: H, append: function (k, v) { k = String(k).toLowerCase(); v = String(v).trim(); for (var i = 0; i < this._m.length; i++) if (this._m[i][0] === k) { this._m[i][1] += ', ' + v; return; } this._m.push([k, v]); }, set: function (k, v) { this['delete'](k); this._m.push([String(k).toLowerCase(), String(v).trim()]); }, get: function (k) { k = String(k).toLowerCase(); for (var i = 0; i < this._m.length; i++) if (this._m[i][0] === k) return this._m[i][1]; return null; }, has: function (k) { return this.get(k) !== null; }, 'delete': function (k) { k = String(k).toLowerCase(); this._m = this._m.filter(function (e) { return e[0] !== k; }); }, forEach: function (f, t) { this._m.slice().sort(function (a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0; }).forEach(function (e) { f.call(t, e[1], e[0], this); }, this); }, keys: function () { return this._s().map(function (e) { return e[0]; })[Symbol.iterator](); }, values: function () { return this._s().map(function (e) { return e[1]; })[Symbol.iterator](); }, entries: function () { return this._s().map(function (e) { return [e[0], e[1]]; })[Symbol.iterator](); }, getSetCookie: function () { return []; }, _s: function () { return this._m.slice().sort(function (a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0; }); } };
     \\    H.prototype[Symbol.iterator] = H.prototype.entries;
+    \\    Object.defineProperty(H.prototype, Symbol.toStringTag, { value: 'Headers', configurable: true });
     \\    def(g, 'Headers', H);
-    \\    var Rq = function Request(input, init) { init = init || {}; this.url = input instanceof Rq ? input.url : String(input); this.method = (init.method || (input instanceof Rq ? input.method : 'GET')).toUpperCase(); this.headers = new H(init.headers || (input instanceof Rq ? input.headers : undefined)); this.body = init.body === undefined ? null : init.body; this.credentials = init.credentials || 'same-origin'; this.mode = init.mode || 'cors'; this.signal = init.signal || null; this.cache = init.cache || 'default'; this.redirect = init.redirect || 'follow'; this.referrer = 'about:client'; this.bodyUsed = false; };
-    \\    Rq.prototype.clone = function () { return new Rq(this); };
-    \\    Rq.prototype.text = function () { return Promise.resolve(this.body === null ? '' : String(this.body)); };
-    \\    Rq.prototype.json = function () { return this.text().then(JSON.parse); };
+    \\    var bodies = new WeakMap();
+    \\    var enc = function (s) { return new g.TextEncoder().encode(s); };
+    \\    var isStream = function (b) { return b && typeof g.ReadableStream === 'function' && b instanceof g.ReadableStream; };
+    \\    // A body's bytes, read now from anything but a stream.
+    \\    var bytesNow = function (b) {
+    \\      if (b === null) return new Uint8Array(0);
+    \\      if (b.bin !== undefined) return __u8(b.bin);
+    \\      if (typeof b === 'string') return enc(b);
+    \\      if (b instanceof ArrayBuffer) return new Uint8Array(b.slice(0));
+    \\      if (ArrayBuffer.isView(b)) return new Uint8Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
+    \\      if (g.Blob && b instanceof g.Blob) return enc(b._p);
+    \\      return enc(String(b));
+    \\    };
+    \\    var urlencoded = function (fd) { var u = new g.URLSearchParams(); fd.forEach(function (v, k) { u.append(k, typeof v === 'string' ? v : (v && v.name) || ''); }); return u.toString(); };
+    \\    // A body as given (Fetch §5 "extract a body"), and its content type.
+    \\    var extract = function (b) {
+    \\      if (b === undefined || b === null) return { b: null, t: null };
+    \\      if (typeof b === 'string') return { b: b, t: 'text/plain;charset=UTF-8' };
+    \\      if (g.URLSearchParams && b instanceof g.URLSearchParams) return { b: b.toString(), t: 'application/x-www-form-urlencoded;charset=UTF-8' };
+    \\      if (g.FormData && b instanceof g.FormData) return { b: urlencoded(b), t: 'application/x-www-form-urlencoded;charset=UTF-8' };
+    \\      if (g.Blob && b instanceof g.Blob) return { b: b, t: b.type || null };
+    \\      if (b instanceof ArrayBuffer || ArrayBuffer.isView(b) || isStream(b)) return { b: b, t: null };
+    \\      return { b: String(b), t: 'text/plain;charset=UTF-8' };
+    \\    };
+    \\    var B = function (o) { var s = bodies.get(o); if (!s) throw new TypeError('Illegal invocation'); return s; };
+    \\    var used = function (s) { return s.used || (isStream(s.b) && lazy(0).isDisturbed(s.b)); };
+    \\    // The body's bytes, as a promise; marks it used.
+    \\    var consume = function (o) {
+    \\      var s = B(o);
+    \\      if (used(s)) return Promise.reject(new TypeError('body stream already read'));
+    \\      if (isStream(s.b) && lazy(0).isLocked(s.b)) return Promise.reject(new TypeError('body stream is locked'));
+    \\      s.used = true;
+    \\      if (isStream(s.b)) return lazy(0).readAll(s.b);
+    \\      try { return Promise.resolve(bytesNow(s.b)); } catch (e) { return Promise.reject(e); }
+    \\    };
+    \\    var Body = {
+    \\      text: function text() { var s = B(this); if (!used(s) && s.b !== null && !isStream(s.b) && (typeof s.b === 'string' || s.b.bin !== undefined)) { s.used = true; return Promise.resolve(typeof s.b === 'string' ? s.b : __utf8(s.b.bin)); } return consume(this).then(function (u) { return __utf8(u); }); },
+    \\      json: function json() { return this.text().then(function (t) { return JSON.parse(t); }); },
+    \\      arrayBuffer: function arrayBuffer() { return consume(this).then(function (u) { return u.buffer.byteLength === u.byteLength ? u.buffer : u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength); }); },
+    \\      bytes: function bytes() { return consume(this); },
+    \\      blob: function blob() { var t = this.headers.get('content-type') || ''; return this.text().then(function (x) { return new g.Blob([x], { type: t }); }); },
+    \\      formData: function formData() { var t = this.headers.get('content-type') || ''; return this.text().then(function (x) { if (t.indexOf('application/x-www-form-urlencoded') < 0) throw new TypeError("Failed to execute 'formData': only url-encoded bodies are read here"); var fd = new g.FormData(); new g.URLSearchParams(x).forEach(function (v, k) { fd.append(k, v); }); return fd; }); }
+    \\    };
+    \\    var bodyProps = function (P) {
+    \\      Object.keys(Body).forEach(function (k) { def(P, k, Body[k]); });
+    \\      Object.defineProperty(P, 'body', { configurable: true, enumerable: true, get: function () { var s = B(this); if (s.b === null) return null; if (!isStream(s.b)) { var u = s.used ? new Uint8Array(0) : bytesNow(s.b); s.b = lazy(0).fromBytes(u); if (s.used) lazy(0).readAll(s.b).catch(function () {}); } return s.b; } });
+    \\      Object.defineProperty(P, 'bodyUsed', { configurable: true, enumerable: true, get: function () { return used(B(this)); } });
+    \\    };
+    \\    var tee = function (s) { if (!isStream(s.b)) return s.b; var two = s.b.tee(); s.b = two[0]; return two[1]; };
+    \\    var Rq = function Request(input, init) {
+    \\      if (!(this instanceof Rq)) throw new TypeError("Failed to construct 'Request': Please use the 'new' operator");
+    \\      init = init || {};
+    \\      var from = input instanceof Rq ? input : null;
+    \\      this.url = from ? from.url : new g.URL(String(input), location.href).href;
+    \\      this.method = String(init.method || (from ? from.method : 'GET')).toUpperCase();
+    \\      this.headers = new H(init.headers || (from ? from.headers : undefined));
+    \\      var x = init.body !== undefined ? extract(init.body) : { b: from ? tee(B(from)) : null, t: null };
+    \\      if (x.b !== null && (this.method === 'GET' || this.method === 'HEAD')) throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
+    \\      if (x.t && !this.headers.has('content-type')) this.headers.set('content-type', x.t);
+    \\      bodies.set(this, { b: x.b, used: false });
+    \\      this.credentials = init.credentials || (from ? from.credentials : 'same-origin'); this.mode = init.mode || (from ? from.mode : 'cors'); this.cache = init.cache || 'default'; this.redirect = init.redirect || 'follow'; this.referrer = 'about:client'; this.referrerPolicy = ''; this.integrity = ''; this.keepalive = !!init.keepalive; this.destination = '';
+    \\      this.signal = init.signal || (from ? from.signal : (g.AbortController ? new g.AbortController().signal : null));
+    \\    };
+    \\    bodyProps(Rq.prototype);
+    \\    def(Rq.prototype, 'clone', function clone() { var s = B(this); if (used(s)) throw new TypeError("Failed to execute 'clone' on 'Request': Request body is already used"); return new Rq(this, { body: s.b === null ? undefined : tee(s), method: this.method }); });
+    \\    Object.defineProperty(Rq.prototype, Symbol.toStringTag, { value: 'Request', configurable: true });
     \\    def(g, 'Request', Rq);
-    \\    var Rs = function Response(body, init) { init = init || {}; this._b = body === undefined || body === null ? '' : body; this.status = init.status === undefined ? 200 : init.status; this.ok = this.status >= 200 && this.status < 300; this.statusText = init.statusText || ''; this.headers = new H(init.headers); this.type = 'default'; this.url = ''; this.redirected = false; this.bodyUsed = false; this.body = null; };
-    \\    Rs.prototype.text = function () { this.bodyUsed = true; var b = this._b; return Promise.resolve(typeof b === 'string' ? b : (b && typeof b.text === 'function') ? b.text() : String(b)); };
-    \\    Rs.prototype.json = function () { return this.text().then(function (t) { return JSON.parse(t); }); };
-    \\    Rs.prototype.arrayBuffer = function () { return this.text().then(function (t) { return new TextEncoder().encode(t).buffer; }); };
-    \\    Rs.prototype.blob = function () { return this.text().then(function (t) { return new Blob([t]); }); };
-    \\    Rs.prototype.clone = function () { return new Rs(this._b, { status: this.status, statusText: this.statusText, headers: this.headers }); };
-    \\    Rs.error = function () { var r = new Rs(null, { status: 0 }); r.type = 'error'; return r; };
-    \\    Rs.json = function (d, init) { return new Rs(JSON.stringify(d), init); };
-    \\    Rs.redirect = function (u, s) { return new Rs(null, { status: s || 302, headers: { location: String(u) } }); };
+    \\    var Rs = function Response(body, init) {
+    \\      if (!(this instanceof Rs)) throw new TypeError("Failed to construct 'Response': Please use the 'new' operator");
+    \\      init = init || {};
+    \\      var st = init.status === undefined ? 200 : init.status | 0;
+    \\      if (st < 200 || st > 599) throw new RangeError("Failed to construct 'Response': The status provided (" + st + ") is outside the range [200, 599].");
+    \\      var x = extract(body);
+    \\      if (x.b !== null && (st === 204 || st === 205 || st === 304)) throw new TypeError("Failed to construct 'Response': Response with null body status cannot have body");
+    \\      this.status = st; this.ok = st >= 200 && st < 300; this.statusText = init.statusText === undefined ? '' : String(init.statusText);
+    \\      this.headers = new H(init.headers);
+    \\      if (x.t && !this.headers.has('content-type')) this.headers.set('content-type', x.t);
+    \\      this.type = 'default'; this.url = ''; this.redirected = false;
+    \\      bodies.set(this, { b: x.b, used: false });
+    \\    };
+    \\    bodyProps(Rs.prototype);
+    \\    def(Rs.prototype, 'clone', function clone() { var s = B(this); if (used(s)) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used"); var r = Object.create(Rs.prototype); r.status = this.status; r.ok = this.ok; r.statusText = this.statusText; r.headers = new H(this.headers); r.type = this.type; r.url = this.url; r.redirected = this.redirected; bodies.set(r, { b: tee(s), used: false }); return r; });
+    \\    Object.defineProperty(Rs.prototype, Symbol.toStringTag, { value: 'Response', configurable: true });
+    \\    Rs.error = function () { var r = Object.create(Rs.prototype); r.status = 0; r.ok = false; r.statusText = ''; r.headers = new H(); r.type = 'error'; r.url = ''; r.redirected = false; bodies.set(r, { b: null, used: false }); return r; };
+    \\    Rs.json = function (d, init) { var r = new Rs(JSON.stringify(d), init); r.headers.set('content-type', 'application/json'); return r; };
+    \\    Rs.redirect = function (u, s) { s = s === undefined ? 302 : s; if ([301, 302, 303, 307, 308].indexOf(s) < 0) throw new RangeError('Invalid status code'); var r = new Rs(null, { status: s }); r.headers.set('location', new g.URL(String(u), location.href).href); return r; };
     \\    def(g, 'Response', Rs);
+    \\    var abortReason = function (sig) { return sig.reason !== undefined ? sig.reason : new DOMException('signal is aborted without reason', 'AbortError'); };
+    \\    // fetch (Fetch §5.6): the request goes out through the page host now
+    \\    // (`__fetch`); a signal aborted before then rejects with its reason.
+    \\    def(g, 'fetch', function fetch(input, init) {
+    \\      return new Promise(function (resolve, reject) {
+    \\        var rq = new Rq(input, init);
+    \\        if (rq.signal && rq.signal.aborted) { reject(abortReason(rq.signal)); return; }
+    \\        var s = B(rq), body;
+    \\        if (s.b === null) body = undefined;
+    \\        else if (typeof s.b === 'string') body = s.b;
+    \\        else if (isStream(s.b)) { reject(new TypeError('fetch: a stream as a request body is not sent from this page')); return; }
+    \\        else body = __utf8(bytesNow(s.b));
+    \\        var r = __fetch(rq.url, rq.method, body);
+    \\        var res = Object.create(Rs.prototype);
+    \\        res.status = r.status; res.ok = r.status >= 200 && r.status < 300; res.statusText = r.statusText; res.headers = new H(r.type ? { 'content-type': r.type } : undefined);
+    \\        res.type = 'basic'; res.url = r.url; res.redirected = r.redirected;
+    \\        bodies.set(res, { b: rq.method === 'HEAD' || r.status === 204 || r.status === 304 ? null : { bin: r.bytes }, used: false });
+    \\        resolve(res);
+    \\      });
+    \\    });
     \\  }
     \\  if (miss('AbortController')) {
     \\    // An AbortSignal is an EventTarget (GitHub's fetch helper calls
@@ -148,10 +270,10 @@ pub const source =
     \\    AS.prototype.constructor = AS;
     \\    if (!hasET) { AS.prototype.addEventListener = function (t, f) { if (t === 'abort') this._l.push(f); }; AS.prototype.removeEventListener = function (t, f) { this._l = this._l.filter(function (x) { return x !== f; }); }; AS.prototype.dispatchEvent = function (ev) { var ls = this._l.slice(); for (var i = 0; i < ls.length; i++) ls[i].call(this, ev); return true; }; }
     \\    AS.prototype.throwIfAborted = function () { if (this.aborted) throw this.reason; };
-    \\    AS.abort = function (r) { var s = new AS(); s.aborted = true; s.reason = r === undefined ? new Error('AbortError') : r; return s; };
-    \\    AS.timeout = function (ms) { var s = new AS(); setTimeout(function () { s._fire(new Error('TimeoutError')); }, ms); return s; };
+    \\    AS.abort = function (r) { var s = new AS(); s.aborted = true; s.reason = r === undefined ? new DOMException('signal is aborted without reason', 'AbortError') : r; return s; };
+    \\    AS.timeout = function (ms) { var s = new AS(); setTimeout(function () { s._fire(new DOMException('signal timed out', 'TimeoutError')); }, ms); return s; };
     \\    AS.any = function (sigs) { var s = new AS(); for (var i = 0; i < sigs.length; i++) { if (sigs[i].aborted) { s.aborted = true; s.reason = sigs[i].reason; break; } sigs[i].addEventListener('abort', function () { s._fire(this.reason); }); } return s; };
-    \\    AS.prototype._fire = function (r) { if (this.aborted) return; this.aborted = true; this.reason = r === undefined ? new Error('AbortError') : r; var ev = (typeof Event === 'function') ? new Event('abort') : { type: 'abort', target: this }; if (typeof this.onabort === 'function') this.onabort(ev); this.dispatchEvent(ev); };
+    \\    AS.prototype._fire = function (r) { if (this.aborted) return; this.aborted = true; this.reason = r === undefined ? new DOMException('signal is aborted without reason', 'AbortError') : r; var ev = (typeof Event === 'function') ? new Event('abort') : { type: 'abort', target: this }; if (typeof this.onabort === 'function') this.onabort(ev); this.dispatchEvent(ev); };
     \\    var AC = function AbortController() { this.signal = new AS(); };
     \\    AC.prototype.abort = function (r) { this.signal._fire(r); };
     \\    def(g, 'AbortSignal', AS); def(g, 'AbortController', AC);
@@ -161,7 +283,8 @@ pub const source =
     \\    Bl.prototype.text = function () { return Promise.resolve(this._p); };
     \\    Bl.prototype.arrayBuffer = function () { return Promise.resolve(new TextEncoder().encode(this._p).buffer); };
     \\    Bl.prototype.slice = function (a, b, t) { return new Bl([this._p.slice(a, b)], { type: t }); };
-    \\    Bl.prototype.stream = function () { throw new Error('streams are not built'); };
+    \\    Bl.prototype.stream = function () { return lazy(0).fromBytes(new TextEncoder().encode(this._p)); };
+    \\    Bl.prototype.bytes = function () { return Promise.resolve(new TextEncoder().encode(this._p)); };
     \\    def(g, 'Blob', Bl);
     \\    var Fl = function File(parts, name, opts) { Bl.call(this, parts, opts); this.name = String(name); this.lastModified = Date.now(); };
     \\    Fl.prototype = Object.create(Bl.prototype); Fl.prototype.constructor = Fl;
@@ -200,7 +323,8 @@ pub const source =
     \\          var own = n.namespaceURI, local = n.localName, name = n.prefix ? n.prefix + ':' + local : local;
     \\          out.push('<' + name);
     \\          if (own !== ns) out.push(' xmlns="' + xesc(own || '', true) + '"');
-    \\          for (k = 0; k < n.attributes.length; k++) { var at = n.attributes[k]; out.push(' ' + at.name + '="' + xesc(at.value, true) + '"'); }
+    \\          var ats = __attrs(n);
+    \\          for (k = 1; k < ats.length; k += 5) out.push(' ' + ats[k] + '="' + xesc(ats[k + 4], true) + '"');
     \\          var kids = own === xhtml && local === 'template' && n.content ? n.content.childNodes : n.childNodes;
     \\          if (kids.length === 0) { out.push(own === xhtml ? (xvoid.test(local) ? ' />' : '></' + name + '>') : '/>'); return; }
     \\          out.push('>');
@@ -303,7 +427,25 @@ pub const source =
     \\  if (miss('Image')) def(g, 'Image', function Image(w, h) { var i = document.createElement('img'); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; });
     \\  if (miss('Audio')) def(g, 'Audio', function Audio(src) { var a = document.createElement('audio'); if (src !== undefined) a.src = src; return a; });
     \\  if (miss('Option')) def(g, 'Option', function Option(text, value, defaultSelected, selected) { var o = document.createElement('option'); if (text !== undefined) o.text = text; if (value !== undefined) o.value = value; if (defaultSelected) o.defaultSelected = true; if (selected) o.selected = true; return o; });
-    \\  if (miss('CSS')) def(g, 'CSS', { supports: function () { return false; }, escape: function (s) { return String(s).replace(/([^\w-])/g, '\\$1'); }, px: function (v) { return v + 'px'; } });
+    \\  // CSS.supports answers what the style parser keeps (`__cssSupports`);
+    \\  // CSS.escape is CSSOM §2.1.1's serialize-an-identifier.
+    \\  if (miss('CSS')) {
+    \\    var cssEsc = function (s) {
+    \\      if (!arguments.length) throw new TypeError("Failed to execute 'escape' on 'CSS': 1 argument required, but only 0 present.");
+    \\      s = String(s); var out = '', n = s.length, first = n ? s.charCodeAt(0) : 0;
+    \\      for (var i = 0; i < n; i++) {
+    \\        var c = s.charCodeAt(i);
+    \\        if (c === 0) { out += '�'; continue; }
+    \\        if ((c >= 1 && c <= 31) || c === 127 || (i === 0 && c >= 48 && c <= 57) || (i === 1 && c >= 48 && c <= 57 && first === 45)) { out += '\\' + c.toString(16) + ' '; continue; }
+    \\        if (i === 0 && n === 1 && c === 45) { out += '\\-'; continue; }
+    \\        if (c >= 128 || c === 45 || c === 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { out += s[i]; continue; }
+    \\        out += '\\' + s[i];
+    \\      }
+    \\      return out;
+    \\    };
+    \\    var unit = function (u) { return function (v) { return { value: Number(v), unit: u, toString: function () { return this.value + u; } }; }; };
+    \\    def(g, 'CSS', { supports: function supports(a, b) { if (!arguments.length) throw new TypeError("Failed to execute 'supports' on 'CSS': 1 argument required, but only 0 present."); return arguments.length > 1 ? __cssSupports(String(a), String(b)) : __cssSupports(String(a)); }, escape: cssEsc, px: unit('px'), em: unit('em'), rem: unit('rem'), percent: unit('%'), number: unit(''), registerProperty: function () {}, highlights: new Map() });
+    \\  }
     \\  // The viewport is set after this runs: the screen reads it when asked.
     \\  var vw = function () { return g.innerWidth || 1024; }, vh = function () { return g.innerHeight || 768; };
     \\  if (miss('screen')) { var scr = { availLeft: 0, availTop: 0, colorDepth: 24, pixelDepth: 24, orientation: { angle: 0, addEventListener: function () {}, removeEventListener: function () {} } }; Object.defineProperties(scr, { width: { get: vw }, height: { get: vh }, availWidth: { get: vw }, availHeight: { get: vh } }); Object.defineProperty(scr.orientation, 'type', { get: function () { return vw() >= vh() ? 'landscape-primary' : 'portrait-primary'; } }); def(g, 'screen', scr); }

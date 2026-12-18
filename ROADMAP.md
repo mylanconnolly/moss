@@ -2747,6 +2747,16 @@ not fix, each verified by reading:
     requests a page made with status and timing, and the DOM as a tree:
     a window of the browser, reaching the page over the channel the
     host already has, never a second way into the page domain.
+- **What the Streams Standard left (2026-12-17; DESIGN, "Streams,
+  attribute nodes").** WPT's `streams/` and `compression/` directories
+  are not in the fetched tree, so there is no floor: add them to
+  `tools/fetch-wpt.sh testharness` and set one. A fetched body arrives
+  whole and its stream gives one chunk (the page's channel carries a
+  resource at a time); a stream as a *request* body is refused;
+  compression is whole-input, answered at `flush`; streams do not
+  transfer through `postMessage`. A Blob holds text, so a Blob of bytes
+  that are not UTF-8 is lossy; `FormData` is sent url-encoded, not
+  multipart.
 - **blob: URLs elsewhere (2026-12-17).** A script's `src` and an
   `import` of a `blob:` URL read the Blob; `fetch`, XMLHttpRequest, an
   image, a frame and a worker of one do not yet. A Blob holds text
@@ -2945,9 +2955,10 @@ not fix, each verified by reading:
   the end of a gesture the window knows about.
 - **The DOM-and-script layer against WPT, what still fails (2026-12-17;
   DESIGN, "WPT's script tests on the host").** `zig build wpt` passes
-  49,719 of 63,855 subtests over thirteen directories with no crash or
+  49,824 of 71,181 subtests over thirteen directories with no crash or
   hang (43,888 of 57,144 until the round of 2026-12-17's evening: an
-  XMLSerializer, scroll events, two bookkeeping-heap leaks gone) (floors in `tools/testdata/web/wpt-testharness.txt`). Left, by
+  XMLSerializer, scroll events, two bookkeeping-heap leaks gone; 49,719
+  before attribute nodes, which let more files' setups run) (floors in `tools/testdata/web/wpt-testharness.txt`). Left, by
   the feature each needs, with its failing subtests: **XML documents and
   namespaces** — an XML parser (`.xhtml` tests skipped, 53 files; XML
   and XHTML documents loaded in frames), prefixed elements and
@@ -2958,8 +2969,11 @@ not fix, each verified by reading:
   (`createHTMLDocument`, `new Document`, `DOMParser`: their arenas live
   as long as the page; the Range-mutations files make four a test and
   fill the 64 MB bookkeeping heap — 9 dom/ranges files incomplete; a
-  site that parses many snippets would too); **attribute nodes and
-  NamedNodeMap** (`createAttribute`, `attributes`, ~460); **live,
+  site that parses many snippets would too); ~~attribute nodes and
+  NamedNodeMap~~ (built 2026-12-17, DESIGN "Streams, attribute nodes";
+  what those files still fail is **attributes in a namespace**: the
+  store matches an attribute by its local name and `setAttributeNS`
+  with a namespace is refused, ~300 in dom/nodes); **live,
   indexed collections** (`classList[0]`, an HTMLCollection is an array
   here; dom/collections 40, Element-classlist 55); **a custom element
   registry per frame realm and node identity across documents**

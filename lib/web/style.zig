@@ -1455,8 +1455,12 @@ fn supportsMatches(a: std.mem.Allocator, prelude: []const css.Value) bool {
             if (std.ascii.eqlIgnoreCase(w, "not")) negate = true else if (std.ascii.eqlIgnoreCase(w, "and")) op = .and_ else if (std.ascii.eqlIgnoreCase(w, "or")) op = .or_;
             continue;
         }
-        if (v != .block or v.block.kind != '(') return false;
-        var term = supportsBlock(a, v.block.values);
+        var term = if (v == .function and std.ascii.eqlIgnoreCase(v.function.name, "selector"))
+            supportsSelector(a, v.function.values)
+        else if (v == .block and v.block.kind == '(')
+            supportsBlock(a, v.block.values)
+        else
+            return false;
         if (negate) term = !term;
         negate = false;
         result = if (result) |r| switch (op) {
@@ -1472,14 +1476,69 @@ fn supportsBlock(a: std.mem.Allocator, values: []const css.Value) bool {
     // Either a nested condition or `name: value`.
     var i: usize = 0;
     while (i < values.len and values[i] == .token and values[i].token == .whitespace) i += 1;
-    if (i < values.len and values[i] == .block) return supportsMatches(a, values);
+    if (i < values.len and (values[i] == .block or values[i] == .function or (values[i] == .token and values[i].token == .ident and std.ascii.eqlIgnoreCase(values[i].token.ident, "not")))) return supportsMatches(a, values);
     if (i >= values.len or values[i] != .token or values[i].token != .ident) return false;
-    const prop = Prop.parse(values[i].token.ident) orelse return false;
+    const name = values[i].token.ident;
     i += 1;
     while (i < values.len and values[i] == .token and values[i].token == .whitespace) i += 1;
     if (i >= values.len or values[i] != .token or values[i].token != .colon) return false;
-    var scratch: Computed = .{};
-    return applyValues(&scratch, prop, values[i + 1 ..], &scratch, 16, .{ .width = 0, .height = 0 }, a) catch false;
+    return supportsDeclaration(a, name, values[i + 1 ..]);
+}
+
+/// A declaration is supported when it survives parsing: a longhand
+/// whose value parses for it, a shorthand that expands, any custom
+/// property (CSS Conditional 3 §2.1).
+fn supportsDeclaration(a: std.mem.Allocator, name: []const u8, values: []const css.Value) bool {
+    var vals = values;
+    // `!important` is part of what a declaration may say.
+    var end = vals.len;
+    while (end > 0 and isWs(vals[end - 1])) end -= 1;
+    if (end >= 2 and vals[end - 1] == .token and vals[end - 1].token == .ident and std.ascii.eqlIgnoreCase(vals[end - 1].token.ident, "important")) {
+        var j = end - 1;
+        while (j > 0 and isWs(vals[j - 1])) j -= 1;
+        if (j > 0 and vals[j - 1] == .token and vals[j - 1].token == .delim and vals[j - 1].token.delim == '!') vals = vals[0 .. j - 1];
+    }
+    var decls: std.ArrayList(Declaration) = .empty;
+    expand(a, .{ .name = name, .value = vals, .important = false }, &decls) catch return false;
+    return decls.items.len > 0;
+}
+
+/// `selector(<complex-selector>)` (CSS Conditional 4 §2.3): whether the
+/// selector parses.
+fn supportsSelector(a: std.mem.Allocator, values: []const css.Value) bool {
+    const text = css.valuesText(a, values) catch return false;
+    const sel = selectors.Selector.parse(a, std.mem.trim(u8, text, " \t\n")) catch return false;
+    return sel.list.len == 1;
+}
+
+/// `CSS.supports(conditionText)` (CSS Conditional 3 §8.1): the text as an
+/// `@supports` condition, or wrapped in parentheses when that fails.
+pub fn supportsCondition(a: std.mem.Allocator, text: []const u8) bool {
+    if (conditionHolds(a, text)) |r| return r;
+    const wrapped = std.fmt.allocPrint(a, "({s})", .{text}) catch return false;
+    return conditionHolds(a, wrapped) orelse false;
+}
+
+fn conditionHolds(a: std.mem.Allocator, text: []const u8) ?bool {
+    var p = css.Parser.init(a, text, false) catch return null;
+    const values = p.parseListOfComponentValues() catch return null;
+    var any = false;
+    for (values) |v| {
+        if (isWs(v)) continue;
+        any = true;
+        if (v == .block or v == .function) continue;
+        if (v == .token and v.token == .ident) continue;
+        return null;
+    }
+    if (!any) return null;
+    return supportsMatches(a, values);
+}
+
+/// `CSS.supports(property, value)`.
+pub fn supportsPropertyValue(a: std.mem.Allocator, name: []const u8, value: []const u8) bool {
+    var p = css.Parser.init(a, value, false) catch return false;
+    const values = p.parseListOfComponentValues() catch return false;
+    return supportsDeclaration(a, std.mem.trim(u8, name, " \t\n"), values);
 }
 
 fn addQualified(a: std.mem.Allocator, q: css.QualifiedRule, out: *std.ArrayList(Rule), scratch: *css.Scratch) Error!void {

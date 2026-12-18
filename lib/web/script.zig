@@ -24,6 +24,7 @@ const css = @import("css.zig");
 const stylelib = @import("style.zig");
 const invalidate = @import("invalidate.zig");
 const observers = @import("observers.zig");
+const lazy = @import("script_lazy.zig");
 pub const BoxQuery = observers.BoxQuery;
 pub const BoxAnswer = observers.BoxAnswer;
 const Vm = js.vm.Vm;
@@ -508,7 +509,6 @@ pub const interfaces = [_]Iface{
         .{ .name = "outerHTML", .get = getOuterHTML, .set = setOuterHTML },
         .{ .name = "nextElementSibling", .get = getNextElementSibling },
         .{ .name = "previousElementSibling", .get = getPreviousElementSibling },
-        .{ .name = "attributes", .get = getAttributes },
         .{ .name = "style", .get = getStyle },
         .{ .name = "clientWidth", .get = getClientWidth },
         .{ .name = "clientHeight", .get = getClientHeight },
@@ -1244,7 +1244,7 @@ pub const Page = struct {
         vm.host_import_meta = hostImportMeta;
         if (host.clock != null) {
             const m = p.setup_ms;
-            p.logf(.log, "script: setup {d} ms: interfaces {d}, window natives {d}, storage proxies {d}, prelude {d}, rest {d}", .{ m[4], m[0], m[1] -| m[0], m[2] -| m[1], m[3] -| m[2], m[4] -| m[3] });
+            p.logf(.log, "script: setup {d} ms: interfaces {d}, window natives {d}, storage proxies {d}, prelude {d}, rest {d}; {d} KB of cells", .{ m[4], m[0], m[1] -| m[0], m[2] -| m[1], m[3] -| m[2], m[4] -| m[3], (vm.heap.live_bytes + vm.heap.allocated_since) / 1024 });
         }
     }
 
@@ -1787,7 +1787,7 @@ pub const Page = struct {
         _ = try vm.defineNative(g, "confirm", 0, confirmNative);
         _ = try vm.defineNative(g, "prompt", 0, promptNative);
         _ = try vm.defineNative(g, "getComputedStyle", 1, getComputedStyle);
-        _ = try vm.defineNative(g, "fetch", 1, fetchNative);
+        _ = try vm.defineNative(g, "__fetch", 3, fetchNative);
         const hist = try vm.newObject();
         _ = try vm.defineNative(hist, "pushState", 2, historyPushState);
         _ = try vm.defineNative(hist, "replaceState", 2, historyReplaceState);
@@ -1824,6 +1824,12 @@ pub const Page = struct {
         _ = try vm.defineNative(g, "__postTask", 1, postTaskNative);
         _ = try vm.defineNative(g, "__currentScript", 0, currentScriptNative);
         _ = try vm.defineNative(g, "__parseHTMLUnsafe", 1, parseHTMLUnsafeNative);
+        _ = try vm.defineNative(g, "__lazy", 1, lazyNative);
+        _ = try vm.defineNative(g, "__attrs", 1, attrsNative);
+        _ = try vm.defineNative(g, "__cssSupports", 2, cssSupportsNative);
+        _ = try vm.defineNative(g, "__flate", 3, flateNative);
+        _ = try vm.defineNative(g, "__utf8", 2, utf8Native);
+        _ = try vm.defineNative(g, "__u8", 1, u8Native);
         p.runSource(@import("script_prelude.zig").source, "the web APIs prelude");
         if (frame_owner == null) p.stamp(3);
         if (frame_owner == null) p.scripts_run = 0; // the page's own count starts at its scripts
@@ -6494,7 +6500,15 @@ fn querySelector(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Valu
         error.OutOfMemory => return error.OutOfMemory,
         else => return throwDom(vm, .SyntaxError, "not a valid selector"),
     };
+    selectors.scope_element = scopeOf(p, root);
+    defer selectors.scope_element = null;
     return p.wrapValue(sel.queryFirst(p.doc, root));
+}
+
+/// The scoping root `:scope` matches for a query on `root`: the element
+/// itself; for a document or fragment none, so `:scope` is `:root`.
+fn scopeOf(p: *Page, root: NodeId) ?NodeId {
+    return if (p.doc.get(root).kind == .element) root else null;
 }
 
 fn querySelectorAll(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
@@ -6507,6 +6521,8 @@ fn querySelectorAll(vm: *Vm, this: Value, args: []const Value, _: Value) Error!V
         error.OutOfMemory => return error.OutOfMemory,
         else => return throwDom(vm, .SyntaxError, "not a valid selector"),
     };
+    selectors.scope_element = scopeOf(p, root);
+    defer selectors.scope_element = null;
     var ids: std.ArrayList(NodeId) = .empty;
     sel.queryAll(p.doc, root, sc.a(), &ids) catch return error.OutOfMemory;
     return nodeList(vm, ids.items);
@@ -7294,11 +7310,26 @@ fn setAttribute(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
     const name = try attrKey(vm, arg(args, 0), p.doc.a);
-    if (name.len == 0) return throwDom(vm, .InvalidCharacterError, "an empty attribute name");
+    if (!validAttrName(name)) {
+        p.doc.a.free(name);
+        return throwDom(vm, .InvalidCharacterError, "not a valid attribute name");
+    }
     const value = try docStr(vm, arg(args, 1));
     try p.setAttr(id, name, value);
     dropUnkeptName(p, id, name);
     return Value.undefined_;
+}
+
+/// DOM's "valid attribute local name" (whatwg/dom#1079, the relaxed
+/// rule the big engines ship): not empty, and no ASCII white space, NUL,
+/// `/`, `=` or `>` — a framework's `@click` or `:class` is a name.
+fn validAttrName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| switch (c) {
+        0, '\t', '\n', 0x0c, '\r', ' ', '/', '=', '>' => return false,
+        else => {},
+    };
+    return true;
 }
 
 /// The namespace argument of a `*AttributeNS` method: null for no
@@ -7421,6 +7452,10 @@ fn toggleAttribute(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Va
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
     const name = try attrKey(vm, arg(args, 0), p.doc.a);
+    if (!validAttrName(name)) {
+        p.doc.a.free(name);
+        return throwDom(vm, .InvalidCharacterError, "not a valid attribute name");
+    }
     const has = p.doc.hasAttr(id, name);
     const force = arg(args, 1);
     const want = if (force.isUndefined()) !has else vm.toBoolean(force);
@@ -7441,23 +7476,6 @@ fn getAttributeNames(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Val
     return arr.asValue();
 }
 
-fn getAttributes(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
-    const p = pageOf(vm);
-    const id = try thisElement(vm, this);
-    const arr = try vm.newArray(0);
-    const mark = vm.heap.tempMark();
-    defer vm.heap.tempRelease(mark);
-    vm.heap.tempPush(arr.cell());
-    for (p.doc.get(id).attrs.items) |at| {
-        const o = try vm.newObject();
-        try vm.defineValue(o, "name", try jsStr(vm, at.name), .default);
-        try vm.defineValue(o, "localName", try jsStr(vm, at.name), .default);
-        try vm.defineValue(o, "value", try jsStr(vm, at.value), .default);
-        try vm.arrayPush(arr, o.asValue());
-    }
-    return arr.asValue();
-}
-
 fn matchesSelector(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
@@ -7468,6 +7486,8 @@ fn matchesSelector(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Va
         error.OutOfMemory => return error.OutOfMemory,
         else => return throwDom(vm, .SyntaxError, "not a valid selector"),
     };
+    selectors.scope_element = id;
+    defer selectors.scope_element = null;
     return Value.fromBool(sel.matches(p.doc, id));
 }
 
@@ -7481,6 +7501,8 @@ fn closest(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
         error.OutOfMemory => return error.OutOfMemory,
         else => return throwDom(vm, .SyntaxError, "not a valid selector"),
     };
+    selectors.scope_element = id;
+    defer selectors.scope_element = null;
     var cur: ?NodeId = id;
     while (cur) |c| : (cur = p.doc.get(c).parent) if (sel.matches(p.doc, c)) return p.wrapValue(c);
     return Value.null_;
@@ -9833,43 +9855,6 @@ fn nativeData(vm: *Vm) Value {
     return Vm.functionData(fo).data;
 }
 
-fn responseText(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
-    return js.realm.promiseResolve(vm, nativeData(vm));
-}
-
-fn responseJson(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
-    const json = try vm.get(vm.global, .{ .atom = try vm.atom("JSON") }, vm.global.asValue());
-    if (!json.isObject()) return rejectedPromise(vm, .TypeError, "no JSON");
-    const parse = try vm.get(Vm.asObject(json), .{ .atom = try vm.atom("parse") }, json);
-    const v = vm.call(parse, json, &.{nativeData(vm)}) catch |e| switch (e) {
-        error.OutOfMemory => return e,
-        error.Exception => {
-            const ex = vm.exception;
-            vm.exception = Value.undefined_;
-            const cap = try js.builtins.promise.newCapability(vm, vm.intrinsics.promise_ctor.asValue());
-            _ = try vm.call(cap.reject, Value.undefined_, &.{ex});
-            return cap.promise;
-        },
-    };
-    return js.realm.promiseResolve(vm, v);
-}
-
-fn headersGet(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
-    var sc = Scratch.init(vm);
-    defer sc.deinit();
-    const name = try strArg(vm, arg(args, 0), sc.a());
-    if (std.ascii.eqlIgnoreCase(name, "content-type")) {
-        const ct = nativeData(vm);
-        return if (ct.isString() and Vm.asString(ct).len > 0) ct else Value.null_;
-    }
-    return Value.null_;
-}
-
-fn headersHas(vm: *Vm, this: Value, args: []const Value, nt: Value) Error!Value {
-    const v = try headersGet(vm, this, args, nt);
-    return Value.fromBool(!v.isNull());
-}
-
 fn statusText(status: u16) []const u8 {
     return switch (status) {
         200 => "OK",
@@ -9887,31 +9872,21 @@ fn statusText(status: u16) []const u8 {
     };
 }
 
-/// A Response object over what came back.
-fn responseObject(vm: *Vm, r: *const Response) Error!Value {
+/// What came back, for the prelude's `fetch` to make a Response of:
+/// status, the final URL, whether a redirect led there, the content
+/// type, and the body as a byte string (one unit per byte; `__utf8`
+/// decodes it, `__u8` makes it a Uint8Array).
+fn responseRecord(vm: *Vm, asked: []const u8, r: *const Response) Error!Value {
     const o = try vm.newObject();
     const mark = vm.heap.tempMark();
     defer vm.heap.tempRelease(mark);
     vm.heap.tempPush(o.cell());
-    const body = try vm.str(r.body);
-    const ctype = try vm.str(r.content_type);
-    try vm.defineValue(o, "ok", Value.fromBool(r.status >= 200 and r.status < 300), .default);
     try vm.defineValue(o, "status", Value.fromInt(r.status), .default);
     try vm.defineValue(o, "statusText", try vm.str(statusText(r.status)), .default);
     try vm.defineValue(o, "url", try vm.str(r.url), .default);
-    try vm.defineValue(o, "redirected", Value.false_, .default);
-    try vm.defineValue(o, "type", try vm.str("basic"), .default);
-    try vm.defineValue(o, "bodyUsed", Value.false_, .default);
-    const headers = try vm.newObject();
-    const hget = try vm.newNative("get", 1, headersGet, ctype);
-    _ = try vm.objects.defineOwn(headers, .{ .atom = try vm.atom("get") }, hget.asValue(), .hidden);
-    const hhas = try vm.newNative("has", 1, headersHas, ctype);
-    _ = try vm.objects.defineOwn(headers, .{ .atom = try vm.atom("has") }, hhas.asValue(), .hidden);
-    try vm.defineValue(o, "headers", headers.asValue(), .default);
-    const text = try vm.newNative("text", 0, responseText, body);
-    _ = try vm.objects.defineOwn(o, .{ .atom = try vm.atom("text") }, text.asValue(), .hidden);
-    const json = try vm.newNative("json", 0, responseJson, body);
-    _ = try vm.objects.defineOwn(o, .{ .atom = try vm.atom("json") }, json.asValue(), .hidden);
+    try vm.defineValue(o, "redirected", Value.fromBool(r.url.len > 0 and !std.mem.eql(u8, r.url, asked)), .default);
+    try vm.defineValue(o, "type", try vm.str(r.content_type), .default);
+    try vm.defineValue(o, "bytes", Value.fromCell((try vm.strings.fromLatin1(r.body)).cell()), .default);
     return o.asValue();
 }
 
@@ -9924,24 +9899,13 @@ fn fetchNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     var sc = Scratch.init(vm);
     defer sc.deinit();
-    var method = Value.undefined_;
-    var body = Value.undefined_;
-    const init = arg(args, 1);
-    if (init.isObject()) {
-        const io = Vm.asObject(init);
-        method = try vm.get(io, .{ .atom = try vm.atom("method") }, init);
-        body = try vm.get(io, .{ .atom = try vm.atom("body") }, init);
-    }
-    const req = switch (try readRequest(vm, arg(args, 0), method, body, sc.a())) {
+    const req = switch (try readRequest(vm, arg(args, 0), arg(args, 1), arg(args, 2), sc.a())) {
         .ok => |r| r,
-        .bad => |why| return rejectedPromise(vm, .TypeError, why),
+        .bad => |why| return vm.throwTypeError(why),
     };
     var out: Response = .{};
-    if (!doRequest(p, req, sc.a(), &out)) {
-        var msg: [256]u8 = undefined;
-        return rejectedPromise(vm, .TypeError, std.fmt.bufPrint(&msg, "fetch: {s}", .{out.refused}) catch "fetch refused");
-    }
-    return js.realm.promiseResolve(vm, try responseObject(vm, &out));
+    if (!doRequest(p, req, sc.a(), &out)) return vm.throwTypeErrorFmt("Failed to fetch: {s}", .{out.refused});
+    return responseRecord(vm, req.url, &out);
 }
 
 // ------------------------------------------------------- CSSStyleSheet
@@ -10273,6 +10237,157 @@ fn urlParseNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value 
     try vm.defineValue(o, "hash", try jsStr(vm, hash), .default);
     try vm.defineValue(o, "origin", try jsStr(vm, try u.origin(a)), .default);
     return o.asValue();
+}
+
+/// The prelude's `__lazy(i)`: compile and run chunk `i` of
+/// `script_lazy.zig` in the realm running now and answer its completion
+/// value (the chunk's install function). The prelude calls it once per
+/// realm, on the first read of a name the chunk defines.
+fn lazyNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const i = arg(args, 0);
+    if (!i.isInt() or i.asInt() < 0 or i.asInt() >= @typeInfo(lazy.Chunk).@"enum".fields.len) return vm.throwTypeError("__lazy: no such chunk");
+    const chunk: lazy.Chunk = @enumFromInt(i.asInt());
+    const t0 = p.clockMs();
+    const live0 = vm.heap.live_bytes + vm.heap.allocated_since;
+    const code = js.compiler.compile(vm.meta, &vm.heap, &vm.strings, lazy.source(chunk), .{ .name = @tagName(chunk) }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SyntaxError => return vm.throwError(.SyntaxError, js.compiler.last_error),
+    };
+    const v = try js.interp.runScript(vm, code, vm.global.asValue(), null, null, Value.undefined_);
+    if (p.verbose or p.host.clock != null) p.logf(.log, "script: the {s} chunk installed on first use: {d} ms, {d} KB", .{ @tagName(chunk), p.clockMs() -| t0, ((vm.heap.live_bytes + vm.heap.allocated_since) -| live0) / 1024 });
+    return v;
+}
+
+/// `CSS.supports` (CSS Conditional 3 §8.1): one argument is a condition
+/// (`(display: grid) and selector(a > b)`), two a property and a value;
+/// either is answered by what the style parser keeps.
+fn cssSupportsNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const first = try strArg(vm, arg(args, 0), sc.a());
+    if (args.len >= 2) return Value.fromBool(stylelib.supportsPropertyValue(sc.a(), first, try strArg(vm, args[1], sc.a())));
+    return Value.fromBool(stylelib.supportsCondition(sc.a(), first));
+}
+
+/// The bytes a Uint8Array (or any typed array) views, in place.
+fn viewBytes(vm: *Vm, v: Value) Error![]const u8 {
+    const ta = js.builtins.typedarray;
+    const ab = js.builtins.arraybuffer;
+    if (!ta.isTypedArray(v)) return vm.throwTypeError("expected a Uint8Array");
+    const d = ta.data(Vm.asObject(v));
+    if (!d.buffer.isObject()) return vm.throwTypeError("a detached buffer");
+    const buf = Vm.asObject(d.buffer);
+    if (ab.isDetached(buf)) return vm.throwTypeError("a detached buffer");
+    const all = ab.bytes(buf);
+    const n = ta.length(d) * ta.elemSize(d.kind);
+    if (d.byte_offset + n > all.len) return vm.throwTypeError("a view out of bounds");
+    return all[@intCast(d.byte_offset)..][0..@intCast(n)];
+}
+
+fn flateContainer(vm: *Vm, v: Value) Error!std.compress.flate.Container {
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const f = try strArg(vm, v, sc.a());
+    if (std.mem.eql(u8, f, "gzip")) return .gzip;
+    if (std.mem.eql(u8, f, "deflate")) return .zlib;
+    if (std.mem.eql(u8, f, "deflate-raw")) return .raw;
+    return vm.throwTypeError("Unsupported compression format: must be gzip, deflate or deflate-raw");
+}
+
+/// The compression streams' natives (Compression §5): the whole input
+/// in, the whole output out as a byte string (`__flate(bytes, format,
+/// compress)`; the prelude makes it a Uint8Array). std's flate, the
+/// inflate the page's PNG and WOFF decoders already use. A page's
+/// output is bounded at 16 MB, the most a fetched body can be.
+fn flateNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const flate = std.compress.flate;
+    const input = try viewBytes(vm, arg(args, 0));
+    const container = try flateContainer(vm, arg(args, 1));
+    const compress = vm.toBoolean(arg(args, 2));
+    const a = vm.meta;
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    const limit: usize = 16 << 20;
+    if (compress) {
+        const window = try a.alloc(u8, flate.max_window_len);
+        defer a.free(window);
+        const c = try a.create(flate.Compress);
+        defer a.destroy(c);
+        out.ensureUnusedCapacity(64) catch return error.OutOfMemory;
+        c.* = flate.Compress.init(&out.writer, window, container, .default) catch return error.OutOfMemory;
+        c.writer.writeAll(input) catch return error.OutOfMemory;
+        c.finish() catch return error.OutOfMemory;
+    } else {
+        const window = try a.alloc(u8, flate.max_window_len);
+        defer a.free(window);
+        var in: std.Io.Reader = .fixed(input);
+        var dc = flate.Decompress.init(&in, container, window);
+        _ = dc.reader.streamRemaining(&out.writer) catch |e| switch (e) {
+            error.WriteFailed => return error.OutOfMemory,
+            error.ReadFailed => return vm.throwTypeError("The compressed data was not valid"),
+        };
+    }
+    if (out.written().len > limit) return vm.throwRangeError("decompressed data too large");
+    return Value.fromCell((try vm.strings.fromLatin1(out.written())).cell());
+}
+
+/// The bytes of a binary string (one byte per unit, as `__fetch` gives a
+/// body) or of a typed array.
+fn bytesArg(vm: *Vm, v: Value) Error![]const u8 {
+    if (v.isString()) {
+        const s = try vm.strings.flatten(Vm.asString(v));
+        return s.latin1() orelse vm.throwTypeError("not a byte string");
+    }
+    return viewBytes(vm, v);
+}
+
+/// `__utf8(bytes, fatal)`: UTF-8 decoded (Encoding §4: a malformed
+/// sequence is U+FFFD, or with `fatal` the answer is null).
+fn utf8Native(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const b = try bytesArg(vm, arg(args, 0));
+    if (vm.toBoolean(arg(args, 1)) and !std.unicode.utf8ValidateSlice(b)) return Value.null_;
+    return Value.fromCell((try vm.strings.fromUtf8(b)).cell());
+}
+
+/// `__u8(bytes)`: a new Uint8Array of a binary string's bytes.
+fn u8Native(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const s = try bytesArg(vm, arg(args, 0));
+    const len = s.len;
+    const ctor = vm.intrinsics.typed_array_ctors[@intFromEnum(js.builtins.typedarray.Kind.uint8)];
+    const arr = try vm.construct(ctor.asValue(), &.{Value.fromF64(@floatFromInt(len))}, ctor.asValue());
+    @memcpy(@constCast(try viewBytes(vm, arr)), s);
+    return arr;
+}
+
+/// `__attrs(el)`: whether `el` is an HTML element in an HTML document
+/// (attribute names are matched lowercased there), then five entries per
+/// attribute — qualified name, local name, prefix, namespace, value —
+/// for the attribute-node chunk.
+fn attrsNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, arg(args, 0));
+    const n = p.doc.get(id);
+    const arr = try vm.newArray(0);
+    const mark = vm.heap.tempMark();
+    defer vm.heap.tempRelease(mark);
+    vm.heap.tempPush(arr.cell());
+    try vm.arrayPush(arr, Value.fromBool(p.isHtmlDoc() and n.namespace == .html));
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    for (n.attrs.items) |at| {
+        const q = if (at.prefix) |pre| try std.fmt.allocPrint(sc.a(), "{s}:{s}", .{ pre, at.name }) else at.name;
+        try vm.arrayPush(arr, try jsStr(vm, q));
+        try vm.arrayPush(arr, try jsStr(vm, at.name));
+        try vm.arrayPush(arr, if (at.prefix) |pre| try jsStr(vm, pre) else Value.null_);
+        const ns: ?[]const u8 = if (at.prefix) |pre|
+            (if (std.mem.eql(u8, pre, "xlink")) "http://www.w3.org/1999/xlink" else if (std.mem.eql(u8, pre, "xml")) "http://www.w3.org/XML/1998/namespace" else if (std.mem.eql(u8, pre, "xmlns")) "http://www.w3.org/2000/xmlns/" else null)
+        else
+            null;
+        try vm.arrayPush(arr, if (ns) |s| try jsStr(vm, s) else Value.null_);
+        try vm.arrayPush(arr, try jsStr(vm, at.value));
+    }
+    return arr.asValue();
 }
 
 /// The prelude's `__postTask(f)`: `f` runs as a task of the loop's next
@@ -12349,7 +12464,7 @@ test "script: fetch and XMLHttpRequest go through the host, same-origin only" {
     try std.testing.expect(std.mem.indexOf(u8, tp.host.lines.items, "err:script: XMLHttpRequest http://example.test:8080/refuse: policy") != null);
     const last = std.mem.lastIndexOf(u8, tp.host.lines.items, "log:").?;
     try std.testing.expectEqualStrings(
-        \\log:cors:cors from http://example.test:8080 end:1,4 f1:true:200:http://example.test:8080/api/data.json:application/json f2:false:404:Not Found json:7 post:POST http://example.test:8080/post a=1 refused:fetch: policy text:no such page xcors:true xhr:200:GET http://example.test:8080/thing?q=1 :text/plain; charset=utf-8:true yjson:7 zerr:true:0
+        \\log:cors:cors from http://example.test:8080 end:1,4 f1:true:200:http://example.test:8080/api/data.json:application/json f2:false:404:Not Found json:7 post:POST http://example.test:8080/post a=1 refused:Failed to fetch: policy text:no such page xcors:true xhr:200:GET http://example.test:8080/thing?q=1 :text/plain; charset=utf-8:true yjson:7 zerr:true:0
         \\
     , tp.host.lines.items[last..]);
 }
@@ -13444,4 +13559,116 @@ test "script: shadow trees: slots, retargeted events, scoped and adopted styles,
         return error.TestUnexpectedResult;
     };
     try std.testing.expectEqualStrings("root:open:true:true:true scoped:true:true:0 slot:true:1:body:0:fb root-node:true:true:true:true:true declarative:true:inner:true closed:true:closed host:NotSupportedError root-sees:h card-sees:card:8 doc-sees:card slotchange:main:1 ping:h:false slotchange:main:2 style:rgb(1, 2, 3)|rgb(0, 0, 255)|rgb(0, 128, 0)|3px|1px|rgb(255, 0, 0)|rgb(0, 0, 255)|2px\n", tp.host.lines.items[at + 4 ..]);
+}
+
+/// Run `markup`'s scripts (and the timers they set, to quiet), then
+/// expect the page's log to be `want` exactly.
+fn expectPageLog(markup: []const u8, want: []const u8) !void {
+    const tp = try TestPage.open(markup);
+    defer tp.close();
+    tp.page.runScripts();
+    var turns: usize = 0;
+    while (tp.page.nextDue()) |due| : (turns += 1) {
+        if (turns > 200) break;
+        tp.page.fake_now = @max(tp.page.fake_now, due);
+        _ = tp.page.runDue(tp.page.fake_now);
+    }
+    std.testing.expectEqualStrings(want, tp.host.lines.items) catch |e| {
+        std.debug.print("got:\n{s}\n", .{tp.host.lines.items});
+        return e;
+    };
+}
+
+test "script: attribute nodes and the live NamedNodeMap" {
+    // DOM §4.9: an Attr is a Node of its element's attribute, the same
+    // object each time; `attributes` is live, indexed and named.
+    try expectPageLog(
+        \\<body><div id="d" title="t" data-x="1"></div><script>
+        \\  var d = document.getElementById('d'), m = d.attributes, o = [];
+        \\  o.push(m === d.attributes, m.length, m[0].name, m[1].value, m.title.value, m['data-x'].name, m.item(5), m[9], typeof Attr, m instanceof NamedNodeMap);
+        \\  var a = d.getAttributeNode('title');
+        \\  o.push(a === d.getAttributeNode('title'), a === m.title, a instanceof Attr, a instanceof Node, a.nodeType, a.nodeName, a.ownerElement === d, a.specified, a.namespaceURI, a.prefix, a.localName);
+        \\  a.value = 'u'; o.push(d.getAttribute('title'));
+        \\  d.setAttribute('title', 'v'); o.push(a.value);
+        \\  d.setAttribute('lang', 'en'); o.push(m.length, m[2].name, Object.keys(m).join(','), 'lang' in m, 2 in m, 3 in m);
+        \\  var c = document.createAttribute('Foo'); c.value = 'bar';
+        \\  o.push(c.name, c.ownerElement, d.setAttributeNode(c), d.getAttribute('foo'), c.ownerElement === d, m.length);
+        \\  var c2 = document.createAttribute('foo'); c2.value = 'baz';
+        \\  o.push(d.setAttributeNode(c2) === c, c.ownerElement, c.value, d.getAttribute('foo'));
+        \\  var e = document.createElement('p');
+        \\  try { e.setAttributeNode(c2); } catch (x) { o.push(x.name); }
+        \\  o.push(d.removeAttributeNode(c2) === c2, c2.ownerElement, d.hasAttribute('foo'));
+        \\  try { d.removeAttributeNode(c2); } catch (x) { o.push(x.name); }
+        \\  d.removeAttribute('lang'); o.push(m.length, m.lang);
+        \\  var t = m.removeNamedItem('title'); o.push(t === a, a.ownerElement, a.value, d.hasAttribute('title'));
+        \\  try { m.removeNamedItem('nope'); } catch (x) { o.push(x.name); }
+        \\  o.push(m.setNamedItem(a), d.getAttribute('title'), typeof m.item, Object.prototype.toString.call(m), Object.prototype.toString.call(a));
+        \\  var names = []; for (var at of d.attributes) names.push(at.name + '=' + at.value); o.push(names.join('&'));
+        \\  o.push(d.getAttributeNames().join(','), d.hasAttributes(), e.hasAttributes(), e.attributes.length);
+        \\  try { document.createAttribute('a b'); } catch (x) { o.push(x.name); }
+        \\  console.log(o.join(' '));
+        \\</script></body>
+    ,
+        "log:true 3 id t t data-x   function true true true true true 2 title true true   title u v 4 data-x 0,1,2,3 true true true foo   bar true 5 true  bar baz InUseAttributeError true  false NotFoundError 3  true  v false NotFoundError  v function [object NamedNodeMap] [object Attr] id=d&data-x=1&title=v id,data-x,title true false 0 InvalidCharacterError\n",
+    );
+}
+
+test "script: :scope in queries, and CSS.supports answers what the style parser keeps" {
+    // Selectors 4 §14.3: `:scope` is the element queried (a site's
+    // `querySelector(':scope > a')` was null); CSS Conditional 3 §8.1:
+    // `CSS.supports` had answered false to everything.
+    try expectPageLog(
+        \\<body><div id="d"><a id="a1"></a><p><a id="a2"></a></p></div><script>
+        \\  var d = document.getElementById('d'), o = [];
+        \\  o.push(d.querySelector(':scope > a').id, d.querySelectorAll(':scope a').length, d.querySelectorAll(':scope > p > a')[0].id, d.querySelector(':scope'), d.matches(':scope'), document.getElementById('a2').closest(':scope') && document.getElementById('a2').closest(':scope').id, document.querySelectorAll(':scope').length);
+        \\  o.push(CSS.supports('display', 'grid'), CSS.supports('display', 'nonsense'), CSS.supports('(display: flex)'), CSS.supports('display: flex'), CSS.supports('(display: flex) and (not (color: nope))'), CSS.supports('(gap: 1px) or (bogus-prop: 1)'), CSS.supports('selector(:has(a))'), CSS.supports('selector(a >>> b)'), CSS.supports('--x', 'anything'), CSS.supports('margin', '1px 2px'), CSS.supports('color', 'red !important'), CSS.supports(''));
+        \\  o.push(CSS.escape('a b'), CSS.escape('1x'), CSS.escape('-'), CSS.escape('-1'), CSS.escape('x.y#z'), CSS.escape('\0'));
+        \\  console.log(o.join(' '));
+        \\</script></body>
+    ,
+        "log:a1 2 a2  true a2 1 true false true true true true true false true true true false a\\ b \\31 x \\- -\\31  x\\.y\\#z \u{FFFD}\n",
+    );
+}
+
+test "script: streams come in on first touch and carry the platform's bodies" {
+    // A Next.js bootstrap's `new ReadableStream({start(c){…}})` met a
+    // ReferenceError on the board; `response.body.getReader()` reads the
+    // fetched bytes; compression round-trips over std's flate.
+    try expectPageLog(
+        \\<body><script>
+        \\  var o = [];
+        \\  var log = function () { o.push(Array.prototype.join.call(arguments, ':')); };
+        \\  log('types', typeof ReadableStream, typeof WritableStream, typeof TransformStream, typeof TextDecoderStream, typeof CompressionStream, typeof Attr);
+        \\  var chunks = ['a', 'b'];
+        \\  var rs = new ReadableStream({ start: function (c) { chunks.forEach(function (x) { c.enqueue(x); }); c.close(); } });
+        \\  (async function () {
+        \\    var got = []; for await (var x of rs) got.push(x); log('iter', got.join(''));
+        \\    var r = await fetch('/api/data.json');
+        \\    log('fetched', r instanceof Response, r.bodyUsed, r.headers.get('content-type'), r.redirected);
+        \\    var rd = r.body.getReader(), all = [];
+        \\    for (;;) { var step = await rd.read(); if (step.done) break; all.push(step.value instanceof Uint8Array, step.value.length); }
+        \\    log('read', all.join(','), r.bodyUsed);
+        \\    try { await r.text(); } catch (e) { log('again', e.name); }
+        \\    var r2 = await fetch('/api/data.json'); var c2 = r2.clone();
+        \\    log('json', (await r2.json()).n, (await c2.text()).length);
+        \\    log('made', await new Response(new ReadableStream({ start: function (c) { c.enqueue(new TextEncoder().encode('h\u00e9')); c.enqueue(new Uint8Array([0x6c, 0x6c, 0x6f])); c.close(); } })).text());
+        \\    log('bytes', (await new Response('xyz').arrayBuffer()).byteLength, (await new Response(new Uint8Array([1, 2])).bytes()).join(''));
+        \\    log('blob', await new Response(new Blob(['in a blob']).stream()).text());
+        \\    var ts = new ReadableStream({ start: function (c) { var b = new TextEncoder().encode('\u20ac!'); c.enqueue(b.subarray(0, 2)); c.enqueue(b.subarray(2)); c.close(); } }).pipeThrough(new TextDecoderStream());
+        \\    var parts = []; for await (var p of ts) parts.push(p); log('decoded', parts.join('|'));
+        \\    var packed = await new Response(new Blob(['hello hello hello']).stream().pipeThrough(new CompressionStream('gzip'))).bytes();
+        \\    var back = await new Response(new Response(packed).body.pipeThrough(new DecompressionStream('gzip'))).text();
+        \\    log('gzip', packed[0], packed[1], back);
+        \\    try { await new Response(new Response(new Uint8Array([1, 2, 3])).body.pipeThrough(new DecompressionStream('deflate'))).text(); } catch (e) { log('corrupt', e.name); }
+        \\    var rq = new Request('/post', { method: 'POST', body: 'a=1' });
+        \\    log('request', rq.url, rq.method, await rq.text(), rq.bodyUsed);
+        \\    var ac = new AbortController(); ac.abort();
+        \\    try { await fetch('/api/data.json', { signal: ac.signal }); } catch (e) { log('aborted', e.name); }
+        \\    log('timeout', AbortSignal.timeout(5).aborted);
+        \\    console.log(o.join(' '));
+        \\  })().catch(function (e) { console.log('failed', e, o.join(' ')); });
+        \\</script></body>
+    ,
+        "log:types:function:function:function:function:function:function iter:ab fetched:true:false:application/json:false read:true,8:true again:TypeError json:7:8 made:h\u{e9}llo bytes:3:12 blob:in a blob decoded:\u{20ac}! gzip:31:139:hello hello hello corrupt:TypeError request:http://example.test:8080/post:POST:a=1:true aborted:AbortError timeout:false\n",
+    );
 }

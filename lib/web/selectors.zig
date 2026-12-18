@@ -21,12 +21,21 @@ pub const Error = error{ OutOfMemory, Invalid };
 const Document = dom.Document;
 const NodeId = dom.NodeId;
 
+/// The scoping root of the query being matched (`querySelector`,
+/// `matches`, `closest` on an element set it around the match; the
+/// page domain runs one match at a time), or null: `:scope` is then
+/// `:root`.
+pub var scope_element: ?NodeId = null;
+
 pub const AttrOp = enum { exists, eq, includes, dash, prefix, suffix, substring };
 
 pub const Nth = struct { a: i32, b: i32 };
 
 pub const Pseudo = union(enum) {
     root,
+    /// `:scope` (Selectors 4 §14.3): the element a script's query was
+    /// made on (`scope_element`), else `:root`, as in a style sheet.
+    scope,
     empty,
     first_child,
     last_child,
@@ -430,6 +439,7 @@ fn matchPseudo(doc: *const Document, id: NodeId, ps: Pseudo) bool {
     const n = doc.get(id);
     switch (ps) {
         .root => return if (n.parent) |p| doc.get(p).kind == .document else false,
+        .scope => return if (scope_element) |s| s == id else if (n.parent) |p| doc.get(p).kind == .document else false,
         .empty => {
             var c = n.first_child;
             while (c) |cid| : (c = doc.get(cid).next) {
@@ -1091,6 +1101,7 @@ const Parser = struct {
             return out;
         }
         if (eq(name, "root")) return .root;
+        if (eq(name, "scope")) return .scope;
         if (eq(name, "empty")) return .empty;
         if (eq(name, "first-child")) return .first_child;
         if (eq(name, "last-child")) return .last_child;
@@ -1114,7 +1125,7 @@ const Parser = struct {
         if (eq(name, "defined")) return .defined;
         if (eq(name, "host")) return .{ .host = null };
         // History and other states: valid, never matched here.
-        const states = [_][]const u8{ "visited", "target", "target-within", "default", "indeterminate", "valid", "invalid", "in-range", "out-of-range", "user-invalid", "user-valid", "autofill", "fullscreen", "modal", "open", "closed", "popover-open", "playing", "paused", "scope", "blank", "current", "past", "future", "local-link" };
+        const states = [_][]const u8{ "visited", "target", "target-within", "default", "indeterminate", "valid", "invalid", "in-range", "out-of-range", "user-invalid", "user-valid", "autofill", "fullscreen", "modal", "open", "closed", "popover-open", "playing", "paused", "blank", "current", "past", "future", "local-link" };
         for (states) |st| if (eq(name, st)) return .never;
         return error.Invalid;
     }
