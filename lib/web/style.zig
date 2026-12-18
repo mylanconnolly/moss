@@ -214,6 +214,9 @@ pub const ClipPath = union(enum) {
 pub const Visibility = enum { visible, hidden, collapse };
 pub const Cursor = enum { auto, default, none, context_menu, help, pointer, progress, wait, cell, crosshair, text, vertical_text, alias, copy, move, no_drop, not_allowed, grab, grabbing, e_resize, n_resize, ne_resize, nw_resize, s_resize, se_resize, sw_resize, w_resize, ew_resize, ns_resize, nesw_resize, nwse_resize, col_resize, row_resize, all_scroll, zoom_in, zoom_out };
 pub const BoxSizing = enum { content_box, border_box };
+/// How a replaced element's picture fills its content box (CSS Images 3
+/// §5.5); `object-position` is taken as its initial `50% 50%`.
+pub const ObjectFit = enum { fill, contain, cover, none, scale_down };
 pub const BorderCollapse = enum { separate, collapse };
 pub const BackgroundRepeat = enum { repeat, repeat_x, repeat_y, no_repeat };
 pub const FillPaint = union(enum) { none, current, color: Color };
@@ -324,6 +327,7 @@ pub const Computed = struct {
     cursor: Cursor = .auto,
     opacity: f64 = 1,
     box_sizing: BoxSizing = .content_box,
+    object_fit: ObjectFit = .fill,
     z_index: ?i32 = null,
     flex_direction: FlexDirection = .row,
     flex_wrap: FlexWrap = .nowrap,
@@ -537,6 +541,7 @@ pub const Prop = enum {
     cursor,
     opacity,
     box_sizing,
+    object_fit,
     z_index,
     flex_direction,
     flex_wrap,
@@ -3183,6 +3188,7 @@ pub fn propertyText(c: *const Computed, name: []const u8, buf: []u8) ?[]const u8
     if (eq(u8, name, "opacity")) return std.fmt.allocPrint(a, "{d}", .{c.opacity}) catch null;
     if (eq(u8, name, "z-index")) return if (c.z_index) |z| (std.fmt.allocPrint(a, "{d}", .{z}) catch null) else "auto";
     if (eq(u8, name, "box-sizing")) return P.kebab(a, @tagName(c.box_sizing));
+    if (eq(u8, name, "object-fit")) return P.kebab(a, @tagName(c.object_fit));
     if (eq(u8, name, "overflow-x")) return @tagName(c.overflow_x);
     if (eq(u8, name, "overflow-y")) return @tagName(c.overflow_y);
     if (eq(u8, name, "overflow")) return @tagName(c.overflow_y);
@@ -4523,6 +4529,7 @@ pub fn copyProp(out: *Computed, from: *const Computed, p: Prop) void {
         .justify_items => out.justify_items = from.justify_items,
         .justify_self => out.justify_self = from.justify_self,
         .box_sizing => out.box_sizing = from.box_sizing,
+        .object_fit => out.object_fit = from.object_fit,
         .z_index => out.z_index = from.z_index,
         .content => out.content = from.content,
     }
@@ -5252,6 +5259,7 @@ fn applyValues(out: *Computed, p: Prop, vals_in: []const css.Value, parent: *con
             out.opacity = @min(1, @max(0, x));
         },
         .box_sizing => out.box_sizing = keyword(BoxSizing, v) orelse return error.Invalid,
+        .object_fit => out.object_fit = keyword(ObjectFit, v) orelse return error.Invalid,
         .flex_direction => out.flex_direction = keyword(FlexDirection, v) orelse return error.Invalid,
         .flex_wrap => out.flex_wrap = keyword(FlexWrap, v) orelse return error.Invalid,
         .justify_content => out.justify_content = keyword(JustifyContent, v) orelse return error.Invalid,

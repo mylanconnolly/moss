@@ -1438,7 +1438,33 @@ const Painter = struct {
         const cw = b.w - b.border[1] - b.border[3] - b.padding[1] - b.padding[3];
         const chh = b.h - b.border[0] - b.border[2] - b.padding[0] - b.padding[2];
         if (cw <= 0 or chh <= 0 or bm.w == 0 or bm.h == 0) return;
-        p.bitmap(bm, x0f, y0f, cw, chh, 0, 0, @floatFromInt(bm.w), @floatFromInt(bm.h));
+        const bw: f64 = @floatFromInt(bm.w);
+        const bh: f64 = @floatFromInt(bm.h);
+        if (b.style.object_fit == .fill) return p.bitmap(bm, x0f, y0f, cw, chh, 0, 0, bw, bh);
+        // `object-fit` (CSS Images 3 §5.5): the picture scaled by its
+        // ratio to fit inside the box, to cover it, or at its own size,
+        // centred (`object-position`'s initial value) and clipped to the
+        // content box — what shows of it is the source rectangle drawn.
+        const nat_w = bw / bm.density * style.px_scale;
+        const nat_h = bh / bm.density * style.px_scale;
+        const contain = @min(cw / nat_w, chh / nat_h);
+        const scale: f64 = switch (b.style.object_fit) {
+            .fill => unreachable,
+            .contain => contain,
+            .cover => @max(cw / nat_w, chh / nat_h),
+            .none => 1,
+            .scale_down => @min(1, contain),
+        };
+        const dw = nat_w * scale;
+        const dh = nat_h * scale;
+        const dx = x0f + (cw - dw) / 2;
+        const dy = y0f + (chh - dh) / 2;
+        const ix0 = @max(dx, x0f);
+        const iy0 = @max(dy, y0f);
+        const ix1 = @min(dx + dw, x0f + cw);
+        const iy1 = @min(dy + dh, y0f + chh);
+        if (ix1 <= ix0 or iy1 <= iy0) return;
+        p.bitmap(bm, ix0, iy0, ix1 - ix0, iy1 - iy0, (ix0 - dx) / dw * bw, (iy0 - dy) / dh * bh, (ix1 - ix0) / dw * bw, (iy1 - iy0) / dh * bh);
     }
 
     /// The source rect (sx, sy, sw, sh) of a bitmap drawn into the
@@ -2082,6 +2108,37 @@ test "paint: a field's placeholder is placed by its text-align" {
     const before: f64 = @as(f64, @floatFromInt(c[0])) - 10;
     const after: f64 = 190 - @as(f64, @floatFromInt(c[1]));
     try std.testing.expect(@abs(before - after) <= 3);
+}
+
+// Reddit's gallery (2026-12-17): a tall photo at `width: 100%; height:
+// 100%; object-fit: contain` in a fixed-height flex row. Its percentage
+// height was taken as auto (the picture's ratio made it twice the row's
+// height) and `object-fit` was not known (the picture filled the box).
+test "paint: a picture's percentage height and its object-fit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A 2×4 blue PNG: half as wide as it is tall.
+    const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAAECAIAAAArjXluAAAAFUlEQVR4nGNkYPjPwMDAxMDAgEEBABlzAQfPROfKAAAAAElFTkSuQmCC";
+    const w: usize = 40;
+    const h: usize = 50;
+    const Case = struct { fit: []const u8, blue: []const [2]usize, white: []const [2]usize };
+    const cases = [_]Case{
+        // Inside the 40×40 box, centred: 20 wide, 40 tall.
+        .{ .fit = "contain", .blue = &.{ .{ 20, 2 }, .{ 20, 38 }, .{ 11, 20 } }, .white = &.{ .{ 5, 20 }, .{ 35, 20 }, .{ 20, 45 } } },
+        // Covering it, cut to it.
+        .{ .fit = "cover", .blue = &.{ .{ 2, 2 }, .{ 37, 37 } }, .white = &.{.{ 20, 45 }} },
+        // Stretched to it (the initial value).
+        .{ .fit = "fill", .blue = &.{ .{ 2, 2 }, .{ 37, 37 } }, .white = &.{.{ 20, 45 }} },
+    };
+    for (cases) |cs| {
+        const src = try std.fmt.allocPrint(a, "<!DOCTYPE html><body style='margin:0;background:#fff'><div style='display:flex;height:40px;width:40px'><img src='{s}' style='width:100%;height:100%;object-fit:{s}'></div>", .{ png, cs.fit });
+        const doc = try html.parse(a, src, .{});
+        var ti: TestImages = .{ .a = a, .doc = doc };
+        const px_ = try renderForTestWith(a, src, w, h, .{ .images = ti.images() });
+        for (cs.blue) |pt| try std.testing.expectEqual(@as(u32, 0x0000ff), px_[pt[1] * w + pt[0]] & 0xffffff);
+        for (cs.white) |pt| try std.testing.expectEqual(@as(u32, 0xffffff), px_[pt[1] * w + pt[0]] & 0xffffff);
+    }
 }
 
 test "paint: the reftests, counted" {
