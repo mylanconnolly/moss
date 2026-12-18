@@ -1,0 +1,7 @@
+<!DOCTYPE html><html><head><title>flex-column-min-height-grow</title>
+<!-- A flex column of auto height takes its content's height clamped by
+     its min-height and max-height (css-flexbox-1 §9.2 step 4), and its
+     items flex into that: one grows to push a footer to the bottom. -->
+<style>body{margin:0} .col{display:flex;flex-direction:column;width:60px;margin-bottom:10px;background:#ccc} .grow{flex:1 1 auto;background:#f80} .foot{height:20px;flex-shrink:0;background:#0a0}</style></head><body>
+<div class=col style='min-height:100px'><div class=grow style='height:10px'></div><div class=foot></div></div>
+</body></html>

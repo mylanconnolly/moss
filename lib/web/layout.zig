@@ -5358,6 +5358,28 @@ fn layoutFlexContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
         } else for (slice) |*it| {
             it.main = it.hyp;
         }
+        // A column of indefinite height: its main size is its content's,
+        // clamped by its min- and max-height (§9.2 step 4), and the
+        // items flex into that (Reddit's right rail: `min-height` the
+        // viewport's, a growing list over footer links at its bottom).
+        if (main_avail == null and !row and lines.items.len == 1) {
+            var content: f64 = gaps;
+            for (slice) |it| content += it.hyp + it.outer;
+            const bs = if (st.box_sizing == .border_box) verticalExtras(container) else 0;
+            var size = content;
+            switch (st.max_height) {
+                .none => {},
+                .px => |x| size = @min(size, x - bs),
+                .percent => |pc| if (parent_h) |ph| {
+                    size = @min(size, ph * pc / 100 - bs);
+                },
+                .calc => |m| if (parent_h != null or m.pct == 0) {
+                    size = @min(size, m.of(parent_h orelse 0) - bs);
+                },
+            }
+            size = @max(size, resolveLP(st.min_height, parent_h orelse 0) - bs);
+            if (@abs(size - content) > 0.01) try resolveFlexibleLengths(l, slice, size - gaps);
+        }
         var used: f64 = gaps;
         for (slice) |it| used += it.main + it.outer;
         line.main_used = used;
