@@ -26847,13 +26847,21 @@ copy between them. It runs three ways: `bench` at msh (the shell runs
 it as `run bench`, from a manifest that grants a log and the boot
 archive, and hands it its own figures for the cores and memory as
 words: the program holds no introspection), the `benchboot` unit of the
-serial profile (six seconds after its start, to the log only: the
+serial profile (once no core has been a tenth busy for three seconds,
+thirty seconds after its start at the least, to the log only: the
 Pi's serial console), and the `bench` drill (QEMU; the shared buffer's
 half-transparent fill within three times the statics'). `bench script`
-and `bench web` start units (`benchjs`: an mshrun script that runs
-each program under the archive's `bench/js/` in a script domain of its
-own and logs one line each; `benchweb` is not built yet) because their
-domains need budgets no shell has. `zig build benchcmp -- A B` compares
+runs the same program under a second manifest, `benchjs` (arg 4: a
+spawner, the jsrun image staged from the boot archive, each program
+under the archive's `bench/js/` in a script domain of its own), and
+`run` lends it the 48 MB its manifest asks for out of the shell's own
+budget, so its lines reach the terminal that ran it. Its first form
+was a system unit started through `start`: from a person's Terminal
+that asked the session's init, which has no such unit, and nothing
+said so; the lesson is that a command's work belongs to the domain
+whose console and budget it has. `bench web` is not built (ROADMAP).
+Every shared buffer bench makes (48 MB at most) is unmapped as soon
+as the measuring ends, before the results are handed over. `zig build benchcmp -- A B` compares
 two result files or serial logs case by case. Under QEMU's TCG the
 figures are the emulator's, not a machine's: it models no caches, so
 the drill guards the loop, not the mapping, and a blend between two

@@ -1144,7 +1144,6 @@ pub fn build(b: *std.Build) void {
         "conf/units/sitecheck-drill.msh",    "scripts/sitecheck-drill.msh",
         "conf/units/bench.msh",              "conf/units/benchboot.msh",
         "conf/units/bench-drill.msh",        "conf/units/benchjs.msh",
-        "scripts/bench-js.msh",
         "conf/sitecheck/lists.msh",          "conf/sitecheck/drill/lists.msh",
         "conf/units/dnsfilter.msh",          "scripts/dnsfilter.msh",
         "conf/keyboard.msh",                 "conf/keyboard-drill.msh",
@@ -1262,7 +1261,7 @@ pub fn build(b: *std.Build) void {
     }
     // bench's `script` group: the programs under bench/js/, as the
     // archive's bench/js/ (the filesystem's boot/bench/js/), each run in
-    // a script domain of its own by the benchjs unit.
+    // a script domain of its own by bench (`bench script`).
     for (filesEnding(b, "bench/js", ".js")) |f| {
         pack.addPrefixedFileArg(b.fmt("bench/js/{s}=", .{f}), b.path(b.fmt("bench/js/{s}", .{f})));
     }

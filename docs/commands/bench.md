@@ -37,18 +37,19 @@ groups to run only those; `bench list` names them all.
 |---|---|
 | `machine` | The clock (from a chain of additions, before and after 200 ms of work), the counter's rate and step, a first touch of a fresh page, copying, filling and reading 64 KB, 8 MB and a large buffer, walks through memory that find the translation buffer's cost (`tlb-256p` against `tlb-4096p`) and memory's (`walk-rand-*`), and a system call. |
 | `pixels` | A fill, a half-transparent fill and a blend of 8 MB of pixels in the program's own memory and in a shared buffer, and a copy from one to the other: the loops a page paints and a compositor composes with. |
-| `script` | JavaScript programs, each in a script domain of its own. Run as the unit `benchjs`. |
-| `web` | A page's style, layout and paint, as the unit `benchweb`. Not built yet: the line says the unit could not be started. |
+| `script` | Each program under the system's `bench/js/`, in a script domain of its own, timed from its start to its answer. |
+| `web` | A page's style, layout and paint. Not built yet: the line says so. |
 
-`script` and `web` start a unit through init, as `start` would; their
-lines go to the system log, not to this console.
+`script` is the same program run under a second manifest, `benchjs`,
+which lends it this shell's spawner and 48 MB of this shell's memory
+for the script domains; its lines come to this console too.
 
 ## Answers
 
 `ok` with a record: `start` and `done`, the first and last lines, and
 `results`, a table with one row a result (`group`, `case`, `value` in
-thousandths of the `unit`, and the `line` as printed). `ok` with
-nothing when only units were started.
+thousandths of the `unit`, and the `line` as printed), for `machine`
+and `pixels`. `ok` with nothing when only `script` or `web` was named.
 
 The errors are `run`'s: the program is not in the system's store, or
 could not be started.
@@ -79,7 +80,8 @@ bench list
 
 The shell's spawner (it runs the `bench` program from the system's
 store, granted a log and the boot archive and nothing else). `script`
-and `web` need the units `benchjs` and `benchweb` on this machine.
+needs 48 MB of the shell's budget free, and grants the program a
+spawner; a refusal says so in the log (`run: benchjs refused`).
 
 ## See also
 

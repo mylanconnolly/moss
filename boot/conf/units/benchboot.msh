@@ -1,5 +1,8 @@
-# bench's `machine` and `pixels` groups once a boot, six seconds after it
-# starts, to the system log: on the Raspberry Pi the serial console is
-# where they are read (grep `bench:`). Introspection for the cores and
-# the memory; its memory is its own statics, plus shared buffers.
+# bench's `machine` and `pixels` groups once a boot, to the system log:
+# on the Raspberry Pi the serial console is where they are read (grep
+# `bench:`). It waits until no core has been a tenth busy for three
+# seconds (thirty seconds after its start at the least), so it never
+# measures, or takes shared memory from, a person signing in.
+# Introspection for the cores, the memory and the load; its memory is
+# its own statics, plus 48 MB of shared buffers for a second or two.
 { image: bench, arg: 1, grant: [log, introspect, bootfs], budget: { user: 16mb }, profiles: [serial], oneshot: true }

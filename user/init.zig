@@ -2933,15 +2933,16 @@ fn replaceManifest(view: u64, buf: [*]u8, path: []const u8, data: []const u8) vo
 }
 
 /// The manifest is a record like a unit file's, with the image named by
-/// its digest: `{ image: "<digest>", grant: [..], give: [..], arg: N }`.
+/// its digest: `{ image: "<digest>", grant: [..], give: [..], arg: N,
+/// budget: {..} }`.
 /// A program without a unit file gets the digest alone — it is handed
 /// a log cap and its console, nothing else.
 fn writeManifest(view: u64, buf: [*]u8, name: []const u8, digest: *const [shared.img_digest_hex_len]u8) void {
     var scratch: [12 << 10]u8 = undefined;
     var sfba = std.heap.FixedBufferAllocator.init(&scratch);
     const a = sfba.allocator();
-    var keys: [4][]const u8 = undefined;
-    var vals: [4]Value = undefined;
+    var keys: [5][]const u8 = undefined;
+    var vals: [5]Value = undefined;
     keys[0] = "image";
     vals[0] = .{ .str = digest };
     var n: usize = 1;
@@ -2963,6 +2964,13 @@ fn writeManifest(view: u64, buf: [*]u8, name: []const u8, digest: *const [shared
                 }
                 if (unitKey(v.record, .arg)) |g| {
                     keys[n] = "arg";
+                    vals[n] = g;
+                    n += 1;
+                }
+                // The memory the program needs, which the shell's `run`
+                // lends out of its own budget (bench's script group).
+                if (unitKey(v.record, .budget)) |g| {
+                    keys[n] = "budget";
                     vals[n] = g;
                     n += 1;
                 }

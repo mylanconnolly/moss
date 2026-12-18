@@ -1558,10 +1558,10 @@ fn cmdRun(it: *mshl.Interp, name: []const u8, path: []const u8, words: []const V
     if (arg_text.items.len > boot.max_arg) return it.fail("run: the path and arguments are {d} bytes; a program is handed at most {d}", .{ arg_text.items.len, boot.max_arg });
     const prog = (try progload.find(it, name, &stores)) orelse {
         notInStores(name);
-        return try errWord(it, "not_found");
+        return try runRefused(it, name, "not_found");
     };
-    const len = progload.stageInto(&prog, &run_stage) orelse return try errWord(it, "unreadable");
-    if (!run_stage.verify(len, &prog.digest)) return try errWord(it, "bad_digest");
+    const len = progload.stageInto(&prog, &run_stage) orelse return try runRefused(it, name, "unreadable");
+    if (!run_stage.verify(len, &prog.digest)) return try runRefused(it, name, "bad_digest");
 
     // The manifest says what the program is handed: kernel grants and
     // views (a view path of `arg` is the run argument), and the system
@@ -1569,6 +1569,8 @@ fn cmdRun(it: *mshl.Interp, name: []const u8, path: []const u8, words: []const V
     // to give.
     var flags: u64 = shared.SpawnFlags.grant_log | shared.SpawnFlags.chan_side_a;
     var run_arg: u64 = 0;
+    var budget_user_kb: u64 = 0;
+    var budget_kobj_kb: u64 = 1 << 10;
     var give_store = false;
     // The fs views the manifest asks for, each under its own tag (a
     // give without one is `view`, the common case): apply asks for both
@@ -1590,6 +1592,17 @@ fn cmdRun(it: *mshl.Interp, name: []const u8, path: []const u8, words: []const V
         if (unit.record.get("arg")) |g| {
             if (g == .int) run_arg = @intCast(@max(g.int, 0));
         }
+        // A manifest may say what memory its program needs (`budget: {
+        // user, kobj }`): lent from this shell's own, which the kernel
+        // holds it within (a child's account is charged up to ours).
+        if (unit.record.get("budget")) |b| if (b == .record) {
+            if (b.record.get("user")) |u| if (u == .int and u.int > 0) {
+                budget_user_kb = @intCast(@divTrunc(u.int, 1024));
+            };
+            if (b.record.get("kobj")) |k| if (k == .int and k.int > 0) {
+                budget_kobj_kb = @intCast(@divTrunc(k.int, 1024));
+            };
+        };
         if (unit.record.get("give")) |g| {
             if (g == .list) for (g.list) |item| {
                 if (item != .record) continue;
@@ -1624,15 +1637,15 @@ fn cmdRun(it: *mshl.Interp, name: []const u8, path: []const u8, words: []const V
     // Tools with spawners get a larger subtree budget. Plain tools still
     // need 12 MB for AMD64's mshrun image, stack and working allocations.
     // Actual allocations also charge the shell's own budget (64 MB in its unit files).
-    const child_mb: u64 = if (flags & shared.SpawnFlags.grant_spawner != 0) 24 << 10 else 12 << 10;
+    const child_mb: u64 = if (budget_user_kb != 0) budget_user_kb else if (flags & shared.SpawnFlags.grant_spawner != 0) 24 << 10 else 12 << 10;
     // The last `run`'s child is reaped asynchronously and its memory is
     // charged until then: a refusal for room right after one is retried
     // for a moment before it is real (the webhost's lesson).
-    var sp = usys.spawn(spawner_h, run_stage.handle, run_arg, ch.data[0], flags, usys.kbLimits(1 << 10, child_mb));
+    var sp = usys.spawn(spawner_h, run_stage.handle, run_arg, ch.data[0], flags, usys.kbLimits(budget_kobj_kb, child_mb));
     var tries: usize = 0;
     while (sp.err == .no_space and tries < 50) : (tries += 1) {
         usys.sleepMs(20);
-        sp = usys.spawn(spawner_h, run_stage.handle, run_arg, ch.data[0], flags, usys.kbLimits(1 << 10, child_mb));
+        sp = usys.spawn(spawner_h, run_stage.handle, run_arg, ch.data[0], flags, usys.kbLimits(budget_kobj_kb, child_mb));
     }
     if (tries > 0) {
         var note: [96]u8 = undefined;
@@ -1641,6 +1654,8 @@ fn cmdRun(it: *mshl.Interp, name: []const u8, path: []const u8, words: []const V
     _ = usys.capDrop(ch.data[0]);
     if (sp.err != .ok) {
         _ = usys.capDrop(ch.data[1]);
+        var why: [160]u8 = undefined;
+        _ = usys.warn(glog, std.fmt.bufPrint(&why, "run: {s} refused ({s}) for {d} KB of memory; the kernel's log says which account", .{ name, @tagName(sp.err), child_mb }) catch "run: refused");
         return try errWord(it, "refused");
     }
     const bch = ch.data[1];
@@ -1690,20 +1705,29 @@ fn cmdRun(it: *mshl.Interp, name: []const u8, path: []const u8, words: []const V
 /// runs it, handed this shell's figures for the cores and the memory
 /// (it holds no introspection of its own); its lines go to this
 /// console and the system log, and the whole result is kept in
-/// `state/bench/VERSION-TIME.txt`. `script` and `web` are units of
-/// their own (`benchjs`, `benchweb`: they spawn script and page domains,
-/// which this shell's budget could not hold), started through init as
-/// `start` starts one; their lines are the system log's.
+/// `state/bench/VERSION-TIME.txt`. `script` is the same program under
+/// a second manifest (`benchjs`: a spawner, and memory lent from this
+/// shell's budget for the script domains), its lines on this console
+/// too. `web` is not built.
 fn cmdBench(it: *mshl.Interp, args: []const Value) mshl.Error!Value {
     var words: std.ArrayList(Value) = .empty;
     var tool = args.len == 0;
     for (args) |w| {
-        if (is(w.str, "script") or is(w.str, "web")) {
-            const unit = if (is(w.str, "script")) "benchjs" else "benchweb";
-            const r = try svcControl(it, "start", unit);
-            var l: tty.Line = .{};
-            _ = l.str("bench: ").str(w.str).str(if (r.result.ok) " started as the unit " else " could not be started as the unit ").str(unit).str("; its lines go to the system log");
-            l.flush();
+        if (is(w.str, "script")) {
+            // The script group is the same program under a second
+            // manifest (`benchjs`): a spawner for the script domains and
+            // the memory they need, lent from this shell's. Its lines
+            // come to this console as the others' do.
+            const r = try cmdRun(it, "benchjs", "", &.{});
+            if (r == .result and !r.result.ok) {
+                var l: tty.Line = .{};
+                _ = l.str("bench: the script group could not run (run benchjs: ").str(if (r.result.val == .str) r.result.val.str else "refused").str(")");
+                l.flush();
+            }
+            continue;
+        }
+        if (is(w.str, "web")) {
+            tty.out("bench: the web group is not built yet (ROADMAP: it needs a page host with a page's budget)\r\n");
             continue;
         }
         tool = true;
@@ -1760,6 +1784,15 @@ fn cmdBench(it: *mshl.Interp, args: []const Value) mshl.Error!Value {
     }
     l.flush();
     return r;
+}
+
+/// A program that could not be started: the word for the script, and a
+/// line in the log for whoever reads the machine's (a refusal that says
+/// nothing there cost a board's first `bench script` its diagnosis).
+fn runRefused(it: *mshl.Interp, name: []const u8, word: []const u8) mshl.Error!Value {
+    var l: [128]u8 = undefined;
+    _ = usys.warn(glog, std.fmt.bufPrint(&l, "run: {s}: {s}", .{ name, word }) catch "run: refused");
+    return try errWord(it, word);
 }
 
 /// Why `run NAME` found nothing, for the person at the console: which

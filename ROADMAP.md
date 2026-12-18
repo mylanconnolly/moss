@@ -224,12 +224,17 @@ decide:**
    lost to a panic's replay: either a separate acknowledgement in
    `console_read` (a kernel ABI change, small), or a bounded queue
    (a few KB) accepted as the replay's loss.
-3. *`bench web`.* The unit `benchweb`: the perf fixture
-   (tools/testdata/web/perf/heavy.html) in a real page domain at
-   1920x902 with the host step's cases. A page loads only over its
-   host's broker, so it needs a fixture server on loopback (the
-   webfix pattern) or a host that answers a load from the archive;
-   neither is built, and `bench web` says it could not start the unit.
+3. *`bench web`.* The perf fixture (tools/testdata/web/perf/heavy.html)
+   in a real page domain at 1920x902 with the host step's cases. The
+   serving half exists: `webhost.local` answers a page's loads from
+   the host program itself (Help serves `http://docs.moss.internal/`
+   from its docs view), and bench could answer an internal origin from
+   the boot archive the same way. What it lacks is room: a page domain
+   is 276 MB, the Terminal's shell has 64 MB to lend (`run` honours a
+   manifest's `budget` out of the shell's own), so either the
+   Terminal's budget grows (a choice about every Terminal) or the
+   group runs as a session app with its own budget and its lines
+   reach only the log.
 
 **Asked for and queued (2026-12-11), in this order.** After the notice
 rounds (4 to 6, below: 4 the machine hub with the network, unit-failed, home-full and heat sources; 5 the fabric; 6 timed notices, Clock, Calendar reminders, update-available) and the display work (measure and fix the software

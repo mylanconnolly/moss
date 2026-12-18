@@ -4795,6 +4795,17 @@ fn gfxDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     const scrolled = gfxCost(log_path, mark);
     gfxReport("terminal-scroll-80-lines", scrolled);
     if (!gfxBound(spec, log_path, "the Terminal scrolling", scrolled, 1_500_000)) return false;
+    // `bench script` from a person's Terminal: the bench program run as
+    // the session's shell runs any program, its script domains spawned
+    // on memory the Terminal lends it, its lines on this console.
+    if (!q.typeText("bench script\n")) return sfail(spec, log_path, "type bench script");
+    if (!try waitLogN(log_path, " programs ran", 1, "bench script did not run from the Terminal", spec, polls)) {
+        _ = q.screendump(check_dir ++ "/gfx-bench-script.ppm");
+        return false;
+    }
+    sleepMs(500);
+    _ = q.screendump(check_dir ++ "/gfx-bench-script.ppm");
+    if (std.mem.indexOf(u8, readLog(log_path), "bench: script loop-sum.js failed") != null) return sfail(spec, log_path, "a bench script failed");
 
     // 5. A notice's banner (posted from the Terminal's prompt).
     mark = readLog(log_path).len;

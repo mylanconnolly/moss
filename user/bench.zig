@@ -11,21 +11,26 @@
 //!    `out` buffer (the shell keeps them in `state/bench/`). Its manifest
 //!    grants a log and the boot archive (the build's version): nothing to
 //!    spawn with and nothing to look at but itself.
-//!  - 1, the `benchboot` unit: a few seconds after it starts, `machine`
-//!    and `pixels` to the system log, once a boot (the Raspberry Pi's
-//!    serial console is where they are read).
+//!  - 1, the `benchboot` unit: once the machine has been quiet three
+//!    seconds (thirty after it starts at the least), `machine` and
+//!    `pixels` to the system log, once a boot (the Raspberry Pi's serial
+//!    console is where they are read).
 //!  - 2, the `bench` drill: the same, then a check that a shared buffer
 //!    blends as fast as the domain's own memory (both are mapped cached;
 //!    a buffer software composes in that were mapped uncached would be
 //!    several times slower on a board — under QEMU's TCG, which models no
 //!    caches, the check holds whatever the attribute, so it guards the
 //!    loop, not the mapping).
+//!  - 4, the `benchjs` manifest (`bench script`): the `script` group,
+//!    each program under the archive's bench/js/ in a script domain it
+//!    spawns, its lines to the console that ran it and the log.
 //!
 //! Its memory: 8 MB of its own statics (`own`), 2 MB of statics left
 //! untouched until the fault case, an 8 MB shared buffer it creates and
-//! maps (`second`), and a large one for the cases past the caches (64 MB
-//! at boot, 32 MB when run from a shell, less if the machine's shared
-//! memory account refuses; the case's name says the size used).
+//! maps (`second`), a third it blends into, and a large one for the cases
+//! past the caches (32 MB in pieces of 8, less if the machine's shared
+//! memory account refuses; the case's name says the size used). Every
+//! shared buffer is let go as soon as the measuring is done.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -33,6 +38,8 @@ const usys = @import("usys.zig");
 const tty = @import("tty.zig");
 const boot = @import("boot.zig");
 const result = @import("result.zig");
+const jshost = @import("jshost.zig");
+const loader = @import("loader.zig");
 const mosslib = @import("mosslib");
 const mshl = mosslib.mshl;
 const perf = mosslib.perfloops;
@@ -49,6 +56,11 @@ fn uPanic(_: []const u8, _: ?usize) noreturn {
 
 const mode_boot: u64 = 1;
 const mode_drill: u64 = 2;
+/// The `script` group (the `benchjs` manifest): every program under the
+/// archive's bench/js/ in a script domain of its own, spawned here.
+const mode_script: u64 = 4;
+/// The spawner, where a manifest's `grant: [log, spawner]` puts it.
+const spawner_h: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
 /// The introspect grant, where a unit's `grant: [log, introspect]` puts it.
 const introspect_h: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
 
@@ -103,6 +115,99 @@ fn signalSelf() void {
     _ = usys.notifySignal(notif, 1);
 }
 
+var js: jshost.Host = undefined;
+
+/// The `script` group: each program under the archive's bench/js/, in
+/// order of name, in a script domain of its own (the jsrun image staged
+/// from the archive), timed from the spawn to its answer; one line each
+/// to the console and the log. A program that fails says so on its line.
+fn scripts(blob_va: u64, blob_len: u64, blob: []const u8, version: []const u8) noreturn {
+    var b: [perf.line_max]u8 = undefined;
+    say(std.fmt.bufPrint(&b, "bench: start {s}, the script group", .{version[0..@min(version.len, 40)]}) catch "bench: start");
+    js.reset(glog, spawner_h);
+    if (!js.init()) fail("bench: script: out of channels");
+    var stage = loader.Stage.init(loader.Stage.default_pages) orelse fail("bench: script: no room to stage the jsrun image");
+    if (!stage.load(blob_va, blob_len, .jsrun)) fail("bench: script: the jsrun image is not in the boot archive");
+    // The names, sorted: the archive's order is the build's.
+    var names: [64][]const u8 = undefined;
+    var srcs: [64][]const u8 = undefined;
+    var n: usize = 0;
+    var it = shared.marcIter(blob);
+    const prefix = "bench/js/";
+    while (it.next()) |e| {
+        if (n == names.len or !std.mem.startsWith(u8, e.path, prefix) or !std.mem.endsWith(u8, e.path, ".js")) continue;
+        names[n] = e.path[prefix.len..];
+        srcs[n] = e.data;
+        n += 1;
+    }
+    for (1..n) |i| {
+        var j = i;
+        while (j > 0 and std.mem.lessThan(u8, names[j], names[j - 1])) : (j -= 1) {
+            std.mem.swap([]const u8, &names[j], &names[j - 1]);
+            std.mem.swap([]const u8, &srcs[j], &srcs[j - 1]);
+        }
+    }
+    const t_all = usys.cycles();
+    var ok: usize = 0;
+    for (names[0..n], srcs[0..n]) |name, src| {
+        const t = usys.cycles();
+        const r = js.run(stage.handle, src, .{});
+        const ms = (usys.cycles() - t) / @max(usys.cycleHz() / 1000, 1);
+        const nm = name[0..@min(name.len, 48)];
+        switch (r.outcome) {
+            .ok => {
+                ok += 1;
+                say(std.fmt.bufPrint(&b, "bench: script {s} {d} ms", .{ nm, ms }) catch "bench: script");
+            },
+            else => say(std.fmt.bufPrint(&b, "bench: script {s} failed ({s}): {s}", .{ nm, @tagName(r.outcome), r.text[0..@min(r.text.len, 40)] }) catch "bench: script failed"),
+        }
+    }
+    const all_ms = (usys.cycles() - t_all) / @max(usys.cycleHz() / 1000, 1);
+    say(std.fmt.bufPrint(&b, "bench: done {d} results in {d}.{d} s, {d} of {d} programs ran", .{ ok, all_ms / 1000, (all_ms % 1000) / 100, ok, n }) catch "bench: done");
+    usys.exit(if (ok == n and n > 0) 0 else 5);
+}
+
+fn fail(why: []const u8) noreturn {
+    _ = usys.warn(glog, why);
+    if (console) {
+        tty.out(why);
+        tty.out("\r\n");
+    }
+    usys.exit(6);
+}
+
+/// Wait until no core has been more than a tenth busy for three seconds
+/// running, looked at twice a second; thirty seconds after the start at
+/// the least, ten minutes at the most (then it runs anyway, and says so).
+fn waitQuiet() void {
+    usys.sleepMs(30_000);
+    const S = shared.SysStats;
+    var words: [S.head_words + 16]u64 = undefined;
+    var prev_now: u64 = 0;
+    var prev: [16]u64 = @splat(0);
+    var quiet: u32 = 0;
+    var looks: u32 = 0;
+    while (looks < 1200) : (looks += 1) {
+        const r = usys.sysStats(introspect_h, &words);
+        if (r.err != .ok or r.data[0] < S.head_words) return;
+        const cores: usize = @intCast(@min(words[S.cores], @min(16, r.data[0] - S.head_words)));
+        const now = words[S.now_cycles];
+        var busiest: u64 = 0;
+        for (0..cores) |i| {
+            const busy = words[S.head_words + i];
+            if (prev_now != 0 and now > prev_now and busy >= prev[i]) busiest = @max(busiest, (busy - prev[i]) * 1000 / (now - prev_now));
+            prev[i] = busy;
+        }
+        if (prev_now != 0) {
+            if (busiest < 100) quiet += 1 else quiet = 0;
+            if (quiet >= 6) return;
+        }
+        prev_now = now;
+        usys.sleepMs(500);
+    }
+    say("bench: the machine was not quiet for ten minutes; measuring anyway");
+}
+
 /// The first quoted value after `key` in the build record.
 fn field(rec: []const u8, comptime key: []const u8) []const u8 {
     const at = std.mem.indexOf(u8, rec, key ++ ": \"") orelse return "?";
@@ -133,6 +238,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     const blob: []const u8 = if (blob_va != 0) @as([*]const u8, @ptrFromInt(blob_va))[0..blob_len] else &.{};
     const rec = shared.marcFind(blob, "conf/build.msh") orelse "";
 
+    if (arg & mode_script != 0) scripts(blob_va, blob_len, blob, field(rec, "version"));
     var want_machine = false;
     var want_pixels = false;
     var cores: u64 = 0;
@@ -145,9 +251,11 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
             ram_mb = si.data[1] >> 20;
             cores = si.data[2];
         }
-        // After the start's own rush: what is measured is the machine,
-        // not init bringing the rest of the system up.
-        if (arg & mode_boot != 0) usys.sleepMs(6000);
+        // After the start's own rush, and only once the machine has
+        // been quiet a while: what is measured is the machine, not init
+        // bringing the system up or a person signing in (whose session
+        // wants the shared memory this takes for a second or two).
+        if (arg & mode_boot != 0) waitQuiet();
     } else {
         var it = wordsIter(setup.argWords());
         while (it.next()) |w| {
@@ -187,16 +295,20 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     };
     @memset(second, 2);
     // The large buffer, in shared buffers of 8 MB (one may be at most
-    // 2250 pages): 64 MB at boot, 32 MB from a shell, fewer pieces if
+    // 2250 pages): 32 MB, fewer pieces if
     // the machine's shared-memory account says no (the cases name the
     // size they had).
-    const want_pieces: usize = if (arg & (mode_boot | mode_drill) != 0) 8 else 4;
+    const want_pieces: usize = 4;
     var npieces: usize = 0;
     while (npieces < want_pieces) : (npieces += 1) {
         pieces[npieces] = shmBuffer((8 << 20) / 4096) orelse break;
         @memset(pieces[npieces], 3);
     }
-    if (npieces % 2 == 1) npieces -= 1;
+    var odd: ?[]align(4096) u8 = null;
+    if (npieces % 2 == 1) {
+        npieces -= 1;
+        odd = pieces[npieces];
+    }
     // The blend target: a shared buffer other than `second`.
     const blend_to = shmBuffer((8 << 20) / 4096);
     if (blend_to) |t| @memset(t, 4);
@@ -239,6 +351,13 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
         }
         say("bench: drill ok");
     }
+
+    // The shared buffers go back now: the machine's account is shared
+    // by everyone, and a sign-in may be waiting on it.
+    _ = usys.shmUnmap(@intFromPtr(second.ptr));
+    for (pieces[0..npieces]) |pc| _ = usys.shmUnmap(@intFromPtr(pc.ptr));
+    if (odd) |o| _ = usys.shmUnmap(@intFromPtr(o.ptr));
+    if (blend_to) |t| _ = usys.shmUnmap(@intFromPtr(t.ptr));
 
     // The results as a record for whoever ran it: the first and last
     // lines, and a table of the rest (`bench | get results`).

@@ -1,8 +1,7 @@
-# bench's `script` group, started on request (`bench script` at msh,
-# or `start benchjs`): every program under the archive's bench/js/ run
-# in a script domain of its own, one line each to the system log. The
-# spawner and the budget are for those domains (32 MB each, one at a
-# time), the root view for the programs (boot/bench/js/) and the store
-# the jsrun image is staged from.
-{ image: mshrun, script: scripts/bench-js.msh, grant: [log, bootfs, spawner], budget: { user: 88mb, kobj: 8mb }, oneshot: true,
-  give: [{ tag: view, fs: "", ro: true }] }
+# `bench script` at msh (`run benchjs`): the bench program's script
+# group, each program under the archive's bench/js/ run in a script
+# domain it spawns (the jsrun image staged from the archive), its lines
+# on the console that ran it and in the log. The spawner and the memory
+# are for those domains (32 MB each, one at a time), lent from the
+# shell that runs it, whose own budget holds the whole.
+{ image: bench, arg: 4, grant: [log, bootfs, spawner], budget: { user: 48mb, kobj: 4mb }, run: true }
