@@ -48,7 +48,12 @@ pub const Stage = struct {
     /// passed 4 MB on 2026-12-13 (4,230,344 bytes against 1024 pages'
     /// 4,194,304) with binary downloads, and Files could not open a
     /// picture: 1280 pages (5 MB).
-    pub const default_pages: u64 = 1280;
+    /// x86_64's page image reached 5,237,912 bytes on 2026-12-18 (streams,
+    /// attribute nodes, Intl), 5 KB under 1280 pages, with the deflater
+    /// and two hashes taken out to get there: 2048 pages (8 MB), under
+    /// ipc.shm_max_pages' 2250. The next time is the last a constant
+    /// answers; after that the stage is sized from the image.
+    pub const default_pages: u64 = 2048;
 
     /// Why the last `load` refused, for the caller's log: a stage too
     /// small once read as "image missing" for a day.
