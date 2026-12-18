@@ -195,7 +195,7 @@ is a plan.
 
 **The Pi's speed, after 2026-12-18 (DESIGN "Measuring the machine:
 bench").** Fixed from the code: a person's session had half of ONE core
-for everything it ran (now half the machine), and the clock policy
+for everything it ran (now the whole machine by default), and the clock policy
 raised late and said little. Waiting on the board's numbers
 (`bench: machine` and `bench: pixels` at every boot's serial log;
 `thermal: processor clock to` lines with the measured clock; `gpu:
@@ -2646,6 +2646,14 @@ not fix, each verified by reading:
   (2026-12-18: "a key of the calculator's did nothing", then the 240 s
   hang) and passed twice alone: a click the drill sends before the
   calculator's window takes it, most likely; not yet found.
+- **A person's processor share: the default is the whole machine; a
+  lower limit has no front door yet (the user, 2026-12-18).** A record's
+  `budget: { cpu }` (permille of one core, for the whole session) is
+  honoured when it is anything but an earlier default, and
+  `conf/system.msh` sets it for the users it describes; nothing in
+  Settings or msh lets an administrator set it for an existing user.
+  Owed: that control (Settings' Users pane and a command), per user,
+  for memory and processor both.
 - **A program's stage is a constant, and costs its whole size in frames.**
   `loader.Stage.default_pages` (1408 pages, 5.5 MB since 2026-12-18) is
   shared memory backed whole and kept by every program that hosts

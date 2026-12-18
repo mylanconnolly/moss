@@ -26433,7 +26433,7 @@ the first half of each second, after which `overBudget` parks every
 thread of the session until the period resets: work of 55 ms took 564
 when it started past the line, and a whole restyle of 20 ms on the host
 took 740. The host's `tools/webshot` has no budget at all. Now the
-default is half the machine, worked out at start from the cores
+default is the whole machine (half of it for a few hours on 2026-12-18, until the user decided: all of it, with lower limits set where wanted), worked out at start from the cores
 (`sysinfo`): 2000 on the Pi's four. A stored record that holds exactly
 the earlier default (500 with the default memory) is read as the
 present one and said once (`usersvc: NAME's record holds the earlier

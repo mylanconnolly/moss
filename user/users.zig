@@ -136,11 +136,11 @@ const Budget = struct { kobj_kb: u64 = 1 << 10, user_kb: u64 = 4 << 10, cpu_perm
 
 /// What a user made by a person is given: room for a graphical session
 /// (the Web app's two pages and window, 572 MB, and 48 MB beside it:
-/// DESIGN, "A page's memory, sized for the web") and half the machine's
+/// DESIGN, "A page's memory, sized for the web") and all of the machine's
 /// processor time, which `personBudget` works out from the cores there
 /// are. A budget's `cpu` is permille of ONE core, for the whole session
 /// (its desktop, its apps, their page and script domains: CPU is
-/// charged up the parent chain), so half the machine is 500 a core.
+/// charged up the parent chain), so the whole machine is 1000 a core.
 /// Until 2026-12-18 this said "half the machine" and held 500: half of
 /// one core, an eighth of the Raspberry Pi 5, for everything a person
 /// ran. A page's forced layouts spent the session's half second within
@@ -149,9 +149,13 @@ const Budget = struct { kobj_kb: u64 = 1 << 10, user_kb: u64 = 4 << 10, cpu_perm
 /// on the host 740 on the board (DESIGN "Measuring the machine").
 const person_budget: Budget = .{ .kobj_kb = 4 << 10, .user_kb = 620 << 10, .cpu_permille = 0 };
 
-/// Half of every core, in permille of one: set at start from the
-/// machine's cores (`sysinfo`); one core's half until then.
-var person_cpu_permille: u64 = 500;
+/// All of every core, in permille of one: set at start from the
+/// machine's cores (`sysinfo`); one core until then. The default is the
+/// whole machine (the user's decision, 2026-12-18: "default to all the
+/// CPU budget and allow us to set lower limits if needed"); a lower
+/// limit is a record's own `cpu`, which an administrator sets and which
+/// stands whatever the default is.
+var person_cpu_permille: u64 = 1000;
 
 fn personBudget() Budget {
     var b = person_budget;
@@ -395,7 +399,7 @@ const spawner: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
 fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
     {
         const si = usys.sysInfo(spawner);
-        if (si.err == .ok and si.data[2] > 0) person_cpu_permille = @min(si.data[2] * 500, 0xffff);
+        if (si.err == .ok and si.data[2] > 0) person_cpu_permille = @min(si.data[2] * 1000, 0xffff);
     }
     svc_chan = chan_h;
     blob_va = va;
@@ -1407,7 +1411,7 @@ fn readRecord(name: []const u8, budget: *Budget) ?usercred.Record {
         if (!earlier_cpu_said) {
             earlier_cpu_said = true;
             var line: [200]u8 = undefined;
-            _ = usys.log(glog, std.fmt.bufPrint(&line, "usersvc: {s}'s record holds the earlier default processor share (500, half of one core for the whole session); the present default, half the machine ({d}), is used", .{ name, person_cpu_permille }) catch "usersvc: an earlier default processor share read as the present one");
+            _ = usys.log(glog, std.fmt.bufPrint(&line, "usersvc: {s}'s record holds the earlier default processor share (500, half of one core for the whole session); the present default, all of the machine ({d}), is used", .{ name, person_cpu_permille }) catch "usersvc: an earlier default processor share read as the present one");
         }
     }
     for (earlier_person_user_kb) |old| if (budget.user_kb == old and budget.kobj_kb == person_budget.kobj_kb and (budget.cpu_permille == earlier_person_cpu_permille or budget.cpu_permille == person_cpu_permille)) {
