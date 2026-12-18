@@ -10,16 +10,22 @@
 //! and nobody may tell it what to do.
 //!
 //! It also sets the processor's clock, because the temperature is one
-//! of the two things that decide it: four times a second it reads the
+//! of the two things that decide it: twenty times a second it reads the
 //! kernel's per-core load (the introspect grant) and asks the firmware
 //! driver's control endpoint for the least or the most clock. The
 //! kernel gives figures and the firmware driver takes a number; the
 //! policy is here and nowhere else.
 //!
-//! Every change of the clock is said, with the busiest core's load,
-//! the clock the firmware measures and its throttle record: until
-//! 2026-12-18 only the first six were, and whether a page load's bursts
-//! ran at 1500 MHz or 2400 could not be read on the board.
+//! The policy is for interactive work, which is one thread busy in
+//! bursts (a page's layout, a paint, a script): the most clock as soon
+//! as any one core is busy a quarter of a twentieth of a second, held
+//! until every core has been nearly idle for three seconds. Until
+//! 2026-12-18 it read the load four times a second, wanted a core busy
+//! half of that to raise the clock and dropped it after two quiet
+//! seconds, and said only its first six changes: a page load's bursts
+//! could each start at 1500 MHz, and nothing on the board said whether
+//! they did. Every change is said now, with the clock the firmware
+//! measures and its throttle record.
 //!
 //! The numbers below are the devicetree's (bcm2712-rpi-5-b: the
 //! cpu-thermal zone and the cooling_fan node), written here as
@@ -85,17 +91,18 @@ const fan_pin_function = 0;
 
 const bit_tick: u64 = 1;
 /// The tick: the processor's load is read every one, the temperature
-/// every fourth.
-const tick_ms = 250;
+/// once a second.
+const tick_ms = 50;
 const ticks_per_s = 1000 / tick_ms;
 
 // The processor's clock. Two speeds, the firmware's least and most:
-// the most as soon as any core is busy half of a tick, the least after
-// two seconds with every core under a fifth, and the least whatever
-// the load while the SoC is at or above `hot` (until `hot_clear`).
-const busy_up_pm = 500;
-const busy_down_pm = 200;
-const quiet_ticks = 2 * ticks_per_s;
+// the most as soon as any core is busy a quarter of a tick, the least
+// after three seconds with every core under a tenth, and the least
+// whatever the load while the SoC is at or above `hot` (until
+// `hot_clear`).
+const busy_up_pm = 250;
+const busy_down_pm = 100;
+const quiet_ticks = 3 * ticks_per_s;
 const hot: i64 = 85_000;
 const hot_clear: i64 = 80_000;
 const max_cores = 16;
@@ -160,7 +167,7 @@ fn setCpu(fast: bool, why: []const u8) void {
                     .err => {},
                 }
                 // Every change for the first two hundred, then one in
-                // fifty.
+                // fifty: at most one every three seconds either way.
                 if (changes <= 200 or changes % 50 == 0) logf("thermal: processor clock to {d} MHz ({s}, busiest core {d}%), change {d}; firmware says {d} MHz, measures {d}, throttle {x}", .{ want / 1_000_000, why, last_load / 10, changes, c.hz / 1_000_000, measured / 1_000_000, throttle });
             },
             else => if (changes == 0) {
