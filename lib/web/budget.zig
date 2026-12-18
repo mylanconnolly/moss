@@ -8,8 +8,15 @@
 //! every enclosing account (`webhost.page_user_kb` and the units above
 //! it), backed by a frame only when touched.
 
-/// The document and the layout (the layout stack grows down from its top).
-pub const document_and_layout: usize = 64 << 20;
+/// The document heap: the bytes fetched, the tree, its strings, the
+/// sheets parsed and kept for it.
+pub const document: usize = 64 << 20;
+/// The layout region: the layout stack (the whole cascade's styles and
+/// box tree) from the top, and from the bottom the layout heap: the
+/// incremental layouts' two arenas, the restyles' overlay, the damage
+/// snapshots. Two layouts, the stack and three snapshots of a
+/// 20,000-node page (DESIGN, "A page's memory map").
+pub const layout: usize = 128 << 20;
 /// The script engine's cells.
 pub const script_cells: usize = 48 << 20;
 /// The script engine's bookkeeping: shapes, atoms, code, the documents a
@@ -31,4 +38,4 @@ pub const glyphs: usize = 2 << 20;
 /// The parsed user-agent sheet.
 pub const ua_sheet: usize = 512 << 10;
 
-pub const arenas: usize = document_and_layout + script_cells + script_bookkeeping + picture_store + picture_scratch + glyphs + ua_sheet;
+pub const arenas: usize = document + layout + script_cells + script_bookkeeping + picture_store + picture_scratch + glyphs + ua_sheet;

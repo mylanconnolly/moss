@@ -7,7 +7,7 @@
   image:     mshrun
   script:    scripts/help.msh
   grant:     [log, spawner, bootfs]
-  budget:    { user: 306mb, kobj: 4mb }
+  budget:    { user: 434mb, kobj: 4mb }
   profiles:  [help]
   essential: true
   give: [

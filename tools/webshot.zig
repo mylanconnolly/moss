@@ -2076,6 +2076,20 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
             std.debug.print("webshot: scrolled to {d}: {d} nodes, {d} observed targets\n", .{ y, doc.nodes.len, page.obs.targets });
         }
     }
+    // WEBSHOT_IDLE_S=N: the page left alone N seconds of page time, its
+    // timers, animation frames and observers running as the page
+    // domain's would, the heaps said every tenth of the way (the board's
+    // document heap doubled in a minute of this with no node added).
+    if (std.c.getenv("WEBSHOT_IDLE_S")) |iz| {
+        const secs = std.fmt.parseInt(usize, std.mem.span(iz), 10) catch 0;
+        const step: f64 = @as(f64, @floatFromInt(secs)) * 100;
+        var k: usize = 0;
+        while (k < 10) : (k += 1) {
+            settleTo(&ctx, fake_now + step, ticks + 200_000, &ticks, frame_ms);
+            var rb: [600]u8 = undefined;
+            std.debug.print("webshot: idle {d} ms: {d} nodes, {d} layouts, sheet cache {d} KB, cells {d} KB live, bookkeeping {s}\n", .{ @as(usize, @intFromFloat(step)) * (k + 1), doc.nodes.len, ctx.layouts, ctx.sheet_cache.bytes() / 1024, vm.heap.live_bytes / 1024, js_meta.report(&rb) });
+        }
+    }
     if (ctx.obs_updates > 0) std.debug.print("webshot: observers: {d} updates for {d} targets, {d} us each (worst {d}), {d} passes over the boxes in {d} layouts\n", .{ ctx.obs_updates, page.obs.targets, @divTrunc(ctx.obs_us, @as(i64, @intCast(ctx.obs_updates))), ctx.obs_worst_us, box_cache.passes, ctx.layouts });
     // WEBSHOT_EVAL=EXPR: what the page's scripts concluded, asked once
     // they have settled (an expression, its value printed as text).

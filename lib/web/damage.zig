@@ -81,6 +81,10 @@ pub const Snapshot = struct {
         a.free(s.boxes);
         a.free(s.frags);
     }
+
+    pub fn bytes(s: Snapshot) usize {
+        return s.boxes.len * @sizeOf(BoxGeom) + s.frags.len * @sizeOf(FragGeom);
+    }
 };
 
 /// The geometry of `l`, with each box's ink (`ink`, one per box, as

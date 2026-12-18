@@ -134,10 +134,10 @@ fn spawnInit(log_h: u64, arg: u64) u64 {
         // dialog, five fixture servers) left the slow server no room for
         // a third 12MB worker once the page domain had grown by 3MB, and
         // a download's connection was refused. 448MB: these are limits,
-        // not reservations of the machine's memory. 764MB since the
-        // page grew from 118 to 276MB (2026-12-18: the session 360 to
-        // 676; DESIGN, "A page's memory, sized for the web").
-        usys.kbLimits(12 << 10, 764 << 10),
+        // not reservations of the machine's memory. 1020MB since the
+        // page grew from 118 to 404MB (2026-12-18: the session 360 to
+        // 932; DESIGN, "A page's memory map").
+        usys.kbLimits(12 << 10, 1020 << 10),
     );
     _ = usys.capDrop(ch.data[0]);
     if (r.err != .ok) {

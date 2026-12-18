@@ -6,12 +6,12 @@
 # the window's commands and the bytes the window's broker fetched come
 # down, the page's events and repainted rows go up. It holds no network
 # of its own. Giving `fabric` pulls fabsvc up so this node joins the
-# mesh and is reachable by name. The budget hosts two pages at 276 MB
+# mesh and is reachable by name. The budget hosts two pages at 404 MB
 # beside the host. Essential + never exits, so the node stays up.
 {
   image:     webnode
   grant:     [log, spawner, bootfs]
-  budget:    { user: 572mb, kobj: 8mb }
+  budget:    { user: 828mb, kobj: 8mb }
   profiles:  [webnode]
   essential: true
   give: [

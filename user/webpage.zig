@@ -56,130 +56,237 @@ var host: u64 = 0;
 
 // ---------------------------------------------------------------- memory
 
-/// The page's memory for a document, one region used from both ends.
-/// From the bottom, the document arena: the bytes, the tree and its
-/// kept sheets, and what the user changes in it (a typed value, a
-/// ticked box) — reset on every navigation. From the top, the layout
-/// arena: sheets being parsed, the computed styles and the box tree,
-/// reset whole on every relayout (a resize, a keystroke, a zoom). A page
-/// dies only when the two together outgrow it: GitHub keeps 12 MB of
-/// document and sheets, the Python docs lay out 30,000 nodes, and two
-/// fixed halves fit neither (2026-09-23).
-var region: [web.budget.document_and_layout]u8 align(16) = undefined;
-/// The document heap is [0, hi) and grows up from 0; the layout stack
-/// [hi, len) grows down. The document side is a heap that frees (every
-/// block coalescing — `lib/heapalloc`), not a bump
-/// arena: a text set again, an attribute list regrown, a fetched script
-/// compiled, give their bytes back. The BBC's page filled a 40 MB bump
-/// arena in ten seconds of timers with its node count flat — a CSS-in-JS
-/// library rewriting one style element's text 1,382 times (2026-09-28).
+/// The page's memory for a document: two regions (DESIGN, "A page's
+/// memory map").
+///
+/// The document region is the document heap and nothing else: the bytes
+/// fetched, the tree, its strings, the sheets parsed and kept for it, and
+/// what the user changes in it — reset on every navigation. It is a heap
+/// that frees (every block coalescing — `lib/heapalloc`), not a bump
+/// arena: a text set again, an attribute list regrown, give their bytes
+/// back (the BBC's CSS-in-JS rewrote one style element's text 1,382
+/// times, 2026-09-28).
+///
+/// The layout region holds what is made from the document and made again:
+/// from the top, the layout stack (sheets being parsed, the whole
+/// cascade's styles and the box tree, reset whole on every whole
+/// relayout); from the bottom, the layout heap — the incremental
+/// layouts' two arenas, the restyles' overlay and the damage snapshots,
+/// each large, each rebuilt again and again. Until 2026-12-18 those lived
+/// in the document heap, and an idle heavy page "doubled" its document
+/// with no node added: the overlay filling to its limit and a restyle
+/// past it, a second layout beside the first, a snapshot a frame — and
+/// the holes they left between the document's own blocks were the
+/// fragmentation that ran it out (the board: 16.5 MB free in 21 blocks,
+/// the largest 5.9 MB).
+var region: [web.budget.document]u8 align(16) = undefined;
 var doc_heap: mosslib.heapalloc.Allocator = .{ .region = &region };
-var reg_hi: usize = region.len;
+var layout_region: [web.budget.layout]u8 align(16) = undefined;
+/// The layout heap is [0, hi) of the layout region and grows up from 0;
+/// the layout stack [hi, len) grows down.
+var lay_heap: mosslib.heapalloc.Allocator = .{ .region = &layout_region };
+var reg_hi: usize = layout_region.len;
 
-/// The layout stack's new bottom; the document heap ends where it starts.
+/// The layout stack's new bottom; the layout heap ends where it starts.
 fn setHi(hi: usize) void {
     reg_hi = hi;
-    doc_heap.region.len = hi;
+    lay_heap.region.len = hi;
 }
 
 fn regionOffset(p: [*]u8) usize {
-    return @intFromPtr(p) - @intFromPtr(&region);
+    return @intFromPtr(p) - @intFromPtr(&layout_region);
 }
 
-const doc_vtable: std.mem.Allocator.VTable = .{ .alloc = docAlloc, .resize = docResize, .remap = docRemap, .free = docFree };
+/// Who holds a heap's blocks (`Census`): a caller's return address, or
+/// an owner that names itself — the large, rebuilt things a census by
+/// address showed only as the allocator's own frames (the board's
+/// "site 0x462570 holds 6032 KB in 1 block, asked for 71,310,045 KB").
+pub const Owner = enum(u8) {
+    none = 0,
+    sheet_cache,
+    layout_a,
+    layout_b,
+    restyles,
+    snapshot,
+    fetched,
+    pub fn name(o: Owner) []const u8 {
+        return switch (o) {
+            .none => "?",
+            .sheet_cache => "the sheet cache's kept parses",
+            .layout_a => "incremental layout A",
+            .layout_b => "incremental layout B",
+            .restyles => "the restyles' overlay",
+            .snapshot => "damage snapshots",
+            .fetched => "fetched bodies",
+        };
+    }
+};
 
-fn docAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-    const p = doc_heap.allocator().rawAlloc(len, alignment, ra) orelse return null;
-    docNote(p, len, ra);
-    return p;
-}
+/// A heap's census: the bytes each holder holds now and how much it ever
+/// asked for, printed when the heap runs out (and on `memory low`). Each
+/// block carries its site's number in the heap's header
+/// (`heapalloc.setTag`), so a free gives the bytes back to the site that
+/// took them. A named owner's site is its name; any other is the caller's
+/// return address (symbolized with addr2line on the host).
+const Census = struct {
+    heap: *mosslib.heapalloc.Allocator,
+    label: []const u8,
+    sites: [1024]Site = @splat(.{}),
 
-fn docResize(_: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
-    if (!doc_heap.allocator().rawResize(mem, alignment, new_len, ra)) return false;
-    docResized(mem.ptr, mem.len, new_len);
-    return true;
-}
+    const Site = struct { ra: usize = 0, live: usize = 0, blocks: usize = 0, asked: usize = 0, shown: bool = false };
 
-fn docRemap(_: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-    // The heap's remap is its resize: in place or not at all (the
-    // caller then allocates, copies and frees through this table).
-    const p = doc_heap.allocator().rawRemap(mem, alignment, new_len, ra) orelse return null;
-    docResized(p, mem.len, new_len);
-    return p;
-}
+    fn note(c: *Census, p: [*]u8, len: usize, who: usize) void {
+        var i: usize = (who >> 2) % c.sites.len;
+        var n: usize = 0;
+        while (n < c.sites.len) : (n += 1) {
+            const s = &c.sites[i];
+            if (s.ra == who or s.ra == 0) {
+                s.ra = who;
+                s.live += len;
+                s.blocks += 1;
+                s.asked += len;
+                mosslib.heapalloc.setTag(p, @intCast(i + 1));
+                return;
+            }
+            i = (i + 1) % c.sites.len;
+        }
+    }
 
-fn docFree(_: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ra: usize) void {
-    const tag = mosslib.heapalloc.tagOf(mem.ptr);
-    if (tag != 0) {
-        const s = &doc_sites[tag - 1];
+    fn resized(c: *Census, p: [*]u8, old_len: usize, new_len: usize) void {
+        const tag = mosslib.heapalloc.tagOf(p);
+        if (tag == 0) return;
+        const s = &c.sites[tag - 1];
+        s.live = s.live -| old_len + new_len;
+        if (new_len > old_len) s.asked += new_len - old_len;
+    }
+
+    fn freed(c: *Census, mem: []u8) void {
+        const tag = mosslib.heapalloc.tagOf(mem.ptr);
+        if (tag == 0) return;
+        const s = &c.sites[tag - 1];
         s.live -|= mem.len;
         s.blocks -|= 1;
     }
-    doc_heap.allocator().rawFree(mem, alignment, ra);
-}
 
-/// The document heap's census: the bytes each caller holds now (by its
-/// return address, symbolized with addr2line on the host) and how much
-/// it ever asked for, printed when the heap runs out. Each block carries
-/// its site's number in the heap's header (`heapalloc.setTag`), so a
-/// free gives the bytes back to the site that took them. The first
-/// census counted only what was asked for and never what came back,
-/// which named the busiest callers and not the holders (Reddit's page,
-/// 2026-12-17: ten sites "held" 58 MB of a 32 MB heap).
-const DocSite = struct { ra: usize = 0, live: usize = 0, blocks: usize = 0, asked: usize = 0, shown: bool = false };
-var doc_sites: [1024]DocSite = @splat(.{});
+    fn reset(c: *Census) void {
+        c.sites = @splat(.{});
+    }
 
-fn docNote(p: [*]u8, len: usize, ra: usize) void {
-    var i: usize = (ra >> 2) % doc_sites.len;
-    var n: usize = 0;
-    while (n < doc_sites.len) : (n += 1) {
-        const s = &doc_sites[i];
-        if (s.ra == ra or s.ra == 0) {
-            s.ra = ra;
-            s.live += len;
-            s.blocks += 1;
-            s.asked += len;
-            mosslib.heapalloc.setTag(p, @intCast(i + 1));
-            return;
+    /// What an owner holds now.
+    fn heldBy(c: *const Census, o: Owner) usize {
+        for (c.sites) |s| if (s.ra == @intFromEnum(o)) return s.live;
+        return 0;
+    }
+
+    fn print(c: *Census) void {
+        var line: [400]u8 = undefined;
+        var rep: [300]u8 = undefined;
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: {s} heap: {s}", .{ c.label, c.heap.report(&rep) }) catch "");
+        for (&c.sites) |*s| s.shown = false;
+        var shown: usize = 0;
+        while (shown < 16) : (shown += 1) {
+            var best: ?*Site = null;
+            for (&c.sites) |*s| if (s.ra != 0 and !s.shown and s.live > 0 and (best == null or s.live > best.?.live)) {
+                best = s;
+            };
+            const b = best orelse break;
+            b.shown = true;
+            if (b.ra < 256) {
+                const o: Owner = @enumFromInt(b.ra);
+                _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: {s} heap: {s} holds {d} KB in {d} blocks (asked for {d} KB in all)", .{ c.label, o.name(), b.live / 1024, b.blocks, b.asked / 1024 }) catch "");
+            } else _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: {s} site 0x{x}: holds {d} KB in {d} blocks (asked for {d} KB in all)", .{ c.label, b.ra, b.live / 1024, b.blocks, b.asked / 1024 }) catch "");
         }
-        i = (i + 1) % doc_sites.len;
     }
+};
+var doc_census: Census = .{ .heap = &doc_heap, .label = "document" };
+var lay_census: Census = .{ .heap = &lay_heap, .label = "layout" };
+
+/// An allocator over one of the two heaps, counted in its census under
+/// `owner` (or the caller's address for `.none`). The `ptr` is one of
+/// `heap_owners`.
+const HeapOwner = struct { heap: *mosslib.heapalloc.Allocator, census: *Census, owner: Owner };
+var heap_owners = blk: {
+    var t: [2][std.meta.fields(Owner).len]HeapOwner = undefined;
+    for (std.meta.fields(Owner), 0..) |f, i| {
+        t[0][i] = .{ .heap = &doc_heap, .census = &doc_census, .owner = @enumFromInt(f.value) };
+        t[1][i] = .{ .heap = &lay_heap, .census = &lay_census, .owner = @enumFromInt(f.value) };
+    }
+    break :blk t;
+};
+const owned_vtable: std.mem.Allocator.VTable = .{ .alloc = ownedAlloc, .resize = ownedResize, .remap = ownedRemap, .free = ownedFree };
+
+/// The document heap, for `owner`.
+fn docOwned(owner: Owner) std.mem.Allocator {
+    return .{ .ptr = @ptrCast(&heap_owners[0][@intFromEnum(owner)]), .vtable = &owned_vtable };
+}
+/// The layout heap, for `owner`.
+fn layOwned(owner: Owner) std.mem.Allocator {
+    return .{ .ptr = @ptrCast(&heap_owners[1][@intFromEnum(owner)]), .vtable = &owned_vtable };
 }
 
-fn docResized(p: [*]u8, old_len: usize, new_len: usize) void {
-    const tag = mosslib.heapalloc.tagOf(p);
-    if (tag == 0) return;
-    const s = &doc_sites[tag - 1];
-    s.live = s.live -| old_len + new_len;
-    if (new_len > old_len) s.asked += new_len - old_len;
+fn ownedAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+    const h: *HeapOwner = @ptrCast(@alignCast(ctx));
+    const p = h.heap.allocator().rawAlloc(len, alignment, ra) orelse (if (relieve(h, len)) h.heap.allocator().rawAlloc(len, alignment, ra) else null) orelse return null;
+    h.census.note(p, len, if (h.owner == .none) ra else @intFromEnum(h.owner));
+    return p;
 }
 
-fn docCensus() void {
-    var line: [400]u8 = undefined;
-    var rep: [300]u8 = undefined;
-    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: document heap: {s}", .{doc_heap.report(&rep)}) catch "");
-    for (&doc_sites) |*s| s.shown = false;
-    var shown: usize = 0;
-    while (shown < 16) : (shown += 1) {
-        var best: ?*DocSite = null;
-        for (&doc_sites) |*s| if (s.ra != 0 and !s.shown and s.live > 0 and (best == null or s.live > best.?.live)) {
-            best = s;
-        };
-        const b = best orelse break;
-        b.shown = true;
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: document site 0x{x}: holds {d} KB in {d} blocks (asked for {d} KB in all)", .{ b.ra, b.live / 1024, b.blocks, b.asked / 1024 }) catch "");
+fn ownedResize(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+    const h: *HeapOwner = @ptrCast(@alignCast(ctx));
+    if (!h.heap.allocator().rawResize(mem, alignment, new_len, ra)) return false;
+    h.census.resized(mem.ptr, mem.len, new_len);
+    return true;
+}
+
+fn ownedRemap(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+    const h: *HeapOwner = @ptrCast(@alignCast(ctx));
+    // The heap's remap is its resize: in place or not at all (the
+    // caller then allocates, copies and frees through this table).
+    const p = h.heap.allocator().rawRemap(mem, alignment, new_len, ra) orelse return null;
+    h.census.resized(p, mem.len, new_len);
+    return p;
+}
+
+fn ownedFree(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ra: usize) void {
+    const h: *HeapOwner = @ptrCast(@alignCast(ctx));
+    h.census.freed(mem);
+    h.heap.allocator().rawFree(mem, alignment, ra);
+}
+
+/// A heap that cannot serve a block: give back what can be made again,
+/// each step said, and let the caller try once more (true when anything
+/// went). Never what the caller may be holding: only what the page keeps
+/// between frames to save work — the kept damage snapshot. (The sheet
+/// cache frees an entry no collection uses as it collects; the layouts
+/// and the overlay are in use until a whole relayout, which the page
+/// falls back to when an incremental one runs out.)
+var relieving = false;
+fn relieve(h: *HeapOwner, len: usize) bool {
+    if (relieving) return false;
+    relieving = true;
+    defer relieving = false;
+    var any = false;
+    var line: [200]u8 = undefined;
+    if (kept_snap) |k| {
+        const bytes = k.bytes();
+        k.deinit(layOwned(.snapshot));
+        kept_snap = null;
+        any = true;
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: memory low ({s} heap, {d} KB wanted): dropped the kept damage snapshot ({d} KB)", .{ h.census.label, len / 1024, bytes / 1024 }) catch "webpage: memory low: dropped the kept snapshot");
     }
+    if (!any) _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: memory low ({s} heap, {d} KB wanted): nothing kept could go", .{ h.census.label, len / 1024 }) catch "webpage: memory low");
+    return any;
 }
 
 const layout_vtable: std.mem.Allocator.VTable = .{ .alloc = layoutAlloc, .resize = layoutResize, .remap = layoutRemap, .free = layoutFree };
 
 fn layoutAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
-    const base = @intFromPtr(&region);
+    const base = @intFromPtr(&layout_region);
     if (len > reg_hi) return null;
     const start = alignment.backward(base + reg_hi - len) - base;
-    if (start < doc_heap.top) return null;
+    if (start < lay_heap.top) return null;
     setHi(start);
-    return region[start..].ptr;
+    return layout_region[start..].ptr;
 }
 
 fn layoutResize(_: *anyopaque, mem: []u8, _: std.mem.Alignment, new_len: usize, _: usize) bool {
@@ -193,14 +300,14 @@ fn layoutResize(_: *anyopaque, mem: []u8, _: std.mem.Alignment, new_len: usize, 
 /// of a 1.2 MB article, 2 MB on the host, was 29 MB here (2026-09-24).
 fn layoutRemap(_: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, _: usize) ?[*]u8 {
     if (new_len <= mem.len) return mem.ptr;
-    const base = @intFromPtr(&region);
+    const base = @intFromPtr(&layout_region);
     const start = regionOffset(mem.ptr);
     if (start != reg_hi or new_len > reg_hi + mem.len) return null;
     const new_start = alignment.backward(base + reg_hi + mem.len - new_len) - base;
-    if (new_start < doc_heap.top) return null;
-    std.mem.copyForwards(u8, region[new_start .. new_start + mem.len], region[start .. start + mem.len]);
+    if (new_start < lay_heap.top) return null;
+    std.mem.copyForwards(u8, layout_region[new_start .. new_start + mem.len], layout_region[start .. start + mem.len]);
     setHi(new_start);
-    return region[new_start..].ptr;
+    return layout_region[new_start..].ptr;
 }
 
 fn layoutFree(_: *anyopaque, mem: []u8, _: std.mem.Alignment, _: usize) void {
@@ -209,7 +316,7 @@ fn layoutFree(_: *anyopaque, mem: []u8, _: std.mem.Alignment, _: usize) void {
 }
 
 fn layoutArena() std.mem.Allocator {
-    return .{ .ptr = @ptrCast(&region), .vtable = &layout_vtable };
+    return .{ .ptr = @ptrCast(&layout_region), .vtable = &layout_vtable };
 }
 
 /// The incremental layout's memory (DESIGN, "Layout that costs what
@@ -238,14 +345,13 @@ fn freeLayoutArenas() void {
     lay_cur = null;
 }
 
-/// The layout's memory now: the stack's and the arenas' (which are in
-/// the document heap, and not the document's).
+/// The layout's memory now: the stack's and the layout heap's.
 fn layoutKB() usize {
-    return (region.len - reg_hi + arenasBytes()) / 1024;
+    return (layout_region.len - reg_hi + lay_heap.live) / 1024;
 }
 
 fn docKB() usize {
-    return (doc_heap.live -| arenasBytes()) / 1024;
+    return doc_heap.live / 1024;
 }
 
 fn arenasBytes() usize {
@@ -259,7 +365,7 @@ fn arenasBytes() usize {
 fn resetLayout() void {
     dropKeptSnapshot();
     freeLayoutArenas();
-    setHi(region.len);
+    setHi(layout_region.len);
     style_mark = 0;
     web.layout.in_progress = null; // a failed layout's struct lived here
     // What lived there is gone with it (the styles pointer outlived a
@@ -278,7 +384,15 @@ fn resetLayout() void {
 }
 
 fn resetDocument() void {
-    doc_heap = mosslib.heapalloc.Allocator.init(region[0..reg_hi]);
+    doc_heap = mosslib.heapalloc.Allocator.init(&region);
+    doc_census.reset();
+}
+
+/// The layout heap starts over with the stack: called once nothing in
+/// either is alive (a navigation).
+fn resetLayoutHeap() void {
+    lay_heap = mosslib.heapalloc.Allocator.init(layout_region[0..reg_hi]);
+    lay_census.reset();
 }
 /// The script engine: the cells' heap and its bookkeeping (shapes,
 /// atoms, compiled code, the wrapper table), both reset per navigation
@@ -1053,8 +1167,9 @@ fn outOfMemory() noreturn {
     // or its scripts churned the document (the arena never frees:
     // the BBC filled 40 MB on the device with 2 MB of document on the
     // host, 2026-09-28).
-    _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: out of memory while {s} (document {d} KB and layout {d} KB of {d} KB; viewport {d}x{d} at {d}%; {d} nodes, {d} scripts run)", .{ phase, docKB(), layoutKB(), region.len / 1024, vw, vh, zoom_pct, if (page.doc) |d| d.nodes.len else 0, scripts.scripts_run }) catch "webpage: out of memory");
-    docCensus();
+    _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: out of memory while {s} (document {d} KB of {d} KB; layout {d} KB of {d} KB, the stack {d} KB of it; viewport {d}x{d} at {d}%; {d} nodes, {d} scripts run)", .{ phase, docKB(), region.len / 1024, layoutKB(), layout_region.len / 1024, (layout_region.len - reg_hi) / 1024, vw, vh, zoom_pct, if (page.doc) |d| d.nodes.len else 0, scripts.scripts_run }) catch "webpage: out of memory");
+    doc_census.print();
+    lay_census.print();
     // How far a layout got: the counts say whether the page is big or
     // the layout is wasteful.
     if (web.layout.in_progress) |l| {
@@ -1438,7 +1553,7 @@ var zoom_pct: u64 = 100;
 var theme_flags: u64 = 0;
 
 fn arena() std.mem.Allocator {
-    return .{ .ptr = @ptrCast(&region), .vtable = &doc_vtable };
+    return docOwned(.none);
 }
 
 fn uaSheet(e: web.style.Env) web.style.Sheet {
@@ -1712,7 +1827,7 @@ fn fresh() void {
     page = .{};
     sheets_kept = null; // the document heap it lived in is reset below
     owed_snap = null;
-    overlay = null; // over the document heap too
+    overlay = null; // in the layout heap, reset below
     lay_arenas = .{ null, null }; // and these
     lay_cur = null;
     dirty_unseen = false;
@@ -1723,6 +1838,7 @@ fn fresh() void {
     anim.reset();
     resetDocument();
     resetLayout();
+    resetLayoutHeap();
     pstore.reset();
     bg_href_fba.reset();
     store_full_at = null;
@@ -1936,7 +2052,7 @@ fn finishLoadIfDone() void {
     const doc = page.doc orelse return;
     if (ld.failure == 0) {
         var line: [320]u8 = undefined;
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: loaded in {d} ms: fetch {d}, parse {d}, scripts {d} (then {d} in tasks), sheets {d}, fonts {d}, style+layout {d}, paint {d}, pictures {d} ({d} nodes; document {d} KB, layout {d} KB of {d}; {d} scripts, {d} errors, script heap {d} KB)", .{ usys.nowMs() - load_t0, fetch_ms, ld.t_parse, ld.t_scripts, ld.t_load_tasks, ld.t_sheets, ld.t_fonts, ld.t_layout, ld.t_paint, ld.t_pictures, doc.nodes.len, docKB(), layoutKB(), region.len / 1024, if (scripts_up) scripts.scripts_run else 0, if (scripts_up) scripts.script_errors else 0, if (scripts_up) js_meta.live / 1024 else 0 }) catch "webpage: loaded");
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: loaded in {d} ms: fetch {d}, parse {d}, scripts {d} (then {d} in tasks), sheets {d}, fonts {d}, style+layout {d}, paint {d}, pictures {d} ({d} nodes; document {d} KB, layout {d} KB of {d}; {d} scripts, {d} errors, script heap {d} KB)", .{ usys.nowMs() - load_t0, fetch_ms, ld.t_parse, ld.t_scripts, ld.t_load_tasks, ld.t_sheets, ld.t_fonts, ld.t_layout, ld.t_paint, ld.t_pictures, doc.nodes.len, docKB(), layoutKB(), (region.len + layout_region.len) / 1024, if (scripts_up) scripts.scripts_run else 0, if (scripts_up) scripts.script_errors else 0, if (scripts_up) js_meta.live / 1024 else 0 }) catch "webpage: loaded");
         sayMissingGlyphs();
     }
     sayLoadTimes();
@@ -2036,7 +2152,7 @@ fn collectSheets(doc: *dom.Document) []const web.style.Sheet {
     // every generation once, and Reddit's front page held 32 MB of
     // document heap at 9,900 nodes when it ran out (the board,
     // 2026-12-17).
-    if (sheets_kept == null) sheets_kept = web.sheetcache.Cache.init(arena());
+    if (sheets_kept == null) sheets_kept = web.sheetcache.Cache.init(docOwned(.sheet_cache));
     const sk = &sheets_kept.?;
     // The keys a change may have brought: only the subtrees the scripts
     // touched (all of it when they touched too many to list).
@@ -2050,7 +2166,7 @@ fn collectSheets(doc: *dom.Document) []const web.style.Sheet {
     // is kept.
     // Little room below them: the layout goes first, as it did before
     // restyles could start from it (a whole restyle follows).
-    if (reg_hi - doc_heap.top < 8 << 20) resetLayout();
+    if (reg_hi - lay_heap.top < 8 << 20) resetLayout();
     parse_mark = reg_hi;
     const kept = sk.collect(layoutArena(), doc, env(), uaSheet(env()), sheetLoader(), .none, sources_changed, backToParseMark) catch outOfMemory();
     sayKept(sources_changed);
@@ -2759,7 +2875,7 @@ fn restyleIncremental(doc: *dom.Document, inc: Inc, show: Show, snap_in: ?web.da
         last_restyle.why = "the restyles' memory is full";
         return false;
     };
-    if (overlay == null) overlay = std.heap.ArenaAllocator.init(arena());
+    if (overlay == null) overlay = std.heap.ArenaAllocator.init(layOwned(.restyles));
     const oa = overlay.?.allocator();
     const t_layout = usys.nowMs();
     const t_style = usys.cycles();
@@ -2814,7 +2930,7 @@ fn restyleIncremental(doc: *dom.Document, inc: Inc, show: Show, snap_in: ?web.da
             if (show == .later) {
                 paint_owed = true;
                 if (owed_snap != null and owed_scroll_y == null) owed_scroll_y = page.scroll_y;
-                if (snap) |s| s.deinit(arena());
+                if (snap) |s| s.deinit(layOwned(.snapshot));
                 return true;
             }
             paint_owed = false;
@@ -2875,12 +2991,12 @@ fn relayoutFrom(base: *const web.style.Styles, now_ms: f64, snap: ?web.damage.Sn
     const prev = page.layout orelse return false;
     const doc = page.doc orelse return false;
     // Room for a second layout the size of the first, and its scratch.
-    if (reg_hi - doc_heap.top < layout_bytes + layout_bytes / 4 + (4 << 20)) {
+    if (reg_hi - lay_heap.top < layout_bytes + layout_bytes / 4 + (4 << 20)) {
         inc_layout.no_room += 1;
         return false;
     }
     const idx: u1 = if (lay_cur) |c| c ^ 1 else 0;
-    lay_arenas[idx] = std.heap.ArenaAllocator.init(arena());
+    lay_arenas[idx] = std.heap.ArenaAllocator.init(layOwned(if (idx == 0) .layout_a else .layout_b));
     const ar = &lay_arenas[idx].?;
     const a = ar.allocator();
     const t_layout = usys.cycles();
@@ -2937,7 +3053,7 @@ fn takeSnapshot() ?web.damage.Snapshot {
     }
     const l = page.layout orelse return null;
     if (!has_pixels) return null;
-    return web.damage.snapshot(arena(), l, page.pins.ink) catch null;
+    return web.damage.snapshot(layOwned(.snapshot), l, page.pins.ink) catch null;
 }
 
 /// The last damage paint's comparison left the layout on the screen in
@@ -2946,7 +3062,7 @@ fn takeSnapshot() ?web.damage.Snapshot {
 var kept_snap: ?web.damage.Snapshot = null;
 
 fn dropKeptSnapshot() void {
-    if (kept_snap) |k| k.deinit(arena());
+    if (kept_snap) |k| k.deinit(layOwned(.snapshot));
     kept_snap = null;
 }
 
@@ -2964,7 +3080,7 @@ fn takeOwed() ?web.damage.Snapshot {
 }
 
 fn dropOwed() void {
-    if (owed_snap) |s| s.deinit(arena());
+    if (owed_snap) |s| s.deinit(layOwned(.snapshot));
     owed_snap = null;
 }
 
@@ -2977,7 +3093,7 @@ fn paintOwed() void {
     const l = page.layout orelse return paintAll();
     const sn = takeOwed() orelse return paintAll();
     if (dirty_unseen or (was_y != null and was_y.? != page.scroll_y)) {
-        sn.deinit(arena());
+        sn.deinit(layOwned(.snapshot));
         return paintAll();
     }
     if (!showDamage(l, sn)) paintAll();
@@ -2999,7 +3115,7 @@ var n_damage_nodes: usize = 0;
 /// comparison or freed.
 fn showDamage(l: *web.layout.Layout, sn_in: web.damage.Snapshot) bool {
     var sn: ?web.damage.Snapshot = sn_in;
-    defer if (sn) |s| s.deinit(arena());
+    defer if (sn) |s| s.deinit(layOwned(.snapshot));
     if (!has_pixels or dirty_unseen) return false;
     var rs: web.damage.Rects = .{};
     _ = web.damage.between(sn.?, l, page.pins.ink, &rs, true) orelse return false;
@@ -3064,7 +3180,7 @@ fn layoutAndShow(styles: *const web.style.Styles, snap: ?web.damage.Snapshot, la
 /// later (a script's forced layout).
 fn showLayout(l: *web.layout.Layout, pins: web.scroll.Pins, snap_in: ?web.damage.Snapshot, later: bool, t_layout: u64) void {
     var snap = snap_in;
-    defer if (snap) |sn| sn.deinit(arena());
+    defer if (snap) |sn| sn.deinit(layOwned(.snapshot));
     page.layout = l;
     page.pins = pins;
     applyContainerScrolls();
@@ -3120,7 +3236,7 @@ fn animFrame() void {
     const shown_before = shown_stats;
     const snap_now = takeSnapshot();
     const snap = if (paint_owed) blk: {
-        if (snap_now) |sn| sn.deinit(arena());
+        if (snap_now) |sn| sn.deinit(layOwned(.snapshot));
         break :blk null;
     } else snap_now;
     const now_ms: f64 = @floatFromInt(usys.nowMs());

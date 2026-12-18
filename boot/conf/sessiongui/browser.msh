@@ -3,7 +3,7 @@
 # network view (their broker fetches over it; a page itself holds no
 # network), the assets tier for the trust roots and the fonts its pages
 # rasterize, and the system store the `webpage` image is staged from.
-# The budget hosts the pages: 276 MB each, two open at once with 20 MB
+# The budget hosts the pages: 404 MB each, two open at once with 20 MB
 # for the window itself (DESIGN, "A page's memory, sized"). The picker is for downloads: a download is a grant
 # the user makes in the Save dialog, never a write to the home by this
 # app. Its view is its own folder, state/browser in the home (made if
@@ -17,7 +17,7 @@
   app:       { name: "Web", description: "Browse the web in sandboxed pages", icon: globe, window: "Web", dock: true, order: 55 }
   image:     mshrun
   script:    scripts/browser.msh
-  budget:    { user: 572mb, kobj: 8mb }
+  budget:    { user: 828mb, kobj: 8mb }
   grant:     [log, spawner, bootfs]
   essential: false
   give: [

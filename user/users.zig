@@ -135,7 +135,7 @@ const Session = struct {
 const Budget = struct { kobj_kb: u64 = 1 << 10, user_kb: u64 = 4 << 10, cpu_permille: u64 = 0, home_node: u64 = 0, admin: bool = false, disk_kb: u64 = 0 };
 
 /// What a user made by a person is given: room for a graphical session
-/// (the Web app's two pages and window, 572 MB, and 48 MB beside it:
+/// (the Web app's two pages and window, 828 MB, and 48 MB beside it:
 /// DESIGN, "A page's memory, sized for the web") and all of the machine's
 /// processor time, which `personBudget` works out from the cores there
 /// are. A budget's `cpu` is permille of ONE core, for the whole session
@@ -147,7 +147,7 @@ const Budget = struct { kobj_kb: u64 = 1 << 10, user_kb: u64 = 4 << 10, cpu_perm
 /// the first half of each second, and every thread in it was parked
 /// until the next: a scroll step of 55 ms took 564, a restyle of 20 ms
 /// on the host 740 on the board (DESIGN "Measuring the machine").
-const person_budget: Budget = .{ .kobj_kb = 4 << 10, .user_kb = 620 << 10, .cpu_permille = 0 };
+const person_budget: Budget = .{ .kobj_kb = 4 << 10, .user_kb = 876 << 10, .cpu_permille = 0 };
 
 /// All of every core, in permille of one: set at start from the
 /// machine's cores (`sysinfo`); one core until then. The default is the

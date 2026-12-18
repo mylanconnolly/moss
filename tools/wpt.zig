@@ -259,7 +259,7 @@ fn runOne(gpa: std.mem.Allocator, path_q: []const u8, stack_top: usize) !u8 {
     };
     const stress = std.c.getenv("WPT_GC_STRESS") != null;
     const c = try gpa.create(Child);
-    const doc_buf = try gpa.alignedAlloc(u8, .@"16", mosslib.web.budget.document_and_layout);
+    const doc_buf = try gpa.alignedAlloc(u8, .@"16", mosslib.web.budget.document);
     const meta_buf = try gpa.alignedAlloc(u8, .@"16", mosslib.web.budget.script_bookkeeping);
     c.* = .{
         .gpa = gpa,

@@ -3,14 +3,14 @@
 # the plain `net` unit — the one the web fixture servers use — so the
 # session's browser and the fixtures share one network stack and its
 # loopback. Sized to host a session that opens the browser with two
-# page domains (276 MB each: DESIGN, "A page's memory, sized for the web") beside the
+# page domains (404 MB each: DESIGN, "A page's memory, sized for the web") beside the
 # top bar and dock. `arg: 6145` is
 # serve mode (1) with 0x1800: its sessions are drill set 6, whose init
 # keeps the template's two network checkers (netcheck-a, netcheck-b).
 {
   image:    users
   arg:      6145
-  budget:   { kobj: 8mb, user: 676mb }
+  budget:   { kobj: 8mb, user: 932mb }
   grant:    [log, spawner, bootfs]
   profiles: [browser]
   after:    apply
