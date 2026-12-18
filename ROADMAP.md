@@ -2817,7 +2817,9 @@ not fix, each verified by reading:
   a fetch; left: a background is kept at its file's size (its tile size
   is the paint's to work out), a page knows at most 512 pictures and 64
   backgrounds, a picture let go and fetched again goes to the network
-  (no HTTP cache), and `webshot`'s page mode does not use the store. The
+  (no HTTP cache), and ~~`webshot`'s page mode does not use the store~~
+  (it does since 2026-12-17: DESIGN, "`webshot` keeps pictures as the
+  page does"; its inline `svg`s and backgrounds still bypass it). The
   store could refuse a picture with half its bytes free (a free-list
   heap's pieces) until 2026-12-17 (DESIGN, "The picture store cannot
   fragment"). A

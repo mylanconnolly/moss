@@ -190,15 +190,117 @@ fn keepSheet(_: *anyopaque, sheet: web.style.Sheet) web.style.Error!web.style.Sh
     return kept;
 }
 
-const Picture = struct { node: dom.NodeId, bm: ?web.layout.Bitmap };
+/// A picture element's pixels: its own (`bm`), or in page mode its slot
+/// in the picture store (`pic`) and the URL it is fetched from again.
+const Picture = struct { node: dom.NodeId, bm: ?web.layout.Bitmap, pic: ?usize = null, href: []const u8 = "" };
 var pictures: std.ArrayList(Picture) = .empty;
 const Background = struct { href: []const u8, bm: ?web.layout.Bitmap };
 var backgrounds: std.ArrayList(Background) = .empty;
 var zoom: f64 = 1;
 
 fn imagesGet(_: *anyopaque, node: dom.NodeId) ?web.layout.Bitmap {
-    for (pictures.items) |p| if (p.node == node) return p.bm;
+    for (pictures.items) |p| if (p.node == node) {
+        if (p.pic) |i| return if (store) |*st| st.bitmap(i) else null;
+        return p.bm;
+    };
     return null;
+}
+
+/// Page mode's picture store: the page domain's (`web.picstore`, its
+/// size and its policy — decoded at the size drawn, the view's size when
+/// that is not known, kept or let go by nearness, refused ones waiting,
+/// one in view halved only when the store holds nothing else), so what
+/// the board logs about its pictures happens here too (2026-12-17).
+/// WEBSHOT_PICTURE_SCROLL=Y[,Y...] runs the page's passes over the
+/// pictures with the view at each Y in turn, as a scroll does.
+var store: ?web.picstore.Store = null;
+var store_pics: [512]web.picstore.Pic = undefined;
+/// The page's sizes (user/webpage.zig): the store, the picture scratch,
+/// and the decoder's working set beside a picture's pixels.
+const store_bytes: usize = 12 << 20;
+const scratch_bytes: usize = 10 << 20;
+const picture_working: usize = 512 << 10;
+
+fn storeName(_: ?*anyopaque, i: usize, buf: []u8) []const u8 {
+    for (pictures.items) |p| if (p.pic == i) {
+        const n = @min(p.href.len, buf.len);
+        @memcpy(buf[0..n], p.href[0..n]);
+        return buf[0..n];
+    };
+    return "a picture";
+}
+
+fn storeLog(_: ?*anyopaque, text: []const u8) void {
+    std.debug.print("webshot: {s}\n", .{text});
+}
+
+fn boxContent(b: *const web.layout.Box) [2]u32 {
+    const cw = b.w - b.border[1] - b.border[3] - b.padding[1] - b.padding[3];
+    const ch = b.h - b.border[0] - b.border[2] - b.padding[0] - b.padding[2];
+    if (cw < 1 or ch < 1) return .{ 0, 0 };
+    return .{ @intFromFloat(@ceil(cw)), @intFromFloat(@ceil(ch)) };
+}
+
+/// One of the page's passes over its pictures (`loadPictures` in
+/// user/webpage.zig): what is near the view (a screen above, two below)
+/// and in it is marked first, then each wanted picture is fetched (or
+/// taken from its kept file), decoded to cover its drawn size, and kept
+/// — or reduced in view, or left to wait — with the page's log lines.
+/// True when a picture's size became known (the layout wants redoing).
+fn picturePass(l: *const web.layout.Layout, doc: *const dom.Document, scroll_y: f64, vw: usize, vh: usize) bool {
+    const st = &(store orelse return false);
+    const vhf: f64 = @floatFromInt(vh);
+    const top = scroll_y - vhf;
+    const bottom = scroll_y + 3 * vhf;
+    st.begin();
+    for (0..l.boxes.len) |bi| {
+        const b = l.boxes.get(bi);
+        if (b.kind == .text or b.y + b.h < top or b.y > bottom) continue;
+        const node = b.node orelse continue;
+        if (!doc.isHtml(node, "img")) continue;
+        const in_view = b.y + b.h > scroll_y and b.y < scroll_y + vhf;
+        for (pictures.items) |p| if (p.node == node) if (p.pic) |i| st.see(i, boxContent(b), in_view);
+    }
+    var sized = false;
+    for (pictures.items) |p| {
+        const i = p.pic orelse continue;
+        if (!st.wanted(i)) {
+            st.fitToDrawn(i);
+            continue;
+        }
+        const first = st.pics[i].size == null;
+        var scratch = std.heap.FixedBufferAllocator.init(picture_scratch.?.buffer);
+        const sa = scratch.allocator();
+        const kept_file = st.pics[i].file;
+        const bytes = kept_file orelse blk: {
+            const f = fetch(p.href) orelse {
+                if (first) st.pics[i].state = .failed;
+                continue;
+            };
+            break :blk sa.dupe(u8, f.body[0..@min(f.body.len, 2 << 20)]) catch continue;
+        };
+        const want = web.picstore.decodeWant(st.pics[i].drawn, .{ @intCast(vw), @intCast(vh) });
+        const room = scratch.buffer.len - scratch.end_index;
+        const budget = @min(room -| picture_working, st.capacity());
+        const fit = mosslib.image.decodeCover(sa, bytes, budget, want[0], want[1]) catch |e| {
+            std.debug.print("webshot: image not decoded ({s}): {s}\n", .{ @errorName(e), p.href });
+            if (first) st.pics[i].state = .failed;
+            continue;
+        };
+        const img = fit.img;
+        if ((img.w < want[0] or img.h < want[1]) and fit.scale > 1)
+            std.debug.print("webshot: picture reduced 1:{d}: {s} is {d}x{d}, drawn {d}x{d}, kept as {d}x{d}\n", .{ fit.scale, p.href, fit.src_w, fit.src_h, want[0], want[1], img.w, img.h });
+        const bm: web.layout.Bitmap = .{ .w = img.w, .h = img.h, .rgba = img.rgba, .density = @as(f64, @floatFromInt(img.w)) / @as(f64, @floatFromInt(fit.src_w)) };
+        const kept = web.picstore.keepFitting(st, i, bm, .{ @floatFromInt(fit.src_w), @floatFromInt(fit.src_h) }) orelse {
+            std.debug.print("webshot: picture not kept yet: {s} {d}x{d} wants {d} KB; the store's {d} KB of {d} KB are pictures in view or near it; it waits until the store could hold it\n", .{ p.href, img.w, img.h, @as(usize, img.w) * img.h * 4 / 1024, st.used() / 1024, st.capacity() / 1024 });
+            continue;
+        };
+        if (kept.k > 1) std.debug.print("webshot: picture reduced 1:{d} in view: {s} kept as {d}x{d}; the store's {d} KB of {d} KB are all pictures in view\n", .{ kept.k, p.href, kept.bm.w, kept.bm.h, st.used() / 1024, st.capacity() / 1024 });
+        if (kept_file == null) st.keepFile(i, bytes);
+        std.debug.print("webshot: picture {s}: {s} as {d}x{d} for {d}x{d} drawn\n", .{ if (first) "kept" else "back", p.href, kept.bm.w, kept.bm.h, st.pics[i].drawn[0], st.pics[i].drawn[1] });
+        if (first) sized = true;
+    }
+    return sized;
 }
 
 fn imagesBackground(_: *anyopaque, url_text: []const u8, base: ?[]const u8) ?web.layout.Bitmap {
@@ -246,7 +348,7 @@ fn histoFree(_: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ra: usize) 
 }
 const histo_vtable: std.mem.Allocator.VTable = .{ .alloc = histoAlloc, .resize = histoResize, .remap = histoRemap, .free = histoFree };
 
-/// The page domain's picture scratch (`user/webpage.zig`, 6 MB, reset
+/// The page domain's picture scratch (`user/webpage.zig`, 10 MB, reset
 /// per picture), which decodes under WEBSHOT_PAGE=1: a picture too big
 /// for it fails here as it does there.
 var picture_scratch: ?std.heap.FixedBufferAllocator = null;
@@ -265,8 +367,8 @@ fn decodePicture(bytes: []const u8, href: []const u8) ?web.layout.Bitmap {
         return .{ .w = img.w, .h = img.h, .rgba = gpa.dupe(u8, img.rgba) catch return null, .density = zoom };
     }
     // In page mode the pixels kept fit the scratch beside the decoder's
-    // working set, reduced as the page reduces them (the page also
-    // bounds them by its picture store, which is not modelled here).
+    // working set, reduced as the page reduces them (an `img` goes
+    // through the store, `picturePass`; this is for backgrounds).
     const budget: usize = if (picture_scratch) |ps| (ps.buffer.len - ps.end_index) -| (512 << 10) else std.math.maxInt(usize);
     const fit = mosslib.image.decodeFit(pa, bytes, budget) catch |e| {
         std.debug.print("webshot: image not decoded ({s}): {s}\n", .{ @errorName(e), href });
@@ -322,7 +424,12 @@ pub fn main(init: std.process.Init) !u8 {
     // shows (a list that doubles inside a bump allocator leaves its old
     // buffers behind).
     const page_mode = std.c.getenv("WEBSHOT_PAGE") != null;
-    if (page_mode) picture_scratch = std.heap.FixedBufferAllocator.init(try gpa.alloc(u8, 6 << 20));
+    if (page_mode) {
+        picture_scratch = std.heap.FixedBufferAllocator.init(try gpa.alloc(u8, scratch_bytes));
+        store = web.picstore.Store.init(try gpa.alloc(u8, store_bytes), &store_pics);
+        store.?.log = storeLog;
+        store.?.name = storeName;
+    }
     const region_mb: usize = if (std.c.getenv("WEBSHOT_REGION")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 24;
     var dom_fba = std.heap.FixedBufferAllocator.init(if (page_mode) try gpa.alloc(u8, region_mb << 20) else &[_]u8{});
     const scripts_on = std.c.getenv("WEBSHOT_SCRIPTS") != null;
@@ -472,6 +579,14 @@ pub fn main(init: std.process.Init) !u8 {
         }
         if (!doc.isHtml(node, "img")) continue;
         if (imagesGet(undefined, node) != null) continue;
+        if (store) |*st| {
+            // Page mode: a slot in the store; the passes below load it.
+            const src = doc.getAttr(node, "src") orelse continue;
+            const href = resolve(src, null) orelse continue;
+            const i = st.add(.img) orelse continue;
+            try pictures.append(gpa, .{ .node = node, .bm = null, .pic = i, .href = href });
+            continue;
+        }
         var bm: ?web.layout.Bitmap = null;
         defer pictures.append(gpa, .{ .node = node, .bm = bm }) catch {};
         const src = doc.getAttr(node, "src") orelse continue;
@@ -500,6 +615,40 @@ pub fn main(init: std.process.Init) !u8 {
     styles = try gpa.create(web.style.Styles);
     styles.* = try web.style.compute(gpa, doc, sheets, env);
     l = try web.layout.layoutDocumentWith(gpa, doc, styles, faces.fonts(), images, @floatFromInt(vw), @floatFromInt(vh));
+    // Page mode: the page's passes over its pictures, at the top and then
+    // wherever WEBSHOT_PICTURE_SCROLL puts the view, each laid out again
+    // when a picture's size became known (as the page's `idle` does).
+    if (store != null) {
+        var ys: std.ArrayList(f64) = .empty;
+        try ys.append(gpa, 0);
+        if (std.c.getenv("WEBSHOT_PICTURE_SCROLL")) |sz| {
+            var it = std.mem.tokenizeScalar(u8, std.mem.span(sz), ',');
+            while (it.next()) |t| try ys.append(gpa, std.fmt.parseFloat(f64, t) catch continue);
+        }
+        try ys.append(gpa, 0);
+        for (ys.items) |y| {
+            std.debug.print("webshot: pictures with the view at {d}\n", .{y});
+            var round: usize = 0;
+            while (round < 3) : (round += 1) {
+                const sized = picturePass(l, doc, y, vw, vh);
+                // Laid out again: a size known now, or kept smaller than drawn.
+                l = try web.layout.layoutDocumentWith(gpa, doc, styles, faces.fonts(), images, @floatFromInt(vw), @floatFromInt(vh));
+                if (!sized) break;
+            }
+            const st = &store.?;
+            var in_view: usize = 0;
+            var kept: usize = 0;
+            var below: usize = 0;
+            for (st.pics[0..st.n]) |pc| {
+                if (pc.in_view) in_view += 1;
+                if (pc.pixels) |bm| {
+                    kept += 1;
+                    if (pc.in_view and pc.drawn[0] > 0 and (bm.w < pc.drawn[0] or bm.h < pc.drawn[1]) and @as(f64, @floatFromInt(bm.w)) < (pc.size orelse [2]f64{ 0, 0 })[0]) below += 1;
+                }
+            }
+            std.debug.print("webshot: the store: {d} KB of {d} KB, {d} pictures kept, {d} in view, {d} in view below their drawn size, {d} compactions\n", .{ st.used() / 1024, st.capacity() / 1024, kept, in_view, below, st.compactions });
+        }
+    }
 
     if (std.c.getenv("WEBSHOT_DUMP")) |needle_z| {
         // Every box whose element's id or class holds the needle, with

@@ -24245,6 +24245,27 @@ near it.
   bytes), not by a proxy for change (the view's key) that something
   else keeps moving.
 
+### `webshot` keeps pictures as the page does (as built, 2026-12-17)
+
+The page domain's picture policy could be seen only on the board:
+`webshot` in page mode decoded every `img` at its file's size, once. Now
+`WEBSHOT_PAGE=1` gives it the page's store (12 MB) and scratch (10 MB)
+and runs the page's passes over its pictures (`picturePass`, as
+`loadPictures` does: near is a screen above and two below, decoded to
+`decodeWant`, kept by `keepFitting`, refused ones waiting), printing the
+page's lines; `WEBSHOT_PICTURE_SCROLL=Y[,Y…]` runs them with the view
+at each Y in turn and says what the store holds after each (`the store:
+N KB of M KB, K pictures kept, V in view, B in view below their drawn
+size, C compactions`). `tools/mkpictures.py DIR` writes synthetic pages
+for the three cases — a grid of twelve 720x480 photographs drawn
+300x200, sixty photographs under 300-byte URLs, two hundred icons
+above twenty photographs — all generated. On the host: the grid keeps
+all twelve at 360x240 (8.5 MB with their files), none below its drawn
+size; the long page lets the far ones go with whole lines and keeps
+nothing in view below its size; the icons go in two lines, not 368.
+Inline `svg`s and backgrounds still bypass the store in `webshot`, as
+backgrounds do in the page (their tile size is the paint's to work out).
+
 ## Distribution: the fabric
 ## Distribution: the fabric
 
