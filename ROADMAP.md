@@ -2608,6 +2608,15 @@ not fix, each verified by reading:
   (2026-12-18: "a key of the calculator's did nothing", then the 240 s
   hang) and passed twice alone: a click the drill sends before the
   calculator's window takes it, most likely; not yet found.
+- **A program's stage is a constant, and costs its whole size in frames.**
+  `loader.Stage.default_pages` (1408 pages, 5.5 MB since 2026-12-18) is
+  shared memory backed whole and kept by every program that hosts
+  another. The page image on x86_64 is within 0.3 MB of it; 8 MB was
+  tried and ran the 512 MB drill machines out of frames. Owed: the
+  stage sized from the image it is about to hold (and given back after
+  the spawn where the host need not keep it). Until then
+  `CompressionStream`, SHA-384/512 and Intl's Segmenter, DisplayNames
+  and Locale stay out of the page image to make room.
 - **The browser's address bar and its tools (asked for 2026-12-17;
   after page correctness).** Built 2026-12-17 (DESIGN, "The address
   bar, search and the browser's Settings"; the `webbar` drill), struck

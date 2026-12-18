@@ -50,10 +50,14 @@ pub const Stage = struct {
     /// picture: 1280 pages (5 MB).
     /// x86_64's page image reached 5,237,912 bytes on 2026-12-18 (streams,
     /// attribute nodes, Intl), 5 KB under 1280 pages, with the deflater
-    /// and two hashes taken out to get there: 2048 pages (8 MB), under
-    /// ipc.shm_max_pages' 2250. The next time is the last a constant
-    /// answers; after that the stage is sized from the image.
-    pub const default_pages: u64 = 2048;
+    /// and two hashes taken out to get there. 2048 pages was tried and
+    /// failed the gate the same day: a stage is shared memory, backed
+    /// whole when made and kept by every program that hosts another, so
+    /// 3 MB more for each ran the 512 MB machines out of frames (a
+    /// shell's 8-page buffer refused, a page's .bss fault with no frame).
+    /// 1408 pages (5.5 MB): room for the next additions and no more. Owed
+    /// (ROADMAP): a stage sized from the image it is about to hold.
+    pub const default_pages: u64 = 1408;
 
     /// Why the last `load` refused, for the caller's log: a stage too
     /// small once read as "image missing" for a day.
