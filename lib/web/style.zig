@@ -2970,8 +2970,12 @@ fn substituteIn(a: std.mem.Allocator, vals: []const css.Value, scope: Scope, dep
                 i += 1;
                 while (i < f.values.len and isWs(f.values[i])) : (i += 1) {}
                 const fallback: ?[]const css.Value = if (i < f.values.len and f.values[i] == .token and f.values[i].token == .comma) f.values[i + 1 ..] else null;
-                const got = scope.get(var_name) orelse fallback orelse return null;
-                const sub = (try substituteIn(a, got, scope, depth + 1)) orelse return null;
+                // An empty value is the guaranteed-invalid one (`initial`,
+                // a cycle, a reference that did not resolve): the fallback
+                // stands in, as for a property never set.
+                const got_raw = scope.get(var_name);
+                const own_sub: ?[]const css.Value = if (got_raw) |g| (if (g.len == 0) null else try substituteIn(a, g, scope, depth + 1)) else null;
+                const sub = own_sub orelse (if (fallback) |fb| (try substituteIn(a, fb, scope, depth + 1)) orelse return null else return null);
                 for (sub) |sv| if (!isWs(sv)) try out.append(a, sv);
             } else {
                 const inner = (try substituteIn(a, f.values, scope, depth + 1)) orelse return null;
@@ -4085,15 +4089,31 @@ fn ownCustoms(a: std.mem.Allocator, parent: ?*const CustomScope, own: []const Ca
     const sa = scratch.get();
     var names: std.ArrayList([]const u8) = .empty;
     var values: std.ArrayList([]const css.Value) = .empty;
-    // The changes so far by name, for `var()`s among them.
+    // The element's own values by name, as declared, for `var()`s among
+    // them. The custom properties of one element are computed together
+    // (css-variables-1 §2.3, "resolve dependency cycles"): a `var()` sees
+    // a sibling declared after it as well as one before it, whichever
+    // rule each came from — `--b: var(--a)` from one rule and `--a: red`
+    // from a later one is red, not the parent's `--a`. A reference that
+    // comes back to itself runs out of depth in `substituteIn`: the
+    // cycle is guaranteed-invalid, as the spec has it.
     var overlay: std.StringHashMapUnmanaged([]const css.Value) = .empty;
+    for (own) |c| switch (c.decl.value) {
+        .custom => |vals| try overlay.put(sa, c.decl.name, vals),
+        .initial => try overlay.put(sa, c.decl.name, &.{}),
+        else => {},
+    };
     for (own) |c| {
         const before = CustomScope.get(parent, c.decl.name);
         var value: []const css.Value = &.{};
         switch (c.decl.value) {
             .custom => |vals| {
                 value = vals;
-                if (containsVar(vals)) value = (try substituteIn(sa, vals, .{ .customs = parent, .overlay = &overlay }, 0)) orelse &.{};
+                if (containsVar(vals)) {
+                    value = (try substituteIn(sa, vals, .{ .customs = parent, .overlay = &overlay }, 0)) orelse &.{};
+                    // Resolved once: what refers to it later reads this.
+                    try overlay.put(sa, c.decl.name, value);
+                }
                 if (before) |bv| if (valuesEql(bv, value)) continue;
                 if (containsVar(vals)) value = try dupeValues(a, value);
             },
@@ -4102,7 +4122,6 @@ fn ownCustoms(a: std.mem.Allocator, parent: ?*const CustomScope, own: []const Ca
         }
         try names.append(sa, c.decl.name);
         try values.append(sa, value);
-        try overlay.put(sa, c.decl.name, value);
     }
     if (names.items.len == 0) return parent;
     const node = try a.create(CustomScope);
@@ -5742,6 +5761,42 @@ test "style: custom properties cascade, inherit and substitute" {
     // Custom properties inherit; the nearer declaration wins.
     const z = styles.get(ps[2]);
     try std.testing.expect(z.color.r == 255 and z.color.g == 0);
+}
+
+test "style: an element's custom properties see each other whatever rule set them, and a cycle is invalid" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: Env = .{ .width = 1000, .height = 800, .dark = false };
+    // A component's base rule maps its public variable onto a private
+    // one (`--bg: var(--bg-default)`); a modifier rule later in the
+    // sheet sets the private one. Both are the element's own: the
+    // background is the modifier's, not the parent's (here: none).
+    const doc = try html.parse(a,
+        \\<!DOCTYPE html><style>
+        \\  .btn { --bg: var(--bg-default); background-color: var(--bg); --fg: var(--fg-default, rgb(7, 8, 9)); color: var(--fg) }
+        \\  .brand { --bg-default: rgb(200, 60, 0) }
+        \\  .loop { --p: var(--q); --q: var(--p); padding-left: var(--p, 5px); margin-left: var(--self, 3px); --self: calc(var(--self) + 1px) }
+        \\</style>
+        \\<p class="btn brand">a</p><p class="loop">b</p>
+    , .{});
+    const sheets = try collectDocumentSheets(a, doc, env);
+    const styles = try compute(a, doc, sheets, env);
+    var ps: [2]NodeId = undefined;
+    var n: usize = 0;
+    var w = doc.walk(dom.document_id);
+    while (w.next()) |id| if (doc.isHtml(id, "p")) {
+        ps[n] = id;
+        n += 1;
+    };
+    const b = styles.get(ps[0]);
+    try std.testing.expect(b.background_color.r == 200 and b.background_color.g == 60 and b.background_color.a == 1);
+    try std.testing.expect(b.color.r == 7 and b.color.g == 8 and b.color.b == 9);
+    // --p and --q name each other, --self names itself: each is
+    // guaranteed-invalid, so its var() takes the fallback.
+    const l = styles.get(ps[1]);
+    try std.testing.expectEqual(@as(f64, 5), l.padding[3].px);
+    try std.testing.expectEqual(@as(f64, 3), l.margin[3].px);
 }
 
 test "style: rem is of the root's size, and zoom scales every absolute length" {
