@@ -212,8 +212,53 @@ fn layoutArena() std.mem.Allocator {
     return .{ .ptr = @ptrCast(&region), .vtable = &layout_vtable };
 }
 
+/// The incremental layout's memory (DESIGN, "Layout that costs what
+/// moved"): a layout made from the one before (`layout.layoutDocumentFrom`)
+/// needs that one alive until it is built, and the layout stack cannot
+/// free what lies under a newer allocation. So an incremental layout is
+/// built in an arena over the document heap, which frees: two take
+/// turns, the new one built while the old one is read, the old one
+/// given back after (and the layout stack under `style_mark` with it,
+/// when the old layout lived there). `lay_cur` says which holds the
+/// layout on the screen (null: the stack); `layout_bytes` what that
+/// layout took, for the room the next one needs.
+var lay_arenas: [2]?std.heap.ArenaAllocator = .{ null, null };
+var lay_cur: ?u1 = null;
+var layout_bytes: usize = 0;
+/// How the incremental layouts went since the page loaded: made from the
+/// layout before, laid out whole for want of room or out of memory
+/// partway (each then laid out whole in the stack).
+var inc_layout: struct { made: u64 = 0, no_room: u64 = 0, oom: u64 = 0 } = .{};
+
+fn freeLayoutArenas() void {
+    for (&lay_arenas) |*la| if (la.*) |*x| {
+        x.deinit();
+        la.* = null;
+    };
+    lay_cur = null;
+}
+
+/// The layout's memory now: the stack's and the arenas' (which are in
+/// the document heap, and not the document's).
+fn layoutKB() usize {
+    return (region.len - reg_hi + arenasBytes()) / 1024;
+}
+
+fn docKB() usize {
+    return (doc_heap.live -| arenasBytes()) / 1024;
+}
+
+fn arenasBytes() usize {
+    var n: usize = 0;
+    for (lay_arenas) |la| if (la) |x| {
+        n += x.queryCapacity();
+    };
+    return n;
+}
+
 fn resetLayout() void {
     dropKeptSnapshot();
+    freeLayoutArenas();
     setHi(region.len);
     style_mark = 0;
     web.layout.in_progress = null; // a failed layout's struct lived here
@@ -290,11 +335,14 @@ const Costs = struct {
     requests: u64 = 0,
     request_us: u64 = 0,
     /// What the restyles did: elements cascaded of those in the tree,
-    /// boxes laid out, layouts kept (their boxes restyled in place), and
-    /// restyles of everything.
+    /// boxes laid out of the boxes in the layouts made (the rest copied
+    /// from the layout before, in so many subtrees), layouts kept (their
+    /// boxes restyled in place), and restyles of everything.
     cascaded: u64 = 0,
     elements: u64 = 0,
     boxes: u64 = 0,
+    boxes_of: u64 = 0,
+    copied: u64 = 0,
     kept: u64 = 0,
     whole_styles: u64 = 0,
 
@@ -317,6 +365,8 @@ fn scriptRan(_: *anyopaque, name: []const u8, t: script.ScriptTimes) void {
     costs_at_script = costs;
     const worst_us = worst_forced_us;
     worst_forced_us = 0;
+    const widest = widest_fallback;
+    widest_fallback = .{};
     if (t.fetch_ms + t.compile_ms + t.run_ms < 10) return;
     const base = if (std.mem.lastIndexOfScalar(u8, name, '/')) |i| name[i + 1 ..] else name;
     var line: [400]u8 = undefined;
@@ -324,7 +374,12 @@ fn scriptRan(_: *anyopaque, name: []const u8, t: script.ScriptTimes) void {
     // Where the forced layouts' time went, what they restyled and laid
     // out, and what made the costliest: "5 forced layouts (2398 ms)" was
     // all the board said (2026-12-17).
-    if (d.forced > 0) _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: its forced layouts: sheets {d} ms, styles {d}, layout {d}; restyled {d} of {d} elements ({d} whole), {d} kept their layout, {d} boxes laid out; the costliest ({d} ms) for {s}", .{ d.sheets_us / 1000, d.style_us / 1000, d.layout_us / 1000, d.cascaded, d.elements, d.whole_styles, d.kept, d.boxes, worst_us / 1000, worst_forced_buf[0..worst_forced_len] }) catch "webpage: its forced layouts");
+    // And of the boxes, how many were laid out and how many copied from
+    // the layout before, and the widest subtree that was as before and
+    // was laid out again anyway (`layout.Fallback`).
+    var wb: [80]u8 = undefined;
+    const wide: []const u8 = if (widest.boxes > 0) std.fmt.bufPrint(&wb, "; the widest laid out again: {s}, {d} boxes", .{ widest.why.describe(), widest.boxes }) catch "" else "";
+    if (d.forced > 0) _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: its forced layouts: sheets {d} ms, styles {d}, layout {d}; restyled {d} of {d} elements ({d} whole), {d} kept their layout, {d} of {d} boxes laid out ({d} subtrees copied{s}); the costliest ({d} ms) for {s}", .{ d.sheets_us / 1000, d.style_us / 1000, d.layout_us / 1000, d.cascaded, d.elements, d.whole_styles, d.kept, d.boxes, d.boxes_of, d.copied, wide, worst_us / 1000, worst_forced_buf[0..worst_forced_len] }) catch "webpage: its forced layouts");
 }
 
 /// What the last restyle did, said after its cause: "restyled 12 of
@@ -334,7 +389,7 @@ fn describeRestyle(buf: []u8) []const u8 {
     const r = last_restyle;
     if (r.whole) return std.fmt.bufPrint(buf, "; restyled whole ({s}), {d} boxes laid out", .{ r.why[0..@min(r.why.len, 70)], r.boxes }) catch buf[0..0];
     if (r.kept) return std.fmt.bufPrint(buf, "; restyled {d} of {d} elements (broadest: {s}), the layout kept", .{ r.cascaded, r.total, r.why[0..@min(r.why.len, 60)] }) catch buf[0..0];
-    return std.fmt.bufPrint(buf, "; restyled {d} of {d} elements (broadest: {s}), {d} boxes laid out", .{ r.cascaded, r.total, r.why[0..@min(r.why.len, 60)], r.boxes }) catch buf[0..0];
+    return std.fmt.bufPrint(buf, "; restyled {d} of {d} elements (broadest: {s}), {d} of {d} boxes laid out ({d} subtrees copied)", .{ r.cascaded, r.total, r.why[0..@min(r.why.len, 60)], r.boxes, r.of, r.copied }) catch buf[0..0];
 }
 
 /// A restyle's account in the running totals (`Costs`).
@@ -343,6 +398,8 @@ fn countRestyle() void {
     costs.cascaded += r.cascaded;
     costs.elements += r.total;
     costs.boxes += r.boxes;
+    costs.boxes_of += r.of;
+    costs.copied += r.copied;
     if (r.kept) costs.kept += 1;
     if (r.whole) costs.whole_styles += 1;
 }
@@ -377,7 +434,7 @@ fn scriptFetch(_: *anyopaque, abs_url: []const u8) ?[]const u8 {
     // its 40 MB document arena with 2 MB of document on the device
     // (2026-09-28), and this is where the rest was to be found.
     var line: [256]u8 = undefined;
-    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: script {d} KB fetched (document {d} KB, layout {d} KB); {s}", .{ if (body) |b| b.len / 1024 else 0, doc_heap.live / 1024, (region.len - reg_hi) / 1024, abs_url[0..@min(abs_url.len, 120)] }) catch "webpage: script fetched");
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: script {d} KB fetched (document {d} KB, layout {d} KB); {s}", .{ if (body) |b| b.len / 1024 else 0, docKB(), layoutKB(), abs_url[0..@min(abs_url.len, 120)] }) catch "webpage: script fetched");
     return body;
 }
 
@@ -971,7 +1028,7 @@ fn outOfMemory() noreturn {
     // or its scripts churned the document (the arena never frees:
     // the BBC filled 40 MB on the device with 2 MB of document on the
     // host, 2026-09-28).
-    _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: out of memory while {s} (document {d} KB and layout {d} KB of {d} KB; viewport {d}x{d} at {d}%; {d} nodes, {d} scripts run)", .{ phase, doc_heap.live / 1024, (region.len - reg_hi) / 1024, region.len / 1024, vw, vh, zoom_pct, if (page.doc) |d| d.nodes.len else 0, scripts.scripts_run }) catch "webpage: out of memory");
+    _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: out of memory while {s} (document {d} KB and layout {d} KB of {d} KB; viewport {d}x{d} at {d}%; {d} nodes, {d} scripts run)", .{ phase, docKB(), layoutKB(), region.len / 1024, vw, vh, zoom_pct, if (page.doc) |d| d.nodes.len else 0, scripts.scripts_run }) catch "webpage: out of memory");
     docCensus();
     // How far a layout got: the counts say whether the page is big or
     // the layout is wasteful.
@@ -1582,6 +1639,8 @@ fn fresh() void {
     sheets_kept = null; // the document heap it lived in is reset below
     owed_snap = null;
     overlay = null; // over the document heap too
+    lay_arenas = .{ null, null }; // and these
+    lay_cur = null;
     dirty_unseen = false;
     n_damage_nodes = 0;
     field_node = null;
@@ -1660,7 +1719,7 @@ fn present(markup: []const u8, failure: u64) void {
     phase = "editing it";
     if (failure == 0) {
         var line: [256]u8 = undefined;
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: loaded in {d} ms: fetch {d}, parse {d}, scripts {d}, sheets {d}, fonts {d}, style+layout {d}, paint {d}, pictures {d} ({d} nodes; document {d} KB, layout {d} KB of {d}; {d} scripts, {d} errors, script heap {d} KB)", .{ t_pictures - load_t0, fetch_ms, t_parsed - t_parse, t_scripts - t_parsed, t_sheets - t_scripts, t_fonts - t_sheets, last_layout_ms, last_paint_ms, t_pictures - t_laid, doc.nodes.len, doc_heap.live / 1024, (region.len - reg_hi) / 1024, region.len / 1024, if (scripts_up) scripts.scripts_run else 0, if (scripts_up) scripts.script_errors else 0, if (scripts_up) js_meta.live / 1024 else 0 }) catch "webpage: loaded");
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: loaded in {d} ms: fetch {d}, parse {d}, scripts {d}, sheets {d}, fonts {d}, style+layout {d}, paint {d}, pictures {d} ({d} nodes; document {d} KB, layout {d} KB of {d}; {d} scripts, {d} errors, script heap {d} KB)", .{ t_pictures - load_t0, fetch_ms, t_parsed - t_parse, t_scripts - t_parsed, t_sheets - t_scripts, t_fonts - t_sheets, last_layout_ms, last_paint_ms, t_pictures - t_laid, doc.nodes.len, docKB(), layoutKB(), region.len / 1024, if (scripts_up) scripts.scripts_run else 0, if (scripts_up) scripts.script_errors else 0, if (scripts_up) js_meta.live / 1024 else 0 }) catch "webpage: loaded");
     }
     if (failure == 0) sayMissingGlyphs();
     event(.load, @intFromEnum(if (failure == 0) wire.LoadState.done else wire.LoadState.failed), failure);
@@ -2326,7 +2385,7 @@ fn freeOverlay() void {
 /// The last restyle, for the log: how many elements it cascaded of how
 /// many, how many boxes it laid out (0: the layout was kept, its boxes
 /// given their new styles), and the broadest fallback it took.
-var last_restyle: struct { cascaded: usize = 0, total: usize = 0, boxes: usize = 0, kept: bool = false, whole: bool = true, why: []const u8 = "" } = .{};
+var last_restyle: struct { cascaded: usize = 0, total: usize = 0, boxes: usize = 0, of: usize = 0, copied: usize = 0, kept: bool = false, whole: bool = true, why: []const u8 = "" } = .{};
 
 fn restyleFor(recollect: bool, show_in: Show, inc: ?Inc) void {
     const doc = page.doc orelse return;
@@ -2397,7 +2456,7 @@ fn restyleFor(recollect: bool, show_in: Show, inc: ?Inc) void {
     costs.style_us += usSince(t_style);
     last_restyle = .{ .whole = true, .why = last_restyle.why, .total = doc.nodes.len, .cascaded = doc.nodes.len };
     layoutAndShow(styles, snap, show == .later);
-    last_restyle.boxes = if (page.layout) |l| l.boxes.len else 0;
+    countLayout();
     countRestyle();
     last_layout_ms = usys.nowMs() - t_layout -| last_paint_ms;
     // A transition or animation a restyle started wants its frames.
@@ -2438,7 +2497,7 @@ fn checkAgainstFresh(doc: *dom.Document) void {
         check_stats.mismatched += 1;
         _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: INCREMENTAL MISMATCH: {s}", .{d}) catch "webpage: INCREMENTAL MISMATCH");
     }
-    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: restyle check: {d} compared with a cascade and layout from scratch, {d} mismatched", .{ check_stats.compared, check_stats.mismatched }) catch "webpage: restyle check");
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: restyle check: {d} compared with a cascade and layout from scratch, {d} mismatched; {d} layouts made from the one before ({d} laid out whole for want of room, {d} out of memory partway)", .{ check_stats.compared, check_stats.mismatched, inc_layout.made, inc_layout.no_room, inc_layout.oom }) catch "webpage: restyle check");
 }
 
 /// A restyle of what `inc` changed (`web.invalidate`, `style.restyle`)
@@ -2529,21 +2588,89 @@ fn restyleIncremental(doc: *dom.Document, inc: Inc, show: Show, snap_in: ?web.da
             return true;
         }
     } else costs.style_us += usSince(t_style);
-    // Laid out again over the base styles: what lay below them (the old
-    // layout, its animated styles) goes.
-    setHi(style_mark);
-    web.layout.in_progress = null;
+    // Laid out again over the base styles, from the layout on the screen
+    // where it can be (`relayoutFrom`); else what lay below them (the old
+    // layout, its animated styles) goes and it is laid out whole.
     dropKeptSnapshot();
-    page.layout = null;
-    page.pins = .{};
-    page.styles = null;
-    const t2 = usys.cycles();
-    const styles = animated(base, now_ms);
-    costs.style_us += usSince(t2);
-    layoutAndShow(styles, snap, show == .later);
-    last_restyle.boxes = if (page.layout) |nl| nl.boxes.len else 0;
+    if (!relayoutFrom(base, now_ms, snap, show == .later)) {
+        freeLayoutArenas();
+        setHi(style_mark);
+        web.layout.in_progress = null;
+        page.layout = null;
+        page.pins = .{};
+        page.styles = null;
+        const t2 = usys.cycles();
+        const styles = animated(base, now_ms);
+        costs.style_us += usSince(t2);
+        layoutAndShow(styles, snap, show == .later);
+    }
+    countLayout();
     last_layout_ms = usys.nowMs() - t_layout -| last_paint_ms;
     if (anim.running()) scheduleWake();
+    return true;
+}
+
+/// The layout just made, in the restyle's account: the boxes it laid
+/// out (those it copied from the layout before are not), of how many,
+/// and its widest fallback.
+fn countLayout() void {
+    const nl = page.layout orelse return;
+    last_restyle.boxes = nl.boxes.len - nl.inc.reused_boxes;
+    last_restyle.of = nl.boxes.len;
+    last_restyle.copied = nl.inc.reused;
+    if (nl.inc.widest > widest_fallback.boxes) widest_fallback = .{ .boxes = nl.inc.widest, .why = nl.inc.widest_why };
+}
+
+/// The widest subtree laid out again though it was as before, since the
+/// last script element's line (`scriptRan`).
+var widest_fallback: struct { boxes: u32 = 0, why: web.layout.Fallback = .none } = .{};
+
+/// Lay out again from the layout on the screen (`layout.layoutDocumentFrom`)
+/// in the arena it does not live in (`lay_arenas`), and show it: false
+/// when that cannot be done — no layout, no room for a second one beside
+/// it, out of memory partway — and nothing changed (the caller lays out
+/// whole in the stack). The layout before and what lay with it in the
+/// stack under `style_mark` go once the new one stands.
+fn relayoutFrom(base: *const web.style.Styles, now_ms: f64, snap: ?web.damage.Snapshot, later: bool) bool {
+    const prev = page.layout orelse return false;
+    const doc = page.doc orelse return false;
+    // Room for a second layout the size of the first, and its scratch.
+    if (reg_hi - doc_heap.top < layout_bytes + layout_bytes / 4 + (4 << 20)) {
+        inc_layout.no_room += 1;
+        return false;
+    }
+    const idx: u1 = if (lay_cur) |c| c ^ 1 else 0;
+    lay_arenas[idx] = std.heap.ArenaAllocator.init(arena());
+    const ar = &lay_arenas[idx].?;
+    const a = ar.allocator();
+    const t_layout = usys.cycles();
+    const Built = struct { styles: *web.style.Styles, l: *web.layout.Layout, pins: web.scroll.Pins };
+    const built: ?Built = blk: {
+        const styles = a.create(web.style.Styles) catch break :blk null;
+        styles.* = base.dupe(a) catch break :blk null;
+        _ = anim.apply(a, doc, page.sheets, styles, env(), now_ms) catch break :blk null;
+        const l = web.layout.layoutDocumentFrom(a, doc, styles, page_fonts.fonts(), imagesProvider(), @floatFromInt(vw), @floatFromInt(vh), prev) catch break :blk null;
+        const pins = web.scroll.Pins.collect(a, l) catch break :blk null;
+        break :blk .{ .styles = styles, .l = l, .pins = pins };
+    };
+    const b = built orelse {
+        web.layout.in_progress = null;
+        ar.deinit();
+        lay_arenas[idx] = null;
+        inc_layout.oom += 1;
+        return false;
+    };
+    // The new one stands: the old one goes, and the stack's leavings.
+    if (lay_cur) |c| if (lay_arenas[c]) |*old| {
+        old.deinit();
+        lay_arenas[c] = null;
+    };
+    setHi(style_mark);
+    lay_cur = idx;
+    page.styles = b.styles;
+    layout_bytes = ar.queryCapacity();
+    inc_layout.made += 1;
+    showLayout(b.l, b.pins, snap, later, t_layout);
     return true;
 }
 /// Where the layout arena stood once the last restyle's cascade was
@@ -2666,15 +2793,27 @@ fn showDamage(l: *web.layout.Layout, sn_in: web.damage.Snapshot) bool {
 /// Lay out with `styles` and show it: painted where it changed against
 /// `snap` when there is one and it can say, else whole. The snapshot is
 /// this one's to keep (for the next frame) or free.
-fn layoutAndShow(styles: *const web.style.Styles, snap_in: ?web.damage.Snapshot, later: bool) void {
-    var snap = snap_in;
-    defer if (snap) |sn| sn.deinit(arena());
+fn layoutAndShow(styles: *const web.style.Styles, snap: ?web.damage.Snapshot, later: bool) void {
     const doc = page.doc.?;
     const a = layoutArena();
     const t_layout = usys.cycles();
     const l = web.layout.layoutDocumentWith(a, doc, styles, page_fonts.fonts(), imagesProvider(), @floatFromInt(vw), @floatFromInt(vh)) catch outOfMemory();
+    const pins = web.scroll.Pins.collect(a, l) catch outOfMemory();
+    // In the stack under `style_mark`: what the next layout made from it
+    // needs room for beside it.
+    layout_bytes = style_mark -| reg_hi;
+    showLayout(l, pins, snap, later, t_layout);
+}
+
+/// A layout just made, on the screen: its pins, its scrolled containers,
+/// the extent, the find's matches; painted where it changed against
+/// `snap` (consumed) when there is one and it can say, else whole, or
+/// later (a script's forced layout).
+fn showLayout(l: *web.layout.Layout, pins: web.scroll.Pins, snap_in: ?web.damage.Snapshot, later: bool, t_layout: u64) void {
+    var snap = snap_in;
+    defer if (snap) |sn| sn.deinit(arena());
     page.layout = l;
-    page.pins = web.scroll.Pins.collect(a, l) catch outOfMemory();
+    page.pins = pins;
     applyContainerScrolls();
     page.extent = l.get(l.root).h;
     const max_y = @max(0, page.extent - @as(f64, @floatFromInt(vh)));
@@ -2725,19 +2864,26 @@ fn animFrame() void {
     const t = usys.cycles();
     const before = costs;
     const shown_before = shown_stats;
-    const snap = takeSnapshot();
-    setHi(style_mark);
-    web.layout.in_progress = null;
-    page.layout = null;
-    page.pins = .{};
-    page.styles = null;
-    const t_style = usys.cycles();
-    const styles = animated(base, @floatFromInt(usys.nowMs()));
-    costs.style_us += usSince(t_style);
-    layoutAndShow(styles, if (paint_owed) blk: {
-        if (snap) |sn| sn.deinit(arena());
+    const snap_now = takeSnapshot();
+    const snap = if (paint_owed) blk: {
+        if (snap_now) |sn| sn.deinit(arena());
         break :blk null;
-    } else snap, false);
+    } else snap_now;
+    const now_ms: f64 = @floatFromInt(usys.nowMs());
+    // From the frame before where it can be (`relayoutFrom`): what
+    // animates moves, the rest is copied.
+    if (!relayoutFrom(base, now_ms, snap, false)) {
+        freeLayoutArenas();
+        setHi(style_mark);
+        web.layout.in_progress = null;
+        page.layout = null;
+        page.pins = .{};
+        page.styles = null;
+        const t_style = usys.cycles();
+        const styles = animated(base, now_ms);
+        costs.style_us += usSince(t_style);
+        layoutAndShow(styles, snap, false);
+    }
     const d = costs.since(before);
     run_stats.frames += 1;
     run_stats.style_us += d.style_us;
