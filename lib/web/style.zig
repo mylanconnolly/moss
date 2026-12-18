@@ -3699,6 +3699,14 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
         // (its content was raw text to the parser). Wikipedia's Main
         // Page drew its tracking pixel's markup as two lines of text.
         if (doc.scripting and doc.isHtml(id, "noscript")) tmp.display = .none;
+        // A flex or grid item is blockified (CSS Display 3 §2.7): the
+        // container is the nearest flat-tree ancestor that generates a
+        // box (`display: contents` ones pass their children up).
+        if (doc.get(id).kind == .element) {
+            var q = parent_id;
+            while (q != dom.document_id and computed[q].display == .contents) q = doc.flatParent(q) orelse dom.document_id;
+            if (q != dom.document_id and isItemContainer(computed[q].display)) tmp.display = blockified(tmp.display);
+        }
         tmp.lang = doc.getAttr(id, "lang") orelse parent.lang;
         // HTML's `dir` (beneath any `direction` the sheets declare), and
         // the logical floats by the containing block's direction.
@@ -3791,6 +3799,22 @@ fn bidiFirstStrong(text: []const u8) ?Direction {
     };
 }
 
+fn isItemContainer(d: Display) bool {
+    return d == .flex or d == .inline_flex or d == .grid or d == .inline_grid;
+}
+
+/// An inline-level display's block-level equivalent (CSS Display 3
+/// §2.7); the rest are left as they are.
+fn blockified(d: Display) Display {
+    return switch (d) {
+        .@"inline", .inline_block => .block,
+        .inline_flex => .flex,
+        .inline_grid => .grid,
+        .inline_table => .table,
+        else => d,
+    };
+}
+
 /// `float` and `clear` of `inline-start`/`inline-end`, made physical by
 /// the containing block's direction.
 fn resolveInlineSides(c: *Computed, cb_dir: Direction) void {
@@ -3849,6 +3873,8 @@ fn computePseudo(a: std.mem.Allocator, sheets: []const Sheet, index: *const Rule
     tmp.customs = customs;
     tmp.lang = element.lang;
     resolveInlineSides(&tmp, element.direction);
+    // A flex or grid container's ::before and ::after are its items.
+    if (isItemContainer(element.display)) tmp.display = blockified(tmp.display);
     if (tmp.content != .items or tmp.display == .none) return null;
     if (winners[@intFromEnum(Prop.background_image)]) |c| if (tmp.background_image == .url) {
         tmp.background_base = c.base;
@@ -5818,6 +5844,32 @@ test "style: ::slotted() matches what is assigned after flattening, through a sl
         try std.testing.expectEqual(Display.contents, styles.get(id).display);
     };
     try std.testing.expectEqual(@as(usize, 3), slots);
+}
+
+test "style: a flex or grid container's items are blockified, through display: contents" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: Env = .{ .width = 1000, .height = 800, .dark = false };
+    const doc = try html.parse(a,
+        \\<!DOCTYPE html><style>.f { display: flex } .g { display: inline-grid } .c { display: contents } .f::before { content: "x" } x-ib { display: inline-flex }</style>
+        \\<div class=f><span id=a>a</span><x-ib id=b></x-ib><div class=c><span id=c>c</span></div></div>
+        \\<span class=g><em id=d>d</em></span><p><span id=e>e</span></p>
+    , .{});
+    const sheets = try collectDocumentSheets(a, doc, env);
+    const styles = try compute(a, doc, sheets, env);
+    const want = [_]struct { id: []const u8, d: Display }{ .{ .id = "a", .d = .block }, .{ .id = "b", .d = .flex }, .{ .id = "c", .d = .block }, .{ .id = "d", .d = .block }, .{ .id = "e", .d = .@"inline" } };
+    for (want) |wv| {
+        var w = doc.walk(dom.document_id);
+        while (w.next()) |id| if (std.mem.eql(u8, doc.getAttr(id, "id") orelse "", wv.id)) {
+            try std.testing.expectEqual(wv.d, styles.get(id).display);
+        };
+    }
+    // The container's ::before is one of its items too.
+    var w = doc.walk(dom.document_id);
+    while (w.next()) |id| if (doc.isHtml(id, "div") and std.mem.eql(u8, doc.getAttr(id, "class") orelse "", "f")) {
+        try std.testing.expectEqual(Display.block, styles.pseudo.get(id).?[0].?.display);
+    };
 }
 
 test "style: an element's custom properties see each other whatever rule set them, and a cycle is invalid" {
