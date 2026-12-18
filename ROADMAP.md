@@ -2709,6 +2709,15 @@ not fix, each verified by reading:
   Settings or msh lets an administrator set it for an existing user.
   Owed: that control (Settings' Users pane and a command), per user,
   for memory and processor both.
+- **Shared memory is charged to one account for the whole machine.**
+  `ipc.shm_account` (a quarter of the machine's memory since 2026-12-18,
+  128 MB before and on small machines) is the only bound on shared
+  buffers: no domain's own account is charged for the surfaces, stages
+  and page buffers it makes, so one program can use what all need, and
+  the refusal lands on whoever asks next (the Web app's page buffer on
+  the Pi: a black page). Owed: a shared buffer charged to its creator's
+  account like any other memory, the machine-wide bound kept only as a
+  backstop.
 - **A program's stage is a constant, and costs its whole size in frames.**
   `loader.Stage.default_pages` (1408 pages, 5.5 MB since 2026-12-18) is
   shared memory backed whole and kept by every program that hosts

@@ -70,6 +70,7 @@ export fn kmain(boot_arg: u64) noreturn {
     pmem.init(plat.regions, plat.reserved);
     const s = pmem.stats();
     log.info("pmem: {f} free of {f}", .{ shared.sizes.fmt(s.free_bytes), shared.sizes.fmt(s.total_bytes) });
+    ipc.sizeShmAccount(s.total_bytes);
 
     arch.mmu.init(plat.regions) catch |e| std.debug.panic("mmu build failed: {t}", .{e});
     arch.mmu.activate();

@@ -184,6 +184,17 @@ var timers_lock: lock.SpinLock = .{};
 /// — silently, until the refusal below said so. 128 MB now.
 pub var shm_account: kalloc.Account = .{ .limit = 128 << 20 };
 
+/// Size the account for the machine: a quarter of its memory, and never
+/// under the 128 MB it was. A constant was right for a 512 MB machine
+/// and wrong for 8 GB: on the Raspberry Pi the desktop's surfaces and
+/// every program's stage came to 127 MB, the Web app's page buffer was
+/// refused, and the page was black (2026-12-18). What stays owed is the
+/// charge itself: a shared buffer is charged here and to nobody's own
+/// account (ROADMAP).
+pub fn sizeShmAccount(total_bytes: u64) void {
+    shm_account.limit = @max(128 << 20, total_bytes / 4);
+}
+
 pub const Error = error{NoObjects};
 
 // ---------------------------------------------------------------- channels
