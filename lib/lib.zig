@@ -71,12 +71,16 @@ pub const hub = @import("hub.zig");
 pub const download = @import("download.zig");
 /// Lists of known-bad sites: formats, compiled files, the lookup.
 pub const sitelist = @import("sitelist.zig");
+/// The browser's address bar, its pure parts (a URL shown, typing read
+/// as an address or a search, search engines, the history).
+pub const urlbar = @import("urlbar.zig");
 
 test {
     _ = sitelist;
     _ = script;
     _ = shape;
     _ = download;
+    _ = urlbar;
     _ = rnghealth;
     _ = logkeep;
     _ = notice;

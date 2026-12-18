@@ -49,6 +49,7 @@ const families = [_]Family{
     .{ .title = "The fabric", .about = "Other moss machines pooled with this one.", .source = "user/fabcmds.zig", .signature = cmds.fabcmds.signature },
     .{ .title = "Web pages", .about = "Reading HTML, and rendering a page in a sandbox.", .source = "user/webcmds.zig", .signature = cmds.webcmds.signature },
     .{ .title = "Web pages", .about = "", .source = "user/webrender.zig", .signature = cmds.webrender.signature },
+    .{ .title = "Web pages", .about = "", .source = "user/urlcmds.zig", .signature = cmds.urlcmds.signature },
     .{ .title = "JavaScript", .about = "Running a script in a sandbox.", .source = "user/jscmds.zig", .signature = cmds.jscmds.signature },
     .{ .title = "Windows and the display", .about = "For a script that has a display: a window from a description, and the screen.", .source = "user/guicmds.zig", .signature = cmds.guicmds.signature },
     .{ .title = "Documents", .about = "The Open and Save dialogs.", .source = "user/pickcmds.zig", .signature = cmds.pickcmds.signature },

@@ -33,6 +33,7 @@ const guicmds = @import("guicmds.zig");
 const sesscmds = @import("sesscmds.zig");
 const acctcmds = @import("acctcmds.zig");
 const calccmds = @import("calccmds.zig");
+const urlcmds = @import("urlcmds.zig");
 const loader = @import("loader.zig");
 const progload = @import("progload.zig");
 const syscmds = @import("syscmds.zig");
@@ -123,9 +124,20 @@ var line_fba: std.heap.FixedBufferAllocator = undefined;
 // one released after) — sat at 1668 chunks before its first action and
 // filled 2048 on the second tab (2026-09-18).
 var box_pool: mosslib.pool.Pool(256, 4096) = .{};
+/// A large script's boxes (as its statements get `big_line`): 16384
+/// chunks (4 MB) mapped for it, charged to it alone, in place of the
+/// static 4096 every mshrun carries. The browser's own code outgrew the
+/// static pool on 2026-12-17 (its address bar, search and Settings: the
+/// pool was 3634 of 4096 chunks full before its window had drawn), as
+/// Settings' outgrew the static arena before it.
+const BigPool = mosslib.pool.Pool(256, 16384);
+var big_pool: ?*BigPool = null;
+fn poolUsed() []const bool {
+    return if (big_pool) |p| &p.used else &box_pool.used;
+}
 fn poolBusy() usize {
     var busy: usize = 0;
-    for (box_pool.used) |u| if (u) {
+    for (poolUsed()) |u| if (u) {
         busy += 1;
     };
     return busy;
@@ -225,6 +237,7 @@ fn hostSignature(_: *anyopaque, name: []const u8) ?mshl.Signature {
     if (pickcmds.signature(name)) |sig| return sig;
     if (helpcmds.signature(name)) |sig| return sig;
     if (calccmds.signature(name)) |sig| return sig;
+    if (urlcmds.signature(name)) |sig| return sig;
     if (noticecmds.signature(name)) |sig| return sig;
     if (sitecmds.signature(name)) |sig| return sig;
     return syscmds.signature(name);
@@ -266,6 +279,7 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
     if (try pickcmds.call(it, name, args, input)) |v| return v;
     if (try helpcmds.call(it, name, args, input)) |v| return v;
     if (try calccmds.call(it, name, args, input)) |v| return v;
+    if (try urlcmds.call(it, name, args, input)) |v| return v;
     if (try noticecmds.call(it, name, args, input)) |v| return v;
     if (try sitecmds.call(it, name, args, input)) |v| return v;
     if (try syscmds.call(it, name, args)) |v| return v;
@@ -466,9 +480,17 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
         if (m.err == .ok) {
             line_mem = @as([*]u8, @ptrFromInt(m.data[0]))[0..big_line];
         } else _ = usys.warn(glog, "mshrun: no room for a large script's arena: it runs in the ordinary one, and may run out");
+        // And its boxes: a mapped pool of its own (fresh pages are
+        // zero, which is an empty pool).
+        const pages = (@sizeOf(BigPool) + 4095) / 4096;
+        const ps = usys.shmCreate(pages);
+        const pm = if (ps.err == .ok) usys.shmMap(ps.data[0]) else ps;
+        if (pm.err == .ok) {
+            big_pool = @ptrFromInt(pm.data[0]);
+        } else _ = usys.warn(glog, "mshrun: no room for a large script's boxes: it runs in the ordinary pool, and may run out");
     };
     line_fba = std.heap.FixedBufferAllocator.init(line_mem);
-    var interp = mshl.Interp.init(line_fba.allocator(), box_pool.allocator(), .{ .ctx = @ptrCast(&host_ctx), .call = hostCall, .signature = hostSignature });
+    var interp = mshl.Interp.init(line_fba.allocator(), if (big_pool) |p| p.allocator() else box_pool.allocator(), .{ .ctx = @ptrCast(&host_ctx), .call = hostCall, .signature = hostSignature });
     // A script run as a program can be stopped, and a real one will
     // pass any number: its loops have no bound.
     interp.limits.loop_turns = null;
@@ -516,13 +538,11 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     const last = interp.evalScriptEach(text, &out, if (setup.has(.out)) null else emit) catch |e| {
         if (e == error.OutOfMemory) {
             // Which heap, and how full: the line arena or the box pool.
-            var busy: usize = 0;
-            for (box_pool.used) |u| if (u) {
-                busy += 1;
-            };
+            const busy = poolBusy();
+            const st: [4]usize = if (big_pool) |p| .{ p.last_refused, p.last_free_run, p.last_busy, p.peak } else .{ box_pool.last_refused, box_pool.last_free_run, box_pool.last_busy, box_pool.peak };
             var msg: [240]u8 = undefined;
             const Epoch = @import("guieval.zig").Epoch;
-            fail(path, std.fmt.bufPrint(&msg, "out of memory (line heap {d}/{d} KB, box pool {d}/{d} chunks, last refused {d} chunks with a free run of {d} and {d} busy then, peak {d}; render scratch peak {d}/{d} KB, last refused {d} bytes)", .{ line_fba.end_index / 1024, line_fba.buffer.len / 1024, busy, box_pool.used.len, box_pool.last_refused, box_pool.last_free_run, box_pool.last_busy, box_pool.peak, Epoch.scratch_peak / 1024, Epoch.scratchSize() / 1024, Epoch.scratch_refused }) catch "out of memory");
+            fail(path, std.fmt.bufPrint(&msg, "out of memory (line heap {d}/{d} KB, box pool {d}/{d} chunks, last refused {d} chunks with a free run of {d} and {d} busy then, peak {d}; render scratch peak {d}/{d} KB, last refused {d} bytes)", .{ line_fba.end_index / 1024, line_fba.buffer.len / 1024, busy, poolUsed().len, st[0], st[1], st[2], st[3], Epoch.scratch_peak / 1024, Epoch.scratchSize() / 1024, Epoch.scratch_refused }) catch "out of memory");
         }
         fail(path, switch (e) {
             error.Exit => "exit",

@@ -274,10 +274,19 @@ Reading HTML, and rendering a page in a sandbox.
 | Command | What it does |
 |---|---|
 | [`css-parse`](css-parse.md) | Parse a stylesheet into a list of rules. |
+| [`history-line`](history-line.md) | Write one line of the browser's history file. |
+| [`history-read`](history-read.md) | Fold the browser's history file into one row a page, the most used first. |
+| [`history-write`](history-write.md) | Write the browser's history whole, a line a page. |
 | [`html-parse`](html-parse.md) | Parse HTML into a tree of records. |
 | [`html-select`](html-select.md) | Find the elements a CSS selector matches. |
 | [`html-style`](html-style.md) | Compute the CSS style of the elements a selector matches. |
 | [`html-text`](html-text.md) | Take the readable text out of HTML. |
+| [`search-engine-check`](search-engine-check.md) | Check a custom search engine's template before it is kept. |
+| [`url-search`](url-search.md) | Make a search engine's query URL from its template and the words. |
+| [`url-shown`](url-shown.md) | Say how an address is shown: who it talks to, and how safely. |
+| [`url-suggest`](url-suggest.md) | Suggest pages from the history and the bookmarks for what is being typed. |
+| [`url-typed`](url-typed.md) | Say whether text typed in an address field is an address or a search. |
+| [`web-agent`](web-agent.md) | Say who the browser tells sites it is. |
 | [`web-render`](web-render.md) | Load a web page, run its scripts, and answer its document. |
 
 ## JavaScript
