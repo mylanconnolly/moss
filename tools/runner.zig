@@ -2055,13 +2055,15 @@ fn browserScroll(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, field: 
     const line2 = log[at2 .. std.mem.indexOfScalarPos(u8, log, at2, '\n') orelse log.len];
     std.debug.print("{s}: {s}\n{s}: {s}\n", .{ spec.name, line, spec.name, line2 });
     // A step may be painted whole only for its size (notches folded
-    // while the page was busy, as under emulation): `K painted whole
-    // (by size K)`.
-    const whole = numberBefore(line, " painted whole") orelse return sfail(spec, log_path, "parse the scroll line");
-    const by_size = numberAfter(line, "(by size ") orelse return sfail(spec, log_path, "parse the scroll line");
+    // while the page was busy, as under emulation): `K whole (K a view
+    // or more)`.
+    const whole = numberBefore(line, " whole (") orelse return sfail(spec, log_path, "parse the scroll line");
+    const by_size = numberAfter(line, " whole (") orelse return sfail(spec, log_path, "parse the scroll line");
     if (whole != by_size) return sfail(spec, log_path, "a scroll step over the fixed and sticky boxes was painted whole");
-    // The sticky menu stays put once stuck and keeps its pixels.
-    if (std.mem.indexOf(u8, line, " 0 px kept") != null) return sfail(spec, log_path, "the stuck sticky menu was painted again every step");
+    // The sticky menu stays put once stuck and keeps its pixels, and the
+    // rows that stay are moved, not painted (`moved N`, 2026-12-18).
+    if (std.mem.indexOf(u8, line, " kept 0;") != null) return sfail(spec, log_path, "the stuck sticky menu was painted again every step");
+    if (std.mem.indexOf(u8, line, " moved 0,") != null) return sfail(spec, log_path, "the rows a step keeps were painted again");
     if (std.mem.indexOf(u8, line2, " 0 events to the app") == null) return sfail(spec, log_path, "the scroll sent the app events (a hover in the middle of a scroll)");
     if (std.mem.indexOf(u8, line2, " 0 pointer moves held") != null) return sfail(spec, log_path, "the pointer moves in the scroll were not held for its end");
     sleepMs(500);
