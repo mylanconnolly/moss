@@ -3595,6 +3595,9 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
                     // slot into an inner component's. Reddit's gallery
                     // does, and the inner carousel's `::slotted()` grid
                     // missed the slides (2026-12-17).
+                    // A slot assigned to a slot is not one of them: the
+                    // flattening puts what it holds there in its place.
+                    if (doc.isHtml(id, "slot") and doc.assignedSlot(id) != null) continue;
                     var slot_at = doc.assignedSlot(id);
                     const hit = while (slot_at) |slot| : (slot_at = doc.assignedSlot(slot)) {
                         const slot_tree = if (scoped) tree[slot] else dom.document_id;
@@ -5799,6 +5802,14 @@ test "style: ::slotted() matches what is assigned after flattening, through a sl
     try std.testing.expect(p.color.r == 1 and p.color.g == 2 and p.color.b == 3);
     // The inner host's own child, assigned directly, as before.
     try std.testing.expect(styles.get(b_id).color.r == 4);
+    // The outer slot is not one of the inner slot's: it stays contents.
+    var w2 = doc.flatWalk(dom.document_id);
+    var slots: usize = 0;
+    while (w2.next()) |id| if (doc.isHtml(id, "slot")) {
+        slots += 1;
+        try std.testing.expectEqual(Display.contents, styles.get(id).display);
+    };
+    try std.testing.expectEqual(@as(usize, 3), slots);
 }
 
 test "style: an element's custom properties see each other whatever rule set them, and a cycle is invalid" {
