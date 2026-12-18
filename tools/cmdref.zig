@@ -61,6 +61,7 @@ const families = [_]Family{
     .{ .title = "Language and region", .about = "Numbers, dates and money written the way a locale writes them.", .source = "user/localecmds.zig", .signature = cmds.localecmds.signature },
     .{ .title = "Keyboard", .about = "The session's keyboard layouts, repeat, Compose key and accessibility filters.", .source = "user/keyboardcmds.zig", .signature = cmds.keyboardcmds.signature },
     .{ .title = "Notices", .about = "Notices to the user, through the session's notice service: posting and waiting for an answer, the control end the top bar holds, and the preferences end Settings holds. [Notices](../notices.md) is the guide to them.", .source = "user/noticecmds.zig", .signature = cmds.noticecmds.signature },
+    .{ .title = "Known-bad sites", .about = "The machine's lists of known-bad sites, through the list service: asking whether a host or URL is on one, the lists' state, and on the control end an administrator holds, turning lists on and off, adding one's own and updating now. [Known-bad sites](../sitecheck.md) is the guide to them.", .source = "user/sitecmds.zig", .signature = cmds.sitecmds.signature },
 };
 
 const Command = struct { name: []const u8, family: usize, synopsis: []const u8, sig: ?mshl.Signature };

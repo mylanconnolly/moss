@@ -18,6 +18,7 @@ const netcmds = @import("netcmds.zig");
 const localecmds = @import("localecmds.zig");
 const keyboardcmds = @import("keyboardcmds.zig");
 const noticecmds = @import("noticecmds.zig");
+const sitecmds = @import("sitecmds.zig");
 const confcmds = @import("confcmds.zig");
 const httpcmds = @import("httpcmds.zig");
 const webcmds = @import("webcmds.zig");
@@ -225,6 +226,7 @@ fn hostSignature(_: *anyopaque, name: []const u8) ?mshl.Signature {
     if (helpcmds.signature(name)) |sig| return sig;
     if (calccmds.signature(name)) |sig| return sig;
     if (noticecmds.signature(name)) |sig| return sig;
+    if (sitecmds.signature(name)) |sig| return sig;
     return syscmds.signature(name);
 }
 
@@ -265,6 +267,7 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
     if (try helpcmds.call(it, name, args, input)) |v| return v;
     if (try calccmds.call(it, name, args, input)) |v| return v;
     if (try noticecmds.call(it, name, args, input)) |v| return v;
+    if (try sitecmds.call(it, name, args, input)) |v| return v;
     if (try syscmds.call(it, name, args)) |v| return v;
     return null;
 }
@@ -431,6 +434,9 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     @import("guipicture.zig").receiver = setup.cap(.documents);
     @import("guipicture.zig").log_h = log_h;
     pickcmds.setup(setup.cap(.picker), log_h);
+    // The machine's lists of known-bad sites: the asking end (the
+    // browser's) and the control end (an administrator's Settings).
+    sitecmds.setup(setup.cap(.sitecheck), setup.cap(.sitecheck_control));
     // The documentation, for a program that was given it: its pages
     // are answered here when a page of its window asks for one.
     helpcmds.setup(setup.cap(.docs));

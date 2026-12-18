@@ -1,0 +1,87 @@
+# The list service's table of sources: public lists of known-bad sites
+# it may fetch (user/sitecheck.zig, docs/sitecheck.md). Every one is OFF:
+# an administrator turns on the ones whose terms they accept (Settings,
+# or `site-list-enable NAME true`), and may add their own by URL.
+# Nothing here is a list: the lists are fetched, by https, onto this
+# machine, and never shipped with the system.
+#
+# `licence` is what was known of each source's terms when the table was
+# written (2026-12-17), without checking them online; every one says "to
+# be confirmed" because whether its terms allow an operating system to
+# fetch it automatically has not been confirmed. Confirm before enabling.
+#
+# Formats: hosts (`0.0.0.0 host`: that host exactly), domains (a name a
+# line: it and every name under it), adblock (`||host^` rules only), urls
+# (a URL a line: host and path). Categories: malware, phishing, scam,
+# threat (several kinds), other.
+{
+  # Seconds between fetches of a list (each is jittered by a tenth).
+  interval: 86400
+  # The most a list's body may be, in MB.
+  max_mb: 64
+  lists: [
+    {
+      name:     urlhaus-hosts
+      url:      "https://urlhaus.abuse.ch/downloads/hostfile/"
+      format:   hosts
+      category: malware
+      licence:  "abuse.ch URLhaus: CC0 as last known; abuse.ch has since asked API users for an Auth-Key: to be confirmed for automated download"
+    }
+    {
+      name:     urlhaus-urls
+      url:      "https://urlhaus.abuse.ch/downloads/text_recent/"
+      format:   urls
+      category: malware
+      licence:  "abuse.ch URLhaus, recent URLs: CC0 as last known: to be confirmed for automated download"
+    }
+    {
+      name:     openphish
+      url:      "https://openphish.com/feed.txt"
+      format:   urls
+      category: phishing
+      licence:  "OpenPhish community feed: free, terms not known to allow use in a product: to be confirmed"
+    }
+    {
+      name:     phishing-database
+      url:      "https://raw.githubusercontent.com/mitchellkrogza/Phishing.Database/master/phishing-domains-ACTIVE.txt"
+      format:   domains
+      category: phishing
+      licence:  "Phishing.Database (mitchellkrogza): MIT as last known: to be confirmed"
+    }
+    {
+      name:     blocklistproject-phishing
+      url:      "https://blocklistproject.github.io/Lists/alt-version/phishing-nl.txt"
+      format:   domains
+      category: phishing
+      licence:  "The Block List Project: Unlicense as last known; the URL's form is unverified: to be confirmed"
+    }
+    {
+      name:     blocklistproject-malware
+      url:      "https://blocklistproject.github.io/Lists/alt-version/malware-nl.txt"
+      format:   domains
+      category: malware
+      licence:  "The Block List Project: Unlicense as last known; the URL's form is unverified: to be confirmed"
+    }
+    {
+      name:     blocklistproject-scam
+      url:      "https://blocklistproject.github.io/Lists/alt-version/scam-nl.txt"
+      format:   domains
+      category: scam
+      licence:  "The Block List Project: Unlicense as last known; the URL's form is unverified: to be confirmed"
+    }
+    {
+      name:     hagezi-tif
+      url:      "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/tif.txt"
+      format:   adblock
+      category: threat
+      licence:  "hagezi dns-blocklists, Threat Intelligence Feeds: GPL-3.0 as last known: to be confirmed"
+    }
+    {
+      name:     stevenblack-hosts
+      url:      "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+      format:   hosts
+      category: threat
+      licence:  "StevenBlack/hosts, unified (adware and malware): MIT as last known, its sources' own terms apply: to be confirmed"
+    }
+  ]
+}

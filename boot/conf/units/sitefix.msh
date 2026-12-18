@@ -1,0 +1,16 @@
+# The list service's fixture (profile sitecheck): synthetic lists over
+# https on loopback :8444, presenting the web fixture's certificate
+# (www.moss.test). Not a list of anything real; two million of its names
+# are made as they are sent.
+{
+  image:    sitefix
+  grant:    [log]
+  budget:   { user: 6mb }
+  profiles: [sitecheck]
+  give: [
+    { tag: net, netview: net }
+    { tag: buf, shm: 1 }
+    { tag: cert, file: tls/moss-web-server.pem }
+    { secret: tls/moss-web-server.key }
+  ]
+}

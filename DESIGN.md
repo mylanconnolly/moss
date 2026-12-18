@@ -4343,6 +4343,132 @@ and a name dnsd would have answered fails with `timeout` in 4.9 s:
 nothing else was asked. `custom [::1]` answers it again; `dhcp` asks
 the lease's (none, on a restricted network).
 
+### Known-bad sites: the list service (as built, 2026-12-17)
+
+**Who holds what.** One domain, `sitecheck` (`user/sitecheck.zig`),
+owns the machine's downloaded lists. It is given: a network view (in
+the drill filtered to the one fixture address and port; on the desktop
+unrestricted, because the sources are named hosts behind CDNs and
+netsvc's narrow view allows one address — the allowlist-of-hosts view
+it should have is owed, ROADMAP), its own state folder
+`state/sitecheck` read-write, the assets tier read-only (trust roots),
+and its table of sources read-only (`boot/conf/sitecheck/`). Clients
+hold the asking end (`CapTag.sitecheck`): `check` and `status`, after
+`register`ing an end badged for themselves and attaching a buffer. The
+control end (`sitecheck_control`, badge 1 exported at `ready`; ends
+registered from it are odd-badged) adds `enable`, `add`, `remove` and
+`update`; the users service hands it to an administrator's session
+alone, the asking end to every graphical session, and the browser's
+unit takes it as an optional give. The browser never fetches or parses
+a list. The kernel is not involved beyond channels.
+
+**The lookup structure.** A list is compiled when it arrives
+(`lib/sitelist.zig`): each entry normalised (lowercase ASCII, no
+trailing dot; a Unicode name is skipped and counted, lists carry
+punycode), hashed with SipHash-2-4 under a 128-bit key drawn for that
+compilation, the hashes sorted and made unique. The file is a 1 KB
+header (count, key, format, category, fetched time, lines, skipped, the
+array's Wyhash check, URL, ETag, Last-Modified, and its own check) and
+the array, eight bytes an entry. A question yields at most eight keys —
+the host and its suffixes down to two labels for a domain list, the host
+alone for a hosts file, the URL, its path without the query and its
+leading folders for a URL list — and each is searched by a guess at the
+place an evenly spread hash should sit (`h * n >> 64`, a multiply)
+followed by a gallop and halving: a few probes near one another.
+Measured on the host (`zig build bench`, two million entries): the
+compile from 26 MB of text 0.35 s; one key 88 ns (binary search 150);
+a question of a host three labels deep, three keys, hashing included,
+0.41 µs. A one-cache-line Bloom filter in front answered an absent key
+in 24 ns rather than 91, for a byte an entry (2 MB more at two
+million): not taken, since a question is a fraction of a microsecond
+beside a navigation's milliseconds. A false hit needs a key equal to
+one of the n hashes: n/2^64 a key, 1.1e-13 at two million and 2.7e-13
+at five, under 2.2e-12 for a question's eight keys at five million — a
+false warning once in several hundred billion navigations, and since
+the key is drawn on the machine and never leaves it, no list can be
+built to collide with a site. No second hash is stored. (ROADMAP's
+sketch had each hit confirmed against the entry's text kept beside the
+array; at two million entries that is ~40 MB more for a rate already
+this small.)
+
+In the drill, the two million names (28 MB, sent by the fixture as it
+makes them) arrive and compile in 4.2 s under aarch64 emulation (TCG),
+of which the transfer is 3.6 s and the sort 0.51 s, and in 0.78 s on
+x86_64 under KVM (the sort 0.19 s); the 16,001,024-byte file is written
+in 0.7-0.9 s; the swap in takes 9 ms and 1 ms; one key, cold, ~0.9 µs
+and 242 ns; a
+`site-check` from a script, the interpreter and the channel's round
+trip included, 160 µs and 15 µs.
+
+**Memory.** One region of three million hashes (24 MiB, charged whole
+at spawn — the budget states it: 28 MB) holds every loaded list packed
+from its start; a list is compiled past the end of the packed ones, so
+the generation it replaces answers until the swap, which takes the old
+one out (the lists after it move down) and moves the new one into
+place under the lock — the only time a question waits. A list that
+does not fit in the room left is refused with that said. Two million
+entries and a rebuild of the small lists fit; a rebuild of a
+two-million-entry list beside itself does not (the status says how
+full the region is).
+
+**Formats.** Hosts files (`0.0.0.0`/`127.0.0.1`/`::1` and the names
+after it, the loopback names skipped; exact), domain-per-line (`*.x`
+and `.x` taken as `x`; suffix), adblock `||host^` and nothing else
+(paths, options, exceptions and cosmetic rules skipped and counted;
+suffix), URL lists (host plus path; Safe Browsing's candidates). Lines
+over 4 KB are skipped and counted; any bytes at all compile without
+harm (a fuzz test feeds random and near-random text to every format).
+
+**Updating.** A worker thread, the only one that touches the network
+or the disk, fetches each enabled list on its interval (a day, a tenth
+of jitter either way, an hour at most), with the generation's ETag and
+Last-Modified, `Accept-Encoding: identity`, https only, three redirects
+at most and only to https, the body streamed through the compiler (a
+`BodyStream` decodes a length, chunked transfer, or to-the-close
+framing without holding the body), at most 64 MB. A failure backs off
+from five minutes, doubling, and the loaded generation answers on; a
+304 keeps it and says when it was asked. The TLS client and the trust
+roots are the system's (`tlscmds`, the path `fetch` and the update
+checker use), not a second stack. The file is written to `<name>.new`,
+committed, renamed over `<name>.list`, committed again; a host test
+cuts that write off at every step, torn and clean, and reads back
+either the old list or the new one whole, never a mix, and refuses a
+file damaged at rest. At start each enabled list's file is loaded if
+it verifies and refetched when its interval has run out; a stale list
+keeps answering and its status says how old it is.
+
+**The protocol** (`SiteReq`, `shared/lib.zig`): `check` answers
+`listed` (the list, its category, the age of its generation), `clean`
+(how many of the enabled lists were asked), or `unavailable` — no list
+is enabled, or none has arrived — which is never `clean`, so a browser
+can say protection is off. `site-check` (`user/sitecmds.zig`, in every
+`mshrun`) answers `unavailable`, `not-given` when the program holds no
+list service: the browser runs unprotected and says so.
+
+**The drill.** `sitecheck`: the fixture (`user/sitefix.zig`, an https
+server of synthetic lists on loopback, every name under `example` or
+`test`) walks one list through four generations — first, 304, second,
+a body cut short (the update fails and the second answers on) — and
+serves a hosts file, URLs chunked, adblock rules and two million names;
+a program holding only the asking end is told "no lists enabled" and
+refused a list (`denied`, by the service); an administrator's adds a
+list of its own (refused by its certificate's name, said in its
+status) and removes it. Teardown leaves the accounts at zero.
+
+Lessons. (1) A worker that shakes hands over TLS needs a stack of more
+than 120 KB, as guipage's lesson said: the measured high water is 240
+KB, and the stack is 384 (painted, reported after each fetch). (2) An
+`after:` waits for a step to finish, so a server unit cannot be waited
+for that way; the drill asks again when the first fetch found the
+fixture not yet listening. (3) `@min(x, 3600)` in Zig has the type of the smallest integer
+that holds the result, a `u12`, and `2 * spread + 1` overflowed it —
+the list service's first fetch died of "integer overflow" in its
+scheduling arithmetic; the panic's address pointed at a log line's
+formatting, because the optimizer had merged every overflow check of
+the worker into one call. Give the result of a `@min` with a constant
+its type when arithmetic follows; the fixture's count of names a
+chunk (a `u11`) had the same fault the same day.
+
 ## GUI text editing and keyboard ownership
 
 Plain Tab belongs to the focused window: the GUI runtime traverses widgets,

@@ -245,6 +245,11 @@ pub fn build(b: *std.Build) void {
         "dnsfilter-test",
         "Run the filtering-resolver drill: the machine's choice of resolvers, blocked names, no fallback",
     ) orelse false;
+    const sitecheck_test = b.option(
+        bool,
+        "sitecheck-test",
+        "Run the list service drill: known-bad sites fetched, compiled and asked",
+    ) orelse false;
     const desktop_test = b.option(
         bool,
         "desktop-test",
@@ -612,6 +617,7 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "locale_test", locale_test);
     build_opts.addOption(bool, "localeupd_test", localeupd_test);
     build_opts.addOption(bool, "dnsfilter_test", dnsfilter_test);
+    build_opts.addOption(bool, "sitecheck_test", sitecheck_test);
     build_opts.addOption(bool, "desktop_test", desktop_test);
     build_opts.addOption(bool, "topbar_test", topbar_test);
     build_opts.addOption(bool, "dock_test", dock_test);
@@ -761,6 +767,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hublink", .src = "user/hublink.zig" },
         .{ .name = "hvsprobe", .src = "user/hvsprobe.zig" },
         .{ .name = "hvsdrv", .src = "user/hvsdrv.zig" },
+        .{ .name = "sitecheck", .src = "user/sitecheck.zig" },
+        .{ .name = "sitefix", .src = "user/sitefix.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
     // program images plus the literal boot files below, laid out per the
@@ -1123,6 +1131,10 @@ pub fn build(b: *std.Build) void {
         "conf/units/netroute.msh",           "scripts/netroute.msh",
         "conf/units/locale-drill.msh",       "scripts/locale-drill.msh",
         "conf/units/localeupd.msh",          "conf/locale.msh",
+        "conf/units/sitecheck.msh",          "conf/units/sitefix.msh",
+        "conf/units/sitecheck-ask.msh",      "scripts/sitecheck-ask.msh",
+        "conf/units/sitecheck-drill.msh",    "scripts/sitecheck-drill.msh",
+        "conf/sitecheck/lists.msh",          "conf/sitecheck/drill/lists.msh",
         "conf/units/dnsfilter.msh",          "scripts/dnsfilter.msh",
         "conf/keyboard.msh",                 "conf/keyboard-drill.msh",
         "conf/keyboard-signin.msh",          "conf/keyboard-browser.msh",
@@ -1446,6 +1458,7 @@ pub fn build(b: *std.Build) void {
             "update_test",    "updkey_test",     "usb_test",       "usbhid_test",
             "firstboot_test", "passform_test",   "help_test",      "updgui_test",
             "keptring_test",  "notices_test",    "dnsfilter_test",
+            "sitecheck_test",
         }) |on| gopts.addOption(bool, on, false);
         gopts.addOption(bool, "guest_kernel", true);
         const gmod = b.createModule(.{
@@ -2158,6 +2171,7 @@ pub fn build(b: *std.Build) void {
         "update_test",    "updkey_test",     "usb_test",       "usbhid_test",
         "firstboot_test", "passform_test",   "help_test",      "updgui_test",
         "keptring_test",  "notices_test",    "dnsfilter_test",
+            "sitecheck_test",
     };
     const variants = [_][]const u8{
         "panic",     "fault",     "sched",     "domain",   "ipc",        "init",
@@ -2175,7 +2189,7 @@ pub fn build(b: *std.Build) void {
         "browser",   "jsrun",     "acid3",     "webfab",   "webexit",    "sysvol",
         "install",   "update",    "updkey",    "usb",      "usbhid",     "firstboot",
         "passform",  "help",      "updgui",    "keptring", "notices",
-        "dnsfilter",
+        "dnsfilter", "sitecheck",
     };
     // The same drills once more under a ReleaseSafe kernel (the `+rs`
     // rows): the optimizer reorders and merges what a Debug build leaves

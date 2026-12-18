@@ -1,0 +1,197 @@
+# The list service drill (profile sitecheck): an administrator's program
+# (it holds the control end) turns lists on, and the service fetches
+# them from the fixture server (user/sitefix.zig) over https, compiles
+# them and answers: a phishing list in four generations (first, not
+# modified, second, a fetch cut short that leaves the second answering),
+# a hosts file, URLs sent chunked, adblock rules, and two million names.
+# Every name is synthetic, under `example` or `test`. ": FAIL" fails it.
+
+def fail [why] {
+  echo ("sitecheck: FAIL " + $why)
+  err $why
+}
+
+def row [name] {
+  site-lists | where name == $name | first
+}
+
+# Until a list's row satisfies `done` (or `secs` seconds).
+def wait-row [name, secs, done] {
+  let n = 0
+  let r = (row $name)
+  while ((not ($done $r)) and ($n < ($secs * 5))) {
+    sleep 200
+    let n = ($n + 1)
+    let r = (row $name)
+  }
+  if (not ($done $r)) { (fail ($name + ": waited " + (str $secs) + " s; state " + $r.state + ", entries " + (str $r.entries) + ", failures " + (str $r.failures) + ", error " + $r.last_error))? }
+  $r
+}
+
+# The first fetch of a list: the fixture starts beside this script, and
+# a connection it refused is asked again here rather than after the
+# service's five minutes.
+def first-load [name] {
+  let n = 0
+  let r = (row $name)
+  while (($r.state != "loaded") and ($n < 300)) {
+    if (($r.failures > 0) and (not $r.fetching)) { site-lists-update $name }
+    sleep 200
+    let n = ($n + 1)
+    let r = (row $name)
+  }
+  if ($r.state != "loaded") { (fail ($name + ": never loaded; error " + $r.last_error))? }
+  $r
+}
+
+def ask [target] {
+  match (site-check $target) {
+    ok $c => $c
+    err $e => (fail ("site-check " + $target + ": " + $e))?
+  }
+}
+
+def listed [target, list, category] {
+  let c = (ask $target)
+  if ($c.verdict != "listed") { (fail ($target + " is " + $c.verdict + ", not listed"))? }
+  if ($c.list != $list) { (fail ($target + " listed on " + $c.list + ", not " + $list))? }
+  if ($c.category != $category) { (fail ($target + " is " + $c.category + ", not " + $category))? }
+  echo ("sitecheck: " + $target + " listed on " + $list + " (" + $category + ")")
+}
+
+def clean [target] {
+  let c = (ask $target)
+  if ($c.verdict != "clean") { (fail ($target + " is " + $c.verdict + ", not clean"))? }
+}
+
+def on [name] {
+  match (site-list-enable $name true) {
+    ok _ => { }
+    err $e => { (fail ("enable " + $name + ": " + $e))? }
+  }
+}
+
+def update [name] {
+  match (site-lists-update $name) {
+    ok _ => { }
+    err $e => { (fail ("update " + $name + ": " + $e))? }
+  }
+}
+
+# Lists exist, none is on: unavailable, not clean.
+let c0 = (ask "phish-one.example")
+if ($c0.verdict != "unavailable") { (fail ("nothing on, and " + $c0.verdict))? }
+
+# The phishing list, generation 1.
+on "phish"
+let c1 = (ask "phish-one.example")
+if ($c1.verdict == "clean") { (fail "a list turned on and not yet fetched answered clean")? }
+let p1 = (first-load "phish")
+if ($p1.entries != 2) { (fail ("generation 1 has " + (str $p1.entries) + " entries, not 2"))? }
+listed "phish-one.example" "phish" "phishing"
+listed "a.b.login-verify.test" "phish" "phishing"
+listed "https://phish-one.example:443/account?x=1" "phish" "phishing"
+clean "safe.example"
+clean "one.example"
+let c2 = (ask "SAFE.Example.")
+if ($c2.loaded != 1 or $c2.enabled != 1) { (fail "a clean answer did not say one list of one was asked")? }
+match (site-check "bücher.example") {
+  ok $c => { (fail ("a Unicode name was answered " + $c.verdict))? }
+  err $e => { echo ("sitecheck: a Unicode name is refused (" + $e + "): it is asked in punycode") }
+}
+echo "sitecheck: generation 1 answers"
+
+# Not modified: the same generation keeps answering, and says when it
+# was last asked.
+update "phish"
+let p2 = (wait-row "phish" 60 (fn [r] { ($r.checked_s > 0) and (not $r.fetching) and ($r.failures == 0) }))
+if ($p2.fetched_s != $p1.fetched_s and $p2.entries != 2) { (fail "a 304 replaced the list")? }
+listed "phish-one.example" "phish" "phishing"
+echo "sitecheck: not modified, generation 1 answers on"
+
+# Generation 2 replaces it whole.
+update "phish"
+let p3 = (wait-row "phish" 60 (fn [r] { (not $r.fetching) and ((ask "phish-two.example").verdict == "listed") }))
+clean "phish-one.example"
+listed "phish-two.example" "phish" "phishing"
+listed "login-verify.test" "phish" "phishing"
+if ($p3.skipped != 1) { (fail ("generation 2 skipped " + (str $p3.skipped) + " lines, not 1"))? }
+echo "sitecheck: generation 2 replaced generation 1"
+
+# A fetch cut short: the update fails, generation 2 answers on.
+update "phish"
+let p4 = (wait-row "phish" 60 (fn [r] { ($r.failures == 1) and (not $r.fetching) }))
+if ($p4.state != "loaded") { (fail ("after a failed fetch the list is " + $p4.state))? }
+listed "phish-two.example" "phish" "phishing"
+clean "phish-three.example"
+echo ("sitecheck: a fetch cut short (" + $p4.last_error + ") left generation 2 answering")
+
+# The other formats.
+on "hosts"
+on "urls"
+on "adblock"
+let h = (wait-row "hosts" 60 (fn [r] { $r.state == "loaded" }))
+let u = (wait-row "urls" 60 (fn [r] { $r.state == "loaded" }))
+let a = (wait-row "adblock" 60 (fn [r] { $r.state == "loaded" }))
+listed "dropper.example" "hosts" "malware"
+clean "sub.dropper.example"
+clean "localhost"
+listed "https://files.example/bins/payload.exe" "urls" "malware"
+clean "https://files.example/bins/other.exe"
+listed "https://login.example.test/account/verify?id=7" "urls" "malware"
+clean "https://login.example.test/account/verify?id=8"
+listed "x.tracker.test" "adblock" "threat"
+clean "opts.example"
+clean "allowed.example"
+if ($a.entries != 2) { (fail ("adblock kept " + (str $a.entries) + " rules, not 2"))? }
+echo ("sitecheck: hosts " + (str $h.entries) + ", urls " + (str $u.entries) + ", adblock " + (str $a.entries) + " (" + (str $a.skipped) + " lines skipped)")
+
+# Two million names, compiled within the service's budget.
+let t0 = (now)
+on "big"
+let b = (wait-row "big" 600 (fn [r] { $r.state == "loaded" }))
+echo ("sitecheck: big: " + (str $b.entries) + " entries loaded in " + (str ((now) - $t0)) + " ms")
+if ($b.entries != 2000000) { (fail ("big has " + (str $b.entries) + " entries"))? }
+listed "s1234567.test" "big" "other"
+listed "deep.s0000000.test" "big" "other"
+clean "s2000000.test"
+# The time of a question, the channel's round trip included.
+let t1 = (now)
+let n = 0
+while ($n < 200) {
+  let c = (ask ("s" + (str (1000000 + $n)) + ".fake"))
+  let n = ($n + 1)
+}
+echo ("sitecheck: 200 questions in " + (str ((now) - $t1)) + " ms, the channel's round trip included")
+listed "phish-two.example" "phish" "phishing"
+
+# An administrator's own list: added, refused by its certificate (the
+# fixture is reached by address, and an administrator's list carries no
+# other name), and said so; removed.
+match (site-list-add { name: "mine", url: "https://127.0.0.1:8444/phish.txt", format: "domains", category: "phishing", licence: "an administrator's" }) {
+  ok _ => { }
+  err $e => { (fail ("add " + $e))? }
+}
+match (site-list-add { name: "plain", url: "http://127.0.0.1:8444/phish.txt", format: "domains", category: "phishing" }) {
+  ok _ => { (fail "a list by plain http was taken")? }
+  err $e => { echo ("sitecheck: a list by plain http is refused (" + $e + ")") }
+}
+let m = (wait-row "mine" 60 (fn [r] { $r.failures > 0 }))
+echo ("sitecheck: mine failed as it should: " + $m.last_error)
+match (site-list-remove "mine") {
+  ok _ => { }
+  err $e => { (fail ("remove " + $e))? }
+}
+match (site-list-remove "phish") {
+  ok _ => { (fail "a list of the table was removed")? }
+  err $e => { echo ("sitecheck: a list of the table is turned off, not removed (" + $e + ")") }
+}
+if ((len (site-lists)) != 5) { (fail "the custom list is still there")? }
+
+# Everything off: unavailable again.
+for name in ["phish", "hosts", "urls", "adblock", "big"] {
+  match (site-list-enable $name false) { ok _ => { }; err $e => { (fail ("disable " + $name + ": " + $e))? } }
+}
+let off = (ask "phish-two.example")
+if ($off.verdict != "unavailable" or $off.why != "no-lists-enabled") { (fail ("all off, and " + $off.verdict))? }
+echo "sitecheck: PASS"

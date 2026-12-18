@@ -1,0 +1,36 @@
+# The list service: the machine's lists of known-bad sites, fetched on
+# a schedule from the sources an administrator turned on, compiled to
+# sorted hashes and answered over its channel (`SiteReq`). Lazy: up when
+# something is given its end (the users service, for the sessions'
+# browsers and Settings; the drill's script).
+#
+# What it holds is all it can reach:
+#   net     the sources, over https. In the drill a view that allows
+#           one destination, the fixture server; on the desktop an
+#           unrestricted view, because the sources are named hosts whose
+#           addresses change and netsvc's narrow view allows one address
+#           (ROADMAP owes a view allowing a list of hosts).
+#   view    state/sitecheck, its own folder: the compiled lists and the
+#           administrator's choices. Nothing else of the filesystem.
+#   assets  read-only: the trust roots.
+#   conf    read-only: its table of sources.
+# Its control end (enable, add, remove, update now) goes to the users
+# service, and from it to an administrator's session alone.
+#
+# The budget is the region every loaded list shares — three million
+# 64-bit hashes, 24 MiB, charged whole at spawn — and about 3 MB more
+# (measured: the image and the worker's buffers); TLS's buffers are a
+# shared buffer of their own.
+{
+  image:  sitecheck
+  grant:  [log]
+  budget: { user: 28mb }
+  give: [
+    { tag: net, netview: net, allow: 127.0.0.1, port: 8444, profiles: [sitecheck] }
+    { tag: net, netview: net-cluster, profiles: [guishell] }
+    { tag: view, fs: state/sitecheck, ro: false, mkdir: true }
+    { tag: assets, fs: assets, ro: true }
+    { tag: conf, fs: boot/conf/sitecheck/drill, ro: true, profiles: [sitecheck] }
+    { tag: conf, fs: boot/conf/sitecheck, ro: true, profiles: [guishell] }
+  ]
+}

@@ -1,0 +1,12 @@
+# The list service drill, first step (profile sitecheck): a program
+# holding only the asking end, as a browser does. It hears "no lists
+# enabled" before any list is on, and the service refuses it a list.
+{
+  image:    mshrun
+  script:   scripts/sitecheck-ask.msh
+  grant:    [log, bootfs]
+  budget:   { user: 12mb }
+  profiles: [sitecheck]
+  oneshot:  true
+  give:     [{ tag: sitecheck, unit: sitecheck }]
+}

@@ -25,3 +25,4 @@ pub const confcmds = @import("confcmds.zig");
 pub const localecmds = @import("localecmds.zig");
 pub const keyboardcmds = @import("keyboardcmds.zig");
 pub const noticecmds = @import("noticecmds.zig");
+pub const sitecmds = @import("sitecmds.zig");

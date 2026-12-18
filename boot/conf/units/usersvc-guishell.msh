@@ -45,6 +45,10 @@
     # And the keeper's control endpoint: forget a kept boot, set the limits.
     { tag: logctl, unit: logkeep, control: true, optional: true }
     { tag: net_control, unit: net-cluster, control: true, optional: true }
+    # The list service of known-bad sites: its asking end for every
+    # session's browser, its control end for an administrator's.
+    { tag: sitecheck, unit: sitecheck, optional: true }
+    { tag: sitecheck_control, unit: sitecheck, control: true, optional: true }
     # The fabric, so a session's Nodes (and Files' Network sidebar) see
     # the machines this one is clustered with; pulls the fabric stack up.
     { tag: fabric, unit: fabsvc, optional: true }

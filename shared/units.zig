@@ -36,8 +36,11 @@ const lib = @import("lib.zig");
 const apps = @import("apps.zig");
 
 /// The most capabilities one unit file may give (init refuses a unit
-/// file with more).
-pub const max_gives = 20;
+/// file with more). 24 since 2026-12-17: the desktop's session manager
+/// gave twenty, and the list service's two ends (`sitecheck`) were the
+/// twenty-first and second; init keeps this many a unit, ~0.5 KB more
+/// for each of its 256.
+pub const max_gives = 24;
 
 pub const Kind = enum {
     string,

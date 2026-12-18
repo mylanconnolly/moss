@@ -453,6 +453,19 @@ Notices to the user, through the session's notice service: posting and waiting f
 | [`notice-sources`](notice-sources.md) | The programs the notice service knows, and how many notices each has. |
 | [`notice-unmute`](notice-unmute.md) | Let a muted source's notices show again. |
 
+## Known-bad sites
+
+The machine's lists of known-bad sites, through the list service: asking whether a host or URL is on one, the lists' state, and on the control end an administrator holds, turning lists on and off, adding one's own and updating now. [Known-bad sites](../sitecheck.md) is the guide to them.
+
+| Command | What it does |
+|---|---|
+| [`site-check`](site-check.md) | Ask whether a site is on one of the machine's lists of known-bad sites. |
+| [`site-list-add`](site-list-add.md) | Add a list of known-bad sites of your own, by its URL. |
+| [`site-list-enable`](site-list-enable.md) | Turn one of the machine's lists of known-bad sites on or off. |
+| [`site-list-remove`](site-list-remove.md) | Remove a list of known-bad sites an administrator added. |
+| [`site-lists`](site-lists.md) | The machine's lists of known-bad sites, each with its state. |
+| [`site-lists-update`](site-lists-update.md) | Fetch one list of known-bad sites now, or every one that is on. |
+
 ## Updating and restarting
 
 Functions the system shell defines when it starts (boot/conf/msh/update.msh), built on the commands above.

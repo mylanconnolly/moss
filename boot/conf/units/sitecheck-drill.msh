@@ -1,0 +1,17 @@
+# The list service drill (profile sitecheck): an administrator's script,
+# holding the asking end and the control end, turns the fixture's lists
+# on and asks about synthetic names (scripts/sitecheck-drill.msh).
+# Essential: its exit ends the boot.
+{
+  image:     mshrun
+  script:    scripts/sitecheck-drill.msh
+  grant:     [log, bootfs]
+  budget:    { user: 16mb }
+  profiles:  [sitecheck]
+  after:     sitecheck-ask
+  essential: true
+  give: [
+    { tag: sitecheck, unit: sitecheck }
+    { tag: sitecheck_control, unit: sitecheck, control: true }
+  ]
+}

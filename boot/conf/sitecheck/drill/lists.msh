@@ -1,0 +1,16 @@
+# The list service's table in its drill (profile sitecheck): synthetic
+# lists served by the fixture server (user/sitefix.zig) on loopback,
+# reached by its address — the only destination the drill's network
+# view allows — with the certificate's name given apart. Nothing here
+# names a real site.
+{
+  interval: 86400
+  max_mb:   64
+  lists: [
+    { name: phish, url: "https://127.0.0.1:8444/phish.txt", tls_name: www.moss.test, format: domains, category: phishing, licence: "synthetic, the drill's" }
+    { name: hosts, url: "https://127.0.0.1:8444/hosts.txt", tls_name: www.moss.test, format: hosts, category: malware, licence: "synthetic, the drill's" }
+    { name: urls, url: "https://127.0.0.1:8444/urls.txt", tls_name: www.moss.test, format: urls, category: malware, licence: "synthetic, the drill's" }
+    { name: adblock, url: "https://127.0.0.1:8444/adblock.txt", tls_name: www.moss.test, format: adblock, category: threat, licence: "synthetic, the drill's" }
+    { name: big, url: "https://127.0.0.1:8444/big.txt", tls_name: www.moss.test, format: domains, category: other, licence: "synthetic, two million names made as they are sent" }
+  ]
+}

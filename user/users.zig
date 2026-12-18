@@ -221,6 +221,10 @@ var logs_buf: ?[*]u8 = null;
 var logctl_cap: u64 = 0;
 var docs_buf: ?[*]u8 = null;
 var net_control_cap: u64 = 0;
+/// The list service of known-bad sites: its asking end to every GUI
+/// session (the browser's), its control end to an administrator's.
+var sitecheck_cap: u64 = 0;
+var sitecheck_control_cap: u64 = 0;
 var fabric_cap: u64 = 0;
 var home_buf: [*]u8 = undefined;
 var app_view: u64 = 0;
@@ -389,6 +393,8 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
     logs_cap = setup.cap(.logs);
     logctl_cap = setup.cap(.logctl);
     net_control_cap = setup.cap(.net_control);
+    sitecheck_cap = setup.cap(.sitecheck);
+    sitecheck_control_cap = setup.cap(.sitecheck_control);
     fabric_cap = setup.cap(.fabric);
     hub_issuer = setup.cap(.hubwatch);
     gui_sessions = disp_cap != 0;
@@ -1502,6 +1508,11 @@ fn spawnSession(s: *Session, budget: Budget, console: u64) bool {
         }
     }
     if (ok and gui_sessions and budget.admin and logctl_cap != 0) ok = boot.giveCap(b, .logctl, logctl_cap);
+    // The lists of known-bad sites: every session may ask (each program
+    // that asks registers an end of its own with the service); only an
+    // administrator's may turn lists on and off.
+    if (ok and gui_sessions and sitecheck_cap != 0) ok = boot.giveCap(b, .sitecheck, sitecheck_cap);
+    if (ok and gui_sessions and budget.admin and sitecheck_control_cap != 0) ok = boot.giveCap(b, .sitecheck_control, sitecheck_control_cap);
     // The fabric: every GUI session sees the cluster; an administrator's
     // session also gets the machine's init, to start and stop its units
     // (a guest node) — the session's own `init` is only the session's.

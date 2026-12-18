@@ -227,6 +227,9 @@ const specs = [_]Spec{
     // The machine's choice of resolvers: on a restricted network a
     // Quad9 chosen in the drill is silent, and nothing leaves the host.
     .{ .name = "dnsfilter", .kind = .restricted, .pass = "dnsfilter-test: PASS", .extra = "dnsfilter: PASS", .always_extra = "netsvc: resolver choice quad9 (set by an administrator): 9.9.9.9", .extra2 = "dnsfilter: bad.moss.test blocked", .append = "profile=dnsfilter", .timeout_s = 180 },
+    // The list service: lists fetched from the fixture server on
+    // loopback, compiled and asked, on the same restricted network.
+    .{ .name = "sitecheck", .kind = .restricted, .pass = "sitecheck-test: PASS", .extra = "sitecheck: PASS", .always_extra = "sitecheck-ask: done", .extra2 = "sitecheck: big: 2000000 entries", .extra3 = "sitecheck: generation 2 replaced generation 1", .append = "profile=sitecheck", .timeout_s = 900 },
     .{ .name = "localeupd", .kind = .localeupd, .pass = "localeupd-test: PASS", .extra = "localeupd: installed CLDR 48.2.0-upd", .append = "profile=localeupd", .timeout_s = 120 },
     .{ .name = "fontrescan", .kind = .blk, .pass = "fontrescan-test: PASS", .extra = "IBM Plex Serif' (fs)", .always_extra = "Source Code Pro' (fs)", .extra2 = "Source Code Pro ExtraLight' (fs)", .append = "profile=fontrescan", .timeout_s = 120 },
     .{ .name = "smmu", .kind = .blk, .pass = "smmu-test: PASS", .extra = "smmu: DMA refused", .extra_x86 = "vtd: DMA refused" },
@@ -1007,9 +1010,11 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // The locale updater: a plain slirp NIC (the guest reaches the host
         // fixture server as 10.0.2.2) and an entropy device for the TLS
         // handshake.
-        // The filtering resolver: a NIC on a restricted user network
-        // (nothing routed past the host, so a public resolver chosen in
-        // the drill is silent), entropy, and a disk.
+        // The filtering resolver and the list service: a NIC on a
+        // restricted user network (nothing routed past the host, so a
+        // public resolver chosen in the drill is silent and nothing is
+        // fetched from outside), entropy for TLS, and a disk for the
+        // assets and the service's state.
         .restricted => try args.appendSlice(gpa, &.{
             "-netdev", "user,id=n0,restrict=on",
             "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",

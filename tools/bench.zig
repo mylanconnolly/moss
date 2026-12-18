@@ -115,7 +115,7 @@ fn sitelistBench() !void {
     timer.reset();
     for (keys) |k| found += @intFromBool(sl.containsBinary(arr, k));
     const bin_ns = timer.read();
-    std.debug.print("search one key: interpolation {d} ns, binary {d} ns ({d})\n", .{ interp_ns / q, bin_ns / q, found });
+    std.debug.print("search one key: guess and gallop {d} ns, binary {d} ns ({d})\n", .{ interp_ns / q, bin_ns / q, found });
 
     // A blocked Bloom filter (512-bit blocks, 8 bits an entry, 6 probes
     // in one block) in front of the search, for the keys not present.

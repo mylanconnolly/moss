@@ -997,6 +997,12 @@ pub const ImageId = enum(u64) {
     /// through the layout, the shortcut table, repeat and the
     /// accessibility filters, to the compositor (lib/keymap.zig).
     keysvc = 75,
+    /// The list service: known-bad sites, fetched on a schedule,
+    /// compiled to sorted hashes, asked over a channel (`SiteReq`).
+    sitecheck = 76,
+    /// The list service's drill fixture: an https server of synthetic
+    /// lists on loopback (user/sitefix.zig).
+    sitefix = 77,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -1643,9 +1649,20 @@ pub const CapTag = enum(u64) {
     /// Compose key and accessibility filters, and which layout types.
     /// The session's settings, top bar and shell hold it.
     keyboard_control = 62,
+    /// The machine's list service (`sitecheck`, `SiteReq`): ask whether
+    /// a host or URL is on a list of known-bad sites, and read the
+    /// lists' status. The asking end, which every graphical session is
+    /// handed and forwards to the browser: it can make the service fetch
+    /// or read nothing.
+    sitecheck = 63,
+    /// The list service's control end (a `control: true` give): enable
+    /// and disable lists, add and remove an administrator's own, update
+    /// now. Handed by the users service to an administrator's session
+    /// alone, as `net_control` is.
+    sitecheck_control = 64,
 };
 
-pub const cap_tag_count = 63;
+pub const cap_tag_count = 65;
 
 /// The display controller's driver (user/hvsdrv.zig), asked by the
 /// compositor over a `flip` cap. Three words a message.
@@ -4291,7 +4308,7 @@ pub fn marcIter(blob: []const u8) MarcIter {
 /// `login` boots the multi-user system: a login prompt on every
 /// console; `session` is what a session's init starts (its units live in
 /// the user's home, else the archive's conf/session/ template).
-pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71, keptring = 72, notices = 73, noticeprefs = 74, noticehub = 75, noticefab = 76, noticefabtx = 77, noticetime = 78, flipfake = 79, trial = 80, flipbare = 81, flipstand = 82, flipstandfail = 83, fliplate = 84, fliplatelost = 85, keys = 86, alttab = 87, dnsfilter = 88 };
+pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71, keptring = 72, notices = 73, noticeprefs = 74, noticehub = 75, noticefab = 76, noticefabtx = 77, noticetime = 78, flipfake = 79, trial = 80, flipbare = 81, flipstand = 82, flipstandfail = 83, fliplate = 84, fliplatelost = 85, keys = 86, alttab = 87, dnsfilter = 88, sitecheck = 89 };
 /// A session's unit template in the boot archive.
 pub const session_unit_dir = "conf/session/";
 /// The graphical session template: what a GUI session (a mode-3 init with
@@ -4423,3 +4440,205 @@ test "wheel deltas retain sign and are never coalesced into pointer motion" {
     try std.testing.expect(!pointerCanCoalesce(0, 0, 0x0100));
 }
 
+// ------------------------------------------------------- known-bad sites
+//
+// The list service (`sitecheck`, user/sitecheck.zig): one domain that
+// keeps the machine's downloaded lists of known-bad sites and answers
+// "is this host or URL on one" over a channel. A client `register`s for
+// an end badged for it alone and attaches a buffer; the question and
+// the records cross in that buffer. The asking end (`sitecheck`) checks
+// and reads status; the control end (`sitecheck_control`, and any end
+// registered from it) also enables, adds, removes and updates lists.
+// "Unavailable" is not "clean": a client is told when there is nothing
+// to ask, and can say that protection is off rather than that a site
+// is fine.
+
+pub const SiteReq = union(enum(u64)) {
+    /// -> registered + an end badged for this client (a control end
+    /// when asked on one).
+    register: void,
+    /// + shm cap: this client's buffer (a page at least).
+    attach_buf: void,
+    /// Is the host or URL at buf[0..len] listed? -> `listed` (the
+    /// list's name NUL-padded at buf[0..32]), `clean`, `unavailable`,
+    /// or `site_err.bad` (no host can be had from it: a Unicode name is
+    /// asked in its punycode form).
+    check: struct { len: u64 },
+    /// List `index`'s SiteListStatus into the buffer -> status{n: how
+    /// many lists there are}; `site_err.not_found` past the end.
+    status: struct { index: u64 },
+    /// Control: list `index` on (1) or off (0), kept across restarts.
+    /// Turning one on fetches it soon. -> ok
+    enable: struct { index: u64, on: u64 },
+    /// Control: an administrator's own list, a SiteListDef in the
+    /// buffer -> ok, or `exists`, `bad`, `not_https`, `full`.
+    add: void,
+    /// Control: remove an administrator's list (`not_custom` for one of
+    /// the shipped table's: those are turned off, not removed).
+    remove: struct { index: u64 },
+    /// Control: fetch list `index` now (`site_all`: every enabled one),
+    /// whatever its schedule says. -> ok once asked; the outcome is in
+    /// its status.
+    update: struct { index: u64 },
+};
+
+pub const site_all: u64 = std.math.maxInt(u64);
+
+pub const SiteResp = union(enum(u64)) {
+    ok: void,
+    registered: void,
+    /// On none of the loaded lists. `loaded` of `enabled` lists were
+    /// asked (fewer when some have not arrived yet).
+    clean: struct { loaded: u64, enabled: u64 },
+    /// On list `list` (its index), of category `category`
+    /// (SiteCategory), fetched `age_s` seconds ago.
+    listed: struct { list: u64, category: u64, age_s: u64 },
+    /// Nothing to ask: SiteUnavailable says why.
+    unavailable: struct { why: u64 },
+    status: struct { n: u64 },
+    site_err: struct { code: u64 },
+};
+
+pub const SiteUnavailable = enum(u64) {
+    /// No list is enabled: protection is off.
+    no_lists_enabled = 1,
+    /// Lists are enabled and none has arrived yet (or every one failed
+    /// to load).
+    not_loaded_yet = 2,
+};
+
+pub const SiteErr = enum(u64) { bad = 1, denied = 2, no_buffer = 3, not_found = 4, full = 5, exists = 6, not_https = 7, not_custom = 8 };
+
+/// The words a list's category and format are said in (lib/sitelist.zig
+/// keeps the same order).
+pub const SiteCategory = enum(u8) { malware = 0, phishing = 1, scam = 2, threat = 3, other = 4 };
+pub const SiteFormat = enum(u8) { hosts = 0, domains = 1, adblock = 2, urls = 3 };
+
+/// Where a list stands.
+pub const SiteListState = enum(u8) {
+    /// Enabled, and no generation of it is loaded (never fetched yet,
+    /// or its file did not verify).
+    none = 0,
+    /// Answering from a compiled list.
+    loaded = 1,
+    /// Off: not asked, not fetched.
+    off = 2,
+};
+
+/// A list as `status` writes it.
+pub const SiteListStatus = struct {
+    name: [32]u8 = @splat(0),
+    url: [256]u8 = @splat(0),
+    licence: [160]u8 = @splat(0),
+    /// The last fetch's failure, or empty.
+    last_error: [64]u8 = @splat(0),
+    format: SiteFormat = .domains,
+    category: SiteCategory = .other,
+    state: SiteListState = .off,
+    enabled: bool = false,
+    custom: bool = false,
+    /// A fetch is running now.
+    fetching: bool = false,
+    failures: u32 = 0,
+    /// Distinct entries answering now, lines read and lines skipped (in
+    /// the generation loaded).
+    entries: u64 = 0,
+    lines: u64 = 0,
+    skipped: u64 = 0,
+    /// Unix seconds: when the loaded generation was fetched, when the
+    /// source was last asked (a 304 counts), when it will be next (0:
+    /// not scheduled).
+    fetched_s: i64 = 0,
+    checked_s: i64 = 0,
+    next_s: i64 = 0,
+
+    pub const size = 576;
+    pub fn text(field: []const u8) []const u8 {
+        return std.mem.sliceTo(field, 0);
+    }
+    pub fn encode(r: *const SiteListStatus, out: *[size]u8) void {
+        @memset(out, 0);
+        @memcpy(out[0..32], &r.name);
+        @memcpy(out[32..288], &r.url);
+        @memcpy(out[288..448], &r.licence);
+        @memcpy(out[448..512], &r.last_error);
+        out[512] = @intFromEnum(r.format);
+        out[513] = @intFromEnum(r.category);
+        out[514] = @intFromEnum(r.state);
+        out[515] = @intFromBool(r.enabled);
+        out[516] = @intFromBool(r.custom);
+        out[517] = @intFromBool(r.fetching);
+        std.mem.writeInt(u32, out[520..524], r.failures, .little);
+        std.mem.writeInt(u64, out[528..536], r.entries, .little);
+        std.mem.writeInt(u64, out[536..544], r.lines, .little);
+        std.mem.writeInt(u64, out[544..552], r.skipped, .little);
+        std.mem.writeInt(i64, out[552..560], r.fetched_s, .little);
+        std.mem.writeInt(i64, out[560..568], r.checked_s, .little);
+        std.mem.writeInt(i64, out[568..576], r.next_s, .little);
+    }
+    pub fn decode(b: *const [size]u8) ?SiteListStatus {
+        var r: SiteListStatus = .{};
+        r.name = b[0..32].*;
+        r.url = b[32..288].*;
+        r.licence = b[288..448].*;
+        r.last_error = b[448..512].*;
+        r.format = std.enums.fromInt(SiteFormat, b[512]) orelse return null;
+        r.category = std.enums.fromInt(SiteCategory, b[513]) orelse return null;
+        r.state = std.enums.fromInt(SiteListState, b[514]) orelse return null;
+        r.enabled = b[515] != 0;
+        r.custom = b[516] != 0;
+        r.fetching = b[517] != 0;
+        r.failures = std.mem.readInt(u32, b[520..524], .little);
+        r.entries = std.mem.readInt(u64, b[528..536], .little);
+        r.lines = std.mem.readInt(u64, b[536..544], .little);
+        r.skipped = std.mem.readInt(u64, b[544..552], .little);
+        r.fetched_s = std.mem.readInt(i64, b[552..560], .little);
+        r.checked_s = std.mem.readInt(i64, b[560..568], .little);
+        r.next_s = std.mem.readInt(i64, b[568..576], .little);
+        return r;
+    }
+};
+
+/// An administrator's list, as `add` takes it.
+pub const SiteListDef = struct {
+    name: [32]u8 = @splat(0),
+    url: [256]u8 = @splat(0),
+    licence: [160]u8 = @splat(0),
+    format: SiteFormat = .domains,
+    category: SiteCategory = .other,
+
+    pub const size = 456;
+    pub fn encode(r: *const SiteListDef, out: *[size]u8) void {
+        @memset(out, 0);
+        @memcpy(out[0..32], &r.name);
+        @memcpy(out[32..288], &r.url);
+        @memcpy(out[288..448], &r.licence);
+        out[448] = @intFromEnum(r.format);
+        out[449] = @intFromEnum(r.category);
+    }
+    pub fn decode(b: *const [size]u8) ?SiteListDef {
+        var r: SiteListDef = .{};
+        r.name = b[0..32].*;
+        r.url = b[32..288].*;
+        r.licence = b[288..448].*;
+        r.format = std.enums.fromInt(SiteFormat, b[448]) orelse return null;
+        r.category = std.enums.fromInt(SiteCategory, b[449]) orelse return null;
+        return r;
+    }
+};
+
+test "site list records round-trip" {
+    var st: SiteListStatus = .{ .format = .urls, .category = .phishing, .state = .loaded, .enabled = true, .entries = 2_000_000, .lines = 2_000_001, .skipped = 1, .fetched_s = 1_797_000_000, .checked_s = 1_797_000_100, .next_s = 1_797_086_400, .failures = 3 };
+    @memcpy(st.name[0..7], "urlhaus");
+    @memcpy(st.last_error[0..7], "timeout");
+    var b: [SiteListStatus.size]u8 = undefined;
+    st.encode(&b);
+    const d = SiteListStatus.decode(&b).?;
+    try std.testing.expectEqual(st, d);
+    try std.testing.expectEqualStrings("urlhaus", SiteListStatus.text(&d.name));
+    var def: SiteListDef = .{ .format = .hosts, .category = .malware };
+    @memcpy(def.name[0..2], "my");
+    var db: [SiteListDef.size]u8 = undefined;
+    def.encode(&db);
+    try std.testing.expectEqual(def, SiteListDef.decode(&db).?);
+}

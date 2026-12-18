@@ -1,0 +1,29 @@
+# The list service drill's first step (profile sitecheck): a program that
+# holds only the asking end. Before any list is on it hears
+# "unavailable: no lists enabled" — protection off, said, not "clean" —
+# and when it asks to turn a list on the service itself refuses it (the
+# command sends the request over the end it has).
+
+def fail [why] {
+  echo ("sitecheck-ask: FAIL " + $why)
+  err $why
+}
+
+match (site-check "phish-one.example") {
+  ok $c => {
+    if ($c.verdict != "unavailable") { (fail ("before any list, " + $c.verdict))? }
+    if ($c.why != "no-lists-enabled") { (fail ("unavailable because " + $c.why))? }
+    echo "sitecheck-ask: no list enabled is said as unavailable, not clean"
+  }
+  err $e => { (fail ("site-check " + $e))? }
+}
+match (site-list-enable phish true) {
+  ok _ => { (fail "the asking end turned a list on")? }
+  err $e => {
+    if ($e != "denied") { (fail ("refused, but as " + $e))? }
+    echo "sitecheck-ask: the asking end may not turn a list on (denied)"
+  }
+}
+let lists = (site-lists)
+if ((len $lists) != 5) { (fail ("five lists in the drill's table, " + (str (len $lists))))? }
+echo "sitecheck-ask: done"

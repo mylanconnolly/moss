@@ -33,5 +33,9 @@
     { tag: view, fs: "state/browser", ro: false, mkdir: true }
     { tag: conf, session: true, optional: true }
     { tag: fabric, session: true, optional: true }
+    # The machine's lists of known-bad sites, to ask before a page is
+    # opened (`site-check`); without it the browser is unprotected and
+    # `site-check` says so (`unavailable`, `not-given`).
+    { tag: sitecheck, session: true, optional: true }
   ]
 }

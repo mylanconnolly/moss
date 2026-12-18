@@ -2564,24 +2564,54 @@ not fix, each verified by reading:
     that also points `dotd` at the preset's DoT name (`dns.quad9.net`,
     `security.cloudflare-dns.com`) so the filtered questions are
     private too — netsvc asks in plain DNS today; DoH is not planned.
-    Second, a list service: one domain
-    that downloads public lists on a schedule (URLhaus and a phishing
-    feed; each list's terms read and credited before it is used) and
-    answers "is this URL listed" over a channel; the browser's host
-    asks before a navigation and shows a warning page with a way on.
-    Lookups stay on the machine. They must not scan: the service
-    canonicalizes each entry when a list arrives (lowercased host, no
-    fragment, the host alone for a domain entry and host plus path for
-    a URL entry), hashes it to 64 bits and keeps one sorted array per
-    list generation, built off the lookup path and swapped whole. A
-    question is the URL's host suffixes times its path prefixes (at
-    most a few dozen keys, as Safe Browsing forms them), each a binary
-    search: half a million entries are 4 MB and nineteen probes. A hit
-    on the hash is confirmed against the entry's text, kept beside the
-    array, so a collision never blocks a site. Exit: a measured lookup
-    time at a million entries and a drill with a fixture list.
-    Safe Browsing's hash-prefix service is not planned: it needs a key
-    and its terms are a decision of their own.
+    ~~Second, a list service: one domain that downloads public lists on
+    a schedule and answers "is this URL listed" over a channel~~ —
+    built 2026-12-17 (DESIGN, "Known-bad sites: the list service"):
+    `sitecheck`, lists compiled to sorted keyed 64-bit hashes, a
+    question in under a microsecond, two million entries in 16 MB;
+    `site-check` in every script runtime, `unavailable` never `clean`.
+    The hash is not confirmed against the entry's text as sketched
+    here: the false-hit rate is under 2.2e-12 a question at five
+    million entries with a key no list can know, and the text would
+    have cost ~20 bytes an entry. Owed:
+    - *The browser's side* (with the address bar's other work): ask
+      `site-check` before a navigation and show the warning page with
+      a way on; the browser's unit already takes the asking end
+      (optional), and without it `site-check` says `not-given`.
+    - *Which lists to enable, and their terms: the owner's decision.*
+      The table (`boot/conf/sitecheck/lists.msh`, every list off; terms
+      as last known, none checked online): URLhaus host file and recent
+      URLs (abuse.ch; CC0, but abuse.ch now asks API users for an
+      Auth-Key — whether the plain downloads need one is not known);
+      OpenPhish community feed (free; use in a product not known to be
+      allowed); Phishing.Database active domains (MIT); The Block List
+      Project's phishing, malware and scam lists (Unlicense; the
+      `alt-version/*-nl.txt` URLs are unverified); hagezi's Threat
+      Intelligence Feeds, adblock form (GPL-3.0); StevenBlack's unified
+      hosts (MIT, with its sources' terms). Each list's terms read, and
+      credited where they ask, before it is turned on by default
+      anywhere.
+    - *A network view for a list of hosts.* The service's desktop view
+      is unrestricted: netsvc's filtered view allows one address and
+      port, and the sources are names behind CDNs. What it needs: a
+      `derive_hosts` request on an unrestricted view taking a list of
+      names and one port (443) in the buffer, minting a view that may
+      `resolve` and `tcp_connect` and nothing else (no listen, no UDP
+      bind but the resolver's own, no ping, no derive), where a connect
+      is allowed only to an address this view's own lookups returned
+      for one of the names (kept with the answer's TTL, bounded), so
+      the view follows a CDN's addresses without naming them; init
+      gives it as `{ tag: net, netview: net, hosts: [...], port: 443 }`
+      and the list service re-derives it when the administrator adds a
+      list (asking init over a channel for exactly that).
+    - Path-level matching beyond Safe Browsing's candidates (percent
+      decoding, `/./` and `/../`), a public-suffix list, Unicode entries
+      converted to punycode, a region sized from the lists turned on
+      (it is a fixed 24 MiB: a rebuild of a two-million-entry list
+      beside itself does not fit), and the restart path (a list loaded
+      from its file at start, its age said) drilled — it is not.
+    - Settings shows the resolver choice; the lists' own section (state,
+      switches) is reachable from `site-lists` and its kin only.
   - *Suggestions as you type.* History and bookmarks first, then a
     search with the chosen engine; text that is not a URL searches.
   - *A search engine setting.* Presets (Kagi, DuckDuckGo, Google, Bing,
