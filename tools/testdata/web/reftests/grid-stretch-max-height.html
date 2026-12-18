@@ -1,0 +1,7 @@
+<!DOCTYPE html><html><head><title>grid-stretch-max-height</title>
+<!-- A grid item stretched to its row is clamped by its max-height (CSS
+     Box Alignment 3 §6.1), and the stretched height is definite for its
+     contents: a column of flex items inside grows into it. -->
+<style>body{margin:0} .g{display:grid;grid-template-columns:50px 60px} .tall{height:150px;background:#ccc} .side{display:flex;flex-direction:column;max-height:100px;background:#00f} .grow{flex:1 1 auto;background:#f80} .foot{height:20px;background:#0a0}</style></head><body>
+<div class=g><div class=tall></div><div class=side><div class=grow></div><div class=foot></div></div></div>
+</body></html>

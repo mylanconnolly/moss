@@ -2971,6 +2971,8 @@ fn layoutGridContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
         // A right-to-left grid's first column is at its right (CSS Grid
         // §5.1: columns run in the inline direction): the area and the
         // item's place in it mirrored in the content box.
+        // Measured afresh: a stretch from an earlier pass is not this one's.
+        cb.stretched_h = null;
         if (st.direction == .rtl) {
             const outer = w + extras + cb.margin[1] + cb.margin[3];
             const area_x = 2 * content_x + content_w - col_x[it.col0] - area_w;
@@ -2994,13 +2996,37 @@ fn layoutGridContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
         const outer_h = cb.h + cb.margin[0] + cb.margin[2];
         var dy: f64 = 0;
         if ((alignment == .stretch or alignment == .normal) and cb.style.height == .auto and !isReplacedBox(l, cb)) {
-            cb.h = @max(cb.h, area_h - cb.margin[0] - cb.margin[2]);
+            // The area's height, clamped by the item's max-height (CSS
+            // Box Alignment 3 §6.1, `stretch`: "subject to min/max"):
+            // Reddit's sticky right rail, `max-height: calc(100vh -
+            // 56px)`, ran the whole height of the feed's row.
+            var want = area_h - cb.margin[0] - cb.margin[2];
+            const bs = if (cb.style.box_sizing == .border_box) 0 else verticalExtras(cb);
+            switch (cb.style.max_height) {
+                .none => {},
+                .px => |x| want = @min(want, x + bs),
+                .percent => |pc| want = @min(want, area_h * pc / 100 + bs),
+                .calc => |m| want = @min(want, m.of(area_h) + bs),
+            }
+            const h = @max(cb.h, want);
+            if (h != cb.h) {
+                // Definite at that height for its contents: a column of
+                // flex items grows into it, percentages resolve.
+                const inner = @max(0, h - verticalExtras(cb));
+                if (isFlexContainer(cb) or isGridContainer(cb) or percentHeightInside(l, it.box)) {
+                    l.box(it.box).stretched_h = inner;
+                    try layoutFlexItem(l, it.box, cb.x - cb.margin[3], cb.y - cb.margin[0], cb.contentW(), inner);
+                }
+                l.box(it.box).h = h;
+            }
         } else switch (alignment) {
             .center => dy = (area_h - outer_h) / 2,
             .end, .flex_end, .self_end => dy = area_h - outer_h,
             else => {},
         }
-        try moveBox(l, it.box, 0, row_y[it.row0] + cb.margin[0] + dy - cb.y);
+        // Fetched again: a layout above may have grown the box list.
+        const nb = l.get(it.box);
+        try moveBox(l, it.box, 0, row_y[it.row0] + nb.margin[0] + dy - nb.y);
     }
     const total = if (placed.nrows > 0) row_y[placed.nrows] - row_gap - content_y else 0;
     return @max(0, total);
