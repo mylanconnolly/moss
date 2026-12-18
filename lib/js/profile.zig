@@ -662,27 +662,36 @@ pub const Profiler = struct {
     /// One or two short lines for a slow console: the top five
     /// functions by self time and the top five native categories, each
     /// with its share of the window's sampled time.
-    pub fn summary(p: *Profiler, vm: *Vm, buf: []u8, which: Which) []const u8 {
-        p.flush(vm);
+    pub const Part = enum { functions, natives };
+
+    /// A short line for a slow console, in two parts: the top five
+    /// functions by self time (`name@script+offset`), or the top five
+    /// native categories and the collections; each with its share of the
+    /// window, in whole percents (`profile: …`, about 150 bytes).
+    pub fn summary(p: *Profiler, vm: *Vm, buf: []u8, which: Which, part: Part) []const u8 {
+        if (part == .functions) p.flush(vm);
         var w: std.Io.Writer = .fixed(buf);
-        const total = if (which == .all) p.sampled_ns else p.w_sampled_ns;
+        const total = @max(if (which == .all) p.sampled_ns else p.w_sampled_ns, 1);
         var idx: [5]u32 = undefined;
-        w.print("profile: {d} ms; js", .{total / 1_000_000}) catch {};
-        for (p.top(Func, p.funcs.items, "self_ns", "w_self_ns", which, &idx)) |i| {
-            const f = &p.funcs.items[i];
-            const s = if (which == .all) f.self_ns else f.w_self_ns;
-            const sname: []const u8 = f.source orelse "?";
-            const base = if (std.mem.lastIndexOfScalar(u8, sname, '/')) |k| sname[k + 1 ..] else sname;
-            w.print(" {s}@{s}+{d} {d:.0}%", .{ f.nameOf()[0..@min(f.name_len, 16)], base[0..@min(base.len, 12)], f.start, pct(s, total) }) catch {};
+        if (part == .functions) {
+            w.print("profile: {d} ms; js", .{total / 1_000_000}) catch {};
+            for (p.top(Func, p.funcs.items, "self_ns", "w_self_ns", which, &idx), 0..) |i, k| {
+                const f = &p.funcs.items[i];
+                const s = if (which == .all) f.self_ns else f.w_self_ns;
+                const nm = f.nameOf();
+                const sn: []const u8 = f.source orelse "?";
+                w.print("{s} {s}@{s}+{d} {d}%", .{ if (k == 0) "" else ",", nm[0..@min(nm.len, 14)], sn[0..@min(sn.len, 10)], f.start, s * 100 / total }) catch {};
+            }
+        } else {
+            w.print("profile: native", .{}) catch {};
+            for (p.top(Cat, p.cats.items, "self_ns", "w_self_ns", which, &idx), 0..) |i, k| {
+                const c = &p.cats.items[i];
+                const s = if (which == .all) c.self_ns else c.w_self_ns;
+                w.print("{s} {s} {d}%", .{ if (k == 0) "" else ",", c.name[0..@min(c.name.len, 22)], s * 100 / total }) catch {};
+            }
+            const g = if (which == .all) &p.gc else &p.w_gc;
+            w.print("; gc {d}x {d} ms", .{ g.collections, g.pause_ns / 1_000_000 }) catch {};
         }
-        w.print("; native", .{}) catch {};
-        for (p.top(Cat, p.cats.items, "self_ns", "w_self_ns", which, &idx)) |i| {
-            const c = &p.cats.items[i];
-            const s = if (which == .all) c.self_ns else c.w_self_ns;
-            w.print(" {s} {d:.0}%", .{ c.name[0..@min(c.name.len, 24)], pct(s, total) }) catch {};
-        }
-        const g = if (which == .all) &p.gc else &p.w_gc;
-        w.print("; gc {d}x {d} ms", .{ g.collections, g.pause_ns / 1_000_000 }) catch {};
         return w.buffered();
     }
 };

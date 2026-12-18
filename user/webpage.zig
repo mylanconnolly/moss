@@ -494,7 +494,10 @@ fn scriptRan(_: *anyopaque, name: []const u8, t: script.ScriptTimes) void {
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: script {s} ({d} KB): fetch {d} ms, compile {d}, run {d}; in it {d} forced layouts ({d} ms), {d} storage calls ({d} ms), {d} requests ({d} ms)", .{ base[0..@min(base.len, 80)], t.bytes / 1024, t.fetch_ms, t.compile_ms, t.run_ms, d.forced, d.forced_us / 1000, d.storage, d.storage_us / 1000, d.requests, d.request_us / 1000 }) catch "webpage: script ran");
     // Where its time went, by the engine's profiler (`profile: …`): the
     // top functions by self time and the top native categories.
-    if (t.compile_ms + t.run_ms >= 50) _ = usys.log(glog, prof.summary(&vm, &line, .window));
+    if (t.compile_ms + t.run_ms >= 50) {
+        _ = usys.log(glog, prof.summary(&vm, &line, .window, .functions));
+        _ = usys.log(glog, prof.summary(&vm, &line, .window, .natives));
+    }
     // Where the forced layouts' time went, what they restyled and laid
     // out, and what made the costliest: "5 forced layouts (2398 ms)" was
     // all the board said (2026-12-17).
