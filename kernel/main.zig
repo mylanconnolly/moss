@@ -1456,10 +1456,10 @@ fn guiRunWorker(_: u64) void {
         // with 128 MB of guest RAM beside the desktop (the desktop's
         // session grew to 192 MB on 2026-09-18 for page domains that
         // hold a real site's pictures; init's slice from 392 to 448 on
-        // 2026-12-17, to 472 the same day with the page's budget, see
+        // 2026-12-17, to 472 the same day and to 764 on 2026-12-18 with the page's budget, see
         // user/root.zig). A limit, not the machine's memory: domains'
         // statics are backed as they are touched.
-        .user_limit = 480 << 20,
+        .user_limit = 772 << 20,
         // The hypervisor: root passes it to init, init to a `vmm` unit
         // whose file says `grant: [hypervisor]` — a guest node started
         // from the desktop.
@@ -1504,10 +1504,10 @@ fn systemDrillWithin(comptime name: []const u8, comptime hang_seconds: u64) void
         // with 128 MB of guest RAM beside the desktop (the desktop's
         // session grew to 192 MB on 2026-09-18 for page domains that
         // hold a real site's pictures; init's slice from 392 to 448 on
-        // 2026-12-17, to 472 the same day with the page's budget, see
+        // 2026-12-17, to 472 the same day and to 764 on 2026-12-18 with the page's budget, see
         // user/root.zig). A limit, not the machine's memory: domains'
         // statics are backed as they are touched.
-        .user_limit = 480 << 20,
+        .user_limit = 772 << 20,
         // The hypervisor: root passes it to init, init to a `vmm` unit
         // whose file says `grant: [hypervisor]` — a guest node started
         // from the desktop.

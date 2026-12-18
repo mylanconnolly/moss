@@ -7,7 +7,8 @@
 //!
 //! Each test file runs in a child process of this tool (a crash or a
 //! hang takes down one file, not the run): its document parsed into a
-//! `lib/heapalloc` heap as on the board, the scripts run with
+//! `lib/heapalloc` heap as on the board, the page's own sizes
+//! (`web.budget`: document, cells, bookkeeping), the scripts run with
 //! `/resources/…` and relative URLs served from the fetched tree (no
 //! network), our own `testharnessreport.js` (below) reporting every
 //! subtest, and the event loop driven on a fake clock — promise jobs
@@ -258,14 +259,14 @@ fn runOne(gpa: std.mem.Allocator, path_q: []const u8, stack_top: usize) !u8 {
     };
     const stress = std.c.getenv("WPT_GC_STRESS") != null;
     const c = try gpa.create(Child);
-    const doc_buf = try gpa.alignedAlloc(u8, .@"16", 64 << 20);
-    const meta_buf = try gpa.alignedAlloc(u8, .@"16", 64 << 20);
+    const doc_buf = try gpa.alignedAlloc(u8, .@"16", mosslib.web.budget.document_and_layout);
+    const meta_buf = try gpa.alignedAlloc(u8, .@"16", mosslib.web.budget.script_bookkeeping);
     c.* = .{
         .gpa = gpa,
         .root = root,
         .doc_heap = heapalloc.Allocator.init(doc_buf),
         .meta_heap = heapalloc.Allocator.init(meta_buf),
-        .region = try gpa.alignedAlloc(u8, .@"16", 48 << 20),
+        .region = try gpa.alignedAlloc(u8, .@"16", mosslib.web.budget.script_cells),
         .verbose = std.c.getenv("WPT_CHILD_VERBOSE") != null,
     };
     child = c;

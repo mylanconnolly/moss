@@ -47,10 +47,31 @@ const ceiling_domains = 248;
 /// raising every domain's stack instead broke every budget sized to it.
 const user_stack_pages = 64;
 const max_user_stack_pages = 256;
-const user_stack_top: u64 = 0x800_0000; // 128MB, far above the image
 
+/// A user address space, low to high: nothing below the image (null
+/// pointers fault); the image at `user_image_base`, at most
+/// `max_image_bytes` of it (code, data and the .bss charged at spawn and
+/// backed as it is touched); a gap no image reaches; the stack, ending
+/// at `user_stack_top`; then the window of shared, DMA and device
+/// mappings from `shm_window_base` up. The image's bound is this layout,
+/// not a budget (the budget is the spawner's): it keeps the largest
+/// image clear of the stack. Until 2026-12-18 the bound was 128 MB with
+/// the stack's top at 128 MB, so an image of more than 123 MB overlapped
+/// its own stack — the page domain's had grown to 127.8 MB, and the top
+/// megabyte of its .bss was its stack's pages. Raised to 1 GB with the
+/// stack and the window moved above it: a page's arenas are sized for
+/// what sites need (DESIGN, "A page's memory, sized").
+pub const max_image_bytes: u64 = 1 << 30;
+const user_stack_top: u64 = 0x4800_0000; // 1152 MB: 123 MB above the largest image's end
 /// Shared-memory mappings land here, bump-allocated per domain.
-pub const shm_window_base: u64 = 0x1000_0000;
+pub const shm_window_base: u64 = 0x5000_0000; // 1280 MB
+
+comptime {
+    // The largest image ends below the lowest stack a domain may ask for,
+    // and the stack below the window.
+    std.debug.assert(shared.user_image_base + max_image_bytes < user_stack_top - max_user_stack_pages * mem.page_size);
+    std.debug.assert(user_stack_top <= shm_window_base);
+}
 
 pub const Error = error{
     NoDomainSlots,
@@ -577,10 +598,9 @@ pub fn spawn(name: ?[]const u8, image: ImageSource, manifest: Manifest) Error!*D
     if (header.magic != shared.UserImageHeader.expected_magic) return Error.BadImage;
     if (header.text_size > header.mem_size or header.load_size > header.mem_size)
         return Error.BadImage;
-    // A sanity bound on the header, not a budget (the budget is the
-    // spawner's): the page domain carries 70 MB of arenas since the
-    // script engine moved in (2026-09-25), so 64 was too small.
-    if (header.mem_size > (128 << 20)) return Error.BadImage;
+    // The layout's bound, not a budget (see `max_image_bytes`): 64 MB
+    // until 2026-09-25, 128 MB until 2026-12-18.
+    if (header.mem_size > max_image_bytes) return Error.BadImage;
     // objcopy trims trailing zero padding, so an archive image may be
     // shorter than load_size: the missing tail is zeros (fresh pages).
     const avail = @min(header.load_size, image.len());
@@ -919,6 +939,26 @@ pub fn testSpawnReservations() void {
     if (spawn("bad-image", .{ .blob = &.{} }, .{})) |_| {
         @panic("accepted empty image");
     } else |err| std.debug.assert(err == Error.BadImage);
+    // The image bound's edge: an image of exactly `max_image_bytes` passes
+    // the header and is refused for want of budget (its .bss charged at
+    // spawn against the default 1 MB limit, the whole gigabyte in one
+    // charge), and one page more is a bad image whatever the budget.
+    {
+        const S = struct {
+            var blob: [mem.page_size]u8 align(16) = @splat(0);
+        };
+        var h: shared.UserImageHeader = .{ .magic = shared.UserImageHeader.expected_magic, .stack_pages = 0, .text_size = mem.page_size, .load_size = mem.page_size, .mem_size = max_image_bytes, .name = @splat(0) };
+        @memcpy(h.name[0..4], "edge");
+        @memcpy(S.blob[0..@sizeOf(shared.UserImageHeader)], std.mem.asBytes(&h));
+        if (spawn(null, .{ .blob = &S.blob }, .{})) |_| {
+            @panic("a 1 GB image fit a 1 MB budget");
+        } else |err| std.debug.assert(err == Error.QuotaExceeded);
+        h.mem_size = max_image_bytes + mem.page_size;
+        @memcpy(S.blob[0..@sizeOf(shared.UserImageHeader)], std.mem.asBytes(&h));
+        if (spawn(null, .{ .blob = &S.blob }, .{ .user_limit = 2 << 30 })) |_| {
+            @panic("accepted an image past the bound");
+        } else |err| std.debug.assert(err == Error.BadImage);
+    }
     const after_failure = allocSlot(null) catch @panic("reuse failed spawn");
     std.debug.assert(after_failure == first);
     abortSpawn(after_failure);

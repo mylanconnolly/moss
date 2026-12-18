@@ -2859,15 +2859,17 @@ not fix, each verified by reading:
   declarations-only pass; each bounds the peak by a statement.
 - **Statics charged as they are touched (2026-12-17; for the user to
   decide).** A domain's .bss is charged whole at spawn and backed as it
-  is touched, so every page costs its 136 MB in the Web app's, the
-  session's, init's and root's accounts though it touches tens of MB.
-  Charging a page as it touches (and refusing the touch, not the spawn,
-  when the account is full) would let the page's arenas be reserved
-  large at no account cost; it is a kernel change (the fault path would
-  charge, and a refused touch would need a clean end for the domain)
-  and is not made. Nor is raising the kernel's 128 MB bound on an
-  image's size (`domain.zig`), which caps a page's arenas at about 122
-  MB on x86_64 (120.5 since 2026-12-17).
+  is touched, so every page costs its 276 MB (since 2026-12-18) in the
+  Web app's, the session's, init's and root's accounts though a page
+  touches tens of MB: two tabs are 552 MB of account, and each level's
+  limit carries them (root's 772 MB on a 512 MB QEMU row). Charging a
+  page as it touches (and refusing the touch, not the spawn, when the
+  account is full) would make an account mean what its domains hold, let
+  a third tab open beside two small ones, and let the levels' limits
+  come back down to the machine; it is a kernel change (the fault path
+  would charge, and a refused touch needs a clean end for the domain)
+  and is not made. ~~The kernel's 128 MB bound on an image~~ is 1 GB
+  since 2026-12-18 (DESIGN, "A page's memory, sized for the web").
 - **Reddit's logged-out page against Chrome, what is left (2026-12-17;
   DESIGN, "Reddit's logged-out page against Chrome").** Measured with
   `tools/webref --same-fonts --dark` on the owner's saved page (scripts

@@ -42,10 +42,11 @@ pub const Lock = struct {
     }
 };
 
-/// A page's memory, 130 MB since 2026-12-17: 120.5 MB of arenas (40
-/// document and layout, 24 script cells, 36 script bookkeeping, 10
-/// picture store, 8 picture scratch, 2 glyphs, 0.5 sheet), the 1 MB
-/// stack and ~4 MB of image (DESIGN, "A page's memory, sized"). A
+/// A page's memory, 276 MB since 2026-12-18: `web.budget.arenas` (266.5
+/// MB: 64 document and layout, 48 script cells, 96 script bookkeeping,
+/// 40 picture store, 16 picture scratch, 2 glyphs, 0.5 sheet), the 1 MB
+/// stack, ~5 MB of image and 3.5 MB of headroom (DESIGN, "A page's
+/// memory, sized for the web"). A
 /// domain's statics are charged whole at spawn and backed as they are
 /// touched, so a small page costs its budget in the accounts and what it
 /// touches in frames. Before: its arenas — the document-and-layout region (40 MB),
@@ -60,7 +61,11 @@ pub const Lock = struct {
 /// arena a 3900-node page asks 10 MB of (2026-09-18); a 1.2 MB article
 /// died of a 24 MB region a 17,800-node page asks 29 MB of, once its
 /// lists stopped leaving their old buffers behind (2026-09-24).
-pub const page_user_kb: u64 = 130 << 10;
+pub const page_user_kb: u64 = 276 << 10;
+comptime {
+    // The arenas, the stack, the image's code and data: the budget holds them.
+    std.debug.assert(page_user_kb << 10 >= mosslib.web.budget.arenas + (1 << 20) + (6 << 20));
+}
 /// A connection key: scheme|host|port, a host name's worst case.
 const conn_key_max = 320;
 pub const page_kobj_kb: u64 = 2 << 10;

@@ -135,9 +135,10 @@ const Session = struct {
 const Budget = struct { kobj_kb: u64 = 1 << 10, user_kb: u64 = 4 << 10, cpu_permille: u64 = 0, home_node: u64 = 0, admin: bool = false, disk_kb: u64 = 0 };
 
 /// What a user made by a person is given: room for a graphical session
-/// and half the machine's processor time (what conf/system.msh gives
-/// the drills' users).
-const person_budget: Budget = .{ .kobj_kb = 4 << 10, .user_kb = 328 << 10, .cpu_permille = 500 };
+/// (the Web app's two pages and window, 572 MB, and 48 MB beside it:
+/// DESIGN, "A page's memory, sized for the web") and half the machine's
+/// processor time (what conf/system.msh gives the drills' users).
+const person_budget: Budget = .{ .kobj_kb = 4 << 10, .user_kb = 620 << 10, .cpu_permille = 500 };
 
 /// A record's or a description's `budget: { kobj, user, cpu, disk }`
 /// and `admin`, over what `budget` already says: read in one place,

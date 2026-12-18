@@ -65,7 +65,7 @@ var host: u64 = 0;
 /// dies only when the two together outgrow it: GitHub keeps 12 MB of
 /// document and sheets, the Python docs lay out 30,000 nodes, and two
 /// fixed halves fit neither (2026-09-23).
-var region: [40 << 20]u8 align(16) = undefined;
+var region: [web.budget.document_and_layout]u8 align(16) = undefined;
 /// The document heap is [0, hi) and grows up from 0; the layout stack
 /// [hi, len) grows down. The document side is a heap that frees (every
 /// block coalescing — `lib/heapalloc`), not a bump
@@ -238,13 +238,13 @@ fn resetDocument() void {
 /// The script engine: the cells' heap and its bookkeeping (shapes,
 /// atoms, compiled code, the wrapper table), both reset per navigation
 /// — a document's scripts die with the document.
-var js_region: [24 << 20]u8 align(16) = undefined;
-/// 36 MB (DESIGN, "A page's memory, sized"): a compile's scratch comes
-/// from here too (2 to 21 bytes a source byte at its peak since
-/// 2026-12-17, the tree of the largest body compiled with its script),
-/// beside what the page's scripts keep (shapes, atoms, code: 20 MB on a
-/// site's front page). 32 MB ran out compiling on the board.
-var js_meta_buf: [36 << 20]u8 align(16) = undefined;
+var js_region: [web.budget.script_cells]u8 align(16) = undefined;
+/// `web.budget.script_bookkeeping` (DESIGN, "A page's memory, sized for
+/// the web"): a compile's scratch comes from here too (3 to 21 bytes a
+/// source byte at its peak), beside what the page's scripts keep (shapes,
+/// atoms, code, the documents they make: 20 MB on a site's front page).
+/// 32 MB ran out compiling on the board.
+var js_meta_buf: [web.budget.script_bookkeeping]u8 align(16) = undefined;
 var js_meta: mosslib.heapalloc.Allocator = undefined;
 var vm: js.vm.Vm = undefined;
 var scripts: script.Page = undefined;
@@ -929,9 +929,9 @@ fn tick() void {
 var relayouts_at_tick: u64 = 0;
 
 /// Rasterized glyphs, kept across navigations.
-var glyph_heap: [2 << 20]u8 = undefined;
+var glyph_heap: [web.budget.glyphs]u8 = undefined;
 /// The user-agent stylesheet, parsed once.
-var ua_heap: [512 << 10]u8 = undefined;
+var ua_heap: [web.budget.ua_sheet]u8 = undefined;
 var ua_sheet: ?web.style.Sheet = null;
 /// The pictures (`web.picstore`): the decoded pixels of those at or
 /// near the view, at the size they are drawn, and the files they came
@@ -947,7 +947,7 @@ var pstore: web.picstore.Store = undefined;
 /// The background pictures' URLs, for the page.
 var bg_href_heap: [64 << 10]u8 = undefined;
 var bg_href_fba: std.heap.FixedBufferAllocator = undefined;
-var picture_scratch: [8 << 20]u8 = undefined;
+var picture_scratch: [web.budget.picture_scratch]u8 = undefined;
 var picture_scratch_fba: std.heap.FixedBufferAllocator = undefined;
 
 /// What the page is doing, for the out-of-memory line.
@@ -1206,17 +1206,12 @@ const max_highlights = 256;
 /// Pictures a page knows: a feed scrolled far has hundreds, each keeping
 /// its size (the store keeps the pixels of those near the view).
 const max_pictures = 512;
-/// The picture store: 10 MB, the decoded pixels of the pictures in view
-/// and near it at the size they are drawn, and their files. A view
-/// covered edge to edge with pictures is 1920x1200x4 = 9.0 MB (the
-/// board's 1920x902, 6.6 MB, leaving 3.4 for the pictures near it); a
-/// 4K view (31.6 MB) covered so does not fit, and its pictures in view
-/// are reduced. The page's budget is DESIGN's "A page's memory, sized":
-/// 120.5 MB of arenas (40 document and layout, 24 script cells, 36
-/// script bookkeeping, 10 picture store, 8 picture scratch, 2 glyphs,
-/// 0.5 sheet), the 1 MB stack and ~4 MB of image, under 130 MB — and
-/// the image under the kernel's 128 MB bound on an image's size.
-const max_picture_bytes: usize = 10 << 20;
+/// The picture store (`web.budget.picture_store`): the decoded pixels of
+/// the pictures in view and near it at the size they are drawn, and
+/// their files. A 4K view covered edge to edge is 3840x2160x4 = 31.6 MB,
+/// and the rest is for the pictures near it. The page's budget is
+/// DESIGN's "A page's memory, sized for the web".
+const max_picture_bytes: usize = web.budget.picture_store;
 /// What a decoder holds beside the pixels it keeps: a PNG's inflate
 /// window (64 KB), its input buffer, two rows of samples and a row of
 /// sums (16 bytes a pixel for an 8,000-pixel-wide 16-bit picture).

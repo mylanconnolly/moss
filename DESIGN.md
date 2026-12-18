@@ -24346,6 +24346,77 @@ out of the same heap.
   documents were frames. A document a script makes needs the same
   lifetime as any object the script makes.
 
+### A page's memory, sized for the web (as built, 2026-12-18)
+
+"A compile's memory, and a page's memory, sized" fitted the page under
+the kernel's 128 MB bound on an image's `mem_size`. The user decided the
+bound may move. It is a bound from the address-space layout, and the
+layout was also wrong: the stack's top was at 128 MB, so an image of
+more than 123 MB ended inside its own stack. The page's image had grown
+to 127.8 MB, so the top megabyte of its .bss and its stack were the same
+pages (the drills passed by luck: the last statics there are rarely
+touched).
+
+*The layout, as built.* Low to high: nothing below 4 MB (null pointers
+fault); the image at 4 MB, at most `max_image_bytes` = 1 GB; a gap no
+image reaches; the stack ending at 1152 MB (`user_stack_top`, 123 MB
+above the largest image's end, more than the largest stack); the window
+of shared, DMA and device mappings from 1280 MB (`shm_window_base`; 32
+GB on aarch64 for DMA, as before). Comptime asserts keep the three in
+order. A header asking more than 1 GB is a bad image; a header within
+it is charged whole (`Account.charge` takes bytes in a `usize`; the limits
+are KB in 32 bits, 4 TB) and a spawn refused for want of account
+headroom logs the child's limits and the whole account chain. The
+domain drill spawns an image of exactly 1 GB against a 1 MB budget
+(QuotaExceeded, nothing left behind) and one page more against a 2 GB
+budget (BadImage). The lazy range's page tables are made as pages are
+touched, so the bound costs nothing until then.
+
+*The page's heaps* are one set of constants (`lib/web/budget.zig`),
+which the page domain, `tools/wpt.zig` and `webshot` share:
+
+| arena | 2026-12-17 | now | why |
+|---|---|---|---|
+| document and layout | 40 | 64 | GitHub keeps 12 MB of document and sheets; a 17,800-node article asked 29 MB of layout; two at once |
+| script cells | 24 | 48 | Yahoo held 16.7 MB live; a site's feed scrolled grows it |
+| script bookkeeping | 36 | 96 | 20 MB kept on Reddit's front page, plus the made and frame documents, plus a compile's peak (an 861 KB script: 2.5-18 MB) |
+| picture store | 10 | 40 | a 4K view covered edge to edge at drawn size is 3840x2160x4 = 31.6 MB, and 8 MB near it |
+| picture scratch | 8 | 16 | a 2 MB file and a 1920x1200 picture's 9 MB of pixels beside the decoder |
+| glyphs, sheet | 2.5 | 2.5 | |
+| arenas | 120.5 | 266.5 | |
+| page (`page_user_kb`) | 130 | 276 | arenas, 1 MB stack, ~5 MB of code and data, 3.5 headroom |
+
+Every level above keeps its rule: the Web app, `webnode` and
+`webpagecli` hold two pages and 20 MB (280 -> 572), Help one and 30
+(`sessiongui/help.msh` 160, the help drill's `gui-help` 148 -> 306), the web and Acid3 drills' clients one and 22 (152 -> 298),
+a person's session (`users.zig`'s `person_budget`, `conf/system.msh`)
+the Web app and 48 (328 -> 620; missed on the first run: every second
+tab was refused, the chain logged), the users service a person's session
+and 56 (384 -> 676), init the users service and 88
+(472 -> 764), root init and 8 (480 -> 772). A comptime assert in
+`webhost` keeps the page's budget above its arenas.
+
+*The machines.* Accounts are charges, not RAM: the kernel grants any
+limit a spawner names (root's is the kernel's own manifest; a child's
+limit is checked only by its charges against every enclosing account),
+and frames come from memory only as pages are touched. So the only hard
+constraint a row's `-m` sets is what its domains *touch*: a 512 MB row
+boots its profile whatever the limits say, and a page that touched more
+than the machine has would be refused its frames ("no frame for a .bss
+page"), not its spawn. No row's `-m` changes: the browser rows' 768 MB
+holds two pages that touch tens of MB each beside the session; the Pi
+has 8 GB. What the large charge does cost is account room: two pages
+are 552 MB of the session's 676, so a third tab is refused for want of
+headroom with the chain logged — the case ROADMAP's "Statics charged as
+they are touched" is about.
+
+*Lessons.*
+- A bound on an image is a statement about where the next region
+  starts. Written as a number beside the layout, it drifted past it;
+  written as the layout (comptime-checked), it cannot.
+- One set of constants for the page's heaps and its host stand-ins: a
+  page that fits the runner fits the domain.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

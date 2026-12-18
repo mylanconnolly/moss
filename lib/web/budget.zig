@@ -1,0 +1,29 @@
+//! A page's memory: the arenas of the page domain (`user/webpage.zig`),
+//! which the host tools that stand in for it (`tools/wpt.zig`,
+//! `tools/webshot.zig`) use too, so a page that fits on the host fits
+//! the domain and a page that runs out on the host would on the board.
+//! The arithmetic is DESIGN's "A page's memory, sized for the web".
+//!
+//! Each is a static of the page domain: charged whole at spawn against
+//! every enclosing account (`webhost.page_user_kb` and the units above
+//! it), backed by a frame only when touched.
+
+/// The document and the layout (the layout stack grows down from its top).
+pub const document_and_layout: usize = 64 << 20;
+/// The script engine's cells.
+pub const script_cells: usize = 48 << 20;
+/// The script engine's bookkeeping: shapes, atoms, code, the documents a
+/// script makes and a frame's, and every compile's scratch.
+pub const script_bookkeeping: usize = 96 << 20;
+/// Decoded pictures at their drawn size near the view, and their files
+/// (`web.picstore`): a 4K view covered edge to edge (31.6 MB) and room
+/// near it.
+pub const picture_store: usize = 40 << 20;
+/// A picture's file and its decoder, reset per picture.
+pub const picture_scratch: usize = 16 << 20;
+/// Rasterized glyphs, kept across navigations.
+pub const glyphs: usize = 2 << 20;
+/// The parsed user-agent sheet.
+pub const ua_sheet: usize = 512 << 10;
+
+pub const arenas: usize = document_and_layout + script_cells + script_bookkeeping + picture_store + picture_scratch + glyphs + ua_sheet;

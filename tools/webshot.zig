@@ -217,8 +217,8 @@ var store: ?web.picstore.Store = null;
 var store_pics: [512]web.picstore.Pic = undefined;
 /// The page's sizes (user/webpage.zig): the store, the picture scratch,
 /// and the decoder's working set beside a picture's pixels.
-const store_bytes: usize = 10 << 20;
-const scratch_bytes: usize = 8 << 20;
+const store_bytes: usize = web.budget.picture_store;
+const scratch_bytes: usize = web.budget.picture_scratch;
 const picture_working: usize = 512 << 10;
 
 fn storeName(_: ?*anyopaque, i: usize, buf: []u8) []const u8 {
