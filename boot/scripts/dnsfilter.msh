@@ -1,0 +1,84 @@
+# Name resolution through a filtering resolver (profile dnsfilter). The
+# drill's own name server (dnsd, conf/dns.msh) stands in for a filter:
+# `bad.moss.test` comes back NXDOMAIN with an extended error of Blocked,
+# `zero.moss.test` as 0.0.0.0 — both are `blocked`, not a name that does
+# not exist. Then the machine's choice is made Quad9: the NIC's network
+# is restricted (nothing leaves the host), so Quad9 is silent, and a
+# name the local server would answer must fail rather than be asked of
+# any other resolver. ": FAIL" fails it.
+
+def fail [why] {
+  echo ("dnsfilter: FAIL " + $why)
+  err $why
+}
+
+let r0 = (net-resolver)
+if ($r0.choice != "auto") { (fail ("the choice at boot is " + $r0.choice))? }
+if ((len $r0.presets) < 2) { (fail "fewer than two filtering presets")? }
+echo ("dnsfilter: at boot " + $r0.choice + ", asking " + ($r0.resolvers | join ", "))
+
+match (resolve "www.moss.test") {
+  ok $a => { echo ("dnsfilter: www.moss.test is " + ($a | join ", ")) }
+  err $e => { (fail ("www.moss.test " + $e))? }
+}
+match (resolve "bad.moss.test") {
+  ok $a => { (fail "a name the filter blocks resolved")? }
+  err $e => {
+    if ($e != "blocked") { (fail ("bad.moss.test came back " + $e + ", not blocked"))? }
+    echo "dnsfilter: bad.moss.test blocked by the resolver's filter (extended error Blocked)"
+  }
+}
+match (resolve "zero.moss.test") {
+  ok $a => { (fail "a sinkholed name resolved")? }
+  err $e => {
+    if ($e != "blocked") { (fail ("zero.moss.test came back " + $e + ", not blocked"))? }
+    echo "dnsfilter: zero.moss.test blocked (answered 0.0.0.0)"
+  }
+}
+match (resolve "missing.moss.test") {
+  ok $a => { (fail "a name that does not exist resolved")? }
+  err $e => {
+    if ($e != "nxdomain") { (fail ("missing.moss.test came back " + $e))? }
+    echo "dnsfilter: missing.moss.test does not exist (nxdomain), told apart from blocked"
+  }
+}
+
+# Quad9, live, for the machine: asked alone.
+match (net-resolver-set quad9) {
+  ok $c => { echo ("dnsfilter: chose " + $c) }
+  err $e => { (fail ("net-resolver-set quad9: " + $e))? }
+}
+let r1 = (net-resolver)
+if ($r1.choice != "quad9") { (fail ("chose quad9, reads " + $r1.choice))? }
+if (($r1.resolvers | first) != "9.9.9.9") { (fail ("quad9 asks " + ($r1.resolvers | join ", ")))? }
+if (($r1.resolvers | any { $it == "::1" }) or ($r1.resolvers | any { $it == "10.0.2.3" })) { (fail "quad9 still asks the local resolvers")? }
+let t0 = (now)
+match (resolve "www.moss.test") {
+  ok $a => { (fail ("with quad9 silent, www.moss.test resolved: " + ($a | join ", ") + "; another resolver stood in"))? }
+  err $e => {
+    if ($e != "timeout") { (fail ("with quad9 silent, " + $e))? }
+    echo ("dnsfilter: quad9 silent, www.moss.test fails (" + $e + ") after " + (str ((now) - $t0)) + " ms; no other resolver was asked")
+  }
+}
+
+# A custom choice asks only its own.
+match (net-resolver-set custom ["::1"]) {
+  ok _ => { }
+  err $e => { (fail ("custom: " + $e))? }
+}
+match (resolve "www.moss.test") {
+  ok $a => { echo "dnsfilter: custom [::1] answers www.moss.test" }
+  err $e => { (fail ("custom ::1: " + $e))? }
+}
+match (net-resolver-set dhcp) {
+  ok _ => { }
+  err $e => { (fail ("dhcp: " + $e))? }
+}
+let r2 = (net-resolver)
+if ($r2.resolvers | any { $it == "::1" }) { (fail "the lease's choice still asks ::1")? }
+echo ("dnsfilter: dhcp asks " + ($r2.resolvers | join ", "))
+match (net-resolver-set nonsense) {
+  ok _ => { (fail "a choice that is not one was taken")? }
+  err $e => { }
+}
+echo "dnsfilter: PASS"

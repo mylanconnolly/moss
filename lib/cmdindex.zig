@@ -188,6 +188,8 @@ pub const commands = [_]Entry{
     .{ .name = "net-admin", .family = 5, .summary = "Say whether this program may configure the network." },
     .{ .name = "net-configure", .family = 5, .summary = "Set how one network interface gets its addresses." },
     .{ .name = "net-ifaces", .family = 5, .summary = "List the network interfaces and their addresses." },
+    .{ .name = "net-resolver", .family = 5, .summary = "Whose resolvers name resolution asks, and the filtering ones on offer." },
+    .{ .name = "net-resolver-set", .family = 5, .summary = "Choose whose resolvers the machine asks, for everyone, at once." },
     .{ .name = "net-rows", .family = 4, .summary = "The reachable peers on the fabric, as rows for a list widget." },
     .{ .name = "node-rows", .family = 4, .summary = "Every node of the fabric, as rows for a list widget." },
     .{ .name = "nodes", .family = 1, .summary = "List the machines in the fabric." },

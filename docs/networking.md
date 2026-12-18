@@ -87,7 +87,8 @@ rebinds, and an expired lease takes the address with it and starts
 over. Retransmits back off from a second to sixteen on the service's
 tick, and the service does not serve its first client until the first
 interface is bound (ten seconds at most, then it serves anyway). A
-lease's resolvers come after the settings' explicit ones. Configuration
+lease's resolvers come after the settings' explicit ones, unless the
+settings choose whose resolvers are asked (`resolver:`, under Names). Configuration
 comes from the settings file — the archive's `conf/net.msh`, then, when the
 unit holds a `conf` view, the persisted `conf/app/net.msh` Settings
 writes, whose entries win — keyed by MAC:
@@ -312,7 +313,7 @@ ephemeral socket over `::1` and over `10.0.2.15`, and answers back.
 The stack resolves names itself: `resolve NAME` answers `ok` with a
 list of addresses as text (IPv6 first, then IPv4, as the resolver
 returned them) or `err nxdomain`, `err timeout`, `err refused`, `err
-no_resolver`; `connect`, `udp-send` and `fetch` take a name wherever
+no_resolver`, `err blocked` (below); `connect`, `udp-send` and `fetch` take a name wherever
 they take an address. netsvc asks the resolvers its settings file
 names (`conf/net.msh`, `{ resolvers: [::1, 10.0.2.3] }`, given to the
 unit as a file from the archive), in order: AAAA and A at once, two
@@ -328,6 +329,42 @@ as that goes, which is where TLS comes in. Connecting by name tries
 each address in turn, a bounded attempt (1.5 s) each while others
 remain, so an IPv6 address behind a gateway that cannot route it
 costs a moment, not the stack's whole retransmission run.
+
+**Whose resolvers (2026-12-17).** The machine's choice of resolvers
+is one setting, the administrator's, made in Settings (Network, "Name
+resolution") or with `net-resolver-set`, live and for everyone:
+
+| Choice | Asks | A blocked name comes back |
+|---|---|---|
+| `dhcp` | the resolvers each interface's lease (or static entry) names | as the network's resolver says |
+| `quad9` | Quad9's filtering, DNSSEC-validating service: 9.9.9.9, 149.112.112.112, 2620:fe::fe, 2620:fe::9 | NXDOMAIN |
+| `cloudflare-malware` | Cloudflare for Families, malware blocking: 1.1.1.2, 1.0.0.2, 2606:4700:4700::1112, 2606:4700:4700::1002 | 0.0.0.0 |
+| `custom` | the addresses given, and only those | as they say |
+| `auto` | what a settings file with no `resolver` key has always meant: its `resolvers` list, then the leases' | |
+
+`conf/app/net.msh` keeps it as `resolver: quad9` (and `resolvers: [...]`
+for `custom`). Every choice but `auto` is **asked alone**: if Quad9 does
+not answer, a name does not resolve (`err timeout`), and nothing asks
+the network's resolver in its place — a filter that quietly stood aside
+whenever it was slow would be no protection. The log says what is asked
+(`netsvc: resolver choice quad9 (set by an administrator): 9.9.9.9 …;
+asked alone, no other stands in`). Changing the choice empties the
+cache. `net-resolver` answers the choice, the resolvers asked now, the
+custom list and the presets on offer (with each one's DNS-over-TLS name,
+`dns.quad9.net` and `security.cloudflare-dns.com`, for a `dotd` pointed
+at it: netsvc itself sends plain DNS on port 53).
+
+A name a filter refuses is `err blocked`, told apart from `err
+nxdomain` when the resolver says so: an extended DNS error (RFC 8914)
+of Blocked, Censored, Filtered or Prohibited in the answer's OPT record,
+or an answer of only `0.0.0.0` / `::`. Quad9 answers a blocked name with
+a plain NXDOMAIN, which no client can tell from a typo; a browser that
+gets `nxdomain` with Quad9 chosen can say only that the name "does not
+exist, or is blocked by your resolver". The `dnsfilter` drill resolves
+a name its name server blocks with an extended error and one it answers
+`0.0.0.0` (both `blocked`), one that does not exist (`nxdomain`), then
+chooses Quad9 on a network that reaches nothing outside the host and
+sees a name the local server would have answered fail with `timeout`.
 
 **dnsd** is the OS's own name server: one zone from `conf/dns.msh`
 (`{ zone: moss.test, ttl: 300, names: { www: [::1], node1:

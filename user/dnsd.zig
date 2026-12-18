@@ -6,7 +6,9 @@
 //! resolver's first stop on a node (see conf/net.msh), the fabric's
 //! way to a name instead of `10.77.0.N`, and the gate's hermetic
 //! upstream. One thread, one question at a time; a datagram nobody
-//! could ever wait for.
+//! could ever wait for. A name under `blocked:` is answered as a
+//! filtering resolver answers one it refuses: NXDOMAIN with an extended
+//! DNS error of Blocked.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -43,6 +45,11 @@ var zone: []const u8 = "";
 var ttl: u32 = 300;
 var names: [max_names]Name = undefined;
 var n_names: usize = 0;
+/// Names the zone refuses as a filtering resolver does: NXDOMAIN with
+/// an extended DNS error of Blocked (RFC 8914) — the list-service drill's
+/// stand-in for a filtering resolver's answer.
+var blocked: [8][]const u8 = undefined;
+var n_blocked: usize = 0;
 /// The fabric front channel, when the unit was given one (the cluster
 /// dnsd). Zero for the plain net-drill dnsd, which serves the static
 /// zone alone.
@@ -73,6 +80,12 @@ fn readZone(text: []const u8) void {
     if (v.record.get("ttl")) |t| {
         if (t == .int and t.int > 0) ttl = @intCast(@min(t.int, 86400));
     }
+    if (v.record.get("blocked")) |bl| if (bl == .list) for (bl.list) |b| {
+        if (b == .str and n_blocked < blocked.len) {
+            blocked[n_blocked] = b.str;
+            n_blocked += 1;
+        }
+    };
     const list = v.record.get("names") orelse fail("dnsd: the zone has no names");
     if (list != .record) fail("dnsd: names: a record expected");
     for (list.record.keys, list.record.vals) |k, val| {
@@ -215,6 +228,11 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
                     .unknown => {},
                 }
             }
+            if (zoneLabel(q.qname)) |label| for (blocked[0..n_blocked]) |b| {
+                if (!std.ascii.eqlIgnoreCase(b, label)) continue;
+                const k = dns.buildResponse(&out, q.id, q.qname, q.qtype, .nxdomain, &.{}, 0) catch continue;
+                break :blk dns.appendEde(&out, k, dns.ede_blocked, "on the drill's block list") catch continue;
+            };
             if (lookup(q.qname)) |name| {
                 if (q.qtype == .a or q.qtype == .aaaa or q.qtype == .any) {
                     break :blk dns.buildResponse(&out, q.id, q.qname, q.qtype, .ok, name.words[0..name.n], ttl) catch continue;

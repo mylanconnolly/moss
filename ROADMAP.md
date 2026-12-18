@@ -2551,9 +2551,20 @@ not fix, each verified by reading:
     punycode form; a URL carrying `user@` before the host is called
     out; the site button shows the certificate's subject and issuer.
   - *Known bad sites (direction chosen by the owner, 2026-12-17).*
-    Two layers. First, Quad9 as a resolver preset beside the present
+    Two layers. ~~First, Quad9 as a resolver preset beside the present
     one, and a refused name said as "blocked by the resolver", not as
-    a name that does not exist. Second, a list service: one domain
+    a name that does not exist.~~ Built 2026-12-17 (DESIGN, "Whose
+    resolvers"): `resolver: quad9 | cloudflare-malware | dhcp | custom`,
+    asked alone with no fallback, live from Settings or
+    `net-resolver-set`; `err blocked` from an extended DNS error or a
+    0.0.0.0 answer. Left: Quad9 itself answers a blocked name with a
+    plain NXDOMAIN, so the browser's page for an NXDOMAIN with a
+    filter chosen must say "does not exist, or is blocked by your
+    resolver" (the browser's, owed with its address bar); a preset
+    that also points `dotd` at the preset's DoT name (`dns.quad9.net`,
+    `security.cloudflare-dns.com`) so the filtered questions are
+    private too — netsvc asks in plain DNS today; DoH is not planned.
+    Second, a list service: one domain
     that downloads public lists on a schedule (URLhaus and a phishing
     feed; each list's terms read and credited before it is used) and
     answers "is this URL listed" over a channel; the browser's host

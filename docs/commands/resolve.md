@@ -4,7 +4,7 @@ Look up the addresses of a name.
 
 ```sig
 resolve [name: string]
-    -> ok [string] | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | error)
+    -> ok [string] | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | blocked | error)
 ```
 
 `resolve` asks the network service's resolver for the name and waits

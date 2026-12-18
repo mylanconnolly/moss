@@ -30,6 +30,15 @@ const util = @import("util.zig");
 // Interfaces are keyed by MAC, the one identity a NIC keeps across
 // boots and slot order. One not listed gets the mode's default.
 //
+// `resolver: quad9` (or `cloudflare-malware`, `dhcp`, `custom`) chooses
+// whose resolvers name resolution asks: a filtering preset's, the
+// leases', or the `resolvers` list alone. No `resolver` key is the old
+// way, `auto`: the list first, then the leases'. Any explicit choice is
+// asked alone — a filtering resolver that does not answer is not stood
+// in for by the network's (that would quietly drop the protection);
+// names fail, and the log and `net-resolver` say which resolvers were
+// asked. Settings writes it; `resolver_set` changes it live.
+//
 // `private_address: true` — on one interface, or at the top for every
 // interface that does not say — puts a made-up address on the wire, a
 // new one each boot, so the network cannot recognise the machine by
@@ -48,6 +57,7 @@ const IfaceConf = struct {
 var conf_ifaces: [iface.max_ifaces]IfaceConf = @splat(.{});
 var conf_resolvers: [resolver.max_resolvers]addr.Addr = undefined;
 var conf_n_resolvers: usize = 0;
+pub var conf_choice: shared.ResolverChoice = .auto;
 
 fn noHost(_: *anyopaque, _: *mshl.Interp, _: []const u8, _: []const mshl.Value, _: ?mshl.Value) mshl.Error!?mshl.Value {
     return null;
@@ -89,6 +99,11 @@ pub fn readSettings(text: []const u8) void {
             conf_resolvers[conf_n_resolvers] = addr.fromWords(words[0], words[1]);
             conf_n_resolvers += 1;
         }
+    };
+    if (v.record.get("resolver")) |rv| if (rv == .str) {
+        if (shared.ResolverChoice.fromWord(rv.str)) |c| {
+            conf_choice = c;
+        } else util.warnf("netsvc: resolver: \"{s}\" is not a choice (dhcp, custom, quad9, cloudflare-malware); the choice before it stands", .{rv.str});
     };
     if (v.record.get("private_address")) |pv| if (pv == .bool) {
         conf_private_default = pv.bool;
@@ -271,17 +286,72 @@ pub fn addrWords(a: addr.Addr) [2]u64 {
     return .{ std.mem.readInt(u64, a[0..8], .big), std.mem.readInt(u64, a[8..16], .big) };
 }
 
-/// The resolvers the stack asks, in order: the settings' global list
-/// (explicit policy first), then each interface's (a lease's, a static
-/// entry's) — deduplicated, at most four.
+/// The resolvers the stack asks, in order, by the choice: a preset's
+/// alone; the settings' list alone (`custom`); the interfaces' alone (a
+/// lease's, a static entry's: `dhcp`); or, with no choice made
+/// (`auto`), the settings' list then the interfaces' — deduplicated, at
+/// most four.
 pub fn rebuildResolvers() void {
     resolver.n_resolvers = 0;
     resolver.resolver_silent_until = @splat(0);
-    for (conf_resolvers[0..conf_n_resolvers]) |r| addResolver(r);
+    if (shared.resolverPreset(conf_choice)) |p| {
+        for (p.addrs) |text| if (shared.parseAddr(text)) |w| addResolver(addr.fromWords(w[0], w[1]));
+        return;
+    }
+    if (conf_choice == .auto or conf_choice == .custom) for (conf_resolvers[0..conf_n_resolvers]) |r| addResolver(r);
+    if (conf_choice == .custom) return;
     for (iface.ifaces[0..iface.n_ifaces]) |*f| {
         if (!f.up) continue;
         for (f.resolvers[0..f.n_resolvers]) |r| addResolver(r);
     }
+}
+
+/// One line: what is chosen and who is asked.
+pub fn logChoice(why: []const u8) void {
+    var line: [200]u8 = undefined;
+    var pos: usize = 0;
+    for (resolver.resolvers[0..resolver.n_resolvers]) |r| {
+        var ab: [48]u8 = undefined;
+        const t = shared.formatAddr(&ab, addrWords(r));
+        if (pos + t.len + 1 > line.len) break;
+        line[pos] = ' ';
+        @memcpy(line[pos + 1 .. pos + 1 + t.len], t);
+        pos += 1 + t.len;
+    }
+    const alone = conf_choice != .auto;
+    util.logf("netsvc: resolver choice {s} ({s}):{s}{s}", .{ conf_choice.word(), why, if (pos == 0) " none yet" else line[0..pos], if (alone) "; asked alone, no other stands in" else "" });
+}
+
+pub fn opResolverStatus(v: *serve.NetView) shared.NetResp {
+    if (v.buf == 0) return serve.nerr(.bad);
+    var st: shared.ResolverStatus = .{ .choice = conf_choice, .n_custom = @intCast(conf_n_resolvers), .n_active = @intCast(resolver.n_resolvers) };
+    for (conf_resolvers[0..conf_n_resolvers], 0..) |r, i| st.custom[i] = r;
+    for (resolver.resolvers[0..resolver.n_resolvers], 0..) |r, i| st.active[i] = r;
+    st.encode(@ptrFromInt(v.buf));
+    return .ok;
+}
+
+/// The administrator's choice, live: the lookups in flight finish on
+/// the resolvers they began with; the cache is emptied, so no answer
+/// from the resolver before outlives the change.
+pub fn opResolverSet(v: *serve.NetView) shared.NetResp {
+    if (!v.control) return serve.nerr(.denied);
+    if (v.buf == 0) return serve.nerr(.bad);
+    const st = shared.ResolverStatus.decode(@ptrFromInt(v.buf)) orelse return serve.nerr(.bad);
+    if (st.choice == .custom and st.n_custom == 0) return serve.nerr(.bad);
+    conf_choice = st.choice;
+    if (st.choice == .custom or st.choice == .auto) {
+        conf_n_resolvers = 0;
+        for (st.custom[0..st.n_custom]) |r| {
+            if (addr.isZero(r)) continue;
+            conf_resolvers[conf_n_resolvers] = r;
+            conf_n_resolvers += 1;
+        }
+    }
+    rebuildResolvers();
+    resolver.cacheClear();
+    logChoice("set by an administrator");
+    return .ok;
 }
 
 fn addResolver(r: addr.Addr) void {

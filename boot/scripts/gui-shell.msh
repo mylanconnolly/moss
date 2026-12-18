@@ -22,6 +22,11 @@
 #   switches it between DHCP and static, edits the static fields, and
 #   applies: the change goes live through the control endpoint and is
 #   saved to conf/app/net.msh, which the service reads at the next boot.
+#   Beneath the interfaces, name resolution: whose resolvers the machine
+#   asks (the network's, by DHCP; Quad9 or Cloudflare for Families,
+#   which refuse names known to serve malware or phishing; or the
+#   administrator's own), shown to everyone, chosen by an administrator,
+#   live for the whole machine and saved beside the interfaces.
 #
 #   NOTIFICATIONS: do not disturb, a mute switch for each application
 #   that has posted or may post, and "Clear all notices": the notice
@@ -458,6 +463,69 @@ def iface-facts [f] {
   ("MAC " + $f.mac + $lease + $dns)
 }
 
+# Name resolution's choices, as the tabs show them, and their words.
+def dns-labels [] { ["From the network", "Quad9", "Cloudflare for Families", "My own"] }
+def dns-word [at] { match $at { 1 => "quad9"; 2 => "cloudflare-malware"; 3 => "custom"; _ => "dhcp" } }
+def dns-at [word] { match $word { "dhcp" => 0; "quad9" => 1; "cloudflare-malware" => 2; "custom" => 3; _ => -1 } }
+def dns-label [word] {
+  match $word {
+    "auto" => "the settings file's list, then the network's"
+    "dhcp" => "from the network (DHCP)"
+    "quad9" => "Quad9, which blocks malicious domains"
+    "cloudflare-malware" => "Cloudflare for Families, which blocks malware"
+    "custom" => "your own resolvers"
+    _ => $word
+  }
+}
+
+def dns-section [state] {
+  let r = (net-resolver)
+  let pick = (match $state.dnspick { "" => $r.choice; $w => $w })
+  { kind: "section", gap: 8, children: [
+      { kind: "label", wrap: true, text: ("Name resolution: " + (dns-label $r.choice)) }
+      { kind: "label", wrap: true, muted: true, text: (match (len $r.resolvers) { 0 => "No resolver is known yet."; _ => ("Asking " + ($r.resolvers | join ", ") + ".") }) }
+      (match (net-admin) {
+          true => { kind: "column", gap: 8, children: [
+              { kind: "tabs", id: "dnschoice", items: (dns-labels), selected: (dns-at $pick) }
+              (match $pick {
+                  "custom" => { kind: "field", id: "dnscustom", label: "Resolvers, comma-separated", value: ($r.custom | join ",") }
+                  _ => { kind: "label", wrap: true, muted: true, text: "Quad9 and Cloudflare for Families refuse names their operators know to serve malware or phishing. Whatever is chosen is asked alone: if it does not answer, names do not resolve, and no other resolver is asked in its place." }
+                })
+              { kind: "row", gap: 8, children: [
+                  { kind: "button", id: "dnsapply", label: "Use these resolvers", variant: "primary" }
+                  { kind: "label", muted: true, wrap: true, flex: 1, text: $state.dnsnote }
+                ] }
+            ] }
+          _ => { kind: "label", wrap: true, muted: true, text: "An administrator chooses the resolvers." }
+        })
+    ] }
+}
+
+# The choice made live for the machine, and kept with the interfaces.
+def dns-apply [state, fields] {
+  let r = (net-resolver)
+  let pick = (match $state.dnspick { "" => $r.choice; $w => $w })
+  let custom = (match $pick {
+      "custom" => (match ($fields | get "dnscustom") { nothing => []; "" => []; $t => ($t | split ",") })
+      _ => []
+    })
+  match (net-resolver-set $pick $custom) {
+    ok _ => {
+      let saved = (match (sysconf-read "net") { ok $t => ($t | from-data); _ => { interfaces: [] } })
+      let rec = (match $pick {
+          "custom" => ($saved | merge { resolver: $pick, resolvers: $custom })
+          _ => ($saved | merge { resolver: $pick })
+        })
+      let note = (match (sysconf-write "net" (to-data $rec)) {
+          ok _ => "In use for the whole machine, and saved."
+          _ => "In use for the whole machine, but not saved for the next start."
+        })
+      $state | merge { dnspick: "", dnsnote: $note }
+    }
+    err $why => ($state | merge { dnsnote: ("Not changed: " + $why) })
+  }
+}
+
 def network-page [state] {
   let ifs = (net-ifaces)
   let f = ($ifs | find (fn [r] { $r.id == $state.sel }))
@@ -488,6 +556,7 @@ def network-page [state] {
                 })
             ] }
         })
+      (dns-section $state)
     ] }
 }
 
@@ -519,9 +588,11 @@ def net-apply [state, fields] {
   let index = (match (int $state.sel) { ok $n => $n; _ => 0 })
   match (net-configure $index $cfg) {
     ok _ => {
-      let saved = (match (sysconf-read "net") { ok $t => (match ($t | from-data | get "interfaces") { nothing => []; $l => $l }); _ => [] })
+      let file = (match (sysconf-read "net") { ok $t => ($t | from-data); _ => { interfaces: [] } })
+      let saved = (match ($file | get "interfaces") { nothing => []; $l => $l })
       let entries = ($ifs | map { net-entry $it $saved $state.sel $state.mode $addr $gw $dns })
-      let note = (match (sysconf-write "net" (to-data { interfaces: $entries })) {
+      # The file's other settings (the resolver choice) are kept.
+      let note = (match (sysconf-write "net" (to-data ($file | merge { interfaces: $entries }))) {
           ok _ => "Applied and saved."
           _ => "Applied, but the settings could not be saved."
         })
@@ -618,7 +689,7 @@ while $running {
   # the state is copied at every event.
   let kbconf = (kb-conf)
   let r = (gui {
-      init:  { kb: $kbconf, kbpick: "", kbadd: "", kbphrase: "", kbgen: 0, apps: $applist, zone: $myzone, syszone: $syszone, zpick: "", zphrase: "", zgen: 0, tab: $starttab, scale: ($cfg | get "scale"), theme: ($cfg | get "theme"), contrast: ($cfg | get "contrast"), colors: ($cfg | get "colors"), myloc: $myloc, sysloc: $sysloc, admin: $admin, choice: "", sel: "", mode: "dhcp", addr: "", gw: "", dns: "", note: $note, action: "", done: false }
+      init:  { kb: $kbconf, kbpick: "", kbadd: "", kbphrase: "", kbgen: 0, apps: $applist, zone: $myzone, syszone: $syszone, zpick: "", zphrase: "", zgen: 0, tab: $starttab, scale: ($cfg | get "scale"), theme: ($cfg | get "theme"), contrast: ($cfg | get "contrast"), colors: ($cfg | get "colors"), myloc: $myloc, sysloc: $sysloc, admin: $admin, choice: "", sel: "", mode: "dhcp", addr: "", gw: "", dns: "", dnspick: "", dnsnote: "", note: $note, action: "", done: false }
       title: "Settings"
       width: 840
       view: (fn [state] {
@@ -688,6 +759,11 @@ while $running {
                 _ => $state
               })
             "netapply" => (net-apply $state $ev.fields)
+            "dnschoice" => (match ($ev.col >= 0) {
+                true => ($state | merge { dnspick: (dns-word $ev.col), dnsnote: "" })
+                _ => $state
+              })
+            "dnsapply" => (dns-apply $state $ev.fields)
             "preview" => (act $state "preview")
             "apply" => (act $state "apply")
             "savesys" => (act $state "savesys")

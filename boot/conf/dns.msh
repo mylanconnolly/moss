@@ -10,6 +10,9 @@
 # serves only what is written here. `plain` is the browser drill's site
 # with no https of its own: the fixture on 443 there presents www's
 # certificate, so the browser's https try fails TLS and falls back.
+# `blocked` names are answered as a filtering resolver refuses one
+# (NXDOMAIN with an extended error of Blocked), and `zero` as one that
+# sinkholes (0.0.0.0): the dnsfilter drill's two kinds of "blocked".
 {
   zone: moss.test
   ttl:  300
@@ -18,5 +21,7 @@
     plain: [::1]
     node1: [10.77.0.1, fdcc::1]
     tls:   [10.0.2.2]
+    zero:  [0.0.0.0]
   }
+  blocked: [bad]
 }

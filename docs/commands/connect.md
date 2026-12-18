@@ -4,7 +4,7 @@ Open a TCP connection to a host and port.
 
 ```sig
 connect [host: string, port: int]
-    -> ok handle socket | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | error)
+    -> ok handle socket | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | blocked | error)
 ```
 
 `connect` waits until the connection stands and answers a `socket`

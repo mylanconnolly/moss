@@ -219,6 +219,8 @@ Sockets, names, interfaces and Wi-Fi, through the network view the program was g
 | [`net-admin`](net-admin.md) | Say whether this program may configure the network. |
 | [`net-configure`](net-configure.md) | Set how one network interface gets its addresses. |
 | [`net-ifaces`](net-ifaces.md) | List the network interfaces and their addresses. |
+| [`net-resolver`](net-resolver.md) | Whose resolvers name resolution asks, and the filtering ones on offer. |
+| [`net-resolver-set`](net-resolver-set.md) | Choose whose resolvers the machine asks, for everyone, at once. |
 | [`recv`](recv.md) | Wait for bytes from a connection. |
 | [`recv-bytes`](recv-bytes.md) | A connection's bytes, one at a time, as they are asked for. |
 | [`recv-lines`](recv-lines.md) | A connection's lines, as they arrive and as they are asked for. |

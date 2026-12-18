@@ -3223,7 +3223,119 @@ pub const NetReq = union(enum(u64)) {
     /// How the card is being driven and what it has counted, as text
     /// in the view's buffer -> num(its length). Any view's.
     wifi_tally: void,
+    /// Name resolution's resolvers (2026-12-17). `resolver_status`
+    /// writes a ResolverStatus into the view's buffer -> ok: what is
+    /// chosen and the resolvers asked now, any view's. `resolver_set`
+    /// reads a ResolverStatus from the buffer (its `choice`, and its
+    /// `custom` list for `.custom`) and puts it into effect at once ->
+    /// ok; the control view's alone (`denied` otherwise), `bad` for a
+    /// choice that is not one or a custom choice with no address.
+    resolver_status: void,
+    resolver_set: void,
 };
+
+/// Whose resolvers name resolution asks. `auto` is what a settings file
+/// with no `resolver` key has always meant: its `resolvers` list first,
+/// then each interface's (a lease's). Every other choice asks its own
+/// resolvers and no others: when they do not answer, a name does not
+/// resolve, and nothing quietly asks the network's resolver in their
+/// place (a filtering resolver's protection is not to be lost to a
+/// timeout).
+pub const ResolverChoice = enum(u8) {
+    auto = 0,
+    /// The resolvers the interfaces' leases (or static settings) name.
+    dhcp = 1,
+    /// The settings' own list, alone.
+    custom = 2,
+    quad9 = 3,
+    cloudflare_malware = 4,
+
+    /// The word settings files and commands use.
+    pub fn word(c: ResolverChoice) []const u8 {
+        return switch (c) {
+            .cloudflare_malware => "cloudflare-malware",
+            else => @tagName(c),
+        };
+    }
+    pub fn fromWord(w: []const u8) ?ResolverChoice {
+        inline for (std.meta.fields(ResolverChoice)) |f| {
+            const c: ResolverChoice = @enumFromInt(f.value);
+            if (std.mem.eql(u8, w, c.word())) return c;
+        }
+        return null;
+    }
+};
+
+/// A filtering resolver offered by name. Each blocks names its operator
+/// knows to serve malware or phishing and validates DNSSEC; the
+/// unfiltered and ECS variants of the same services are other
+/// addresses and are not these. Queries go as plain DNS on port 53
+/// from the network service; `dot_name` is the name the service's
+/// certificate carries, for a DNS-over-TLS forwarder (`dotd`) pointed
+/// at it.
+pub const ResolverPreset = struct {
+    choice: ResolverChoice,
+    label: []const u8,
+    /// IPv4 first: a v6 resolver behind a v4-only lease is silent.
+    addrs: []const []const u8,
+    dot_name: []const u8,
+    /// How a blocked name comes back.
+    blocks_as: []const u8,
+};
+
+pub const resolver_presets = [_]ResolverPreset{
+    .{ .choice = .quad9, .label = "Quad9 (blocks malicious domains)", .addrs = &.{ "9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9" }, .dot_name = "dns.quad9.net", .blocks_as = "NXDOMAIN" },
+    .{ .choice = .cloudflare_malware, .label = "Cloudflare for Families (blocks malware)", .addrs = &.{ "1.1.1.2", "1.0.0.2", "2606:4700:4700::1112", "2606:4700:4700::1002" }, .dot_name = "security.cloudflare-dns.com", .blocks_as = "0.0.0.0" },
+};
+
+pub fn resolverPreset(c: ResolverChoice) ?*const ResolverPreset {
+    for (&resolver_presets) |*p| if (p.choice == c) return p;
+    return null;
+}
+
+/// What `resolver_status` answers and `resolver_set` takes: the choice,
+/// the settings' own list (for `custom`, and what `auto` asks first),
+/// and — in a status — the resolvers asked now, in order.
+pub const ResolverStatus = struct {
+    choice: ResolverChoice = .auto,
+    n_custom: u8 = 0,
+    n_active: u8 = 0,
+    custom: [4][16]u8 = @splat(@splat(0)),
+    active: [4][16]u8 = @splat(@splat(0)),
+
+    pub const size = 136;
+    pub fn encode(r: *const ResolverStatus, out: *[size]u8) void {
+        @memset(out, 0);
+        out[0] = @intFromEnum(r.choice);
+        out[1] = r.n_custom;
+        out[2] = r.n_active;
+        for (0..4) |i| @memcpy(out[8 + i * 16 .. 24 + i * 16], &r.custom[i]);
+        for (0..4) |i| @memcpy(out[72 + i * 16 .. 88 + i * 16], &r.active[i]);
+    }
+    pub fn decode(b: *const [size]u8) ?ResolverStatus {
+        var r: ResolverStatus = .{};
+        r.choice = std.enums.fromInt(ResolverChoice, b[0]) orelse return null;
+        if (b[1] > 4 or b[2] > 4) return null;
+        r.n_custom = b[1];
+        r.n_active = b[2];
+        for (0..4) |i| @memcpy(&r.custom[i], b[8 + i * 16 .. 24 + i * 16]);
+        for (0..4) |i| @memcpy(&r.active[i], b[72 + i * 16 .. 88 + i * 16]);
+        return r;
+    }
+};
+
+test "resolver records round-trip, and the presets parse" {
+    var st: ResolverStatus = .{ .choice = .quad9, .n_active = 2 };
+    st.active[0][15] = 9;
+    var b: [ResolverStatus.size]u8 = undefined;
+    st.encode(&b);
+    try std.testing.expectEqual(st, ResolverStatus.decode(&b).?);
+    b[0] = 99;
+    try std.testing.expect(ResolverStatus.decode(&b) == null);
+    for (resolver_presets) |p| for (p.addrs) |a| try std.testing.expect(parseAddr(a) != null);
+    try std.testing.expect(ResolverChoice.fromWord("cloudflare-malware").? == .cloudflare_malware);
+    try std.testing.expect(ResolverChoice.fromWord("cloudflare_malware") == null);
+}
 
 /// The wireless card's state, as `wifi_status` writes it. `state` and
 /// `why` are lib/wifista.zig's State and Why.
@@ -3529,6 +3641,13 @@ pub const NetErr = enum(u64) {
     nxdomain = 7,
     timeout = 8,
     no_resolver = 9,
+    /// Resolution: the resolver refused the name by its filter — said
+    /// in the answer (an extended DNS error, RFC 8914: Blocked,
+    /// Censored, Filtered or Prohibited) or by an answer of only
+    /// 0.0.0.0 / ::. A filter that answers a plain NXDOMAIN (Quad9)
+    /// cannot be told from a name that does not exist: that is
+    /// `nxdomain`.
+    blocked = 10,
 };
 
 pub const TcpState = enum(u64) {
@@ -4172,7 +4291,7 @@ pub fn marcIter(blob: []const u8) MarcIter {
 /// `login` boots the multi-user system: a login prompt on every
 /// console; `session` is what a session's init starts (its units live in
 /// the user's home, else the archive's conf/session/ template).
-pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71, keptring = 72, notices = 73, noticeprefs = 74, noticehub = 75, noticefab = 76, noticefabtx = 77, noticetime = 78, flipfake = 79, trial = 80, flipbare = 81, flipstand = 82, flipstandfail = 83, fliplate = 84, fliplatelost = 85, keys = 86, alttab = 87 };
+pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71, keptring = 72, notices = 73, noticeprefs = 74, noticehub = 75, noticefab = 76, noticefabtx = 77, noticetime = 78, flipfake = 79, trial = 80, flipbare = 81, flipstand = 82, flipstandfail = 83, fliplate = 84, fliplatelost = 85, keys = 86, alttab = 87, dnsfilter = 88 };
 /// A session's unit template in the boot archive.
 pub const session_unit_dir = "conf/session/";
 /// The graphical session template: what a GUI session (a mode-3 init with
@@ -4303,3 +4422,4 @@ test "wheel deltas retain sign and are never coalesced into pointer motion" {
     try std.testing.expect(!pointerCanCoalesce(0, 0xff00, 0xff00));
     try std.testing.expect(!pointerCanCoalesce(0, 0, 0x0100));
 }
+

@@ -4,7 +4,7 @@ Listen for TCP connections on a port.
 
 ```sig
 listen [port: int]
-    -> ok handle listener | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | error)
+    -> ok handle listener | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | blocked | error)
 ```
 
 `listen` opens the port and answers at once with a `listener` handle.

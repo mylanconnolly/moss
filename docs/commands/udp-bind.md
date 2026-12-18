@@ -4,7 +4,7 @@ Open a UDP socket on a port.
 
 ```sig
 udp-bind [port: int]
-    -> ok handle udp | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | error)
+    -> ok handle udp | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | blocked | error)
 ```
 
 `udp-bind` answers a `udp` handle at once. Datagrams sent to the port

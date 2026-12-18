@@ -4,7 +4,7 @@ Send text or bytes on a connection.
 
 ```sig
 send [socket: handle socket | handle tls, data: string | bytes]
-    -> ok int | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | error)
+    -> ok int | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | blocked | error)
 ```
 
 `send` hands the data to the connection and waits until all of it has

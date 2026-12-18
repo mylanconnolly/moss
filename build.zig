@@ -240,6 +240,11 @@ pub fn build(b: *std.Build) void {
         "localeupd-test",
         "Run the locale auto-updater drill: fetch a fresher cldr.db over TLS and install it",
     ) orelse false;
+    const dnsfilter_test = b.option(
+        bool,
+        "dnsfilter-test",
+        "Run the filtering-resolver drill: the machine's choice of resolvers, blocked names, no fallback",
+    ) orelse false;
     const desktop_test = b.option(
         bool,
         "desktop-test",
@@ -606,6 +611,7 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "fabsignal_test", fabsignal_test);
     build_opts.addOption(bool, "locale_test", locale_test);
     build_opts.addOption(bool, "localeupd_test", localeupd_test);
+    build_opts.addOption(bool, "dnsfilter_test", dnsfilter_test);
     build_opts.addOption(bool, "desktop_test", desktop_test);
     build_opts.addOption(bool, "topbar_test", topbar_test);
     build_opts.addOption(bool, "dock_test", dock_test);
@@ -1117,6 +1123,7 @@ pub fn build(b: *std.Build) void {
         "conf/units/netroute.msh",           "scripts/netroute.msh",
         "conf/units/locale-drill.msh",       "scripts/locale-drill.msh",
         "conf/units/localeupd.msh",          "conf/locale.msh",
+        "conf/units/dnsfilter.msh",          "scripts/dnsfilter.msh",
         "conf/keyboard.msh",                 "conf/keyboard-drill.msh",
         "conf/keyboard-signin.msh",          "conf/keyboard-browser.msh",
         "conf/units/keys-shell.msh",          "conf/units/keys-bar.msh",
@@ -1438,7 +1445,7 @@ pub fn build(b: *std.Build) void {
             "webfab_test",    "webexit_test",    "sysvol_test",    "install_test",
             "update_test",    "updkey_test",     "usb_test",       "usbhid_test",
             "firstboot_test", "passform_test",   "help_test",      "updgui_test",
-            "keptring_test",  "notices_test",
+            "keptring_test",  "notices_test",    "dnsfilter_test",
         }) |on| gopts.addOption(bool, on, false);
         gopts.addOption(bool, "guest_kernel", true);
         const gmod = b.createModule(.{
@@ -2150,7 +2157,7 @@ pub fn build(b: *std.Build) void {
         "webfab_test",    "webexit_test",    "sysvol_test",    "install_test",
         "update_test",    "updkey_test",     "usb_test",       "usbhid_test",
         "firstboot_test", "passform_test",   "help_test",      "updgui_test",
-        "keptring_test",  "notices_test",
+        "keptring_test",  "notices_test",    "dnsfilter_test",
     };
     const variants = [_][]const u8{
         "panic",     "fault",     "sched",     "domain",   "ipc",        "init",
@@ -2168,6 +2175,7 @@ pub fn build(b: *std.Build) void {
         "browser",   "jsrun",     "acid3",     "webfab",   "webexit",    "sysvol",
         "install",   "update",    "updkey",    "usb",      "usbhid",     "firstboot",
         "passform",  "help",      "updgui",    "keptring", "notices",
+        "dnsfilter",
     };
     // The same drills once more under a ReleaseSafe kernel (the `+rs`
     // rows): the optimizer reorders and merges what a Debug build leaves

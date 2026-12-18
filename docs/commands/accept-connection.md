@@ -4,7 +4,7 @@ Take the next connection that arrived at a listener.
 
 ```sig
 accept-connection [listener?: handle listener] (input?: handle listener)
-    -> ok handle socket | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | error)
+    -> ok handle socket | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | blocked | error)
 ```
 
 A listener holds the connections that have arrived on its port until

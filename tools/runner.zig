@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab, noticetime, gfx, flipfake, flipstand, fliplate, trial, keys, alttab };
+const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab, noticetime, gfx, flipfake, flipstand, fliplate, trial, keys, alttab, restricted };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -224,6 +224,9 @@ const specs = [_]Spec{
     // on Russian, and the keyboard service stopped at the end.
     .{ .name = "keys", .kind = .keys, .pass = "terminal-test: PASS", .extra = "comp: the keyboard service is not answering", .always_extra = "keysvc: now typing in(deva)", .append = "profile=keys debug=keysvc", .timeout_s = 150 },
     .{ .name = "locale", .kind = .blk, .pass = "locale-test: PASS", .extra = "loc de-DE: 1.234,56", .always_extra = "loc en-US: 1,234.56", .extra2 = "locale: CLDR 48.2.0 formatted", .extra3 = "zones: tzdata 2026f, 313 zones; Kolkata 19800 IST", .append = "profile=locale", .timeout_s = 120 },
+    // The machine's choice of resolvers: on a restricted network a
+    // Quad9 chosen in the drill is silent, and nothing leaves the host.
+    .{ .name = "dnsfilter", .kind = .restricted, .pass = "dnsfilter-test: PASS", .extra = "dnsfilter: PASS", .always_extra = "netsvc: resolver choice quad9 (set by an administrator): 9.9.9.9", .extra2 = "dnsfilter: bad.moss.test blocked", .append = "profile=dnsfilter", .timeout_s = 180 },
     .{ .name = "localeupd", .kind = .localeupd, .pass = "localeupd-test: PASS", .extra = "localeupd: installed CLDR 48.2.0-upd", .append = "profile=localeupd", .timeout_s = 120 },
     .{ .name = "fontrescan", .kind = .blk, .pass = "fontrescan-test: PASS", .extra = "IBM Plex Serif' (fs)", .always_extra = "Source Code Pro' (fs)", .extra2 = "Source Code Pro ExtraLight' (fs)", .append = "profile=fontrescan", .timeout_s = 120 },
     .{ .name = "smmu", .kind = .blk, .pass = "smmu-test: PASS", .extra = "smmu: DMA refused", .extra_x86 = "vtd: DMA refused" },
@@ -887,7 +890,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .noticefab) return runNoticeFab(spec, bin, polls);
 
     const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
-    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .keys or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring or spec.kind == .notices or spec.kind == .noticeprefs or spec.kind == .noticehub or spec.kind == .noticetime or spec.kind == .gfx or spec.kind == .flipfake) try makeDisk(disk);
+    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .restricted or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .keys or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring or spec.kind == .notices or spec.kind == .noticeprefs or spec.kind == .noticehub or spec.kind == .noticetime or spec.kind == .gfx or spec.kind == .flipfake) try makeDisk(disk);
 
     if (spec.kind == .sysvol or spec.kind == .passform) try makeSysvolDisk(disk);
 
@@ -1004,6 +1007,14 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // The locale updater: a plain slirp NIC (the guest reaches the host
         // fixture server as 10.0.2.2) and an entropy device for the TLS
         // handshake.
+        // The filtering resolver: a NIC on a restricted user network
+        // (nothing routed past the host, so a public resolver chosen in
+        // the drill is silent), entropy, and a disk.
+        .restricted => try args.appendSlice(gpa, &.{
+            "-netdev", "user,id=n0,restrict=on",
+            "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
+            "-device", "virtio-rng-pci,disable-legacy=on,iommu_platform=on",
+        }),
         .localeupd => try args.appendSlice(gpa, &.{
             "-netdev", "user,id=n0",
             "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
@@ -1190,7 +1201,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     if (spec.kind == .gui) try args.appendSlice(gpa, &.{ "-D", "zig-out/check/gui-qmp-keys.log", "-trace", "enable=input_event_key_qcode", "-trace", "enable=virtio_input_queue_full" });
     // net and dot keep their assets (trust roots) in mossfs, so they
     // boot a scratch disk alongside the NIC.
-    if (spec.kind == .net or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .topbar) try appendDisk(&args, disk);
+    if (spec.kind == .net or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .restricted or spec.kind == .topbar) try appendDisk(&args, disk);
 
     var tls_server: ?std.process.Child = null;
     if (spec.kind == .net) tls_server = try spawnHelper(&.{

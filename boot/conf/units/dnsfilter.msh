@@ -1,0 +1,18 @@
+# The filtering-resolver drill (profile dnsfilter): a script with a
+# network view and the network service's control end reads and changes
+# the machine's choice of resolvers against the drill's name server
+# (dnsd, which blocks two names as a filter does) and, chosen Quad9, on
+# a network that reaches nothing outside (the runner restricts it).
+# Essential: its exit ends the boot.
+{
+  image:     mshrun
+  script:    scripts/dnsfilter.msh
+  grant:     [log, bootfs]
+  budget:    { user: 12mb }
+  profiles:  [dnsfilter]
+  essential: true
+  give: [
+    { tag: net, netview: net }
+    { tag: net_control, unit: net, control: true }
+  ]
+}

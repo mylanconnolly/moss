@@ -563,6 +563,13 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     // the control cap) — a settings page shows its fields only then.
     if (is(u8, name, "net-admin")) return .{ .ret = .bool };
     if (is(u8, name, "net-configure")) return .{ .params = &.{ .{ .name = "index", .shape = .int }, .{ .name = "config", .shape = .record } }, .ret = .result };
+    // Name resolution's resolvers: `net-resolver` says what is chosen,
+    // who is asked now, and the filtering presets on offer;
+    // `net-resolver-set CHOICE [ADDRESSES]` (the control cap) chooses
+    // — `dhcp`, `quad9`, `cloudflare-malware`, or `custom` with the
+    // addresses — live, for the whole machine.
+    if (is(u8, name, "net-resolver")) return .{ .ret = resolver_info_shape };
+    if (is(u8, name, "net-resolver-set")) return .{ .params = &.{ .{ .name = "choice", .shape = .string }, .{ .name = "addresses", .shape = .{ .list_of = &.string }, .optional = true } }, .ret = resolver_set_result };
     // Wi-Fi, on a machine whose network service drives a wireless
     // card. `wifi` answers `{ state, network, channel, standard,
     // width_mhz, rate_mbps, access_point, interface, address, why }`
@@ -1196,9 +1203,72 @@ fn configureIface(n: *Net, it: *mshl.Interp, index: u64, rec: mshl.Record) mshl.
     };
 }
 
+/// A filtering resolver on offer, as `net-resolver` lists it.
+pub const ResolverPresetInfo = struct { choice: []const u8, label: []const u8, addresses: []const []const u8, dot_name: []const u8, blocks_as: []const u8 };
+const resolver_info_shape = mshl.shapeOf(ResolverInfo);
+const resolver_set_result = mshl.resultShape(.string, .string);
+
+/// What `net-resolver` answers.
+pub const ResolverInfo = struct {
+    /// `auto` (no choice made: the settings' list, then the leases'),
+    /// `dhcp`, `custom`, `quad9`, `cloudflare-malware`.
+    choice: []const u8,
+    /// Asked now, in order.
+    resolvers: []const []const u8,
+    /// The settings' own list (what `custom` asks).
+    custom: []const []const u8,
+    presets: []const ResolverPresetInfo,
+};
+
+fn addrList(it: *mshl.Interp, words: []const [16]u8) mshl.Error![]const []const u8 {
+    const out = try it.arena.alloc([]const u8, words.len);
+    for (words, 0..) |w, i| out[i] = try addrText(it.arena, w);
+    return out;
+}
+
+fn resolverInfo(n: *Net, it: *mshl.Interp) mshl.Error!Value {
+    if (!n.attach()) return it.fail("net-resolver: cannot attach a buffer to the network view", .{});
+    const rep = ncall(n, .resolver_status) orelse return it.fail("net-resolver: the network service did not answer", .{});
+    if (rep != .ok) return it.fail("net-resolver: the network service refused", .{});
+    const st = shared.ResolverStatus.decode(n.buf[0..shared.ResolverStatus.size]) orelse return it.fail("net-resolver: a bad record", .{});
+    var presets: [shared.resolver_presets.len]ResolverPresetInfo = undefined;
+    for (shared.resolver_presets, 0..) |p, i| presets[i] = .{ .choice = p.choice.word(), .label = p.label, .addresses = p.addrs, .dot_name = p.dot_name, .blocks_as = p.blocks_as };
+    return mshl.toValue(it.arena, ResolverInfo{
+        .choice = st.choice.word(),
+        .resolvers = try addrList(it, st.active[0..st.n_active]),
+        .custom = try addrList(it, st.custom[0..st.n_custom]),
+        .presets = &presets,
+    });
+}
+
+fn resolverSet(n: *Net, it: *mshl.Interp, word: []const u8, addrs: ?[]const Value) mshl.Error!Value {
+    const choice = shared.ResolverChoice.fromWord(word) orelse return try errResult(it, "a choice is dhcp, custom, quad9 or cloudflare-malware");
+    if (n.control == 0) return try errResult(it, "not allowed");
+    if (!n.attachControl()) return it.fail("net-resolver-set: cannot attach a buffer to the control endpoint", .{});
+    var st: shared.ResolverStatus = .{ .choice = choice };
+    if (addrs) |list| for (list) |item| {
+        if (item != .str) return try errResult(it, "an address is a string");
+        if (st.n_custom == 4) return try errResult(it, "four addresses at most");
+        st.custom[st.n_custom] = addrBytes(item.str) orelse return try errResult(it, "a bad resolver address");
+        st.n_custom += 1;
+    };
+    if (choice == .custom and st.n_custom == 0) return try errResult(it, "custom needs the addresses to ask");
+    st.encode(n.control_buf[0..shared.ResolverStatus.size]);
+    return switch (usys.callTyped(shared.NetReq, shared.NetResp, n.control, .resolver_set, 0)) {
+        .ok => |rep| switch (rep) {
+            .ok => try okResult(it, .{ .str = choice.word() }),
+            .net_err => |e| try errResult(it, errName(e.code)),
+            else => try errResult(it, "bad reply"),
+        },
+        .err => try errResult(it, "the network service is unreachable"),
+    };
+}
+
 pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Value) mshl.Error!?Value {
     const is = std.mem.eql;
     if (is(u8, name, "net-ifaces")) return try ifaceRows(n, it);
+    if (is(u8, name, "net-resolver")) return try resolverInfo(n, it);
+    if (is(u8, name, "net-resolver-set")) return try resolverSet(n, it, args[0].str, if (args.len > 1 and args[1] == .list) args[1].list else null);
     if (is(u8, name, "net-admin")) return Value{ .bool = n.control != 0 };
     if (is(u8, name, "wifi")) return try wifiStatus(n, it);
     if (is(u8, name, "wifi-scan")) return try wifiScan(n, it);
@@ -1394,4 +1464,4 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
     return null;
 }
 
-pub const command_names = [_][]const u8{ "connect", "listen", "accept-connection", "send", "recv", "recv-lines", "recv-bytes", "close", "status", "udp-bind", "udp-send", "udp-recv", "resolve", "net-ifaces", "net-configure", "net-admin", "wifi", "wifi-scan", "wifi-heard", "wifi-join", "wifi-leave", "wifi-saved", "wifi-forget", "wifi-tally" };
+pub const command_names = [_][]const u8{ "connect", "listen", "accept-connection", "send", "recv", "recv-lines", "recv-bytes", "close", "status", "udp-bind", "udp-send", "udp-recv", "resolve", "net-ifaces", "net-configure", "net-admin", "net-resolver", "net-resolver-set", "wifi", "wifi-scan", "wifi-heard", "wifi-join", "wifi-leave", "wifi-saved", "wifi-forget", "wifi-tally" };

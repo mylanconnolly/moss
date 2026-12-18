@@ -4285,6 +4285,64 @@ emission; virtio config space must be read at aligned offsets; and severing
 an IRQ binding must also mask the line or a level-triggered device storms
 into the void.
 
+### Whose resolvers: a filtering resolver as a choice (as built, 2026-12-17)
+
+**What was there.** netsvc's resolvers were the settings file's
+`resolvers` list followed by every interface's (a lease's), asked in
+order, a silent one left alone for thirty seconds and the next asked.
+That order is a fallback: put Quad9 first and the lease's resolver
+behind it, and every time Quad9 was slow or unreachable the name was
+asked of the network's resolver instead, the filter's protection gone
+without a word.
+
+**Now.** The choice is one setting of the machine's (`resolver:` in
+`conf/app/net.msh`, `ResolverChoice` on the wire): `dhcp` (the
+interfaces' alone), `custom` (the settings' list alone), or a preset —
+`quad9` (9.9.9.9, 149.112.112.112, 2620:fe::fe, 2620:fe::9: the
+filtering, DNSSEC-validating service, not its unfiltered or ECS
+addresses) and `cloudflare-malware` (1.1.1.2, 1.0.0.2,
+2606:4700:4700::1112, 2606:4700:4700::1002). The presets are a table
+in `shared` (`resolver_presets`), with each one's DNS-over-TLS name and
+how it answers a blocked name, so the service, the commands and
+Settings read one list. A file with no `resolver` key is `auto`, the
+old order, so no existing setup changed. Every other choice is asked
+alone: `rebuildResolvers` puts only its addresses in the list, the
+walk to "the next resolver" stays inside it, and a lookup that none of
+them answers ends in `timeout`. The administrator changes it live
+(`resolver_set` on the control view, which only an administrator's
+session holds; `resolver_status` on any view), the cache is emptied
+with it, and the change is a log line naming every address now asked
+and that no other stands in. Settings' Network tab shows the choice to
+everyone and offers it to an administrator, writing it beside the
+interfaces (their Apply now keeps the file's other keys; it used to
+write `{ interfaces }` alone).
+
+**Blocked, not missing.** A lookup is `blocked` (a new `NetErr`) when
+the answer carries an extended DNS error (RFC 8914, an EDNS option the
+resolver can only send because every query already carries an OPT
+record) of Blocked, Censored, Filtered or Prohibited, or when every
+address in it is `0.0.0.0` or `::` — a sinkhole's answer, never an
+address anyone can use. Quad9's refusal is a plain NXDOMAIN and stays
+`nxdomain`: no client can tell it from a typo, and the browser's
+message for an NXDOMAIN with a filter chosen has to say "does not
+exist, or is blocked". `lib/dns.zig` reads and writes the option
+(`extendedError`, `appendEde`); dnsd answers a name under `blocked:`
+with NXDOMAIN and Blocked, as a filter would.
+
+**DNS over TLS.** netsvc's resolver speaks plain DNS on port 53; the
+private path is `dotd`, a forwarder with one upstream from its
+settings. A preset's DoT name is in the table for pointing `dotd` at
+it; making a preset choose `dotd` and its upstream together is owed.
+
+**The drill.** `dnsfilter`:
+the drill's dnsd blocks one name with an extended error and sinkholes
+another; `resolve` says `blocked` for both and `nxdomain` for a third.
+Then the script chooses Quad9 — on a NIC whose QEMU user network is
+`restrict=on`, so nothing is routed past the host and Quad9 is silent —
+and a name dnsd would have answered fails with `timeout` in 4.9 s:
+nothing else was asked. `custom [::1]` answers it again; `dhcp` asks
+the lease's (none, on a restricted network).
+
 ## GUI text editing and keyboard ownership
 
 Plain Tab belongs to the focused window: the GUI runtime traverses widgets,

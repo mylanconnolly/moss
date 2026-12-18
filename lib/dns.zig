@@ -298,6 +298,71 @@ pub fn buildResponse(out: []u8, id: u16, name: []const u8, qtype: Type, rcode: R
     return pos;
 }
 
+// ------------------------------------------------ extended errors (RFC 8914)
+
+/// The extended DNS error codes a filtering resolver answers with.
+pub const ede_blocked: u16 = 15;
+pub const ede_censored: u16 = 16;
+pub const ede_filtered: u16 = 17;
+pub const ede_prohibited: u16 = 18;
+
+/// The extended DNS error an answer carries in its OPT record (option
+/// 15: a 16-bit INFO-CODE, then text we do not read), or null.
+pub fn extendedError(resp: Response) ?u16 {
+    for (resp.others) |r| {
+        if (r.rtype != .opt) continue;
+        var d = r.data;
+        while (d.len >= 4) {
+            const code = get16(d[0..2]);
+            const len = get16(d[2..4]);
+            if (4 + @as(usize, len) > d.len) return null;
+            if (code == 15 and len >= 2) return get16(d[4..6]);
+            d = d[4 + len ..];
+        }
+    }
+    return null;
+}
+
+/// Was the name refused by the resolver's filter, by its own say: an
+/// extended error of Blocked, Censored, Filtered or Prohibited.
+pub fn filteredBy(resp: Response) bool {
+    const e = extendedError(resp) orelse return false;
+    return e == ede_blocked or e == ede_censored or e == ede_filtered or e == ede_prohibited;
+}
+
+/// Add an OPT record carrying an extended DNS error (`code` and `text`)
+/// to the message in out[0..len], as a server does: the new length.
+pub fn appendEde(out: []u8, len: usize, code: u16, text: []const u8) Error!usize {
+    const opt_len = 4 + 2 + text.len;
+    if (len < 12 or len + 11 + opt_len > out.len or opt_len > 0xffff) return error.TooLong;
+    var pos = len;
+    out[pos] = 0; // the root
+    put16(out[pos + 1 .. pos + 3], @intFromEnum(Type.opt));
+    put16(out[pos + 3 .. pos + 5], max_msg);
+    @memset(out[pos + 5 .. pos + 9], 0);
+    put16(out[pos + 9 .. pos + 11], @intCast(opt_len));
+    pos += 11;
+    put16(out[pos .. pos + 2], 15);
+    put16(out[pos + 2 .. pos + 4], @intCast(2 + text.len));
+    put16(out[pos + 4 .. pos + 6], code);
+    @memcpy(out[pos + 6 .. pos + 6 + text.len], text);
+    pos += opt_len;
+    put16(out[10..12], get16(out[10..12]) + 1);
+    return pos;
+}
+
+/// An answer of addresses that are all unspecified (0.0.0.0, ::): how a
+/// sinkholing filter says a name is blocked. Never a usable address.
+pub fn allUnspecified(words: []const [2]u64) bool {
+    if (words.len == 0) return false;
+    for (words) |w| {
+        const v4zero = w[0] == 0 and w[1] == 0x0000_ffff_0000_0000;
+        const v6zero = w[0] == 0 and w[1] == 0;
+        if (!v4zero and !v6zero) return false;
+    }
+    return true;
+}
+
 // ------------------------------------------------------------ utilities
 
 fn get16(b: []const u8) u16 {
@@ -413,4 +478,34 @@ test "dns: an authoritative answer round-trips, and says nxdomain" {
     const nx = try parse(a, buf[0..k]);
     try std.testing.expect(nx.rcode == .nxdomain);
     try std.testing.expectEqual(@as(usize, 0), nx.answers.len);
+}
+
+test "dns: an extended error rides an OPT record, and is read back" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [256]u8 = undefined;
+    const n = try buildResponse(&buf, 5, "bad.moss.test", .a, .nxdomain, &.{}, 0);
+    const plain = try parse(a, buf[0..n]);
+    try std.testing.expect(extendedError(plain) == null and !filteredBy(plain));
+    const m = try appendEde(&buf, n, ede_blocked, "a drill's filter");
+    const r = try parse(a, buf[0..m]);
+    try std.testing.expect(r.rcode == .nxdomain);
+    try std.testing.expectEqual(@as(?u16, 15), extendedError(r));
+    try std.testing.expect(filteredBy(r));
+    // An EDE that is not a filter's (Stale Answer, 3) is not "blocked".
+    _ = try buildResponse(&buf, 5, "bad.moss.test", .a, .nxdomain, &.{}, 0);
+    const k = try appendEde(&buf, n, 3, "");
+    try std.testing.expect(!filteredBy(try parse(a, buf[0..k])));
+    // A cut option is read as none, not past the record.
+    _ = try buildResponse(&buf, 5, "bad.moss.test", .a, .nxdomain, &.{}, 0);
+    _ = try appendEde(&buf, n, ede_blocked, "a drill's filter");
+    var bad = buf;
+    bad[n + 9] = 0;
+    bad[n + 10] = 9;
+    try std.testing.expect(extendedError(parse(a, bad[0 .. n + 11 + 9]) catch return) == null);
+    try std.testing.expect(allUnspecified(&.{.{ 0, 0x0000_ffff_0000_0000 }}));
+    try std.testing.expect(allUnspecified(&.{ .{ 0, 0 }, .{ 0, 0x0000_ffff_0000_0000 } }));
+    try std.testing.expect(!allUnspecified(&.{ .{ 0, 0 }, .{ 0, 0x0000_ffff_0a00_0001 } }));
+    try std.testing.expect(!allUnspecified(&.{}));
 }

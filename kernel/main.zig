@@ -298,6 +298,11 @@ export fn kmain(boot_arg: u64) noreturn {
             std.debug.panic("spawn boot-watch: {t}", .{e});
         };
     }
+    if (build_options.dnsfilter_test) {
+        _ = sched.spawn("boot-watch", dnsfilterTestWorker, 0, .{}) catch |e| {
+            std.debug.panic("spawn boot-watch: {t}", .{e});
+        };
+    }
     if (build_options.desktop_test) {
         _ = sched.spawn("boot-watch", desktopTestWorker, 0, .{}) catch |e| {
             std.debug.panic("spawn boot-watch: {t}", .{e});
@@ -1146,6 +1151,11 @@ fn fabsigTestWorker(_: u64) void {
 
 fn localeTestWorker(_: u64) void {
     systemDrill("locale");
+}
+
+/// The filtering resolver's drill: the machine's choice of resolvers.
+fn dnsfilterTestWorker(_: u64) void {
+    systemDrill("dnsfilter");
 }
 
 fn localeupdTestWorker(_: u64) void {

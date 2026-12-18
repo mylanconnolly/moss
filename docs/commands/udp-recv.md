@@ -4,7 +4,7 @@ Wait for the next datagram on a UDP socket.
 
 ```sig
 udp-recv [socket?: handle udp] (input?: handle udp)
-    -> ok { from: string, port: int, data: bytes } | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | error)
+    -> ok { from: string, port: int, data: bytes } | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | blocked | error)
 ```
 
 `udp-recv` waits, as long as it takes, for a datagram to arrive at the

@@ -4,7 +4,7 @@ Wait for bytes from a connection.
 
 ```sig
 recv [socket?: handle socket | handle tls, max?: int] (input?: handle socket | handle tls)
-    -> ok bytes | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | error)
+    -> ok bytes | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | blocked | error)
 ```
 
 `recv` waits until the peer has sent something and answers what is

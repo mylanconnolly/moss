@@ -121,6 +121,7 @@ pub fn netsvc(_: u64, chan_h: u64, node: u64) noreturn {
         conf.configureAtBoot(f);
     }
     util.logf("netsvc: {d} nic(s) up, resolving gateways", .{iface.n_ifaces});
+    if (conf.conf_choice != .auto) conf.logChoice("from the settings");
 
     // The clock: retransmission must run even when nobody calls and no
     // frame arrives — a client sleeping on its doorbell after a lost SYN
@@ -397,6 +398,8 @@ fn answer(r: usys.IpcResult) void {
             .wifi_leave => nreply(opWifiLeave(v)),
             .wifi_reload => nreply(opWifiReload(v)),
             .wifi_tally => nreply(opWifiTally(v)),
+            .resolver_status => nreply(conf.opResolverStatus(v)),
+            .resolver_set => nreply(conf.opResolverSet(v)),
         }
     }
 }

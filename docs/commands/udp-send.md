@@ -4,7 +4,7 @@ Send one datagram from a UDP socket.
 
 ```sig
 udp-send [socket: handle udp, addr: string, port: int, data: string | bytes]
-    -> ok int | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | error)
+    -> ok int | err (would_block | denied | refused | closed | bad | no_space | nxdomain | timeout | no_resolver | blocked | error)
 ```
 
 `udp-send` sends the data as one datagram and answers at once. Nothing

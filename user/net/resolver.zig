@@ -82,6 +82,9 @@ const Lookup = struct {
     nx: bool = false,
     /// The last resolver refused, or could not, answer.
     declined: bool = false,
+    /// The resolver refused the name by its filter: an extended DNS
+    /// error saying so, or an answer of only 0.0.0.0 / ::.
+    blocked: bool = false,
     resolver: usize = 0,
     tries: u32 = 0,
     sent_at: i64 = 0,
@@ -146,6 +149,13 @@ fn cacheFind(name: []const u8) ?*CacheEntry {
         if (std.ascii.eqlIgnoreCase(c.name[0..c.name_len], name)) return c;
     }
     return null;
+}
+
+/// Forget every answer: the resolvers changed, and an answer from the
+/// ones before must not outlive them (a name a filter refuses would
+/// otherwise resolve for as long as its TTL).
+pub fn cacheClear() void {
+    cache = @splat(.{});
 }
 
 fn cachePut(l: *const Lookup) void {
@@ -213,7 +223,7 @@ fn lookupOrder(l: *Lookup) void {
 
 fn lookupFinish(l: *Lookup) void {
     lookupOrder(l);
-    if (l.n == 0 and l.err == null) l.err = if (l.nx) .nxdomain else if (l.declined) .refused else if (l.got[0] or l.got[1]) .nxdomain else .timeout;
+    if (l.n == 0 and l.err == null) l.err = if (l.blocked) .blocked else if (l.nx) .nxdomain else if (l.declined) .refused else if (l.got[0] or l.got[1]) .nxdomain else .timeout;
     // One line per lookup: how long, from which resolver — a slow page
     // starts here more often than not.
     util.logf("netsvc: resolved {s}: {d} address(es){s}{s} in {d} ms from resolver {d}", .{ l.nameSlice(), l.n, if (l.err != null) " " else "", if (l.err) |e| @tagName(e) else "", nowMs() - l.started_ms, l.resolver });
@@ -236,9 +246,19 @@ pub fn dnsInput(src: addr.Addr, sport: u16, msg: []const u8) void {
         if (!addr.eq(src, resolvers[l.resolver])) continue;
         const k: usize = if (r.id == l.ids[0] and !l.got[0]) 0 else if (r.id == l.ids[1] and !l.got[1]) 1 else continue;
         if (!std.ascii.eqlIgnoreCase(r.qname, l.nameSlice())) return; // not our question
+        // A filter's refusal, said in the answer: whatever the rcode,
+        // the name is blocked, not missing (RFC 8914).
+        if (dns.filteredBy(r)) l.blocked = true;
         switch (r.rcode) {
             .ok => {
                 const found = dns.addressesFor(a, msg, r, l.nameSlice()) catch return;
+                // A sinkhole's answer: 0.0.0.0 or ::, no address at all.
+                if (dns.allUnspecified(found.words)) {
+                    l.blocked = true;
+                    l.got[k] = true;
+                    if (l.got[0] and l.got[1]) lookupFinish(l);
+                    return;
+                }
                 for (found.words) |w| {
                     if (l.n_by_family[k] == shared.resolve_max) break;
                     l.by_family[k][l.n_by_family[k]] = w;
