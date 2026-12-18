@@ -3588,11 +3588,21 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
             selectors.match_host = null;
             if (scoped and sheet.origin != .user_agent) {
                 if (selectors.isSlotted(rule.selector)) {
-                    const slot = doc.assignedSlot(id) orelse continue;
-                    const slot_tree = tree[slot];
-                    if (slot_tree == dom.document_id or !sheetStyles(&sheet, slot_tree)) continue;
-                    selectors.match_host = doc.get(slot_tree).shadow;
-                    if (!selectors.matchesSlotted(doc, id, slot, rule.selector)) continue;
+                    // The slots it is assigned to after flattening (CSS
+                    // Scoping §3.3, "find flattened slotables"): its own,
+                    // then the slot that slot is in turn assigned to — a
+                    // component that passes its children through its own
+                    // slot into an inner component's. Reddit's gallery
+                    // does, and the inner carousel's `::slotted()` grid
+                    // missed the slides (2026-12-17).
+                    var slot_at = doc.assignedSlot(id);
+                    const hit = while (slot_at) |slot| : (slot_at = doc.assignedSlot(slot)) {
+                        const slot_tree = if (scoped) tree[slot] else dom.document_id;
+                        if (slot_tree == dom.document_id or !sheetStyles(&sheet, slot_tree)) continue;
+                        selectors.match_host = doc.get(slot_tree).shadow;
+                        if (selectors.matchesSlotted(doc, id, slot, rule.selector)) break true;
+                    } else false;
+                    if (!hit) continue;
                     inner = true;
                 } else if (selectors.isHostSubject(rule.selector)) {
                     const root = doc.get(id).shadow orelse continue;
@@ -5761,6 +5771,34 @@ test "style: custom properties cascade, inherit and substitute" {
     // Custom properties inherit; the nearer declaration wins.
     const z = styles.get(ps[2]);
     try std.testing.expect(z.color.r == 255 and z.color.g == 0);
+}
+
+test "style: ::slotted() matches what is assigned after flattening, through a slot passed on" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: Env = .{ .width = 1000, .height = 800, .dark = false };
+    // An outer component passes its children through its own slot into
+    // an inner component's slot; the inner tree's `::slotted()` rule
+    // styles them (CSS Scoping §3.3: "assigned, after flattening").
+    const doc = try html.parse(a,
+        \\<!DOCTYPE html><div id=outer><template shadowrootmode=open><x-inner><template shadowrootmode=open><style>::slotted(:not([slot])) { display: grid; color: rgb(1, 2, 3) } ::slotted([slot]) { color: rgb(4, 5, 6) }</style><slot></slot><slot name=n></slot></template><slot></slot><b slot=n>own</b></x-inner></template><p id=slide>s</p></div>
+    , .{});
+    const sheets = try collectDocumentSheets(a, doc, env);
+    const styles = try compute(a, doc, sheets, env);
+    var p_id: NodeId = 0;
+    var b_id: NodeId = 0;
+    var w = doc.flatWalk(dom.document_id);
+    while (w.next()) |id| {
+        if (doc.isHtml(id, "p")) p_id = id;
+        if (doc.isHtml(id, "b")) b_id = id;
+    }
+    try std.testing.expect(p_id != 0 and b_id != 0);
+    const p = styles.get(p_id);
+    try std.testing.expectEqual(Display.grid, p.display);
+    try std.testing.expect(p.color.r == 1 and p.color.g == 2 and p.color.b == 3);
+    // The inner host's own child, assigned directly, as before.
+    try std.testing.expect(styles.get(b_id).color.r == 4);
 }
 
 test "style: an element's custom properties see each other whatever rule set them, and a cycle is invalid" {
