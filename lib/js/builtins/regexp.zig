@@ -342,6 +342,8 @@ fn setLastIndex(vm: *Vm, o: *Object, v: u64) Error!void {
 
 /// RegExpBuiltinExec (§22.2.7.2).
 pub fn builtinExec(vm: *Vm, o: *Object, s: *String) Error!Value {
+    const pg = @import("../profile.zig").enter(vm.heap.prof, "regexp exec", true);
+    defer pg.leave();
     const d = o.internal(RegExpData);
     const prog = d.prog.?;
     var last_index = try getLastIndex(vm, o);

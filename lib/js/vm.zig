@@ -23,6 +23,7 @@ const interp = @import("interp.zig");
 const realm = @import("realm.zig");
 const builtins = @import("builtins.zig");
 const module = @import("module.zig");
+pub const profile = @import("profile.zig");
 pub const Cell = heap.Cell;
 pub const Heap = heap.Heap;
 pub const Value = value.Value;
@@ -723,7 +724,9 @@ pub const Vm = struct {
     }
 
     pub fn throwError(vm: *Vm, kind: ErrorKind, msg: []const u8) Error {
-        const e = vm.newError(kind, msg) catch |err| switch (err) {
+        const pg = profile.enter(vm.heap.prof, "throw (an engine error)", false);
+        defer pg.leave();
+        const e =vm.newError(kind, msg) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => unreachable,
         };
@@ -899,6 +902,8 @@ pub const Vm = struct {
 
     /// StringToNumber (§7.1.4.1.1).
     pub fn stringToNumber(vm: *Vm, s: *String) Error!f64 {
+        const pg = profile.enter(vm.heap.prof, "string to number", false);
+        defer pg.leave();
         const flat = try vm.strings.flatten(s);
         var buf: [64]u8 = undefined;
         var a = std.heap.stackFallback(256, vm.meta);
@@ -912,6 +917,8 @@ pub const Vm = struct {
     /// ToString (§7.1.17) to a string cell.
     pub fn toString(vm: *Vm, v: Value) Error!*String {
         if (v.isString()) return asString(v);
+        const pg = profile.enter(vm.heap.prof, "number to string", false);
+        defer pg.leave();
         if (v.isInt()) {
             var buf: [16]u8 = undefined;
             const s = std.fmt.bufPrint(&buf, "{d}", .{v.asInt()}) catch unreachable;
@@ -1270,6 +1277,8 @@ pub const Vm = struct {
 
     /// A JS function object from code.
     pub fn newFunction(vm: *Vm, code: *Code, env: ?*Env, home: Value) Error!*Object {
+        const pg = profile.enter(vm.heap.prof, "closure creation", false);
+        defer pg.leave();
         const d = code.data;
         const proto = switch (d.kind) {
             .generator => vm.intrinsics.generator_function_prototype,
@@ -1425,6 +1434,8 @@ pub const Vm = struct {
                 if (own.attrs.accessor) {
                     const acc = own.val.asCell().as(Accessor);
                     if (acc.get.isUndefined()) return Value.undefined_;
+                    const pg = profile.enter(vm.heap.prof, "getter call", false);
+                    defer pg.leave();
                     return vm.call(acc.get, receiver, &.{});
                 }
                 return own.val;
@@ -1580,6 +1591,8 @@ pub const Vm = struct {
     /// [[DefineOwnProperty]] (§10.1.6) — ValidateAndApplyPropertyDescriptor,
     /// with array `length` and index semantics (§10.4.2.1).
     pub fn defineOwnProperty(vm: *Vm, o: *Object, key: Key, desc: Descriptor, throw: bool) Error!bool {
+        const pg = profile.enter(vm.heap.prof, "property define", false);
+        defer pg.leave();
         const ok = try vm.defineOwnPropertyInner(o, key, desc);
         if (!ok and throw) return vm.throwTypeErrorFmt("Cannot redefine property: {s}", .{vm.keyDebug(key)});
         return ok;
@@ -2044,6 +2057,8 @@ pub const Vm = struct {
 
     /// Run the pending promise jobs (stage c).
     pub fn runJobs(vm: *Vm) Error!void {
+        const pg = profile.enter(vm.heap.prof, "microtasks", false);
+        defer pg.leave();
         while (true) {
             while (vm.jobs.items.len > 0) {
                 const j = vm.jobs.orderedRemove(0);

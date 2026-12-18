@@ -19,6 +19,7 @@ const compiler = @import("compiler.zig");
 const realm = @import("realm.zig");
 const heap = @import("heap.zig");
 const modules = @import("module.zig");
+const profile = @import("profile.zig");
 const Vm = vmod.Vm;
 const Value = vmod.Value;
 const Error = vmod.Error;
@@ -42,6 +43,13 @@ const max_native_depth = 200;
 
 /// `JS_TRACE=1`: print every instruction executed (debugging).
 pub var trace_enabled = false;
+/// A host build's profiler counts the inline caches' runs (`JS_PROFILE_ICS`
+/// and its kin): every instruction goes through the loop's top, as the
+/// trace does, which costs the interpreter a third of its speed while
+/// on and nothing while off (the same branch the trace already had).
+pub var count_ics = false;
+/// Either of those: each threaded handler falls back to the loop's top.
+pub var slow_dispatch = false;
 
 /// Run a script's (or eval's) top-level code.
 pub fn runScript(vm: *Vm, code: *Code, this: Value, env: ?*Env, func: ?*Object, new_target: Value) Error!Value {
@@ -65,6 +73,26 @@ pub fn callValueRooted(vm: *Vm, f: Value, this: Value, args: []const Value) Erro
     return run(vm);
 }
 
+/// A native function's call (or construct): the depth count, the
+/// current native, its realm, and what the host queued meanwhile. The
+/// callers enter the profiler's category for it, when one runs, around
+/// a call of their own (a guard here cost every native call a branch).
+inline fn callNative(vm: *Vm, o: *Object, fd: *FunctionData, n: vmod.NativeFn, this: Value, args: []const Value, new_target: Value) Error!Value {
+    if (vm.depth > max_native_depth) return vm.throwRangeError("Maximum call stack size exceeded");
+    vm.depth += 1;
+    defer vm.depth -= 1;
+    const saved_native = vm.current_native;
+    vm.current_native = o;
+    defer vm.current_native = saved_native;
+    // A native runs in its realm too (what it makes gets that realm's
+    // prototypes).
+    const caller_realm = vm.realm;
+    if (fd.realm) |r| vm.switchRealm(r);
+    defer vm.switchRealm(caller_realm);
+    const rbase = vm.reaction_count;
+    return afterNative(vm, rbase, n(vm, this, args, new_target));
+}
+
 /// Call any callable with arguments from Zig.
 pub fn callValue(vm: *Vm, f: Value, this: Value, args: []const Value) Error!Value {
     const o = asObject(f);
@@ -72,19 +100,12 @@ pub fn callValue(vm: *Vm, f: Value, this: Value, args: []const Value) Error!Valu
         .function => {
             const fd = o.internal(FunctionData);
             if (fd.native) |n| {
-                if (vm.depth > max_native_depth) return vm.throwRangeError("Maximum call stack size exceeded");
-                vm.depth += 1;
-                defer vm.depth -= 1;
-                const saved_native = vm.current_native;
-                vm.current_native = o;
-                defer vm.current_native = saved_native;
-                // A native runs in its realm too (what it makes gets
-                // that realm's prototypes).
-                const caller_realm = vm.realm;
-                if (fd.realm) |r| vm.switchRealm(r);
-                defer vm.switchRealm(caller_realm);
-                const rbase = vm.reaction_count;
-                return afterNative(vm, rbase, n(vm, this, args, Value.undefined_));
+                if (vm.heap.prof) |p| {
+                    const g = p.enterNative(vm, @intFromPtr(n), o);
+                    defer g.leave();
+                    return callNative(vm, o, fd, n, this, args, Value.undefined_);
+                }
+                return callNative(vm, o, fd, n, this, args, Value.undefined_);
             }
             if (fd.is_class_constructor) return vm.throwTypeError("Class constructor cannot be invoked without 'new'");
             const code = fd.code.?;
@@ -128,17 +149,12 @@ pub fn constructValue(vm: *Vm, f: Value, args: []const Value, new_target: Value)
         .function => {
             const fd = o.internal(FunctionData);
             if (fd.native) |n| {
-                if (vm.depth > max_native_depth) return vm.throwRangeError("Maximum call stack size exceeded");
-                vm.depth += 1;
-                defer vm.depth -= 1;
-                const saved_native = vm.current_native;
-                vm.current_native = o;
-                defer vm.current_native = saved_native;
-                const caller_realm = vm.realm;
-                if (fd.realm) |r| vm.switchRealm(r);
-                defer vm.switchRealm(caller_realm);
-                const rbase = vm.reaction_count;
-                return afterNative(vm, rbase, n(vm, Value.undefined_, args, new_target));
+                if (vm.heap.prof) |p| {
+                    const g = p.enterNative(vm, @intFromPtr(n), o);
+                    defer g.leave();
+                    return callNative(vm, o, fd, n, Value.undefined_, args, new_target);
+                }
+                return callNative(vm, o, fd, n, Value.undefined_, args, new_target);
             }
             const code = fd.code.?;
             const base = try placeArgs(vm, args);
@@ -330,6 +346,8 @@ fn initializeInstanceElements(vm: *Vm, o: *Object, f: *Object) Error!void {
 /// chain (the enclosing classes' private names come from the chain too).
 pub fn ensureCompiled(vm: *Vm, code: *Code, func: ?*Object) Error!void {
     if (!code.data.lazy) return;
+    const pg = profile.enter(vm.heap.prof, "lazy compile", true);
+    defer pg.leave();
     const env: ?*Env = if (func) |f| f.internal(FunctionData).env else null;
     var privates: std.ArrayList([]const u8) = .empty;
     defer {
@@ -351,6 +369,7 @@ pub fn ensureCompiled(vm: *Vm, code: *Code, func: ?*Object) Error!void {
 /// Push a frame for `code`: the register window is above the
 /// current stack top; parameters are copied from the arguments.
 fn pushFrame(vm: *Vm, code: *Code, func: ?*Object, this: Value, new_target: Value, env: ?*Env, args_base: u32, argc: u32, ret_dst: u16, is_construct: bool, entry: bool, saved_sp: ?u32) Error!void {
+    profile.poll(vm.heap.prof, vm);
     if (code.data.lazy) try ensureCompiled(vm, code, func);
     const d = code.data;
     const base: u32 = @max(vm.sp(), args_base + argc);
@@ -402,6 +421,9 @@ pub fn run(vm: *Vm) Error!Value {
     var code = frame.code.data;
     var regs: [*]Value = vm.stack.ptr + frame.base;
     var pc: u32 = frame.pc;
+    // The profiler's categories below this run are not its frames'.
+    const g_js = profile.enterJs(vm.heap.prof);
+    defer g_js.leave();
     while (true) {
         const result = step(vm, &frame, &code, &regs, &pc, entry_depth) catch |e| switch (e) {
             error.Exception => {
@@ -435,6 +457,24 @@ pub fn run(vm: *Vm) Error!Value {
     }
 }
 
+/// What a host build's loop does at its top when `slow_dispatch` sends
+/// every instruction there: print it, count it for the profiler.
+fn slowTop(vm: *Vm, insn: Insn, frame: *Frame, code: *bytecode.CodeData, pc: u32) void {
+    if (trace_enabled) std.debug.print("[{d}] pc={d} {s} {d} {d} {d} base={d} nregs={d}\n", .{ vm.frames.items.len, pc, insn.op.name(), insn.a, insn.b, insn.c, frame.base, code.nregs });
+    if (count_ics) if (vm.heap.prof) |p| {
+        const k: ?profile.IcKind = switch (insn.op) {
+            .getprop => .get_prop,
+            .setprop => .set_prop,
+            .getelem => .get_elem,
+            .setelem => .set_elem,
+            .getglobal => .global,
+            .call => .call,
+            else => null,
+        };
+        if (k) |kk| p.icRun(kk);
+    };
+}
+
 /// The dispatch loop proper; returns when an entry frame returns.
 fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Value, pc_p: *u32, entry_depth: usize) Error!?Value {
     var frame = frame_p.*;
@@ -449,75 +489,75 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
     }
     while (true) {
         var insn = code.insns[pc];
-        if (comptime builtin.os.tag != .freestanding) if (trace_enabled) std.debug.print("[{d}] pc={d} {s} {d} {d} {d} base={d} nregs={d}\n", .{ vm.frames.items.len, pc, insn.op.name(), insn.a, insn.b, insn.c, frame.base, code.nregs });
+        if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) slowTop(vm, insn, frame, code, pc);
         pc += 1;
         // Where the frame's pc is needed (calls, errors), it is stored.
         sw: switch (insn.op) {
             .nop, .debugger => {
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .mov => {
                 regs[insn.a] = regs[insn.b];
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .ldc => {
                 regs[insn.a] = code.consts[insn.bc()];
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .ldint => {
                 regs[insn.a] = Value.fromInt(@bitCast(insn.bc()));
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .ldundef => {
                 regs[insn.a] = Value.undefined_;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .ldnull => {
                 regs[insn.a] = Value.null_;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .ldtrue => {
                 regs[insn.a] = Value.true_;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .ldfalse => {
                 regs[insn.a] = Value.false_;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .ldempty => {
                 regs[insn.a] = Value.empty;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .ldgthis => {
                 regs[insn.a] = vm.global.asValue();
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -528,7 +568,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     return vm.throwReferenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
                 }
                 regs[insn.a] = frame.this;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -539,28 +579,28 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     return vm.throwReferenceError("Super constructor may only be called once");
                 }
                 frame.this = regs[insn.a];
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .ldnewtarget => {
                 regs[insn.a] = frame.new_target;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .ldfunc => {
                 regs[insn.a] = if (frame.func) |f| f.asValue() else Value.undefined_;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .ldhome => {
                 regs[insn.a] = if (frame.func) |f| f.internal(FunctionData).home_object else Value.undefined_;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -579,7 +619,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     frame.pc = pc;
                     regs[insn.a] = try vm.add(a, b);
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -596,7 +636,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     frame.pc = pc;
                     regs[insn.a] = try vm.arith(.sub, a, b);
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -610,7 +650,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     frame.pc = pc;
                     regs[insn.a] = try vm.arith(.mul, a, b);
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -624,7 +664,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     frame.pc = pc;
                     regs[insn.a] = try vm.arith(.div, a, b);
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -638,7 +678,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     frame.pc = pc;
                     regs[insn.a] = try vm.arith(.mod, a, b);
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -646,7 +686,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .exp => {
                 frame.pc = pc;
                 regs[insn.a] = try vm.arith(.exp, regs[insn.b], regs[insn.c]);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -676,7 +716,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                         else => .bxor,
                     }, a, b);
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -708,7 +748,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                         },
                     });
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -724,7 +764,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     frame.pc = pc;
                     regs[insn.a] = Value.fromBool(try vm.isLooselyEqual(a, b));
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -740,21 +780,21 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     frame.pc = pc;
                     regs[insn.a] = Value.fromBool(!try vm.isLooselyEqual(a, b));
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .seq => {
                 regs[insn.a] = Value.fromBool(vm.isStrictlyEqual(regs[insn.b], regs[insn.c]));
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .sne => {
                 regs[insn.a] = Value.fromBool(!vm.isStrictlyEqual(regs[insn.b], regs[insn.c]));
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -765,7 +805,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 if (!target.isObject()) return vm.throwTypeError("Cannot use 'in' operator to search for a key in a non-object");
                 const key = try vm.toPropertyKey(regs[insn.b]);
                 regs[insn.a] = Value.fromBool(try vm.hasProperty(asObject(target), key));
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -773,7 +813,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .instanceof => {
                 frame.pc = pc;
                 regs[insn.a] = Value.fromBool(try vm.instanceOf(regs[insn.b], regs[insn.c]));
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -781,7 +821,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .neg => {
                 frame.pc = pc;
                 regs[insn.a] = try vm.negate(regs[insn.b]);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -794,7 +834,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     frame.pc = pc;
                     regs[insn.a] = Value.fromF64(try vm.toNumber(v));
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -807,7 +847,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     frame.pc = pc;
                     regs[insn.a] = try vm.toNumeric(v);
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -815,21 +855,21 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .bnot => {
                 frame.pc = pc;
                 regs[insn.a] = try vm.bitNot(regs[insn.b]);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .not => {
                 regs[insn.a] = Value.fromBool(!vm.toBoolean(regs[insn.b]));
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .typeof => {
                 regs[insn.a] = strValue(vm.typeOf(regs[insn.b]));
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -847,7 +887,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     const one = if (n.isBigInt()) try realm.bigintFromI64(vm, 1) else Value.fromInt(1);
                     regs[insn.a] = try vm.arith(if (insn.op == .inc) .add else .sub, n, one);
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -860,7 +900,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     frame.pc = pc;
                     regs[insn.a] = strValue(try vm.toString(v));
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -871,7 +911,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     frame.pc = pc;
                     regs[insn.a] = try keyValue(vm, try vm.toPropertyKey(v));
                 } else regs[insn.a] = v;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -879,7 +919,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .toobject => {
                 frame.pc = pc;
                 regs[insn.a] = (try vm.toObject(regs[insn.b])).asValue();
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -894,79 +934,80 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     vm.safePoint();
                     frame.pc = pc;
                     try vm.tick();
+                    profile.poll(vm.heap.prof, vm);
                 }
                 pc = target;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .jt => {
                 if (vm.toBoolean(regs[insn.a])) pc = insn.bc();
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .isnullish => {
                 regs[insn.a] = Value.fromBool(regs[insn.b].isNullish());
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .isnnullish => {
                 regs[insn.a] = Value.fromBool(!regs[insn.b].isNullish());
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .jf => {
                 if (!vm.toBoolean(regs[insn.a])) pc = insn.bc();
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .jundef => {
                 if (regs[insn.a].isUndefined()) pc = insn.bc();
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .jnundef => {
                 if (!regs[insn.a].isUndefined()) pc = insn.bc();
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .jnullish => {
                 if (regs[insn.a].isNullish()) pc = insn.bc();
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .jnnullish => {
                 if (!regs[insn.a].isNullish()) pc = insn.bc();
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .jempty => {
                 if (regs[insn.a].isEmpty()) pc = insn.bc();
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .jnempty => {
                 if (!regs[insn.a].isEmpty()) pc = insn.bc();
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -983,14 +1024,14 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                             const ho: *Object = @ptrCast(@alignCast(h));
                             if (@as(*anyopaque, @ptrCast(ho.shape)) == m.holder_shape2) {
                                 regs[insn.a] = ho.slot(m.slot2).*;
-                                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                                 insn = code.insns[pc];
                                 pc += 1;
                                 continue :sw insn.op;
                             }
                         } else {
                             regs[insn.a] = o.slot(m.slot2).*;
-                            if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                            if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                             insn = code.insns[pc];
                             pc += 1;
                             continue :sw insn.op;
@@ -1001,14 +1042,14 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                             const ho: *Object = @ptrCast(@alignCast(h));
                             if (@as(*anyopaque, @ptrCast(ho.shape)) == site.ic.holder_shape) {
                                 regs[insn.a] = ho.slot(site.ic.slot).*;
-                                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                                 insn = code.insns[pc];
                                 pc += 1;
                                 continue :sw insn.op;
                             }
                         } else {
                             regs[insn.a] = o.slot(site.ic.slot).*;
-                            if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                            if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                             insn = code.insns[pc];
                             pc += 1;
                             continue :sw insn.op;
@@ -1017,7 +1058,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 }
                 frame.pc = pc;
                 regs[insn.a] = try getPropSlow(vm, obj, site);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1041,7 +1082,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                                 o.shape = child;
                                 vm.heap.writeBarrier(&o.header, v);
                                 o.slot(site.ic.slot).* = v;
-                                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                                 insn = code.insns[pc];
                                 pc += 1;
                                 continue :sw insn.op;
@@ -1049,7 +1090,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                         } else {
                             vm.heap.writeBarrier(&o.header, v);
                             o.slot(site.ic.slot).* = v;
-                            if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                            if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                             insn = code.insns[pc];
                             pc += 1;
                             continue :sw insn.op;
@@ -1058,7 +1099,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 }
                 frame.pc = pc;
                 try setPropSlow(vm, obj, site, v, code.strict);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1073,7 +1114,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                         const v = e.items()[@intCast(i)];
                         if (!v.isEmpty()) {
                             regs[insn.a] = v;
-                            if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                            if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                             insn = code.insns[pc];
                             pc += 1;
                             continue :sw insn.op;
@@ -1082,7 +1123,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 }
                 frame.pc = pc;
                 regs[insn.a] = try getElem(vm, obj, key);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1104,7 +1145,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                                 vm.heap.writeBarrier(&o.header, v);
                                 e.items()[ui] = v;
                                 if (ui >= e.len) e.len = ui + 1;
-                                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                                 insn = code.insns[pc];
                                 pc += 1;
                                 continue :sw insn.op;
@@ -1123,7 +1164,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                             vm.heap.writeBarrier(&o.header, v);
                             e.items()[ui] = v;
                             e.len = ui + 1;
-                            if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                            if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                             insn = code.insns[pc];
                             pc += 1;
                             continue :sw insn.op;
@@ -1132,7 +1173,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 }
                 frame.pc = pc;
                 try setElem(vm, obj, key, v, code.strict);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1146,7 +1187,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const ok = try vm.deleteProperty(o, key);
                 if (!ok and code.strict) return vm.throwTypeErrorFmt("Cannot delete property '{s}'", .{vm.keyDebug(key)});
                 regs[insn.a] = Value.fromBool(ok);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1160,7 +1201,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const proto = try vm.getPrototypeOf(asObject(home));
                 if (!proto.isObject()) return vm.throwTypeError("Cannot read properties of null (super)");
                 regs[insn.a] = try vm.get(asObject(proto), key, this);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1175,7 +1216,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 if (!proto.isObject()) return vm.throwTypeError("Cannot set properties of null (super)");
                 const ok = try vm.set(asObject(proto), key, regs[insn.c], this);
                 if (!ok and code.strict) return vm.throwTypeError("Cannot assign to read only property (super)");
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1187,7 +1228,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const v = regs[insn.c];
                 try nameAnonymous(vm, v, .{ .atom = site.key }, null);
                 _ = try vm.createDataProperty(o, .{ .atom = site.key }, v);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1199,7 +1240,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const v = regs[insn.c];
                 try nameAnonymous(vm, v, key, null);
                 _ = try vm.createDataProperty(o, key, v);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1208,7 +1249,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 frame.pc = pc;
                 const v = regs[insn.b];
                 if (v.isObject() or v.isNull()) _ = try vm.objects.setProto(asObject(regs[insn.a]), v);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1224,7 +1265,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 asObject(f).internal(FunctionData).home_object = o.asValue();
                 const desc: Vm.Descriptor = if (is_get) .{ .get = f, .enumerable = enumerable, .configurable = true } else .{ .set = f, .enumerable = enumerable, .configurable = true };
                 _ = try vm.defineOwnProperty(o, key, desc, true);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1237,14 +1278,14 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 try nameAnonymous(vm, f, key, null);
                 asObject(f).internal(FunctionData).home_object = o.asValue();
                 _ = try vm.defineOwnProperty(o, key, .{ .value = f, .writable = true, .enumerable = insn.op == .defmethod, .configurable = true }, true);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .sethome => {
                 asObject(regs[insn.a]).internal(FunctionData).home_object = regs[insn.b];
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1253,7 +1294,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 frame.pc = pc;
                 const excluded: ?*Object = if (insn.c == 0xffff) null else asObject(regs[insn.c]);
                 try vm.copyDataProperties(asObject(regs[insn.a]), regs[insn.b], excluded);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1261,7 +1302,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .getpriv => {
                 frame.pc = pc;
                 regs[insn.a] = try getPrivate(vm, regs[insn.b], regs[insn.c]);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1269,7 +1310,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .setpriv => {
                 frame.pc = pc;
                 try setPrivate(vm, regs[insn.a], regs[insn.b], regs[insn.c]);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1279,7 +1320,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const target = regs[insn.c];
                 if (!target.isObject()) return vm.throwTypeError("Cannot use 'in' operator to search for a private field in a non-object");
                 regs[insn.a] = Value.fromBool((try vm.objects.getOwn(asObject(target), .{ .symbol = Vm.asSymbol(regs[insn.b]) })) != null);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1297,7 +1338,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     _ = try vm.objects.defineOwn(o, .{ .symbol = sym }, regs[insn.c], .{ .writable = insn.op == .defpriv, .enumerable = false, .configurable = false });
                     o.extensible = false;
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1310,7 +1351,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 // fill the region between the safe points it never reached.
                 vm.safePoint();
                 regs[insn.a] = (try vm.newObject()).asValue();
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1321,14 +1362,14 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 // fill the region between the safe points it never reached.
                 vm.safePoint();
                 regs[insn.a] = (try vm.newArray(0)).asValue();
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .arrpush => {
                 try vm.arrayPush(asObject(regs[insn.a]), regs[insn.b]);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1338,7 +1379,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const arr = asObject(regs[insn.a]);
                 var rec = try vm.getIterator(regs[insn.b]);
                 while (try vm.iteratorStepValue(&rec)) |v| try vm.arrayPush(arr, v);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1346,7 +1387,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .regexp => {
                 frame.pc = pc;
                 regs[insn.a] = try realm.newRegExp(vm, code.consts[insn.b], code.consts[insn.c]);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1355,7 +1396,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const site = &code.templates[insn.bc()];
                 if (site.cached.isUndefined()) site.cached = try templateObject(vm, site);
                 regs[insn.a] = site.cached;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1368,7 +1409,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 frame.pc = pc;
                 const f = try vm.newFunction(code.functions[insn.bc()], frame.env, Value.undefined_);
                 regs[insn.a] = f.asValue();
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1380,14 +1421,14 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 vm.safePoint();
                 frame.pc = pc;
                 regs[insn.a] = try makeClass(vm, regs[insn.b], code.functions[insn.c], frame.env);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .setfields => {
                 asObject(regs[insn.a]).internal(FunctionData).fields = regs[insn.b];
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1395,7 +1436,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .bigint => {
                 frame.pc = pc;
                 regs[insn.a] = try realm.bigintFromLiteral(vm, asString(code.consts[insn.bc()]));
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1405,7 +1446,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const sym = try vm.newSymbol(desc);
                 sym.private = true;
                 regs[insn.a] = Value.fromCell(&sym.header);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1427,14 +1468,14 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                         code = callee.data;
                         regs = vm.stack.ptr + frame.base;
                         pc = 0;
-                        if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                        if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                         insn = code.insns[pc];
                         pc += 1;
                         continue :sw insn.op;
                     };
                 }
                 regs[insn.a] = try callSlow(vm, f, regs[insn.b + 1], vm.stack[args_base .. args_base + argc], pc);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1457,14 +1498,14 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                         code = callee.data;
                         regs = vm.stack.ptr + frame.base;
                         pc = 0;
-                        if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                        if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                         insn = code.insns[pc];
                         pc += 1;
                         continue :sw insn.op;
                     };
                 }
                 regs[insn.a] = try callSlow(vm, f, regs[insn.b + 1], vm.stack[base .. base + n], pc);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1485,14 +1526,14 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                         code = callee.data;
                         regs = vm.stack.ptr + frame.base;
                         pc = 0;
-                        if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                        if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                         insn = code.insns[pc];
                         pc += 1;
                         continue :sw insn.op;
                     }
                 }
                 regs[insn.a] = try vm.construct(f, vm.stack[args_base .. args_base + argc], f);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1507,7 +1548,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 if (n > 0) @memcpy(vm.stack[base .. base + n], arr.elements.?.items()[0..n]);
                 if (!vm.isConstructor(f)) return vm.throwTypeError("is not a constructor");
                 regs[insn.a] = try vm.construct(f, vm.stack[base .. base + n], f);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1538,7 +1579,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 frame = currentFrame(vm);
                 regs = vm.stack.ptr + frame.base;
                 regs[insn.a] = result;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1569,7 +1610,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 pc = frame.pc;
                 regs[done.ret_dst] = v;
                 vm.safePoint();
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1579,14 +1620,14 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .pushenv => {
                 const info = code.scopes[insn.bc()];
                 frame.env = try newEnv(vm, info, frame.env, frame.code);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .popenv => {
                 frame.env = frame.env.?.parent;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1596,7 +1637,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const ne = try newEnv(vm, e.info, e.parent, e.owner);
                 @memcpy(ne.slots(), e.slots());
                 frame.env = ne;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1607,14 +1648,14 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const e = try newEnv(vm, &realm.with_scope_info, frame.env, null);
                 e.extra = &o.header;
                 frame.env = e;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .getenv => {
                 regs[insn.a] = frame.env.?.up(insn.b).slots()[insn.c];
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1627,7 +1668,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     return throwTdz(vm, e.info.names[insn.c]);
                 }
                 regs[insn.a] = v;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1636,7 +1677,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const e = frame.env.?.up(insn.b);
                 vm.heap.writeBarrier(e.cell(), regs[insn.a]);
                 e.slots()[insn.c] = regs[insn.a];
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1649,7 +1690,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 }
                 vm.heap.writeBarrier(e.cell(), regs[insn.a]);
                 e.slots()[insn.c] = regs[insn.a];
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1668,14 +1709,14 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const site = &code.globals[insn.bc()];
                 if (site.ic.shape == @as(*anyopaque, @ptrCast(vm.global.shape)) and site.ic.holder == @as(?*anyopaque, @ptrFromInt(vm.global_lex_epoch))) {
                     regs[insn.a] = vm.global.slot(site.ic.slot).*;
-                    if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                    if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                     insn = code.insns[pc];
                     pc += 1;
                     continue :sw insn.op;
                 }
                 frame.pc = pc;
                 regs[insn.a] = try getGlobal(vm, site, false);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1683,7 +1724,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .typeofglobal => {
                 frame.pc = pc;
                 regs[insn.a] = strValue(vm.typeOf(try getGlobal(vm, &code.globals[insn.bc()], true)));
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1691,7 +1732,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .setglobal, .setglobalstrict => {
                 frame.pc = pc;
                 try setGlobal(vm, &code.globals[insn.bc()], regs[insn.a], insn.op == .setglobalstrict);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1699,7 +1740,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .getname => {
                 frame.pc = pc;
                 regs[insn.a] = (try getName(vm, frame, asString(code.consts[insn.bc()]), false)).v;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1709,7 +1750,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const r = try getName(vm, frame, asString(code.consts[insn.bc()]), false);
                 regs[insn.a] = r.v;
                 regs[insn.a + 1] = r.this;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1717,7 +1758,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .typeofname => {
                 frame.pc = pc;
                 regs[insn.a] = strValue(vm.typeOf((try getName(vm, frame, asString(code.consts[insn.bc()]), true)).v));
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1725,7 +1766,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .setname => {
                 frame.pc = pc;
                 try setName(vm, frame, asString(code.consts[insn.bc()]), regs[insn.a], code.strict);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1733,7 +1774,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .initname => {
                 frame.pc = pc;
                 try initName(vm, frame, asString(code.consts[insn.bc()]), regs[insn.a]);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1741,7 +1782,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .delname => {
                 frame.pc = pc;
                 regs[insn.a] = Value.fromBool(try deleteName(vm, frame, asString(code.consts[insn.bc()])));
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1749,7 +1790,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .declvar => {
                 frame.pc = pc;
                 try declareVar(vm, frame, asString(code.consts[insn.bc()]), null, insn.a != 0);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1757,7 +1798,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .declfunc => {
                 frame.pc = pc;
                 try declareVar(vm, frame, asString(code.consts[insn.b]), regs[insn.c], insn.a != 0);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1765,7 +1806,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .decllex => {
                 frame.pc = pc;
                 try declareGlobalLexical(vm, asString(code.consts[insn.bc()]), insn.a != 0);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1778,7 +1819,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 } else {
                     _ = try vm.set(vm.global, .{ .atom = site.name }, regs[insn.a], vm.global.asValue());
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1786,7 +1827,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .initargs => {
                 frame.pc = pc;
                 regs[insn.a] = try realm.createArgumentsObject(vm, frame);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1796,7 +1837,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const n: u32 = if (frame.argc > from) frame.argc - from else 0;
                 const arr = try vm.arrayFromList(vm.stack[frame.args_base + from .. frame.args_base + from + n]);
                 regs[insn.a] = arr.asValue();
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1820,14 +1861,14 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             },
             .pushtry => {
                 try vm.handlers.append(vm.meta, .{ .pc = insn.bc(), .reg = insn.a, .env = frame.env, .frame = @intCast(vm.frames.items.len - 1) });
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
             },
             .poptry => {
                 _ = vm.handlers.pop();
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1839,7 +1880,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const rec = try vm.getIterator(regs[insn.b]);
                 regs[insn.a] = rec.iterator;
                 regs[insn.a + 1] = rec.next;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1849,7 +1890,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const rec = try realm.getAsyncIterator(vm, regs[insn.b]);
                 regs[insn.a] = rec.iterator;
                 regs[insn.a + 1] = rec.next;
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1862,7 +1903,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 // plain array with an untouched prototype.
                 if (realm.arrayIteratorFast(vm, it, next)) |v| {
                     regs[insn.a] = v;
-                    if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                    if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                     insn = code.insns[pc];
                     pc += 1;
                     continue :sw insn.op;
@@ -1878,7 +1919,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     regs[insn.b + 1] = Value.empty;
                     regs[insn.a] = Value.empty;
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1889,7 +1930,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     regs[insn.a + 1] = Value.empty;
                     try vm.iteratorClose(.{ .iterator = regs[insn.a], .next = Value.undefined_ });
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1899,7 +1940,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     regs[insn.a + 1] = Value.empty;
                     vm.iteratorCloseThrow(.{ .iterator = regs[insn.a], .next = Value.undefined_ });
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1907,7 +1948,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .forin => {
                 frame.pc = pc;
                 regs[insn.a] = try realm.createForInIterator(vm, regs[insn.b]);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1915,7 +1956,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .forinnext => {
                 frame.pc = pc;
                 regs[insn.a] = try realm.forInNext(vm, regs[insn.b]);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1941,7 +1982,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 frame.pc = pc;
                 const e = frame.env.?.up(insn.b);
                 regs[insn.a] = try modules.readImport(vm, e.slots()[insn.c], e.info.names[insn.c]);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1957,6 +1998,8 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             },
             .await => {
                 frame.pc = pc;
+                const g_await = profile.enter(vm.heap.prof, "await", false);
+                defer g_await.leave();
                 const co_obj = frame.co.?;
                 const co = co_obj.internal(vmod.CoroutineData);
                 // PromiseResolve first: its errors are thrown here, in the body.
@@ -1970,7 +2013,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .ystep => {
                 frame.pc = pc;
                 regs[insn.a] = try yieldStarStep(vm, regs[insn.b], regs[insn.b + 1], @intCast(regs[insn.b + 2].asInt()), regs[insn.b + 3]);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1978,7 +2021,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .iterstep => {
                 frame.pc = pc;
                 regs[insn.a] = try vm.call(regs[insn.b + 1], regs[insn.b], &.{});
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1989,7 +2032,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 if (!r.isObject()) return vm.throwTypeError("Iterator result is not an object");
                 const done = vm.toBoolean(try vm.get(asObject(r), .{ .atom = vm.atoms.done }, r));
                 regs[insn.a] = if (done) Value.empty else try vm.get(asObject(r), .{ .atom = vm.atoms.value }, r);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -1999,7 +2042,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const r = regs[insn.b];
                 if (!r.isObject()) return vm.throwTypeError("Iterator result is not an object");
                 regs[insn.a] = Value.fromBool(vm.toBoolean(try vm.get(asObject(r), .{ .atom = vm.atoms.done }, r)));
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -2009,7 +2052,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const r = regs[insn.b];
                 if (!r.isObject()) return vm.throwTypeError("Iterator result is not an object");
                 regs[insn.a] = try vm.get(asObject(r), .{ .atom = vm.atoms.value }, r);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -2023,7 +2066,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     const ret = try vm.getMethod(regs[insn.b], .{ .atom = vm.atoms.@"return" });
                     regs[insn.a] = if (ret.isUndefined()) Value.undefined_ else try vm.call(ret, regs[insn.b], &.{});
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -2044,7 +2087,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 } else {
                     regs[insn.a] = try callSlow(vm, f, Value.undefined_, args, pc);
                 }
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -2052,7 +2095,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .importmeta => {
                 frame.pc = pc;
                 regs[insn.a] = try modules.importMeta(vm, code);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -2060,7 +2103,7 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             .importcall => {
                 frame.pc = pc;
                 regs[insn.a] = try modules.dynamicImport(vm, code, regs[insn.b], if (insn.c == 0xFFFF) Value.undefined_ else regs[insn.c]);
-                if (comptime builtin.os.tag != .freestanding) if (trace_enabled) continue;
+                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
                 continue :sw insn.op;
@@ -2136,12 +2179,25 @@ const elements_gap_max: u32 = vmod.Objects.elements_gap_max;
 /// functions, class constructors (an error), generators, proxies.
 fn callSlow(vm: *Vm, f: Value, this: Value, args: []const Value, pc: u32) Error!Value {
     _ = pc;
+    profile.icMiss(vm.heap.prof, .call);
     if (!vm.isCallable(f)) return notAFunction(vm, f);
     return callValue(vm, f, this, args);
 }
 
 /// A slow property read with cache fill.
 fn getPropSlow(vm: *Vm, obj: Value, site: *bytecode.PropSite) Error!Value {
+    // Two instances: the one the profiler counts in, and one with no
+    // trace of it (its few branches cost a polymorphic site 10%).
+    if (vm.heap.prof) |p| {
+        const pg = p.enterSite(profile.site("property get (cache miss)", false));
+        defer pg.leave();
+        profile.icMiss(p, .get_prop);
+        return getPropSlowAt(vm, obj, site, true);
+    }
+    return getPropSlowAt(vm, obj, site, false);
+}
+
+fn getPropSlowAt(vm: *Vm, obj: Value, site: *bytecode.PropSite, comptime prof: bool) Error!Value {
     const key: Key = .{ .atom = site.key };
     if (obj.isObject()) {
         const o = asObject(obj);
@@ -2150,14 +2206,19 @@ fn getPropSlow(vm: *Vm, obj: Value, site: *bytecode.PropSite) Error!Value {
         var depth: u32 = 0;
         while (true) : (depth += 1) {
             if (cur.class == .proxy or cur.class == .typed_array or cur.class == .namespace) break;
-            if (cur.class == .array and site.key == vm.atoms.length) return Value.fromF64(@floatFromInt(Vm.arrayLength(cur)));
+            if (cur.class == .array and site.key == vm.atoms.length) {
+                if (prof) profile.getMiss(vm.heap.prof, .array_length);
+                return Value.fromF64(@floatFromInt(Vm.arrayLength(cur)));
+            }
             if (cur.class == .arguments and cur == o) break;
             if (try vm.objects.getOwn(cur, key)) |own| {
                 if (own.attrs.accessor) {
+                    if (prof) profile.getMiss(vm.heap.prof, .accessor);
                     const acc = own.val.asCell().as(Accessor);
                     if (acc.get.isUndefined()) return Value.undefined_;
                     return vm.call(acc.get, obj, &.{});
                 }
+                if (prof) profile.getMiss(vm.heap.prof, if (cur.shape.dictionary or o.shape.dictionary) .dictionary else .filled);
                 if (own.slot) |slot| {
                     if (!cur.shape.dictionary and !o.shape.dictionary) {
                         // The first entry, then the second; a third shape
@@ -2197,18 +2258,24 @@ fn getPropSlow(vm: *Vm, obj: Value, site: *bytecode.PropSite) Error!Value {
             }
             const p = cur.shape.proto;
             if (!p.isObject()) {
+                if (prof) profile.getMiss(vm.heap.prof, .absent);
                 if (site.key.watched) if (vm.on_watched_miss) |h| h(vm, o, site.key);
                 return Value.undefined_;
             }
             cur = asObject(p);
         }
+        if (prof) profile.getMiss(vm.heap.prof, .exotic);
         return vm.get(o, key, obj);
     }
+    if (prof) profile.getMiss(vm.heap.prof, .primitive);
     if (obj.isString() and site.key == vm.atoms.length) return Value.fromInt(@intCast(asString(obj).len));
     return vm.getV(obj, key);
 }
 
 fn setPropSlow(vm: *Vm, obj: Value, site: *bytecode.PropSite, v: Value, strict: bool) Error!void {
+    const pg = profile.enter(vm.heap.prof, "property set (cache miss)", false);
+    defer pg.leave();
+    profile.icMiss(vm.heap.prof, .set_prop);
     const key: Key = .{ .atom = site.key };
     if (obj.isObject()) {
         const o = asObject(obj);
@@ -2256,12 +2323,18 @@ fn getElem(vm: *Vm, obj: Value, key: Value) Error!Value {
         const name: []const u8 = if (key.isString()) @import("builtins.zig").utf8Clip(vm, Vm.asString(key), &buf) else "?";
         return vm.throwTypeErrorFmt("Cannot read properties of {s} (reading '{s}')", .{ if (obj.isNull()) "null" else "undefined", name });
     }
+    const pg = profile.enter(vm.heap.prof, "element get (slow)", false);
+    defer pg.leave();
+    profile.icMiss(vm.heap.prof, .get_elem);
     const k = try vm.toPropertyKey(key);
     return vm.getV(obj, k);
 }
 
 fn setElem(vm: *Vm, obj: Value, key: Value, v: Value, strict: bool) Error!void {
     if (obj.isNullish()) return vm.throwTypeErrorFmt("Cannot set properties of {s}", .{if (obj.isNull()) "null" else "undefined"});
+    const pg = profile.enter(vm.heap.prof, "element set (slow)", false);
+    defer pg.leave();
+    profile.icMiss(vm.heap.prof, .set_elem);
     const k = try vm.toPropertyKey(key);
     try vm.setV(obj, k, v, strict);
 }
@@ -2366,6 +2439,9 @@ fn makeClass(vm: *Vm, parent: Value, ctor_code: *Code, env: ?*Env) Error!Value {
 // ------------------------------------------------------------ globals
 
 fn getGlobal(vm: *Vm, site: *bytecode.GlobalSite, for_typeof: bool) Error!Value {
+    const pg = profile.enter(vm.heap.prof, "global get (cache miss)", false);
+    defer pg.leave();
+    profile.icMiss(vm.heap.prof, .global);
     if (vm.global_lex.get(site.name)) |lex| {
         if (lex.v.isEmpty()) return throwTdz(vm, site.name);
         return lex.v;
@@ -2387,6 +2463,8 @@ fn getGlobal(vm: *Vm, site: *bytecode.GlobalSite, for_typeof: bool) Error!Value 
 }
 
 fn setGlobal(vm: *Vm, site: *bytecode.GlobalSite, v: Value, strict: bool) Error!void {
+    const pg = profile.enter(vm.heap.prof, "global set", false);
+    defer pg.leave();
     if (vm.global_lex.getPtr(site.name)) |lex| {
         if (lex.v.isEmpty()) return throwTdz(vm, site.name);
         if (lex.is_const) return vm.throwTypeError("Assignment to constant variable.");
@@ -2403,6 +2481,8 @@ const NameResult = struct { v: Value, this: Value = Value.undefined_ };
 
 /// Resolve a name through the runtime environment chain (with, eval).
 fn getName(vm: *Vm, frame: *Frame, name: *String, for_typeof: bool) Error!NameResult {
+    const pg = profile.enter(vm.heap.prof, "name lookup (with, eval)", false);
+    defer pg.leave();
     var cur: ?*Env = frame.env;
     while (cur) |e| : (cur = e.parent) {
         if (e.info.is_with) {
@@ -2610,6 +2690,8 @@ fn declareVar(vm: *Vm, frame: *Frame, name: *String, init: ?Value, deletable: bo
 /// PerformEval for a direct eval (§19.2.1.1).
 fn directEval(vm: *Vm, frame: *Frame, x: Value, strict_caller: bool, in_params: bool) Error!Value {
     if (!x.isString()) return x;
+    const pg = profile.enter(vm.heap.prof, "direct eval", false);
+    defer pg.leave();
     const src = try vm.utf8(asString(x), vm.meta);
     defer vm.meta.free(src);
     const in_function = frame.func != null;

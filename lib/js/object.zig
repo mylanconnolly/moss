@@ -16,6 +16,7 @@
 //! is marked by `class` and handled where the difference lies.
 const std = @import("std");
 const heap = @import("heap.zig");
+const profile = @import("profile.zig");
 const string = @import("string.zig");
 const value = @import("value.zig");
 const Cell = heap.Cell;
@@ -321,6 +322,8 @@ pub const Objects = struct {
     /// The shape after adding `key` with `attrs` to `shape`.
     fn transition(os: *Objects, shape: *Shape, key: Key, attrs: Attributes) Error!*Shape {
         if (shape.transitions) |tr| for (tr.list.items) |t| if (t.key.eql(key) and @as(u8, @bitCast(t.attrs)) == @as(u8, @bitCast(attrs))) return t.child;
+        const pg = profile.enter(os.heap.prof, "shape created", false);
+        defer pg.leave();
         const child = try os.newShape(shape, key, attrs, shape.proto);
         if (shape.transitions == null) {
             const tr = try os.meta.create(Transitions);
@@ -440,6 +443,8 @@ pub const Objects = struct {
         if (need <= Object.inline_count) return;
         const want = need - Object.inline_count;
         if (o.overflow) |ov| if (ov.cap >= want) return;
+        const pg = profile.enter(os.heap.prof, "object slots growth", false);
+        defer pg.leave();
         var cap: u32 = if (o.overflow) |ov| ov.cap * 2 else 4;
         while (cap < want) cap *= 2;
         const c = try os.heap.alloc(.bytes, @sizeOf(Slots) + @as(usize, cap) * @sizeOf(Value));
@@ -582,6 +587,8 @@ pub const Objects = struct {
     pub fn growElements(os: *Objects, o: *Object, need: u32) Error!*Elements {
         var cap: u32 = if (o.elements) |e| e.cap else 0;
         if (cap >= need) return o.elements.?;
+        const pg = profile.enter(os.heap.prof, "array growth", false);
+        defer pg.leave();
         cap = @max(8, cap);
         while (cap < need) cap = cap * 3 / 2 + 8;
         const c = try os.heap.alloc(.bytes, @sizeOf(Elements) + @as(usize, cap) * @sizeOf(Value));

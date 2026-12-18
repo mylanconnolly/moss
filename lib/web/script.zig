@@ -2728,6 +2728,8 @@ pub const Page = struct {
             });
             const fetched = p.clockMs();
             p.last_compile_ms = 0;
+            // The profiler's window is this script's (`ran` reads it).
+            if (p.vm.heap.prof) |pr| pr.beginWindow(p.vm);
             if (module) p.runModule(text, abs) else p.runSource(text, abs);
             p.reportRan(abs, text.len, fetched - t0, fetched);
             // The compile copied what it keeps: the body goes back.
@@ -2739,6 +2741,7 @@ pub const Page = struct {
         const text = doc.textContent(id, scratch.allocator()) catch return .failed;
         const t0 = p.clockMs();
         p.last_compile_ms = 0;
+        if (p.vm.heap.prof) |pr| pr.beginWindow(p.vm);
         if (module) {
             // An inline module is named after the document, so its
             // imports resolve against it; a fragment keeps each distinct.

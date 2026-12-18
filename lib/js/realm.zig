@@ -332,6 +332,8 @@ pub fn createIntrinsics(vm: *Vm) Error!void {
 /// (§10.4.4.6–7). A mapped object's indexed properties alias the
 /// parameters through the function's environment slots.
 pub fn createArgumentsObject(vm: *Vm, frame: *Frame) Error!Value {
+    const pg = vmod.profile.enter(vm.heap.prof, "arguments object", false);
+    defer pg.leave();
     const code = frame.code.data;
     const o = try vm.objects.create(vm.intrinsics.object_prototype.asValue(), .arguments, @sizeOf(vmod.ArgumentsData));
     const ad = o.internal(vmod.ArgumentsData);
@@ -536,6 +538,8 @@ pub fn freezeArray(vm: *Vm, arr: *Object) Error!void {
 // ------------------------------------------------------ stage c/d hooks
 
 pub fn newRegExp(vm: *Vm, pattern: Value, flags: Value) Error!Value {
+    const pg = vmod.profile.enter(vm.heap.prof, "regexp literal", true);
+    defer pg.leave();
     return builtins.regexp.create(vm, pattern, flags);
 }
 
@@ -595,12 +599,18 @@ pub fn proxyGetOwnProperty(vm: *Vm, o: *Object, key: Key) Error!?object.Objects.
     return builtins.proxy.getOwnProperty(vm, o, key);
 }
 pub fn proxyGet(vm: *Vm, o: *Object, key: Key, receiver: Value) Error!Value {
+    const pg = vmod.profile.enter(vm.heap.prof, "proxy get", false);
+    defer pg.leave();
     return builtins.proxy.get(vm, o, key, receiver);
 }
 pub fn proxySet(vm: *Vm, o: *Object, key: Key, v: Value, receiver: Value) Error!bool {
+    const pg = vmod.profile.enter(vm.heap.prof, "proxy set", false);
+    defer pg.leave();
     return builtins.proxy.set(vm, o, key, v, receiver);
 }
 pub fn proxyHas(vm: *Vm, o: *Object, key: Key) Error!bool {
+    const pg = vmod.profile.enter(vm.heap.prof, "proxy has", false);
+    defer pg.leave();
     return builtins.proxy.has(vm, o, key);
 }
 pub fn proxyDefineOwnProperty(vm: *Vm, o: *Object, key: Key, desc: Vm.Descriptor) Error!bool {

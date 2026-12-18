@@ -57,6 +57,8 @@ pub const Options = struct {
 pub const scratch_chunk: usize = 64 << 10;
 
 pub fn compile(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings, src: []const u8, opts: Options) Error!*Code {
+    const pg = @import("profile.zig").enter(h.prof, "compile", true);
+    defer pg.leave();
     // No collection while the code cells made here sit in scratch lists.
     h.hold += 1;
     defer h.hold -= 1;

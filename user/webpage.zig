@@ -408,6 +408,13 @@ var js_meta: mosslib.heapalloc.Allocator = undefined;
 var vm: js.vm.Vm = undefined;
 var scripts: script.Page = undefined;
 var scripts_up = false;
+/// The engine's profiler over the page's scripts (DESIGN, "The engine's
+/// profiler"): a sample a millisecond, read by the cycle counter.
+var prof: js.profile.Profiler = undefined;
+
+fn profClock() u64 {
+    return usys.cycles() * 1000 / @max(usys.cycleHz() / 1_000_000, 1);
+}
 /// Scripts run by default; the host may turn them off per site (`scripting`).
 var scripting = true;
 
@@ -485,6 +492,9 @@ fn scriptRan(_: *anyopaque, name: []const u8, t: script.ScriptTimes) void {
     const base = if (std.mem.lastIndexOfScalar(u8, name, '/')) |i| name[i + 1 ..] else name;
     var line: [400]u8 = undefined;
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: script {s} ({d} KB): fetch {d} ms, compile {d}, run {d}; in it {d} forced layouts ({d} ms), {d} storage calls ({d} ms), {d} requests ({d} ms)", .{ base[0..@min(base.len, 80)], t.bytes / 1024, t.fetch_ms, t.compile_ms, t.run_ms, d.forced, d.forced_us / 1000, d.storage, d.storage_us / 1000, d.requests, d.request_us / 1000 }) catch "webpage: script ran");
+    // Where its time went, by the engine's profiler (`profile: …`): the
+    // top functions by self time and the top native categories.
+    if (t.compile_ms + t.run_ms >= 50) _ = usys.log(glog, prof.summary(&vm, &line, .window));
     // Where the forced layouts' time went, what they restyled and laid
     // out, and what made the costliest: "5 forced layouts (2398 ms)" was
     // all the board said (2026-12-17).
@@ -882,6 +892,10 @@ fn runScripts(doc: *dom.Document) void {
     // of them.
     vm.heap.stack_hi = stack_top;
     vm.heap.stack_lo = scriptStackFloor();
+    // The engine's profiler, a sample a millisecond: a slow script's
+    // top functions and natives on one line (`scriptRan`).
+    prof = js.profile.Profiler.init(js_meta.allocator(), profClock, 1_000_000);
+    prof.attach(&vm);
     vm.host_now = scriptNow;
     vm.host_wall = scriptWall;
     scripts_up = true;
@@ -904,6 +918,8 @@ fn runScripts(doc: *dom.Document) void {
 
 fn stopScripts() void {
     if (!scripts_up) return;
+    js.profile.Profiler.detach(&vm);
+    prof.deinit();
     scripts.deinit();
     vm.deinit();
     scripts_up = false;

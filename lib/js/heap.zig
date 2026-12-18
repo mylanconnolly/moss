@@ -14,6 +14,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const value = @import("value.zig");
+const profile = @import("profile.zig");
 const Value = value.Value;
 
 /// `free` marks a swept cell on a free list: the sweep skips it (a
@@ -149,6 +150,9 @@ pub const Heap = struct {
     /// stack ends sets it, with a reserve for what runs below a check.
     /// Zero: each compile allows `depth.default_budget` below its start.
     stack_lo: usize = 0,
+    /// The profiler, when one runs (`profile.zig`): every guard and poll
+    /// in the engine reads it here, one branch when it is null.
+    prof: ?*profile.Profiler = null,
 
     pub fn init(region: []u8, meta: std.mem.Allocator, tracer: *const fn (heap: *Heap, cell: *Cell, m: *Marker) void) Heap {
         var h: Heap = .{ .region = region, .meta = meta, .tracer = tracer };
@@ -399,6 +403,17 @@ pub const Heap = struct {
     /// Mark from every root, sweep every cell not marked onto its free
     /// list.
     pub fn collect(h: *Heap) void {
+        const prof = h.prof;
+        const t0: u64 = if (prof) |p| p.clock() else 0;
+        const g_mark = profile.enter(prof, "gc mark", true);
+        var g_sweep: profile.Guard = .{ .p = null };
+        const allocated = h.allocated_since;
+        var t_mark: u64 = 0;
+        defer if (prof) |p| {
+            g_sweep.leave();
+            const t1 = p.clock();
+            p.collected(t1 -% t0, t_mark -% t0, t1 -% t_mark, allocated, h.live_bytes);
+        };
         // The mark stack is kept between collections: a fresh list each
         // time grew through every size class again — cheap with a bump
         // allocator that extends its last block, a copy per step with a
@@ -423,6 +438,11 @@ pub const Heap = struct {
             if (!w.ephemerons(w.ctx, &m)) break;
         }
         if (h.weak) |w| w.clear(w.ctx);
+        g_mark.leave();
+        if (prof) |p| {
+            t_mark = p.clock();
+            g_sweep = profile.enter(prof, "gc sweep", true);
+        }
         var live: usize = 0;
         var w = h.walk();
         while (w.next()) |c| {

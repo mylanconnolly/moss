@@ -1905,6 +1905,23 @@ fn scriptScratch(_: *anyopaque) std.mem.Allocator {
 /// them (in the host's milliseconds).
 fn scriptRan(_: *anyopaque, name: []const u8, t: script.ScriptTimes) void {
     std.debug.print("webshot: script {s} ({d} KB): fetch {d} ms, compile {d}, run {d}\n", .{ name[0..@min(name.len, 100)], t.bytes / 1024, t.fetch_ms, t.compile_ms, t.run_ms });
+    // WEBSHOT_PROFILE: the script's own profile when it took long
+    // enough (WEBSHOT_PROFILE_MS, 20 by default).
+    if (prof) |*p| if (t.compile_ms + t.run_ms >= prof_ms) {
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        p.report(&vm, &aw.writer, .window, 12) catch {};
+        std.debug.print("{s}", .{aw.written()});
+    };
+}
+
+/// `WEBSHOT_PROFILE=1`: the engine's profiler over the load (per script
+/// in `scriptRan`, the whole load at the end).
+var prof: ?js.profile.Profiler = null;
+var prof_ms: u64 = 20;
+
+fn profClock() u64 {
+    return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
 }
 
 /// The wall clock for the page host's setup line (the page's own clock is faked).
@@ -1953,6 +1970,25 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
     // see what the scan keeps alive; unsafe under natives).
     if (std.c.getenv("WEBSHOT_NOSCAN") != null) vm.heap.stack_hi = 0;
     vm.step_limit = steps_mb * 1_000_000;
+    if (std.c.getenv("WEBSHOT_PROFILE") != null) {
+        const us: u64 = if (std.c.getenv("WEBSHOT_PROFILE_US")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 100 else 100;
+        if (std.c.getenv("WEBSHOT_PROFILE_MS")) |v| prof_ms = std.fmt.parseInt(u64, std.mem.span(v), 10) catch 20;
+        prof = js.profile.Profiler.init(gpa, profClock, us * 1000);
+        prof.?.count_ics = std.c.getenv("WEBSHOT_PROFILE_ICS") != null;
+        js.interp.count_ics = prof.?.count_ics;
+        js.interp.slow_dispatch = prof.?.count_ics;
+        prof.?.attach(&vm);
+    }
+    defer if (prof) |*p| {
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        std.debug.print("webshot: the whole load's profile:\n", .{});
+        p.report(&vm, &aw.writer, .all, 30) catch {};
+        std.debug.print("{s}", .{aw.written()});
+        js.profile.Profiler.detach(&vm);
+        p.deinit();
+        prof = null;
+    };
     page.init(&vm, doc, meta, .{ .ctx = @ptrCast(&ctx), .log = scriptLog, .fetch = scriptFetch, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .boxes = scriptBoxes, .request = scriptRequest, .navigate = scriptNavigate, .element_scroll = scriptElementScroll, .element_scroll_x = scriptElementScrollX, .scroll_size = scriptScrollSize, .ua_sheet = ua, .scratch = scriptScratch, .clock = hostClock, .ran = scriptRan }) catch {
         std.debug.print("webshot: the bindings did not fit\n", .{});
         return;

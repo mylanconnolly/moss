@@ -131,11 +131,41 @@ pub fn main(init: std.process.Init) !u8 {
     vm.host_now = hostNow;
     const dump = std.c.getenv("JS_DUMP") != null;
     js.interp.trace_enabled = std.c.getenv("JS_TRACE") != null;
+    js.interp.slow_dispatch = js.interp.trace_enabled;
     vm.heap.stress = std.c.getenv("JS_GC_STRESS") != null;
     // JS_NOSCAN=1: no native-stack scan (unsafe; to see what it keeps).
     if (std.c.getenv("JS_NOSCAN") != null) vm.heap.stack_hi = 0;
     // JS_STATS=1: the heap's collections and live bytes at the end.
     defer if (std.c.getenv("JS_STATS") != null) std.debug.print("js: {d} collections, {d} KB live of {d}, top {d} KB\n", .{ vm.heap.collections, vm.heap.live_bytes / 1024, region.len / 1024, vm.heap.top / 1024 });
+    // `performance.now()` and `console.log`, as a page and the script
+    // domain have them (the benchmarks under bench/js use both).
+    const perf = try vm.newObject();
+    _ = try vm.defineNative(perf, "now", 0, perfNow);
+    try vm.defineValue(vm.global, "performance", perf.asValue(), .hidden);
+    const console = try vm.newObject();
+    _ = try vm.defineNative(console, "log", 1, print);
+    try vm.defineValue(vm.global, "console", console.asValue(), .hidden);
+    // JS_PROFILE=1: the engine's sampling profiler over the whole run,
+    // its report at the end (JS_PROFILE_US: the period, 100 by default;
+    // JS_PROFILE_TOP: rows per table, 25).
+    var prof: ?js.profile.Profiler = null;
+    if (std.c.getenv("JS_PROFILE") != null) {
+        const us: u64 = if (std.c.getenv("JS_PROFILE_US")) |v| try std.fmt.parseInt(u64, std.mem.span(v), 10) else 100;
+        prof = js.profile.Profiler.init(gpa, monoNs, us * 1000);
+        prof.?.count_ics = std.c.getenv("JS_PROFILE_ICS") != null;
+        js.interp.count_ics = prof.?.count_ics;
+        js.interp.slow_dispatch = js.interp.trace_enabled or js.interp.count_ics;
+        prof.?.attach(vm);
+    }
+    defer if (prof) |*p| {
+        const ntop: usize = if (std.c.getenv("JS_PROFILE_TOP")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 25 else 25;
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        p.report(vm, &aw.writer, .all, ntop) catch {};
+        std.debug.print("{s}", .{aw.written()});
+        aw.deinit();
+        js.profile.Profiler.detach(vm);
+        p.deinit();
+    };
     for (args.items[1..]) |path| {
         const src = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20)) catch |e| {
             std.debug.print("js: cannot read {s}: {s}\n", .{ path, @errorName(e) });
@@ -191,6 +221,14 @@ pub fn main(init: std.process.Init) !u8 {
 
 fn hostNow() f64 {
     return @floatFromInt(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
+}
+
+fn monoNs() u64 {
+    return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
+}
+
+fn perfNow(_: *Vm, _: Value, _: []const Value, _: Value) js.vm.Error!Value {
+    return Value.fromF64(@as(f64, @floatFromInt(monoNs())) / 1e6);
 }
 
 /// `JS_MEM=1`: each file compiled in a fresh realm, nothing run.

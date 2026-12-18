@@ -27,6 +27,7 @@ pub const module = @import("js/module.zig");
 pub const regexp = @import("js/regexp.zig");
 pub const unicode = @import("js/unicode.zig");
 pub const depth = @import("js/depth.zig");
+pub const profile = @import("js/profile.zig");
 
 test {
     _ = lexer;
@@ -44,4 +45,5 @@ test {
     _ = regexp;
     _ = unicode;
     _ = builtins.date;
+    _ = profile;
 }

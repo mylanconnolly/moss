@@ -7,6 +7,7 @@
 //! hash is computed once and kept.
 const std = @import("std");
 const heap = @import("heap.zig");
+const profile = @import("profile.zig");
 const Cell = heap.Cell;
 const Heap = heap.Heap;
 
@@ -154,6 +155,8 @@ pub const Strings = struct {
     /// A string from UTF-8 (WTF-8 for lone surrogates), the narrow form
     /// when it fits.
     pub fn fromUtf8(t: *Strings, text: []const u8) Error!*String {
+        const pg = profile.enter(t.heap.prof, "string from UTF-8", false);
+        defer pg.leave();
         // Count units and whether any exceeds Latin-1.
         var units: usize = 0;
         var wide = false;
@@ -219,6 +222,8 @@ pub const Strings = struct {
 
     pub fn intern(t: *Strings, s: *String) Error!*String {
         if (s.atom) return s;
+        const pg = profile.enter(t.heap.prof, "string intern", false);
+        defer pg.leave();
         const mark = t.heap.tempMark();
         defer t.heap.tempRelease(mark);
         t.heap.tempPush(s.cell());
@@ -234,6 +239,8 @@ pub const Strings = struct {
     pub fn concat(t: *Strings, a: *String, b: *String) Error!*String {
         if (a.len == 0) return b;
         if (b.len == 0) return a;
+        const pg = profile.enter(t.heap.prof, "string concat", false);
+        defer pg.leave();
         const total = @as(usize, a.len) + b.len;
         if (total <= 32) {
             const mark = t.heap.tempMark();
@@ -270,6 +277,8 @@ pub const Strings = struct {
     pub fn flatten(t: *Strings, s: *String) Error!*String {
         if (s.form != .rope) return s;
         if (s.data.rope.right.len == 0) return t.flatten(s.data.rope.left);
+        const pg = profile.enter(t.heap.prof, "string flatten", false);
+        defer pg.leave();
         // Walk the rope iteratively: leaves left to right.
         var wide = false;
         var stack: std.ArrayList(*String) = .empty;
@@ -309,6 +318,8 @@ pub const Strings = struct {
 
     /// UTF-8 of a string (lone surrogates as WTF-8), into `a`.
     pub fn toUtf8(t: *Strings, a: std.mem.Allocator, s_in: *String) Error![]u8 {
+        const pg = profile.enter(t.heap.prof, "string to UTF-8", false);
+        defer pg.leave();
         const s = try t.flatten(s_in);
         // Sized first, filled second: one allocation of the exact length,
         // so a caller's fixed buffer holds what fits in it (a growing list
