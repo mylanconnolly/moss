@@ -263,6 +263,11 @@ pub const Objects = struct {
     /// Bumped by every structural change to an object that is some
     /// object's prototype: the add-property caches' validity.
     proto_epoch: u64 = 1,
+    /// Bumped by every deletion and every change of a property's
+    /// attributes: what moves a property out of its slot, or out of
+    /// being a data property, in a dictionary (whose shape stays). The
+    /// global sites' caches check it (`interp.globalSlotPtr`).
+    dict_epoch: u64 = 1,
     /// Some prototype carries an integer-keyed property (or an array's
     /// chain left the intrinsic one): element stores into holes must
     /// walk the chain. Never cleared.
@@ -503,6 +508,7 @@ pub const Objects = struct {
             if (!same_attrs) {
                 try os.toDictionary(o);
                 try o.shape.table.?.map.put(os.meta, key, .{ .slot = e.slot, .attrs = attrs });
+                os.dict_epoch += 1;
             }
             os.heap.writeBarrier(&o.header, v);
             o.slot(e.slot).* = v;
@@ -545,6 +551,7 @@ pub const Objects = struct {
         if (try os.lookup(o.shape, key)) |e| {
             try os.toDictionary(o);
             try o.shape.table.?.map.put(os.meta, key, .{ .slot = e.slot, .attrs = attrs });
+            os.dict_epoch += 1;
             os.heap.writeBarrier(&o.header, v);
             o.slot(e.slot).* = v;
             return true;
@@ -614,6 +621,7 @@ pub const Objects = struct {
         };
         const e = (try os.lookup(o.shape, key)) orelse return true;
         if (!e.attrs.configurable) return false;
+        os.dict_epoch += 1;
         try os.toDictionary(o);
         const t = o.shape.table.?;
         _ = t.map.remove(key);

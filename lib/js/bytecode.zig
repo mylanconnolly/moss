@@ -213,25 +213,40 @@ pub const Insn = packed struct(u64) {
 pub const InlineCache = struct {
     shape: ?*anyopaque = null,
     /// The property was found on the prototype at `holder` (the shape
-    /// is the receiver's; the holder's shape must match too).
+    /// is the receiver's; the holder's shape must match too, and `epoch`
+    /// the low bits of `Objects.proto_epoch`: a prototype between the
+    /// receiver and the holder may have gained the key since).
     holder: ?*anyopaque = null,
     holder_shape: ?*anyopaque = null,
     /// A store site that added the property: the receiver's shape
     /// afterwards, valid while no prototype anywhere has changed since
     /// (`Objects.proto_epoch`, its low bits).
     add_shape: ?*anyopaque = null,
-    /// A second read entry, for a site that sees two shapes.
+    /// More read entries, for a site that sees more than one shape.
     more: ?*IcMore = null,
     slot: u32 = 0,
     epoch: u32 = 0,
 };
 
+/// A read site's entries past its first, made when it sees a second
+/// shape: three more (polymorphic up to four), replaced in turn after
+/// that; a site past four shapes leans on the VM's megamorphic cache.
 pub const IcMore = struct {
-    shape2: ?*anyopaque = null,
-    holder2: ?*anyopaque = null,
-    holder_shape2: ?*anyopaque = null,
-    slot2: u32 = 0,
+    e: [3]IcEntry = @splat(.{}),
+    next: u8 = 0,
 };
+pub const IcEntry = struct {
+    shape: ?*anyopaque = null,
+    holder: ?*anyopaque = null,
+    holder_shape: ?*anyopaque = null,
+    slot: u32 = 0,
+    epoch: u32 = 0,
+};
+
+/// The receiver "shape" a read site caches for a string primitive: no
+/// object has it, so only a string meets it (the lookup started at
+/// String.prototype, which the entry names as its holder).
+pub var string_receiver: u8 = 0;
 
 pub const PropSite = struct { key: *String, ic: InlineCache = .{} };
 pub const GlobalSite = struct { name: *String, ic: InlineCache = .{} };

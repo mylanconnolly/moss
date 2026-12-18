@@ -1023,28 +1023,11 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 const site = &code.props[insn.c];
                 if (obj.isObject()) {
                     const o = asObject(obj);
-                    if (site.ic.more) |m| if (@as(*anyopaque, @ptrCast(o.shape)) == m.shape2) {
-                        if (m.holder2) |h| {
-                            const ho: *Object = @ptrCast(@alignCast(h));
-                            if (@as(*anyopaque, @ptrCast(ho.shape)) == m.holder_shape2) {
-                                regs[insn.a] = ho.slot(m.slot2).*;
-                                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
-                                insn = code.insns[pc];
-                                pc += 1;
-                                continue :sw insn.op;
-                            }
-                        } else {
-                            regs[insn.a] = o.slot(m.slot2).*;
-                            if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
-                            insn = code.insns[pc];
-                            pc += 1;
-                            continue :sw insn.op;
-                        }
-                    };
-                    if (@as(*anyopaque, @ptrCast(o.shape)) == site.ic.shape) {
+                    const sh: *anyopaque = @ptrCast(o.shape);
+                    if (sh == site.ic.shape) {
                         if (site.ic.holder) |h| {
                             const ho: *Object = @ptrCast(@alignCast(h));
-                            if (@as(*anyopaque, @ptrCast(ho.shape)) == site.ic.holder_shape) {
+                            if (@as(*anyopaque, @ptrCast(ho.shape)) == site.ic.holder_shape and site.ic.epoch == @as(u32, @truncate(vm.objects.proto_epoch))) {
                                 regs[insn.a] = ho.slot(site.ic.slot).*;
                                 if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                                 insn = code.insns[pc];
@@ -1058,6 +1041,42 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                             pc += 1;
                             continue :sw insn.op;
                         }
+                    } else if (site.ic.more) |m| if (moreEntry(m, sh)) |e| {
+                        if (e.holder) |h| {
+                            const ho: *Object = @ptrCast(@alignCast(h));
+                            if (@as(*anyopaque, @ptrCast(ho.shape)) == e.holder_shape and e.epoch == @as(u32, @truncate(vm.objects.proto_epoch))) {
+                                regs[insn.a] = ho.slot(e.slot).*;
+                                if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
+                                insn = code.insns[pc];
+                                pc += 1;
+                                continue :sw insn.op;
+                            }
+                        } else {
+                            regs[insn.a] = o.slot(e.slot).*;
+                            if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
+                            insn = code.insns[pc];
+                            pc += 1;
+                            continue :sw insn.op;
+                        }
+                    };
+                    // An array's length is no slot: read it here, not in the
+                    // slow path (every `i < a.length` of a loop went there).
+                    if (o.class == .array and site.key == vm.atoms.length) {
+                        regs[insn.a] = Value.fromF64(@floatFromInt(Vm.arrayLength(o)));
+                        if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
+                        insn = code.insns[pc];
+                        pc += 1;
+                        continue :sw insn.op;
+                    }
+                } else if (site.ic.shape == @as(?*anyopaque, @ptrCast(&bytecode.string_receiver)) and obj.isString()) {
+                    // A string's method or property, from its prototype chain.
+                    const ho: *Object = @ptrCast(@alignCast(site.ic.holder.?));
+                    if (@as(*anyopaque, @ptrCast(ho.shape)) == site.ic.holder_shape and site.ic.epoch == @as(u32, @truncate(vm.objects.proto_epoch))) {
+                        regs[insn.a] = ho.slot(site.ic.slot).*;
+                        if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
+                        insn = code.insns[pc];
+                        pc += 1;
+                        continue :sw insn.op;
                     }
                 }
                 frame.pc = pc;
@@ -1711,8 +1730,8 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
             },
             .getglobal => {
                 const site = &code.globals[insn.bc()];
-                if (site.ic.shape == @as(*anyopaque, @ptrCast(vm.global.shape)) and site.ic.holder == @as(?*anyopaque, @ptrFromInt(vm.global_lex_epoch))) {
-                    regs[insn.a] = vm.global.slot(site.ic.slot).*;
+                if (globalSlot(vm, site)) |v| {
+                    regs[insn.a] = v;
                     if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                     insn = code.insns[pc];
                     pc += 1;
@@ -1734,8 +1753,17 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                 continue :sw insn.op;
             },
             .setglobal, .setglobalstrict => {
+                const site = &code.globals[insn.bc()];
+                if (globalSlotPtr(vm, site, true)) |p| {
+                    vm.heap.writeBarrier(&vm.global.header, regs[insn.a]);
+                    p.* = regs[insn.a];
+                    if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
+                    insn = code.insns[pc];
+                    pc += 1;
+                    continue :sw insn.op;
+                }
                 frame.pc = pc;
-                try setGlobal(vm, &code.globals[insn.bc()], regs[insn.a], insn.op == .setglobalstrict);
+                try setGlobal(vm, site, regs[insn.a], insn.op == .setglobalstrict);
                 if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
@@ -2205,6 +2233,21 @@ fn getPropSlowAt(vm: *Vm, obj: Value, site: *bytecode.PropSite, comptime prof: b
     const key: Key = .{ .atom = site.key };
     if (obj.isObject()) {
         const o = asObject(obj);
+        // A site past its four entries: the VM's megamorphic cache, keyed
+        // by (shape, name) for every site.
+        const me = &vm.mega_ic[megaIndex(o.shape, site.key)];
+        if (me.shape == @as(?*anyopaque, @ptrCast(o.shape)) and me.key == site.key) {
+            if (me.holder) |h| {
+                const ho: *Object = @ptrCast(@alignCast(h));
+                if (@as(*anyopaque, @ptrCast(ho.shape)) == me.holder_shape and me.epoch == @as(u32, @truncate(vm.objects.proto_epoch))) {
+                    if (prof) profile.getMiss(vm.heap.prof, .megamorphic);
+                    return ho.slot(me.slot).*;
+                }
+            } else {
+                if (prof) profile.getMiss(vm.heap.prof, .megamorphic);
+                return o.slot(me.slot).*;
+            }
+        }
         // Walk the chain for a cacheable data property.
         var cur: *Object = o;
         var depth: u32 = 0;
@@ -2222,42 +2265,17 @@ fn getPropSlowAt(vm: *Vm, obj: Value, site: *bytecode.PropSite, comptime prof: b
                     if (acc.get.isUndefined()) return Value.undefined_;
                     return vm.call(acc.get, obj, &.{});
                 }
-                if (prof) profile.getMiss(vm.heap.prof, if (cur.shape.dictionary or o.shape.dictionary) .dictionary else .filled);
-                if (own.slot) |slot| {
-                    if (!cur.shape.dictionary and !o.shape.dictionary) {
-                        // The first entry, then the second; a third shape
-                        // replaces the second (the first stays: a site's
-                        // steadiest shape is usually the one it saw first).
-                        const first_free = site.ic.shape == null or site.ic.add_shape != null;
-                        if (first_free) {
-                            site.ic.shape = @ptrCast(o.shape);
-                            site.ic.slot = slot;
-                            site.ic.add_shape = null;
-                            if (cur == o) {
-                                site.ic.holder = null;
-                            } else {
-                                site.ic.holder = @ptrCast(cur);
-                                site.ic.holder_shape = @ptrCast(cur.shape);
-                            }
-                        } else {
-                            // The second entry, made when first needed.
-                            const m = site.ic.more orelse blk: {
-                                const nm = try vm.meta.create(bytecode.IcMore);
-                                nm.* = .{};
-                                site.ic.more = nm;
-                                break :blk nm;
-                            };
-                            m.shape2 = @ptrCast(o.shape);
-                            m.slot2 = slot;
-                            if (cur == o) {
-                                m.holder2 = null;
-                            } else {
-                                m.holder2 = @ptrCast(cur);
-                                m.holder_shape2 = @ptrCast(cur.shape);
-                            }
-                        }
-                    }
-                }
+                // A receiver of its own layout (a dictionary) cannot be
+                // keyed on; a holder up the chain can, a dictionary too,
+                // since every change to a prototype bumps the epoch the
+                // entry carries (Array.prototype and the DOM's are
+                // dictionaries: every `a.push` missed until 2026-12-18).
+                const cacheable = !o.shape.dictionary and (cur != o or !cur.shape.dictionary);
+                if (prof) profile.getMiss(vm.heap.prof, if (cacheable) .filled else .dictionary);
+                if (own.slot) |slot| if (cacheable) {
+                    fillRead(vm, site, @ptrCast(o.shape), if (cur == o) null else cur, slot) catch {};
+                    me.* = .{ .shape = @ptrCast(o.shape), .key = site.key, .slot = slot, .holder = if (cur == o) null else @ptrCast(cur), .holder_shape = @ptrCast(cur.shape), .epoch = @truncate(vm.objects.proto_epoch) };
+                };
                 return own.val;
             }
             const p = cur.shape.proto;
@@ -2272,8 +2290,83 @@ fn getPropSlowAt(vm: *Vm, obj: Value, site: *bytecode.PropSite, comptime prof: b
         return vm.get(o, key, obj);
     }
     if (prof) profile.getMiss(vm.heap.prof, .primitive);
-    if (obj.isString() and site.key == vm.atoms.length) return Value.fromInt(@intCast(asString(obj).len));
+    if (obj.isString()) {
+        if (site.key == vm.atoms.length) return Value.fromInt(@intCast(asString(obj).len));
+        // A method of strings: found on the chain from String.prototype
+        // and cached under the string receiver's own mark, the holder
+        // named even when it is String.prototype itself.
+        var cur: *Object = vm.intrinsics.string_prototype;
+        while (cur.class == .ordinary or cur.class == .string) {
+            if (try vm.objects.getOwn(cur, key)) |own| {
+                if (own.attrs.accessor) break;
+                if (own.slot) |slot| fillRead(vm, site, @ptrCast(&bytecode.string_receiver), cur, slot) catch {};
+                return own.val;
+            }
+            const p = cur.shape.proto;
+            if (!p.isObject()) break;
+            cur = asObject(p);
+        }
+    }
     return vm.getV(obj, key);
+}
+
+/// The entry past the first that holds `shape`, if one does.
+inline fn moreEntry(m: *bytecode.IcMore, shape: *anyopaque) ?*bytecode.IcEntry {
+    inline for (0..m.e.len) |k| if (m.e[k].shape == shape) return &m.e[k];
+    return null;
+}
+
+/// The megamorphic cache's slot for (shape, name): both are cells, at
+/// least 16 bytes apart.
+inline fn megaIndex(shape: *Shape, key: *String) usize {
+    const h = (@intFromPtr(shape) >> 4) *% 0x9E3779B97F4A7C15 ^ (@intFromPtr(key) >> 4);
+    return @intCast((h *% 0x9E3779B97F4A7C15) >> (64 - vmod.Vm.mega_bits));
+}
+
+/// A read site's cache filled: the first entry when it is free (or held
+/// by a store's add), else the second, made when first needed. A holder
+/// entry carries the prototypes' epoch.
+fn fillRead(vm: *Vm, site: *bytecode.PropSite, shape: *anyopaque, holder: ?*Object, slot: u32) Error!void {
+    const epoch: u32 = @truncate(vm.objects.proto_epoch);
+    // The first entry, then the second; a third shape replaces the
+    // second (the first stays: a site's steadiest shape is usually the
+    // one it saw first).
+    const first_free = site.ic.shape == null or site.ic.add_shape != null;
+    if (first_free) {
+        site.ic.shape = shape;
+        site.ic.slot = slot;
+        site.ic.add_shape = null;
+        site.ic.holder = if (holder) |h| @ptrCast(h) else null;
+        if (holder) |h| site.ic.holder_shape = @ptrCast(h.shape);
+        site.ic.epoch = epoch;
+        return;
+    }
+    // A string's entry takes the first place back when it was its own
+    // (the second entry is read only for objects).
+    if (shape == @as(*anyopaque, @ptrCast(&bytecode.string_receiver))) {
+        if (site.ic.shape == shape) {
+            site.ic.slot = slot;
+            site.ic.holder = @ptrCast(holder.?);
+            site.ic.holder_shape = @ptrCast(holder.?.shape);
+            site.ic.epoch = epoch;
+        }
+        return;
+    }
+    const m = site.ic.more orelse blk: {
+        const nm = try vm.meta.create(bytecode.IcMore);
+        nm.* = .{};
+        site.ic.more = nm;
+        break :blk nm;
+    };
+    // A free entry, else the next in turn.
+    const k: usize = for (m.e, 0..) |e, i| {
+        if (e.shape == null) break i;
+    } else blk: {
+        const n = m.next;
+        m.next = @intCast((n + 1) % m.e.len);
+        break :blk n;
+    };
+    m.e[k] = .{ .shape = shape, .slot = slot, .holder = if (holder) |h| @ptrCast(h) else null, .holder_shape = if (holder) |h| @ptrCast(h.shape) else null, .epoch = epoch };
 }
 
 fn setPropSlow(vm: *Vm, obj: Value, site: *bytecode.PropSite, v: Value, strict: bool) Error!void {
@@ -2442,22 +2535,83 @@ fn makeClass(vm: *Vm, parent: Value, ctor_code: *Code, env: ?*Env) Error!Value {
 
 // ------------------------------------------------------------ globals
 
+/// A global site's cache: what it read last, while still true. Two
+/// kinds of entry, both valid for one epoch of the global lexical record
+/// (a new top-level let, const or class bumps it, and the record's
+/// entries stay where they are between bumps):
+///   - a global lexical binding: `shape` is `global_lex_mark`,
+///     `holder_shape` the binding's entry (read when initialised, its
+///     TDZ the slow path's to throw; written unless it is const);
+///   - a data property of the global object: the global's shape and the
+///     slot, `epoch` the objects' dictionary epoch (the global is a
+///     dictionary on every page — past 32 properties — and its slots
+///     stay put until a property is deleted or redefined, which bumps
+///     it), and `add_shape` set when the property is writable.
+/// Global reads never hit their cache until 2026-12-18 (the dictionary
+/// global was not cacheable, the lexical record was looked up by name
+/// every time).
+pub var global_lex_mark: u8 = 0;
+
+inline fn globalSlotPtr(vm: *Vm, site: *bytecode.GlobalSite, for_write: bool) ?*Value {
+    if (site.ic.holder != @as(?*anyopaque, @ptrFromInt(vm.global_lex_epoch))) return null;
+    if (site.ic.shape == @as(?*anyopaque, @ptrCast(&global_lex_mark))) {
+        const lex: *Vm.GlobalLex = @ptrCast(@alignCast(site.ic.holder_shape.?));
+        if (lex.v.isEmpty() or (for_write and lex.is_const)) return null;
+        return &lex.v;
+    }
+    if (site.ic.shape == @as(*anyopaque, @ptrCast(vm.global.shape)) and site.ic.epoch == @as(u32, @truncate(vm.objects.dict_epoch))) {
+        if (for_write and site.ic.add_shape == null) return null;
+        return vm.global.slot(site.ic.slot);
+    }
+    return null;
+}
+
+inline fn globalSlot(vm: *Vm, site: *bytecode.GlobalSite) ?Value {
+    const p = globalSlotPtr(vm, site, false) orelse return null;
+    return p.*;
+}
+
+/// Fill a global site's cache (see `globalSlotPtr`). A data property
+/// that is writable is marked so for stores (`add_shape`, unused by a
+/// global site otherwise, set to the global's shape).
+fn fillGlobal(vm: *Vm, site: *bytecode.GlobalSite) Error!void {
+    site.ic.holder = @ptrFromInt(vm.global_lex_epoch);
+    if (vm.global_lex.getPtr(site.name)) |lex| {
+        site.ic.shape = @ptrCast(&global_lex_mark);
+        site.ic.holder_shape = @ptrCast(lex);
+        return;
+    }
+    const own = (try vm.objects.getOwn(vm.global, .{ .atom = site.name })) orelse {
+        site.ic.shape = null;
+        return;
+    };
+    const slot = own.slot orelse {
+        site.ic.shape = null;
+        return;
+    };
+    if (own.attrs.accessor) {
+        site.ic.shape = null;
+        return;
+    }
+    site.ic.shape = @ptrCast(vm.global.shape);
+    site.ic.slot = slot;
+    site.ic.epoch = @truncate(vm.objects.dict_epoch);
+    site.ic.add_shape = if (own.attrs.writable) @ptrCast(vm.global.shape) else null;
+}
+
 fn getGlobal(vm: *Vm, site: *bytecode.GlobalSite, for_typeof: bool) Error!Value {
     const pg = profile.enter(vm.heap.prof, "global get (cache miss)", false);
     defer pg.leave();
     profile.icMiss(vm.heap.prof, .global);
     if (vm.global_lex.get(site.name)) |lex| {
         if (lex.v.isEmpty()) return throwTdz(vm, site.name);
+        try fillGlobal(vm, site);
         return lex.v;
     }
     const key: Key = .{ .atom = site.name };
     if (try vm.objects.getOwn(vm.global, key)) |own| {
         if (!own.attrs.accessor) {
-            if (own.slot) |slot| if (!vm.global.shape.dictionary) {
-                site.ic.shape = @ptrCast(vm.global.shape);
-                site.ic.slot = slot;
-                site.ic.holder = @ptrFromInt(vm.global_lex_epoch);
-            };
+            try fillGlobal(vm, site);
             return own.val;
         }
     }
@@ -2473,12 +2627,14 @@ fn setGlobal(vm: *Vm, site: *bytecode.GlobalSite, v: Value, strict: bool) Error!
         if (lex.v.isEmpty()) return throwTdz(vm, site.name);
         if (lex.is_const) return vm.throwTypeError("Assignment to constant variable.");
         lex.v = v;
+        try fillGlobal(vm, site);
         return;
     }
     const key: Key = .{ .atom = site.name };
     if (strict and !try vm.hasProperty(vm.global, key)) return throwNamed(vm, .ReferenceError, site.name, " is not defined");
     const ok = try vm.set(vm.global, key, v, vm.global.asValue());
     if (!ok and strict) return vm.throwTypeError("Cannot assign to read only property");
+    if (ok) try fillGlobal(vm, site);
 }
 
 const NameResult = struct { v: Value, this: Value = Value.undefined_ };
@@ -2840,6 +2996,18 @@ const interp_cases = [_]struct { src: []const u8, want: f64 }{
     // old x before e runs, an initializer that reads its own binding gets
     // the old value (or its TDZ error), `i++` as a statement is ToNumeric.
     .{ .src = "function t() { var x = 1; var y = (x += (x = 3)); var a = 1; var b = (a += a++); var w = 2; w -= w++ + w; var p = 5; var p = [p, 1]; var q = 2; var q = {v: q}; var m = 7; var m = m ? [m] : 0; var s = '5'; s++; var tdz = 0; try { let z = [z]; } catch (e) { tdz = e instanceof ReferenceError ? 1 : 0; } var i = 0; for (var k = 0; k < 3; k++) i++; var u; return x + y + a + b + w + p[0] + p.length + q.v + m[0] + s + tdz + i + k + (u == null ? 1 : 0) + (u != null ? 1 : 0) + (0 == null ? 1 : 0) + (this === undefined ? 0 : 1); } t()", .want = 40 },
+    // A read cached on a prototype up the chain sees what a prototype
+    // between gains or loses (the entry carries the prototypes' epoch);
+    // a dictionary prototype (Array.prototype) and a string's methods are
+    // cached too, and see the same changes.
+    .{ .src = "(function () { function A() {} A.prototype.f = function () { return 1; }; function B() {} B.prototype = Object.create(A.prototype); var b = new B(); function g(o) { return o.f(); } var r = g(b) + g(b); B.prototype.f = function () { return 20; }; r += g(b); delete B.prototype.f; r += g(b); return r; })()", .want = 23 },
+    .{ .src = "(function () { var op = Array.prototype.push; function len(a) { return a.push(1); } var n = len([]) + len([1]); Array.prototype.push = function () { return 100; }; n += len([]); delete Array.prototype.push; Array.prototype.push = function () { return 1000; }; var res = n + len([]); Object.defineProperty(Array.prototype, 'push', { value: op, writable: true, enumerable: false, configurable: true }); return res; })()", .want = 1103 },
+    .{ .src = "(function () { var ot = String.prototype.trim; function t(s) { return s.trim().length; } function h(s) { return s.hint; } var r = t(' ab ') + t(' a '); String.prototype.trim = function () { return 'xyzw'; }; r += t(' a '); Object.prototype.hint = 10; r += h('x'); String.prototype.hint = 30; r += h('y'); delete String.prototype.hint; var res = r + h('z') + ('abc'.length); delete Object.prototype.hint; Object.defineProperty(String.prototype, 'trim', { value: ot, writable: true, enumerable: false, configurable: true }); return res; })()", .want = 60 },
+    // A global read or write cached on a dictionary global and on the
+    // lexical record still sees a deletion, a redefinition as an
+    // accessor or as read-only, and a new top-level binding.
+    .{ .src = "globalThis.gcA = 1; for (var gci = 0; gci < 40; gci++) globalThis['gcPad' + gci] = gci; function gcR() { return typeof gcA === 'undefined' ? -1 : gcA; } function gcW(v) { gcA = v; } var gcS = gcR() + gcR(); gcW(5); gcS += gcR(); delete globalThis.gcA; gcS += gcR(); Object.defineProperty(globalThis, 'gcA', { get: function () { return 100; }, configurable: true }); gcS += gcR(); Object.defineProperty(globalThis, 'gcA', { value: 7, writable: false, configurable: true }); gcW(9); gcS += gcR(); gcS", .want = 113 },
+    .{ .src = "let gcL = 2; function gcRL() { return gcL; } function gcWL(v) { gcL = v; } var gcT = gcRL() + gcRL(); gcWL(30); gcT += gcRL(); const gcC = 4; function gcRC() { return gcC; } gcT + gcRC() + gcRC()", .want = 42 },
     .{ .src = "function* gen() { yield 1; yield 2; yield 3; yield 4; } var closed = 0; var src = { next() { return { value: 7, done: false }; }, return() { closed++; return {}; } }; var h = Iterator.prototype.map.call(src, x => x + 1); h.next(); h.return(); gen().map(x => x * 2).filter(x => x > 2).take(2).toArray().length + gen().flatMap(x => [x, x]).drop(5).reduce((a, b) => a + b, 0) + Iterator.from('ab').toArray().length + Iterator.zip([[1, 2], [3]]).toArray().length + Iterator.concat([1], [2, 3]).toArray().length + gen().chunks(3).toArray()[1][0] + closed + (gen().find(x => x === 3) === 3 ? 1 : 0) + (new (class extends Iterator { next() { return { done: true }; } })().toArray().length)", .want = 25 },
 };
 

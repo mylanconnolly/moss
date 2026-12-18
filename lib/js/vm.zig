@@ -354,6 +354,20 @@ pub const Vm = struct {
     /// the transient half of a compile — the AST, the analysis, the
     /// tables while they grow — off the bookkeeping heap.
     compile_scratch: ?std.mem.Allocator = null,
+    /// The megamorphic read cache (`interp.getPropSlow`): what a site
+    /// past its four entries finds, by (shape, name), shared by every
+    /// site; a holder entry carries the prototypes' epoch.
+    mega_ic: [1 << mega_bits]MegaEntry = @splat(.{}),
+
+    pub const mega_bits = 10;
+    pub const MegaEntry = struct {
+        shape: ?*anyopaque = null,
+        key: ?*String = null,
+        holder: ?*anyopaque = null,
+        holder_shape: ?*anyopaque = null,
+        slot: u32 = 0,
+        epoch: u32 = 0,
+    };
 
     pub const GlobalLex = struct { v: Value, is_const: bool };
     pub const Job = struct { func: Value, args: [3]Value, argc: u8 };
@@ -676,6 +690,9 @@ pub const Vm = struct {
     /// them); live ones drop what died under them.
     fn weakClear(ctx: *anyopaque) void {
         const vm: *Vm = @ptrCast(@alignCast(ctx));
+        // The megamorphic cache names cells it does not keep (a name
+        // whose last code died): it starts empty after each collection.
+        @memset(&vm.mega_ic, .{});
         var n: usize = 0;
         for (vm.weak_objects.items) |o| {
             if (!o.header.marked) continue;

@@ -125,6 +125,8 @@ pub const GetMiss = enum(u8) {
     absent,
     /// A proxy, typed array, namespace or arguments object.
     exotic,
+    /// Answered by the VM's megamorphic cache (a site past four shapes).
+    megamorphic,
 };
 pub const get_miss_kinds = @typeInfo(GetMiss).@"enum".fields.len;
 
