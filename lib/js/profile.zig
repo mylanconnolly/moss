@@ -1,43 +1,43 @@
-//! The engine's sampling profiler: where a script's time goes, by
-//! JavaScript function and by what the engine was doing natively.
+//! The engine's profiler: where a script's time goes, by JavaScript
+//! function and by what the engine was doing natively.
 //!
-//! *Samples.* There is no timer to interrupt the engine in a page domain
-//! (no signals, and no new kernel feature for it), so the engine polls:
-//! the interpreter's backward jumps and calls and every native category's
-//! entry and exit count down, and at zero the profiler reads the
-//! embedder's clock. When a period has passed since the last sample, a
-//! sample is taken *weighted by the time since the last one*, so a
-//! stretch of slow instructions weighs what it took, not how many polls
-//! it crossed. The countdown adapts (a check less than a sixteenth of a
-//! period after the last doubles it; one more than an eighth after
-//! halves it), so the clock is read about sixteen times a period
-//! whatever the poll rate. A category marked `long` (the collector, a regexp, JSON, a
-//! compile) reads the clock at its exit whatever the countdown, so its
-//! time lands on it and not on whatever runs next.
+//! *Two instruments.* What the engine does natively is timed exactly:
+//! a category — the engine's own (an inline-cache miss, a string
+//! concatenation, the collector's mark, a lazy compile, ...) or a native
+//! function by its name (`querySelector`, `get innerHTML`, `map`, as the
+//! function's `name` says) — is entered and left by an RAII-style guard
+//! that reads the embedder's clock at both edges; its self time is its
+//! time less what it called (nested categories, and the JavaScript a
+//! native called back into, which pushes a marker). JavaScript functions
+//! are *sampled*: there is no timer to interrupt the engine in a page
+//! domain (no signals, and no new kernel feature for one), so the
+//! interpreter polls at its backward jumps and calls, a countdown that
+//! reads the clock about sixteen times a period (it doubles when a read
+//! came under a sixteenth of a period after the last, halves over an
+//! eighth); once a period has passed, a sample weighted by the time
+//! since the last records the JavaScript stack — every frame for the
+//! total time, the innermost eight as a stack row — and splits its
+//! weight: the categories' self time that ended since the last sample
+//! is the top function's *native* time, the rest its *self* time.
 //!
-//! *Bias.* A sample credits its whole interval to the state at its end:
-//! a state change inside the interval moves up to one period of time to
-//! the newer state. A native call that runs long without crossing a poll
-//! point is credited at the next poll — usually its own exit, if the
-//! countdown is at zero there; long natives are what the `long`
-//! categories are for. Run-to-run the attribution is stable to about a
-//! sample per function.
+//! *Why both.* The first version sampled at category edges too, and the
+//! edges are not chosen by the clock: a category entered or left often
+//! (a string's UTF-8 conversion, 381,000 times on a heavy load) caught a
+//! share of the samples by count, not by time, and a forced check at a
+//! long category's entry credited the wait before it to the native
+//! around it. Timing the edges costs two clock reads a category (a
+//! counter read, no system call, on both ports) and has no such bias.
 //!
-//! *State.* A sample records the JavaScript stack (every frame for the
-//! total time, the innermost eight for the stack table) and the category
-//! stack: the engine's own categories (an inline-cache miss, a string
-//! concatenation, the collector's mark, ...) and every native function by
-//! its name (`querySelector`, `get innerHTML`, `Array.prototype.map` as
-//! the function's `name` says), entered by RAII-style guards. A JS frame
-//! entered from a native pushes a marker, so the categories below it are
-//! not the callee's. A function's *self* time is the time it was the top
-//! frame with no category above the last marker; its *native* time the
-//! time it was the top frame inside a category.
+//! *Bias that remains.* A sample's weight goes to the stack at its end: a
+//! function that returned inside the interval passes up to a period of
+//! time to its caller, a newly called one takes it. Polls are dense (a
+//! loop's every iteration, every call), so this is a sampling error, not
+//! a skew.
 //!
 //! *Cost.* Off: one load and a predictable branch at each poll point and
-//! guard (`Heap.prof` is null). On: a countdown per poll, a hash probe
-//! per native call, and per sample a walk of the frames — under 5% on
-//! the host's benchmarks (DESIGN, "The engine's profiler").
+//! guard (`Heap.prof` is null). On: a clock read at each category edge,
+//! a hash probe per native call, and per sample a walk of the frames
+//! (DESIGN, "The engine's profiler", has the measured overhead).
 const std = @import("std");
 const builtin = @import("builtin");
 const vmod = @import("vm.zig");
@@ -50,16 +50,18 @@ const Vm = vmod.Vm;
 /// registered with a profiler on first entry.
 pub const Site = struct {
     name: []const u8,
-    /// Read the clock at exit whatever the countdown.
-    long: bool = false,
     id: u16 = 0,
     gen: u32 = 0,
 };
 
 /// The static site for `name` (Zig makes one per distinct string).
+/// `long` is the caller's note that the category can run long (the
+/// collector, a compile, a match); every category is timed exactly, so
+/// it changes nothing but says what to expect.
 pub fn site(comptime name: []const u8, comptime long: bool) *Site {
+    _ = long;
     const S = struct {
-        var s: Site = .{ .name = name, .long = long };
+        var s: Site = .{ .name = name };
     };
     return &S.s;
 }
@@ -69,9 +71,8 @@ pub fn site(comptime name: []const u8, comptime long: bool) *Site {
 pub const Guard = struct {
     p: ?*Profiler,
     depth: u8 = 0,
-    long: bool = false,
     pub inline fn leave(g: Guard) void {
-        if (g.p) |p| p.leave(g.depth, g.long);
+        if (g.p) |p| p.leave(g.depth);
     }
 };
 
@@ -86,7 +87,7 @@ pub inline fn enter(p: ?*Profiler, comptime name: []const u8, comptime long: boo
 /// are not the callee's.
 pub inline fn enterJs(p: ?*Profiler) Guard {
     const pr = p orelse return .{ .p = null };
-    return pr.push(js_marker, false);
+    return pr.push(js_marker);
 }
 
 /// The interpreter's poll: a backward jump, a call.
@@ -97,6 +98,7 @@ pub inline fn poll(p: ?*Profiler, vm: *Vm) void {
 }
 
 const js_marker: u16 = 0;
+const Entry = struct { id: u16, t0: u64, child: u64 = 0 };
 const max_depth = 48;
 const stack_frames = 8;
 
@@ -200,7 +202,7 @@ pub const Profiler = struct {
     /// Count the inline caches' hits (a host build's interpreter only).
     count_ics: bool = false,
 
-    stack: [max_depth]u16 = undefined,
+    stack: [max_depth]Entry = undefined,
     depth: u8 = 0,
     cats: std.ArrayList(Cat) = .empty,
     natives: std.AutoHashMapUnmanaged(usize, u16) = .empty,
@@ -219,6 +221,8 @@ pub const Profiler = struct {
     w_interp_ns: u64 = 0,
     w_start: u64 = 0,
     checks: u64 = 0,
+    /// Categories' self time ended since the last sample.
+    native_since: u64 = 0,
     ic_runs: [ic_kinds]u64 = @splat(0),
     ic_misses: [ic_kinds]u64 = @splat(0),
     w_ic_runs: [ic_kinds]u64 = @splat(0),
@@ -280,33 +284,51 @@ pub const Profiler = struct {
             s.id = p.register(s.name, false);
             s.gen = p.gen;
         }
-        return p.push(s.id, s.long);
+        return p.push(s.id);
     }
 
-    /// An interval that ends at an edge belongs to the state on the
-    /// edge's near side: before the push for an entry, before the pop for
-    /// an exit (checking after the push credited a native's own loop to
-    /// the first category it entered — JSON.stringify's time read as
-    /// "string from UTF-8").
-    pub fn push(p: *Profiler, id: u16, long: bool) Guard {
-        p.countdown -%= 1;
-        if (long or p.countdown == 0) p.checkNoVm();
+    /// A category entered: its entry time, and the time its callees
+    /// take (`child`), kept on the profiler's stack.
+    pub fn push(p: *Profiler, id: u16) Guard {
         const d = p.depth;
         if (id != js_marker) {
             p.cats.items[id].count += 1;
             p.cats.items[id].w_count += 1;
         }
         if (d < max_depth) {
-            p.stack[d] = id;
+            p.stack[d] = .{ .id = id, .t0 = p.clock() };
             p.depth = d + 1;
         }
-        return .{ .p = p, .depth = d, .long = long };
+        return .{ .p = p, .depth = d };
     }
 
-    pub fn leave(p: *Profiler, d: u8, long: bool) void {
-        p.countdown -%= 1;
-        if (long or p.countdown == 0) p.checkNoVm();
-        p.depth = d;
+    /// Back to depth `d`: each category left is credited its time less
+    /// its callees', and charged to its caller as a callee.
+    pub fn leave(p: *Profiler, d: u8) void {
+        if (p.depth <= d) return;
+        const now = p.clock();
+        while (p.depth > d) {
+            p.depth -= 1;
+            const e = p.stack[p.depth];
+            const el = now -% e.t0;
+            if (e.id != js_marker) {
+                const own = el -| e.child;
+                const c = &p.cats.items[e.id];
+                c.self_ns += own;
+                c.w_self_ns += own;
+                // Inclusive once: not again inside itself (recursion).
+                var nested = false;
+                for (p.stack[0..p.depth]) |o| if (o.id == e.id) {
+                    nested = true;
+                };
+                if (!nested) {
+                    c.incl_ns += el;
+                    c.w_incl_ns += el;
+                }
+                p.native_since += own;
+            }
+            if (p.depth > 0) p.stack[p.depth - 1].child += el;
+        }
     }
 
     /// A native function called: its category by the function pointer,
@@ -324,7 +346,7 @@ pub const Profiler = struct {
             slot.* = .{ .f = f, .id = got.value_ptr.* };
             break :blk got.value_ptr.*;
         };
-        return p.push(id, false);
+        return p.push(id);
     }
 
     fn nativeName(vm: *Vm, fo: *vmod.Object, buf: []u8) []const u8 {
@@ -334,21 +356,12 @@ pub const Profiler = struct {
         return if (n.len == 0) "(native)" else n;
     }
 
-    /// The clock, without the VM's frames at hand (a category's edge):
-    /// the frames are read from the VM the heap belongs to.
-    fn checkNoVm(p: *Profiler) void {
-        p.check(p.vm_of orelse return);
-    }
-
     pub fn check(p: *Profiler, vm: *Vm) void {
         p.checks += 1;
         const now = p.clock();
         const dt = now -% p.last;
-        // The clock is read about sixteen times a period: a sample then
-        // lands near its period's end, so the state it reads is the
-        // state at that moment and not one a forced check at a long
-        // category's edge happened to find (with checks four times a
-        // period, RegExp.prototype.exec read as costlier than the match).
+        // The clock is read about sixteen times a period, so a sample
+        // lands near its period's end and reads the stack of that moment.
         const since = now -% p.last_check;
         p.last_check = now;
         if (since < p.period_ns / 16 and p.reload < 1 << 14) {
@@ -373,26 +386,13 @@ pub const Profiler = struct {
         p.w_samples += 1;
         p.sampled_ns += w;
         p.w_sampled_ns += w;
-        // The categories above the innermost JS marker.
-        var lo: usize = p.depth;
-        while (lo > 0 and p.stack[lo - 1] != js_marker) lo -= 1;
-        const in_native = lo < p.depth;
-        if (in_native) {
-            const top_id = p.stack[p.depth - 1];
-            p.cats.items[top_id].self_ns += w;
-            p.cats.items[top_id].w_self_ns += w;
-            var i = lo;
-            outer: while (i < p.depth) : (i += 1) {
-                const id = p.stack[i];
-                var j = lo;
-                while (j < i) : (j += 1) if (p.stack[j] == id) continue :outer;
-                p.cats.items[id].incl_ns += w;
-                p.cats.items[id].w_incl_ns += w;
-            }
-        } else {
-            p.interp_ns += w;
-            p.w_interp_ns += w;
-        }
+        // The categories' self time that ended since the last sample is
+        // the native share of this one; the rest is interpreting.
+        const nat = @min(p.native_since, w);
+        p.native_since = 0;
+        const js_w = w - nat;
+        p.interp_ns += js_w;
+        p.w_interp_ns += js_w;
         // The JavaScript stack, innermost first.
         const frames = vm.frames.items;
         if (frames.len == 0) return;
@@ -407,13 +407,10 @@ pub const Profiler = struct {
             if (depth < stack_frames) key[depth] = fi;
             const f = &p.funcs.items[fi];
             if (depth == 0) {
-                if (in_native) {
-                    f.native_ns += w;
-                    f.w_native_ns += w;
-                } else {
-                    f.self_ns += w;
-                    f.w_self_ns += w;
-                }
+                f.native_ns += nat;
+                f.w_native_ns += nat;
+                f.self_ns += js_w;
+                f.w_self_ns += js_w;
             }
             if (std.mem.indexOfScalar(u32, seen[0..nseen], fi) == null) {
                 seen[nseen] = fi;
@@ -693,7 +690,7 @@ fn asciiClip(s: *string.String, buf: []u8) []const u8 {
     return buf[0..n];
 }
 
-test "profile: categories nest, samples weigh their interval" {
+test "profile: a category's self time is its time less its callees'" {
     const T = struct {
         var now: u64 = 0;
         fn clock() u64 {
@@ -702,15 +699,32 @@ test "profile: categories nest, samples weigh their interval" {
     };
     var p = Profiler.init(std.testing.allocator, T.clock, 1000);
     defer p.deinit();
-    const g1 = p.enterSite(site("outer", false));
-    const g2 = p.enterSite(site("inner", true));
+    const outer = site("outer", false);
+    const inner = site("inner", true);
+    const g1 = p.enterSite(outer);
+    T.now += 100;
+    const g2 = p.enterSite(inner);
     T.now += 5000;
-    // No VM: the sample is taken by hand at the inner category's edge.
-    var lo: usize = p.depth;
-    while (lo > 0 and p.stack[lo - 1] != js_marker) lo -= 1;
-    try std.testing.expectEqual(@as(usize, 0), lo);
+    // JavaScript a native called back into is not the native's time.
+    const gj = p.push(js_marker);
+    T.now += 700;
+    gj.leave();
     g2.leave();
+    T.now += 200;
     g1.leave();
     try std.testing.expectEqual(@as(u8, 0), p.depth);
-    try std.testing.expectEqual(@as(u64, 1), p.cats.items[site("outer", false).id].count);
+    const o = p.cats.items[outer.id];
+    const i = p.cats.items[inner.id];
+    try std.testing.expectEqual(@as(u64, 1), o.count);
+    try std.testing.expectEqual(@as(u64, 300), o.self_ns);
+    try std.testing.expectEqual(@as(u64, 6000), o.incl_ns);
+    try std.testing.expectEqual(@as(u64, 5000), i.self_ns);
+    try std.testing.expectEqual(@as(u64, 5700), i.incl_ns);
+    try std.testing.expectEqual(@as(u64, 5300), p.native_since);
+    // A guard left out of order (an error skipped the inner one's leave)
+    // still unwinds to its own depth.
+    const h1 = p.enterSite(outer);
+    _ = p.enterSite(inner);
+    h1.leave();
+    try std.testing.expectEqual(@as(u8, 0), p.depth);
 }
