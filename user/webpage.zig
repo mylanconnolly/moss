@@ -284,10 +284,15 @@ var costs_at_script: Costs = .{};
 fn scriptRan(_: *anyopaque, name: []const u8, t: script.ScriptTimes) void {
     const d = costs.since(costs_at_script);
     costs_at_script = costs;
+    const worst_us = worst_forced_us;
+    worst_forced_us = 0;
     if (t.fetch_ms + t.compile_ms + t.run_ms < 10) return;
     const base = if (std.mem.lastIndexOfScalar(u8, name, '/')) |i| name[i + 1 ..] else name;
     var line: [320]u8 = undefined;
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: script {s} ({d} KB): fetch {d} ms, compile {d}, run {d}; in it {d} forced layouts ({d} ms), {d} storage calls ({d} ms), {d} requests ({d} ms)", .{ base[0..@min(base.len, 80)], t.bytes / 1024, t.fetch_ms, t.compile_ms, t.run_ms, d.forced, d.forced_us / 1000, d.storage, d.storage_us / 1000, d.requests, d.request_us / 1000 }) catch "webpage: script ran");
+    // Where the forced layouts' time went, and what made the costliest:
+    // "5 forced layouts (2398 ms)" was all the board said (2026-12-17).
+    if (d.forced > 0) _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: its forced layouts: sheets {d} ms, styles {d}, layout {d}; the costliest ({d} ms) for {s}", .{ d.sheets_us / 1000, d.style_us / 1000, d.layout_us / 1000, worst_us / 1000, worst_forced_buf[0..worst_forced_len] }) catch "webpage: its forced layouts");
 }
 
 /// A relayout a script's read forced: timed as one.
@@ -295,8 +300,20 @@ fn forcedRelayout() void {
     const t = usys.cycles();
     restyle(sheetsStale(), .later);
     costs.forced += 1;
-    costs.forced_us += usSince(t);
+    const us = usSince(t);
+    costs.forced_us += us;
+    // The costliest one a script element's run forced, and what made
+    // it, for its line (`scriptRan`).
+    if (us >= worst_forced_us) {
+        worst_forced_us = us;
+        worst_forced_len = cause_len;
+        @memcpy(worst_forced_buf[0..cause_len], cause_buf[0..cause_len]);
+    }
 }
+
+var worst_forced_us: u64 = 0;
+var worst_forced_buf: [200]u8 = undefined;
+var worst_forced_len: usize = 0;
 
 fn scriptFetch(_: *anyopaque, abs_url: []const u8) ?[]const u8 {
     const body = fetchResource(abs_url, 4 << 20);
@@ -359,7 +376,7 @@ fn scriptClock() u64 {
 /// first (a browser flushes layout on such a read), then the box in CSS
 /// pixels relative to the viewport.
 fn scriptRect(_: *anyopaque, id: dom.NodeId) ?[4]f64 {
-    if (scripts_up and scripts.takeDirty()) forcedRelayout();
+    if (scriptsDirty()) forcedRelayout();
     const r = nodeRect(id) orelse return null;
     const s = zoomScale();
     return .{ r[0] / s, (r[1] - page.scroll_y) / s, r[2] / s, r[3] / s };
@@ -372,14 +389,14 @@ fn scriptScratch(_: *anyopaque) std.mem.Allocator {
 }
 
 fn scriptComputed(_: *anyopaque, id: dom.NodeId, name: []const u8, buf: []u8) ?[]const u8 {
-    if (scripts_up and scripts.takeDirty()) forcedRelayout();
+    if (scriptsDirty()) forcedRelayout();
     const styles = page.styles orelse return null;
     if (id >= styles.computed.len) return null;
     return web.style.propertyText(styles.get(id), name, buf);
 }
 
 fn scriptComputedPseudo(_: *anyopaque, id: dom.NodeId, pe: u8, name: []const u8, buf: []u8) ?[]const u8 {
-    if (scripts_up and scripts.takeDirty()) forcedRelayout();
+    if (scriptsDirty()) forcedRelayout();
     const styles = page.styles orelse return null;
     if (id >= styles.computed.len) return null;
     return web.style.pseudoPropertyText(styles, id, @enumFromInt(pe), name, buf);
@@ -641,19 +658,31 @@ fn stopScripts() void {
 /// again; and if a timer is pending, ask the host for the wake.
 fn afterScript() void {
     if (!scripts_up) return;
-    // The sheets are read again only when a script touched one, or gave
-    // the document a key a rule left out was waiting for (or they were
-    // never read: a script running before the first layout): a relayout
-    // that recollects them parses them into the document arena (Acid3's
-    // thousand mutations grew it to 40 MB, 2026-09-26).
-    if (scripts.takeDirty()) relayout(sheetsStale()) else if (paint_owed) {
+    // The sheets are asked (`sheets_kept`: parsed only when a script
+    // added one, filtered again only for a key a dropped rule waits for)
+    // and the change painted where the layout says it shows — whole
+    // when it shows where no box says (`dirty_unseen`).
+    if (scriptsDirty()) relayoutChanged() else if (paint_owed) {
         // A read forced a layout and nothing changed after it: the
-        // paint it put off.
-        paint_owed = false;
-        paintAll();
+        // paint it put off, where it differs from the screen.
+        paintOwed();
     }
     scheduleWake();
     runPendingNavigation();
+}
+
+/// A relayout for a change the scripts made (its cause in `cause`):
+/// painted where it shows. A relayout during a scroll says so on the
+/// scroll's line (`sayScrollStats`).
+fn relayoutChanged() void {
+    noteScrollCause(cause());
+    restyle(sheetsStale(), .damage);
+}
+
+fn noteScrollCause(text: []const u8) void {
+    if (scroll_stats.steps == 0 or scroll_cause_len > 0) return;
+    scroll_cause_len = @min(text.len, scroll_cause_buf.len);
+    @memcpy(scroll_cause_buf[0..scroll_cause_len], text[0..scroll_cause_len]);
 }
 
 /// A layout or a scroll since the observers were last updated: the
@@ -671,7 +700,7 @@ var obs_stats: struct { updates: u64 = 0, us: u64 = 0, worst_us: u64 = 0, target
 /// `getBoundingClientRect` — which within the update happens only after
 /// a resize observer's callback did).
 fn scriptBoxes(_: *anyopaque, q: []const script.BoxQuery, out: []script.BoxAnswer) void {
-    if (scripts_up and scripts.takeDirty()) forcedRelayout();
+    if (scriptsDirty()) forcedRelayout();
     const l = page.layout orelse return;
     const s = zoomScale();
     box_cache.answer(layoutArena(), l, costs.relayouts, .{ .scroll_y = page.scroll_y, .scale = s, .width = @as(f64, @floatFromInt(vw)) / s, .height = @as(f64, @floatFromInt(vh)) / s }, q, out);
@@ -687,10 +716,7 @@ fn renderObservers() void {
     if (!scripts_up or !scripts.observing()) return;
     const t = usys.cycles();
     scripts.updateObservers();
-    if (scripts.takeDirty()) relayout(sheetsStale()) else if (paint_owed) {
-        paint_owed = false;
-        paintAll();
-    }
+    if (scriptsDirty()) relayoutChanged() else if (paint_owed) paintOwed();
     observers_owed = false;
     const us = usSince(t);
     obs_stats.updates += 1;
@@ -709,27 +735,55 @@ fn sayObserverStats() void {
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: observers updated {d} times for {d} targets: {d} us each (worst {d})", .{ st.updates, st.targets, st.us / st.updates, st.worst_us }) catch "webpage: observers updated");
 }
 
-/// What the rules dropped when the sheets were last read wait for (a
-/// class, id, tag or attribute no element had then): in the document
-/// arena, made again with each reading.
-var sheet_wanted: ?web.style.Wanted = null;
-/// What the kept sheets live in: one generation, freed whole when the
-/// sheets are collected again (`collectSheets`). In the document heap.
-var sheet_arena: ?std.heap.ArenaAllocator = null;
+/// The document's sheets, each source parsed once and filtered by what
+/// the document has (`web.sheetcache`): in the document heap, gone with
+/// it. Every relayout a change made asks it, and it answers the list it
+/// has at once unless a sheet changed or a key a dropped rule waits for
+/// appeared (Wikipedia's portal adds `lang-list-active` to the body when
+/// its button is clicked, and the rule that opens the list had been
+/// dropped at load, 2026-12-15). Each asking re-read and re-parsed every
+/// sheet before: 27 ms of a 62 ms forced layout on Reddit's front page
+/// on the host, about half of the 270-480 ms one cost on the board
+/// (2026-12-17).
+var sheets_kept: ?web.sheetcache.Cache = null;
 
-/// Whether the document's sheets must be read again before the next
-/// layout: a script changed one, they were never read, or the tree now
-/// has what a rule dropped at the last reading needs. Wikipedia's
-/// portal adds `lang-list-active` to the body when its button is
-/// clicked; the rule that opens the list had been dropped, no element
-/// having that class at load, and the click changed nothing on the
-/// board (2026-12-15). Asked only when the tree changed, just before a
-/// relayout resets the scratch its keys are gathered in.
+/// What a change of the document asks of the sheets: a relayout reads
+/// them through `sheets_kept`, which costs nothing when nothing they
+/// depend on changed.
 fn sheetsStale() bool {
-    if (scripts.takeSheetsDirty() or page.sheets.len == 0) return true;
-    const doc = page.doc orelse return false;
-    const w = &(sheet_wanted orelse return false);
-    return w.appeared(layoutArena(), doc) catch true;
+    return true;
+}
+
+/// Whether a script changed the document since the last ask: its
+/// account (`script.Change`) is kept for the log (`cause`), and whether
+/// some change paints where no box says so (`dirty_unseen`), which a
+/// damage paint cannot show.
+fn scriptsDirty() bool {
+    if (!scripts_up or !scripts.takeDirty()) return false;
+    if (scripts.taken_unseen) dirty_unseen = true;
+    var buf: [200]u8 = undefined;
+    noteCause(scripts.describeTaken(&buf));
+    return true;
+}
+
+/// A change since the screen was last painted from the layout shows
+/// where no box or style says so: the next paint is whole.
+var dirty_unseen = false;
+
+/// What made the last relayout, for the log; and the first relayout's
+/// cause during a scroll (`sayScrollStats`).
+var cause_buf: [200]u8 = undefined;
+var cause_len: usize = 0;
+var scroll_cause_buf: [200]u8 = undefined;
+var scroll_cause_len: usize = 0;
+
+fn noteCause(text: []const u8) void {
+    cause_len = @min(text.len, cause_buf.len);
+    @memcpy(cause_buf[0..cause_len], text[0..cause_len]);
+}
+
+fn cause() []const u8 {
+    return cause_buf[0..cause_len];
 }
 
 /// The page cannot wait on a clock and its host at once, so the host
@@ -1432,8 +1486,10 @@ fn fresh() void {
     run_stats = .{};
     nav_pending = false;
     page = .{};
-    sheet_wanted = null;
-    sheet_arena = null; // the document heap it lived in is reset below
+    sheets_kept = null; // the document heap it lived in is reset below
+    owed_snap = null;
+    dirty_unseen = false;
+    n_damage_nodes = 0;
     field_node = null;
     field_drag = false;
     last_click = null;
@@ -1486,12 +1542,9 @@ fn present(markup: []const u8, failure: u64) void {
     // A script's read may have laid the page out already, sheets and
     // all (the portal's did, and its sheets were read twice): again
     // only when a script changed what they say or need since.
-    var reread = false;
-    if (!scripts_up or sheetsStale()) {
-        page.sheets = collectSheets(doc);
-        page.interactive = web.style.sheetsInteractive(page.sheets);
-        reread = true;
-    }
+    page.sheets = collectSheets(doc);
+    page.interactive = web.style.sheetsInteractive(page.sheets);
+    const reread = !sheets_kept.?.last.reused;
     const t_sheets = usys.nowMs();
     phase = "loading its web fonts";
     const faces_before = page_fonts.n_web;
@@ -1500,8 +1553,7 @@ fn present(markup: []const u8, failure: u64) void {
     phase = "laying it out";
     // And the layout that read forced is the page as it is, unless
     // something changed after it: then only its paint is owed.
-    if (paint_owed and page.layout != null and !reread and page_fonts.n_web == faces_before and !(scripts_up and scripts.takeDirty())) {
-        paint_owed = false;
+    if (paint_owed and page.layout != null and !reread and page_fonts.n_web == faces_before and !scriptsDirty()) {
         last_layout_ms = 0;
         paintAll();
     } else relayout(false);
@@ -1571,11 +1623,17 @@ var n_sheet_cache: usize = 0;
 fn sheetFetch(_: *anyopaque, href: []const u8, base_text: ?[]const u8) ?web.style.Loader.Loaded {
     const a = arena();
     const page_base = &(page.base orelse return null);
-    const rel_base: web.url.Url = if (base_text) |b| (web.url.parse(a, b, null) catch page_base.*) else page_base.*;
-    const u = web.url.resolve(a, href, &rel_base) catch return null;
-    const url_text = u.href(a) catch return null;
-    for (sheet_cache[0..n_sheet_cache]) |c| if (std.mem.eql(u8, c.url, url_text)) return .{ .text = c.text, .url = c.url };
+    // The URL worked out on the stack: every reading of the sheets asks
+    // again, and each asking left its URL in the document heap.
+    var ubuf: [8 << 10]u8 = undefined;
+    var ufba = std.heap.FixedBufferAllocator.init(&ubuf);
+    const ua = ufba.allocator();
+    const rel_base: web.url.Url = if (base_text) |b| (web.url.parse(ua, b, null) catch page_base.*) else page_base.*;
+    const u = web.url.resolve(ua, href, &rel_base) catch return null;
+    const url_found = u.href(ua) catch return null;
+    for (sheet_cache[0..n_sheet_cache]) |c| if (std.mem.eql(u8, c.url, url_found)) return .{ .text = c.text, .url = c.url };
     if (n_sheet_cache == max_sheets) return null;
+    const url_text = a.dupe(u8, url_found) catch return null;
     const bytes = fetchResourceInto(a, url_text, max_sheet_bytes) orelse {
         logLine("webpage: sheet not loaded: ", url_text);
         return null;
@@ -1591,29 +1649,36 @@ fn sheetFetch(_: *anyopaque, href: []const u8, base_text: ?[]const u8) ?web.styl
 /// reset by the relayout that follows — and kept as deep copies in the
 /// document arena: a parse holds ten times what it keeps.
 fn collectSheets(doc: *dom.Document) []const web.style.Sheet {
-    resetLayout();
-    const scratch = layoutArena();
-    // The sheets kept last time go back first. They were never freed:
-    // a page that changes its sheets as it runs (a component library
+    // A sheet no source uses any more is freed as the list is made: a
+    // page that changes its sheets as it runs (a component library
     // adopting one per shadow root, a style element rewritten) kept
-    // every generation, and Reddit's front page held 32 MB of document
-    // heap at 9,900 nodes when it ran out (the board, 2026-12-17).
-    if (sheet_arena) |*sa| sa.deinit();
-    sheet_arena = std.heap.ArenaAllocator.init(arena());
-    const sheet_a = sheet_arena.?.allocator();
-    const keep: web.style.Keep = .{ .ctx = @ptrCast(&region), .a = sheet_a, .keep = keepSheet };
-    sheet_wanted = web.style.Wanted.init(sheet_a);
-    const kept = web.style.collectDocumentSheetsWatched(scratch, doc, env(), uaSheet(env()), sheetLoader(), keep, &sheet_wanted.?) catch outOfMemory();
+    // every generation once, and Reddit's front page held 32 MB of
+    // document heap at 9,900 nodes when it ran out (the board,
+    // 2026-12-17).
+    if (sheets_kept == null) sheets_kept = web.sheetcache.Cache.init(arena());
+    const sk = &sheets_kept.?;
+    // The keys a change may have brought: only the subtrees the scripts
+    // touched (all of it when they touched too many to list).
+    const changed: web.sheetcache.Changed = if (!scripts_up) .none else if (scripts.takeKeyRoots()) |r| .{ .roots = r } else .all;
+    const sources_changed = scripts_up and scripts.takeSheetsDirty();
+    // The list as it was: the layout in the arena stays.
+    if (sk.stands(doc, env(), uaSheet(env()), changed, sources_changed) catch outOfMemory()) return sk.sheets;
+    // Each parse in the layout arena, reset after each piece is kept.
+    resetLayout();
+    const kept = sk.collect(layoutArena(), doc, env(), uaSheet(env()), sheetLoader(), .none, sources_changed, resetLayout) catch outOfMemory();
+    sayKept(sources_changed);
     resetLayout();
     return kept;
 }
 
-/// A parsed sheet deep-copied into the document arena; the scratch is
-/// then reset, so each sheet's parse starts from an empty one.
-fn keepSheet(_: *anyopaque, sheet: web.style.Sheet) web.style.Error!web.style.Sheet {
-    const kept = try web.style.cloneSheet(sheet_arena.?.allocator(), sheet);
-    resetLayout();
-    return kept;
+/// A reading of the sheets that parsed anything (the first, a new
+/// component's sheet), said.
+fn sayKept(changed: bool) void {
+    const r = sheets_kept.?.last;
+    if (r.parsed == 0) return;
+    var rb: [200]u8 = undefined;
+    var line: [256]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: sheets: {s}; {d} KB kept", .{ r.describe(changed, &rb), sheets_kept.?.bytes() / 1024 }) catch "webpage: sheets read");
 }
 
 fn sheetLoader() web.style.Loader {
@@ -1732,7 +1797,10 @@ fn loadPictures(budget: usize) void {
             const node = b.node orelse continue;
             if (b.kind != .text and doc.get(node).namespace == .svg and std.mem.eql(u8, doc.get(node).name, "svg")) {
                 if (pictureOf(node) == null and page.n_pictures < max_pictures) {
-                    if (inlineSvg(doc, node, b)) got += 1;
+                    if (inlineSvg(doc, node, b)) {
+                        got += 1;
+                        pictureArrived(node);
+                    }
                 }
                 continue;
             }
@@ -1760,14 +1828,32 @@ fn loadPictures(budget: usize) void {
             var line: [200]u8 = undefined;
             _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: image {s} {d}x{d}", .{ src[0..@min(src.len, 120)], bm.w, bm.h }) catch "webpage: image");
             got += 1;
+            pictureArrived(node);
         }
         // A background changes no size: a repaint shows it.
         if (got == 0) {
             if (got_bg > 0) paintAll();
             return;
         }
-        relayout(false);
+        // Laid out again (their sizes are known now) and painted where
+        // the layout moved and where the pictures are: during a scroll
+        // through Reddit's feed each picture batch was a whole relayout
+        // and a whole paint between steps (2026-12-17).
+        noteCause("pictures arrived");
+        noteScrollCause("pictures arrived");
+        restyle(false, if (got_bg > 0) .whole else .damage);
     }
+}
+
+/// A picture arrived for `node`: the next damage paint paints its box.
+fn pictureArrived(node: dom.NodeId) void {
+    if (n_damage_nodes == damage_nodes.len) {
+        // More than are kept apart: the next paint is whole.
+        dirty_unseen = true;
+        return;
+    }
+    damage_nodes[n_damage_nodes] = node;
+    n_damage_nodes += 1;
 }
 
 /// The fill page CSS gives an inline `<svg>`, as the renderer takes it.
@@ -1899,13 +1985,27 @@ var paint_owed = false;
 /// portal button repainted the 1920x902 viewport twice, for a
 /// button's background (2026-12-15).
 fn restyleState() void {
+    noteCause("the element under the pointer or pressed changed (:hover, :active)");
+    noteScrollCause(cause());
     restyle(false, .damage);
 }
 
-fn restyle(recollect: bool, show: Show) void {
+fn restyle(recollect: bool, show_in: Show) void {
     const doc = page.doc orelse return;
-    // A layout owed its paint is not on the screen: no damage against it.
-    const snap = if (show == .damage and !paint_owed) takeSnapshot() else null;
+    // A change that paints where no box says so: whole.
+    const show: Show = if (show_in == .damage and dirty_unseen) .whole else show_in;
+    // What is on the screen, for the damage paint: the layout now — or,
+    // when a script's reads laid the page out since it was painted, the
+    // one painted, kept when the first of those layouts was made
+    // (`owed_snap`).
+    var snap: ?web.damage.Snapshot = null;
+    switch (show) {
+        .damage => snap = if (paint_owed) takeOwed() else takeSnapshot(),
+        .later => if (!paint_owed and owed_snap == null) {
+            owed_snap = takeSnapshot();
+        },
+        .whole => {},
+    }
     // What the cascade gave the elements with transitions, before the
     // arena goes.
     if (page.base_styles) |old| anim.snapshot(doc, old);
@@ -1978,6 +2078,86 @@ fn dropKeptSnapshot() void {
     kept_snap = null;
 }
 
+/// The layout on the screen when a script's read first laid the page
+/// out without painting it (`paint_owed`): the task's end compares the
+/// layout it ends with against this, so a script that reads layout, then
+/// changes a class, paints the class's box and not the viewport. In the
+/// document heap.
+var owed_snap: ?web.damage.Snapshot = null;
+
+fn takeOwed() ?web.damage.Snapshot {
+    const s = owed_snap;
+    owed_snap = null;
+    return s;
+}
+
+fn dropOwed() void {
+    if (owed_snap) |s| s.deinit(arena());
+    owed_snap = null;
+}
+
+/// The paint a script's forced layouts put off, at the task's end:
+/// where the layout differs from the one on the screen, when that can
+/// be said, else whole.
+fn paintOwed() void {
+    const was_y = owed_scroll_y;
+    owed_scroll_y = null;
+    const l = page.layout orelse return paintAll();
+    const sn = takeOwed() orelse return paintAll();
+    if (dirty_unseen or (was_y != null and was_y.? != page.scroll_y)) {
+        sn.deinit(arena());
+        return paintAll();
+    }
+    if (!showDamage(l, sn)) paintAll();
+}
+
+/// Where the page was scrolled when the owed paint's first layout was
+/// made: a layout that moved it (a shorter page) is painted whole.
+var owed_scroll_y: ?f64 = null;
+
+/// The nodes whose pictures arrived since the layout on the screen was
+/// painted: a picture paints without any box changing (the damage
+/// comparison cannot see it), so their boxes are painted too.
+var damage_nodes: [16]dom.NodeId = undefined;
+var n_damage_nodes: usize = 0;
+
+/// Paint `l` where it differs from the layout `sn` describes (on the
+/// screen as it is), and where `damage_nodes` are: false when that
+/// cannot be said (the caller paints whole). `sn` is kept for the next
+/// comparison or freed.
+fn showDamage(l: *web.layout.Layout, sn_in: web.damage.Snapshot) bool {
+    var sn: ?web.damage.Snapshot = sn_in;
+    defer if (sn) |s| s.deinit(arena());
+    if (!has_pixels or dirty_unseen) return false;
+    var rs: web.damage.Rects = .{};
+    _ = web.damage.between(sn.?, l, page.pins.ink, &rs, true) orelse return false;
+    for (damage_nodes[0..n_damage_nodes]) |node| {
+        const bid = boxOfNode(l, node) orelse continue;
+        const b = l.get(bid);
+        if (!rs.add(.{ .x0 = b.x, .y0 = b.y, .x1 = b.x + b.w, .y1 = b.y + b.h })) return false;
+    }
+    n_damage_nodes = 0;
+    paint_owed = false;
+    // The snapshot is this layout's now.
+    kept_snap = sn;
+    sn = null;
+    const t0 = usys.nowMs();
+    const frame: web.scroll.Frame = .{ .dst = paintTarget(), .src = shownBuffer(), .w = vw, .h = vh };
+    web.fonts.rasterized = 0;
+    const r = web.scroll.paintRects(l, frame, page.scroll_y, rs.items[0..rs.n], paintOpts()) catch outOfMemory();
+    last_glyphs = web.fonts.rasterized;
+    last_paint_ms = usys.nowMs() - t0;
+    shown_stats.pixels += r.pixels;
+    if (r.whole) shown_stats.whole += 1;
+    // Nothing on the screen changed: the frame shown is right.
+    if (r.pixels == 0 and !r.whole) {
+        shown_stats.unseen += 1;
+        return true;
+    }
+    commitAll();
+    return true;
+}
+
 /// Lay out with `styles` and show it: painted where it changed against
 /// `snap` when there is one and it can say, else whole. The snapshot is
 /// this one's to keep (for the next frame) or free.
@@ -2006,37 +2186,17 @@ fn layoutAndShow(styles: *const web.style.Styles, snap_in: ?web.damage.Snapshot,
     costs.relayouts += 1;
     if (later) {
         paint_owed = true;
+        if (owed_snap != null and owed_scroll_y == null) owed_scroll_y = scroll_before;
         return;
     }
     paint_owed = false;
     const t_paint = usys.cycles();
     defer costs.paint_us += usSince(t_paint);
-    if (snap) |sn| if (has_pixels and page.scroll_y == scroll_before) {
-        var rs: web.damage.Rects = .{};
-        if (web.damage.between(sn, l, page.pins.ink, &rs, true)) |rects| {
-            // The snapshot is this layout's now.
-            kept_snap = sn;
-            snap = null;
-            const t0 = usys.nowMs();
-            const frame: web.scroll.Frame = .{ .dst = paintTarget(), .src = shownBuffer(), .w = vw, .h = vh };
-            web.fonts.rasterized = 0;
-            const r = web.scroll.paintRects(l, frame, page.scroll_y, rects, paintOpts()) catch outOfMemory();
-            last_glyphs = web.fonts.rasterized;
-            last_paint_ms = usys.nowMs() - t0;
-            shown_stats.pixels += r.pixels;
-            if (r.whole) shown_stats.whole += 1;
-            // Nothing on the screen changed: the frame shown is right.
-            if (r.pixels == 0 and !r.whole) {
-                shown_stats.unseen += 1;
-                return;
-            }
-            commitAll();
-            return;
-        }
-    };
+    if (snap) |sn| {
+        snap = null;
+        if (page.scroll_y == scroll_before and showDamage(l, sn)) return;
+    }
     paintAll();
-    shown_stats.pixels += vw * vh;
-    shown_stats.whole += 1;
 }
 
 /// The extent last told the window.
@@ -2159,8 +2319,16 @@ fn resize(w: u64, h: u64) void {
 var paint_highlights: [max_highlights + 64]web.paint.Highlight = undefined;
 
 fn paintAll() void {
+    // Whatever was owed is painted now, and the screen is the layout.
+    paint_owed = false;
+    dropOwed();
+    owed_scroll_y = null;
+    dirty_unseen = false;
+    n_damage_nodes = 0;
     const l = page.layout orelse return;
     if (!has_pixels) return;
+    shown_stats.pixels += vw * vh;
+    shown_stats.whole += 1;
     const t_paint = usys.nowMs();
     defer last_paint_ms = usys.nowMs() - t_paint;
     const canvas = ui.Canvas.init(paintTarget(), vw, vh);
@@ -2386,6 +2554,15 @@ fn sayScrollStats() void {
     // at most 256 bytes.
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: scrolled {d} px in {d} steps at {d}x{d}: {d} us a step (worst {d}; hit test {d}, paint {d}), {d} px painted a step in {d} rects, {d} boxes entered, {d} px kept, {d} painted whole (by size {d})", .{ st.dy, st.steps, vw, vh, st.total_us / st.steps, st.worst_us, st.hit_us / st.steps, st.paint_us / st.steps, st.pixels / st.steps, st.rects / st.steps, st.visits / st.steps, st.kept / st.steps, st.whole, st.whole_jump + st.whole_most }) catch "webpage: scrolled");
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll moved {d} px both ways; its worst step painted {d} px for {d} px (whole: {s}); commits {d} us a step (worst {d}); {d} relayouts between steps; {d} events to the app, {d} pointer moves held", .{ st.dist, st.worst_px, st.worst_dy, @tagName(st.worst_why), st.commit_us / st.steps, st.worst_commit_us, costs.relayouts -| st.relayouts, st.events, st.moves_held }) catch "webpage: that scroll");
+    // What made the first relayout between its steps, and which box
+    // makes every step whole: "whole: layout" and a count of relayouts
+    // left the board's Reddit scroll to guesses (2026-12-17).
+    if (scroll_cause_len > 0) _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll's first relayout: {s}", .{scroll_cause_buf[0..scroll_cause_len]}) catch "webpage: that scroll's first relayout");
+    if (st.worst_why == .layout) if (page.layout) |l| if (page.pins.whole_box) |wb| {
+        var nb: [96]u8 = undefined;
+        const b = l.get(wb);
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: every step whole for {s} of box {d} {s}", .{ @tagName(page.pins.whole_why), wb, if (b.node) |n| script.describeNode(l.doc, n, &nb) else "(anonymous)" }) catch "webpage: every step whole");
+    };
 }
 
 /// Scroll: the pixels already painted move by the distance, and only
@@ -2399,7 +2576,10 @@ fn scrollBy(dy: f64) void {
     if (!scrollTo(page.scroll_y + dy)) return;
     if (scripts_up) scripts.setScroll(0, page.scroll_y / zoomScale());
     const moved: i64 = @intFromFloat(@round(page.scroll_y - before));
-    if (scroll_stats.steps == 0) scroll_stats.relayouts = costs.relayouts;
+    if (scroll_stats.steps == 0) {
+        scroll_stats.relayouts = costs.relayouts;
+        scroll_cause_len = 0;
+    }
     scroll_stats.steps += 1;
     scroll_stats.dy += moved;
     scroll_stats.dist += @abs(moved);

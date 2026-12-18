@@ -140,6 +140,7 @@ pub fn install(p: *Page) Error!void {
     _ = try vm.defineNative(n, "want", 1, natWant);
     _ = try vm.defineNative(n, "intersect", 1, natIntersect);
     _ = try vm.defineNative(n, "sizes", 1, natSizes);
+    _ = try vm.defineNative(n, "task", 1, natTask);
     try vm.defineValue(vm.global, "__observers", n.asValue(), .default);
     p.runSource(source, "the observers");
 }
@@ -166,6 +167,18 @@ fn num(v: Value) f64 {
 fn natHook(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     pageOf(vm).obs.update_fn = arg(args, 0);
     return Value.undefined_;
+}
+
+/// The task the page's scripts run as (`script.Task`), set around the
+/// intersection callbacks' delivery so a change they make is named as
+/// theirs; answers the task before.
+fn natTask(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    comptime std.debug.assert(@intFromEnum(script.Task.intersection_callback) == 7);
+    const p = pageOf(vm);
+    const was = p.task;
+    const k = arg(args, 0);
+    if (k.isNumber()) p.task = std.enums.fromInt(script.Task, @as(u8, @intFromFloat(@min(@max(0, k.asNumber()), 255)))) orelse was;
+    return Value.fromInt(@intFromEnum(was));
 }
 
 fn natWant(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
@@ -431,6 +444,11 @@ pub const source =
     \\  // queue handed to its callback.
     \\  var deliverIO = function () {
     \\    ioTask = false;
+    \\    // 7: script.Task.intersection_callback (a change it makes is named).
+    \\    var was = N.task(7);
+    \\    try { deliverIOs(); } finally { N.task(was); }
+    \\  };
+    \\  var deliverIOs = function () {
     \\    var list = pending;
     \\    pending = [];
     \\    for (var k = 0; k < list.length; k++) {

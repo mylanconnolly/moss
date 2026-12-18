@@ -2448,8 +2448,12 @@ not fix, each verified by reading:
   round two"). Three full-viewport copies a step remain (the page's
   kept rows, the window's blit, the compositor's) and are now most of a
   step's cost on the host: a compositor that could scroll a surface's
-  rect in place would make them one. A rotated or scaled pinned box, or
-  a viewport-attached background, still paints whole; a pinned box
+  rect in place would make them one. A skewed or matrix-transformed
+  pinned box, or a viewport-attached background, still paints whole (a
+  turned or scaled one is bounded by its ink since 2026-12-17; DESIGN,
+  "A heavy page's scroll and its forced layouts"); fixed boxes that
+  overlap one another (Reddit's header over its sidebar) keep nothing,
+  so Reddit's step still paints 37% of the view; a pinned box
   inside a positioned, clipping, floated or translucent box, or under a
   focus ring or a highlight, is repainted rather than kept; a kept pin
   still repaints its 4 px edge each step. A hover on a page with
@@ -2484,10 +2488,10 @@ not fix, each verified by reading:
   still lays the whole document out (on the portal's 9,600 px page,
   1.8-4 ms on the host, the most of a frame now): laying out only the
   subtree whose size changed and moving what follows is the next step.
-  A change a script makes (a class) restyles, lays out and paints whole;
-  damage needs the document unchanged (a picture or a field's value
-  paints without a box moving), so the paint of a DOM change waits for a
-  record of what the DOM change touched. A page's fetches are one
+  A change a script makes (a class) is painted by damage since
+  2026-12-17 (the page records whether a change paints where no box
+  says, `script.Page.taken_unseen`), but still restyles and lays out the
+  whole document. A page's fetches are one
   connection at a time through one serving thread: a page with several
   scripts waits for each in turn (the portal's two came after its
   579 ms document on the board). A first touch of an origin's storage
@@ -2499,6 +2503,21 @@ not fix, each verified by reading:
   …`, the scroll's commits and relayouts, `gui: action … waited for the
   pages …, commit …`) say which of these is the board's next cost.
 
+- **Reddit's front page after the sheet cache (2026-12-17; DESIGN, "A
+  heavy page's scroll and its forced layouts").** A forced layout no
+  longer re-reads its sheets (27.5 ms of 62 on the host), but its
+  cascade (~22 ms) and layout (~24 ms) are still the whole document's:
+  restyling only the elements a change can reach and laying out only
+  the subtree whose size changed are the next step, on the board about
+  280 ms a forced layout. Not seen on the host, for the board's next
+  log to say: what the "3 relayouts between steps" were (`webpage: that
+  scroll's first relayout: …` — pictures arriving and the `:hover`
+  restyle are the candidates; both now paint by damage but still lay
+  out whole), and the scroll steps' cost with Reddit's pictures drawn
+  (the host may not fetch them). The load's script time outside forced
+  layouts (1.9 s and 0.9 s on the board) was not profiled: `perf` is
+  not open to this host's user (`perf_event_paranoid` 2), and the
+  bindings' hot spots wait for a profile.
 - **A desktop that runs out of frames (2026-12-17).** The x86_64
   browser drill's machine (512 MB, 413 usable, 277 free after boot)
   ran out of physical frames with three slow downloads, two tabs and a

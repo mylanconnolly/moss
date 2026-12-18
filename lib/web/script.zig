@@ -117,6 +117,92 @@ pub const ScriptTimes = struct { fetch_ms: u64 = 0, compile_ms: u64 = 0, run_ms:
 
 pub const Changed = enum { url, title };
 
+/// What the page's scripts are running as, for a change's account: a
+/// relayout between two scroll steps said only "a relayout" on the board
+/// (Reddit's front page, 2026-12-17), and the question was who made it.
+pub const Task = enum {
+    none,
+    script,
+    timer,
+    animation_frame,
+    message,
+    load_event,
+    observers,
+    intersection_callback,
+
+    pub fn text(t: Task) []const u8 {
+        return switch (t) {
+            // Scripts run outside the loop's own tasks only from what
+            // the host sends: a click, a key, a scroll, a history step.
+            .none => "an event the host sent",
+            .script => "a script element",
+            .timer => "a timer",
+            .animation_frame => "an animation frame",
+            .message => "a posted message",
+            .load_event => "a load event",
+            .observers => "a resize observer's callback",
+            .intersection_callback => "an intersection observer's callback",
+        };
+    }
+};
+
+/// The first change that made the document need a relayout since the
+/// host last asked (`Page.takeDirty`): what kind, on which node, under
+/// which task — "attribute class on <div class=x> in a timer" — so a
+/// host's log names the cause of a relayout instead of counting it.
+/// Changes to nodes outside the document (a template being filled, a
+/// fragment built before insertion) make none: nothing laid out can see
+/// them.
+pub const Change = struct {
+    kind: Kind = .none,
+    node: NodeId = 0,
+    name_buf: [32]u8 = undefined,
+    name_len: u8 = 0,
+    task: Task = .none,
+
+    pub const Kind = enum { none, attribute, attribute_removed, inserted, removed, text, focus, shadow_root, sheet, defined, title, value, checked, form_reset, document, reclaim };
+
+    pub fn name(c: *const Change) []const u8 {
+        return c.name_buf[0..c.name_len];
+    }
+
+    /// One line's worth: `kind name on <tag id/class> in task`.
+    pub fn describe(c: *const Change, doc: *const dom.Document, buf: []u8) []const u8 {
+        var el_buf: [96]u8 = undefined;
+        const el = describeNode(doc, c.node, &el_buf);
+        const kind = switch (c.kind) {
+            .none => "nothing",
+            .attribute => "attribute",
+            .attribute_removed => "attribute removed",
+            .inserted => "a node inserted into",
+            .removed => "a node removed from",
+            .text => "text of",
+            .focus => "the focus",
+            .shadow_root => "a shadow root on",
+            .sheet => "a style sheet",
+            .defined => "a custom element defined:",
+            .title => "the title",
+            .value => "a control's value on",
+            .checked => "checkedness on",
+            .form_reset => "a form reset:",
+            .document => "the document rewritten",
+            .reclaim => "nodes reclaimed",
+        };
+        return std.fmt.bufPrint(buf, "{s}{s}{s} {s} in {s}", .{ kind, if (c.name_len > 0) " " else "", c.name(), el, c.task.text() }) catch buf[0..0];
+    }
+};
+
+/// `<tag id=…>` or `<tag class=…>` (the first 40 bytes), for a log.
+pub fn describeNode(doc: *const dom.Document, id: NodeId, buf: []u8) []const u8 {
+    if (id >= doc.nodes.len) return "(gone)";
+    const n = doc.get(id);
+    if (n.kind == .text) return if (n.parent) |par| (if (par != id) describeNode(doc, par, buf) else "#text") else "#text";
+    if (n.kind != .element) return if (id == dom.document_id) "the document" else "a node";
+    if (doc.getAttr(id, "id")) |v| return std.fmt.bufPrint(buf, "<{s} id={s}>", .{ n.name[0..@min(n.name.len, 24)], v[0..@min(v.len, 40)] }) catch "<?>";
+    if (doc.getAttr(id, "class")) |v| return std.fmt.bufPrint(buf, "<{s} class={s}>", .{ n.name[0..@min(n.name.len, 24)], v[0..@min(v.len, 40)] }) catch "<?>";
+    return std.fmt.bufPrint(buf, "<{s}>", .{n.name[0..@min(n.name.len, 40)]}) catch "<?>";
+}
+
 /// How the document's URL last changed under script, for the host's
 /// `changed(.url, …)` to read off the page (`url_change`, with
 /// `history_index` saying where in the document's entries it is now):
@@ -975,6 +1061,25 @@ pub const Page = struct {
     url_owned: bool = false,
     /// The DOM changed since the embedder last asked.
     dirty: bool = false,
+    /// What the scripts are running as now, and the first change since
+    /// the embedder last asked with how many followed (`Change`); `taken`
+    /// is the account the last `takeDirty` that answered true took.
+    task: Task = .none,
+    change: Change = .{},
+    changes: u32 = 0,
+    taken: Change = .{},
+    taken_changes: u32 = 0,
+    /// Some change since the last take paints where no box or style
+    /// says so (`paintsUnseen`): the host's damage paint cannot see it.
+    unseen: bool = false,
+    taken_unseen: bool = false,
+    /// The subtrees changes put ids, classes, attributes or tags into
+    /// since the host last took them (`takeKeyRoots`): its sheet cache
+    /// reads only these for keys a dropped rule waits for. More than fit
+    /// make `key_roots_all`.
+    key_roots: [64]NodeId = undefined,
+    n_key_roots: u8 = 0,
+    key_roots_all: bool = false,
     /// A stylesheet changed too (a `<style>`'s text, a `<link>`, a rule
     /// inserted): the embedder must read the sheets again, which costs
     /// a parse it should not pay for every other mutation.
@@ -1374,7 +1479,24 @@ pub const Page = struct {
     pub fn takeDirty(p: *Page) bool {
         const d = p.dirty;
         p.dirty = false;
+        if (d) {
+            p.taken = p.change;
+            p.taken_changes = p.changes;
+            p.taken_unseen = p.unseen;
+            p.change = .{};
+            p.changes = 0;
+            p.unseen = false;
+        }
         return d;
+    }
+
+    /// The last dirty `takeDirty` took, said for a log line: its first
+    /// change and how many there were.
+    pub fn describeTaken(p: *const Page, buf: []u8) []const u8 {
+        var one: [200]u8 = undefined;
+        const first = p.taken.describe(p.main_doc, &one);
+        if (p.taken_changes <= 1) return std.fmt.bufPrint(buf, "{s}", .{first}) catch buf[0..0];
+        return std.fmt.bufPrint(buf, "{s} (and {d} changes more)", .{ first, p.taken_changes - 1 }) catch buf[0..0];
     }
 
     /// A rendering opportunity's observer step (HTML's "update the
@@ -1385,6 +1507,9 @@ pub const Page = struct {
     /// callback changed the document.
     pub fn updateObservers(p: *Page) void {
         p.resetDoc();
+        const task_was = p.task;
+        defer p.task = task_was;
+        p.task = .observers;
         observers.update(p) catch |e| p.reportError(e, "the observers' update");
         p.runJobs();
     }
@@ -1423,8 +1548,13 @@ pub const Page = struct {
 
     /// Whether `id` is, or holds, a stylesheet element.
     fn touchesSheets(p: *Page, id: NodeId) bool {
-        var w = p.doc.walk(id);
-        while (w.next()) |n| if (isSheetElement(p, n) or p.doc.isHtml(n, "style")) return true;
+        // Shadow trees too: a component's `<style>`, and the sheets its
+        // shadow root adopted, style the document once it is in it.
+        var w = p.doc.shadowWalk(id);
+        while (w.next()) |n| {
+            if (isSheetElement(p, n) or p.doc.isHtml(n, "style")) return true;
+            if (p.doc.isShadowRoot(n)) for (p.doc.adopted.items) |ad| if (ad.scope == n) return true;
+        }
         return false;
     }
 
@@ -1896,7 +2026,7 @@ pub const Page = struct {
         if (p.host.roots) |f| f(p.host.ctx, p);
         const freed = d.sweep(bits, p.host.ctx, p.host.swept);
         p.reclaimed = freed;
-        if (freed > 0) p.touch();
+        if (freed > 0) p.touchAt(.reclaim, dom.document_id, "");
         return freed;
     }
 
@@ -1955,6 +2085,9 @@ pub const Page = struct {
     /// classic, parser-inserted ones: inline text or a fetched `src`),
     /// then fire `DOMContentLoaded` and `load`.
     pub fn runScripts(p: *Page) void {
+        const task_was = p.task;
+        defer p.task = task_was;
+        p.task = .script;
         p.runScriptsIn(0);
     }
 
@@ -2662,7 +2795,7 @@ pub const Page = struct {
             old = null;
         };
         if (old == new) return;
-        p.touch(); // `:focus` and `:focus-within` match elsewhere now
+        p.touchAt(.focus, dom.document_id, ""); // `:focus` and `:focus-within` match elsewhere now
         if (old) |o| {
             p.commitHere(o);
             p.focused = null;
@@ -3224,6 +3357,9 @@ pub const Page = struct {
     pub fn runDue(p: *Page, now_ms: f64) bool {
         p.resetDoc();
         var ran = false;
+        const task_was = p.task;
+        defer p.task = task_was;
+        p.task = .script;
         // Scripts a script inserted, in order.
         while (p.pending_scripts.items.len > 0) {
             const item = p.pending_scripts.orderedRemove(0);
@@ -3245,6 +3381,7 @@ pub const Page = struct {
                 p.switchTo(item.doc);
             }
             const target = p.wrapValue(item.id) catch continue;
+            p.task = .load_event;
             _ = p.fireSimple(target, "load", false, false);
             p.runJobs();
             p.resetDoc();
@@ -3262,6 +3399,7 @@ pub const Page = struct {
             defer vm.heap.tempRelease(mark);
             if (f.isCell()) vm.heap.tempPush(f.asCell());
             p.resetDoc();
+            p.task = .message;
             _ = vm.callRooted(f, vm.global.asValue(), &.{}) catch |e| p.reportError(e, "a posted message");
             p.runJobs();
         }
@@ -3295,6 +3433,7 @@ pub const Page = struct {
             }
             p.resetDoc();
             p.timer_nesting = t.nesting;
+            p.task = if (t.raf) .animation_frame else .timer;
             _ = vm.callRooted(t.func, vm.global.asValue(), t.args[0..t.argc]) catch |e| p.reportError(e, if (t.raf) "an animation frame" else "a timer");
             p.timer_nesting = 0;
             p.runJobs();
@@ -3404,7 +3543,88 @@ pub const Page = struct {
     /// Mark the DOM changed (the page's own document: the others are
     /// not laid out).
     fn touch(p: *Page) void {
-        if (p.cur == 0) p.dirty = true;
+        p.touchAt(.document, dom.document_id, "");
+    }
+
+    /// A change of `kind` at `node` (for a removal, the parent it left):
+    /// none at all when the node is outside the document, which nothing
+    /// laid out can see — Reddit's components fill templates and build
+    /// fragments before inserting them, and every such change asked for
+    /// a relayout (2026-12-17).
+    fn touchAt(p: *Page, kind: Change.Kind, node: NodeId, name: []const u8) void {
+        if (p.cur != 0) return;
+        if (node != dom.document_id and node < p.doc.nodes.len and !p.doc.isConnected(node)) return;
+        p.changes +|= 1;
+        if (!p.unseen and paintsUnseen(p.doc, kind, node, name)) p.unseen = true;
+        if (!p.dirty) {
+            p.change = .{ .kind = kind, .node = node, .task = p.task };
+            const n = @min(name.len, p.change.name_buf.len);
+            @memcpy(p.change.name_buf[0..n], name[0..n]);
+            p.change.name_len = @intCast(n);
+        }
+        p.dirty = true;
+        switch (kind) {
+            .attribute => p.noteKeys(node),
+            .document => p.key_roots_all = true,
+            else => {},
+        }
+    }
+
+    /// Whether a change can alter what is painted without any box, any
+    /// box's painted style or any run of text changing: a picture's
+    /// source, a control's value or state, an inline `<svg>`'s inside
+    /// (drawn from its markup), the focus ring — what a host's damage
+    /// comparison of two layouts (`web.damage`) cannot see.
+    fn paintsUnseen(doc: *const dom.Document, kind: Change.Kind, node: NodeId, name: []const u8) bool {
+        switch (kind) {
+            .attribute, .attribute_removed, .text, .inserted, .removed => {},
+            .sheet, .defined, .title, .shadow_root => return false,
+            else => return true,
+        }
+        // Only an element's own presentation is read without a box:
+        // `class`, `style` and the rest reach the screen through styles.
+        if (kind == .attribute or kind == .attribute_removed) {
+            const plain = [_][]const u8{ "class", "style", "id", "hidden", "dir", "lang", "title" };
+            for (plain) |n| if (std.ascii.eqlIgnoreCase(name, n)) {
+                // Still: inside an svg, a class changes the drawing.
+                if (doc.get(node).namespace != .svg) return false;
+            };
+        }
+        var cur: ?NodeId = node;
+        while (cur) |c| : (cur = doc.get(c).parent) {
+            const n = doc.get(c);
+            if (n.kind != .element) continue;
+            if (n.namespace == .svg or n.namespace == .mathml) return true;
+            const replaced = [_][]const u8{ "img", "input", "textarea", "select", "option", "optgroup", "canvas", "video", "iframe", "object", "embed", "picture", "source", "progress", "meter", "datalist" };
+            for (replaced) |r| if (doc.isHtml(c, r)) return true;
+            // Only the node itself and its ancestors up to the first
+            // ordinary element matter for an attribute.
+            if (kind == .attribute or kind == .attribute_removed) if (c != node) return false;
+        }
+        return false;
+    }
+
+    /// A subtree of the document that may hold keys it did not have.
+    fn noteKeys(p: *Page, node: NodeId) void {
+        if (p.cur != 0 or p.key_roots_all) return;
+        for (p.key_roots[0..p.n_key_roots]) |r| if (r == node) return;
+        if (p.n_key_roots == p.key_roots.len) {
+            p.key_roots_all = true;
+            return;
+        }
+        p.key_roots[p.n_key_roots] = node;
+        p.n_key_roots += 1;
+    }
+
+    /// The subtrees changes put keys into since the last call (null:
+    /// the whole document, too many to list), and forget them. Valid
+    /// until the next change.
+    pub fn takeKeyRoots(p: *Page) ?[]const NodeId {
+        const all = p.key_roots_all;
+        const n = p.n_key_roots;
+        p.key_roots_all = false;
+        p.n_key_roots = 0;
+        return if (all) null else p.key_roots[0..n];
     }
 
     fn markSheets(p: *Page) void {
@@ -3661,7 +3881,10 @@ pub const Page = struct {
 
     /// The DOM primitives, with the observers told.
     fn setAttr(p: *Page, id: NodeId, name: []const u8, value: []const u8) Error!void {
-        if (p.doc.isHtml(id, "link") or p.doc.isHtml(id, "style")) p.markSheets();
+        // The same value again changes nothing laid out (a component that
+        // sets its attributes on every render); the observers still hear.
+        const same = if (p.doc.getAttr(id, name)) |o| std.mem.eql(u8, o, value) else false;
+        if (!same and (p.doc.isHtml(id, "link") or p.doc.isHtml(id, "style")) and p.doc.isConnected(id)) p.markSheets();
         // The old value, for a custom element's attributeChangedCallback
         // (the node may free it when it takes the new one).
         var old: ?[]u8 = null;
@@ -3671,7 +3894,7 @@ pub const Page = struct {
             old = try p.a.dupe(u8, o);
         };
         try p.doc.setAttr(id, name, value);
-        p.touch();
+        if (!same) p.touchAt(.attribute, id, name);
         p.notifyWith(.attributes, id, name, &.{}, &.{}, .{ .old = old });
         if (watched) ceEnqueueCallback(p, id, .attribute_changed, name, old, value, false);
         if ((std.mem.eql(u8, name, "slot") or std.mem.eql(u8, name, "name")) and p.touchesSlots(id)) p.slotsChanged();
@@ -3679,13 +3902,13 @@ pub const Page = struct {
 
     fn removeAttr(p: *Page, id: NodeId, name: []const u8) void {
         if (!p.doc.hasAttr(id, name)) return;
-        if (p.doc.isHtml(id, "link") or p.doc.isHtml(id, "style")) p.markSheets();
+        if ((p.doc.isHtml(id, "link") or p.doc.isHtml(id, "style")) and p.doc.isConnected(id)) p.markSheets();
         var old: ?[]u8 = null;
         defer if (old) |o| p.a.free(o);
         const watched = ceObserves(p, id, name);
         if (watched or p.observers.items.len > 0) old = p.a.dupe(u8, p.doc.getAttr(id, name).?) catch null;
         p.doc.removeAttr(id, name);
-        p.touch();
+        p.touchAt(.attribute_removed, id, name);
         p.notifyWith(.attributes, id, name, &.{}, &.{}, .{ .old = old });
         if (watched) ceEnqueueCallback(p, id, .attribute_changed, name, old, null, false);
         if ((std.mem.eql(u8, name, "slot") or std.mem.eql(u8, name, "name")) and p.touchesSlots(id)) p.slotsChanged();
@@ -3693,21 +3916,21 @@ pub const Page = struct {
 
     fn detachNode(p: *Page, id: NodeId) void {
         const parent = p.doc.get(id).parent orelse return;
-        if (p.touchesSheets(id)) p.markSheets();
+        if (p.doc.isConnected(parent) and p.touchesSheets(id)) p.markSheets();
         const was_connected = isConnected(p.doc, id);
         if (p.touchesSlots(parent)) p.slotsChanged();
         p.rangesOnRemove(id, parent);
         const prev = p.doc.get(id).prev;
         const next = p.doc.get(id).next;
         p.doc.detach(id);
-        p.touch();
+        p.touchAt(.removed, parent, if (p.doc.get(id).kind == .element) p.doc.get(id).name else "");
         p.notifyWith(.child_list, parent, null, &.{}, &.{id}, .{ .prev = prev, .next = next });
         if (was_connected) ceDisconnected(p, id);
     }
 
     fn setText(p: *Page, id: NodeId, text: []const u8) Error!void {
         const n = p.doc.node(id);
-        if (n.parent) |par| if (p.doc.isHtml(par, "style")) {
+        if (n.parent) |par| if (p.doc.isHtml(par, "style") and p.doc.isConnected(par)) {
             p.markSheets();
         };
         var old: ?[]u8 = null;
@@ -3715,7 +3938,7 @@ pub const Page = struct {
         if (p.observers.items.len > 0) old = try p.a.dupe(u8, n.text.items);
         n.text.clearRetainingCapacity();
         try n.text.appendSlice(p.doc.a, text);
-        p.touch();
+        p.touchAt(.text, id, "");
         p.notifyWith(.character_data, id, null, &.{}, &.{}, .{ .old = old });
     }
 };
@@ -4214,7 +4437,7 @@ fn insertNode(p: *Page, parent: NodeId, child: NodeId, before_in: ?NodeId) Error
     const count: usize = if (doc.get(child).kind == .fragment) doc.childCount(child) else 1;
     p.rangesOnInsert(parent, at_index, count);
     if (p.touchesSlots(parent)) p.slotsChanged();
-    if (p.touchesSheets(child) or doc.isHtml(parent, "style")) p.markSheets();
+    if (doc.isConnected(parent) and (doc.isHtml(parent, "style") or p.touchesSheets(child))) p.markSheets();
     p.scheduleLoads(child);
     if (doc.get(child).kind == .fragment) {
         var added: std.ArrayList(NodeId) = .empty;
@@ -4227,7 +4450,8 @@ fn insertNode(p: *Page, parent: NodeId, child: NodeId, before_in: ?NodeId) Error
             try added.append(p.a, cid);
             c = next;
         }
-        p.touch();
+        p.touchAt(.inserted, parent, "");
+        if (isConnected(doc, parent)) for (added.items) |n| p.noteKeys(n);
         if (added.items.len > 0) p.notifyWith(.child_list, parent, null, added.items, &.{}, .{ .prev = doc.get(added.items[0]).prev, .next = before });
         if (isConnected(doc, parent)) for (added.items) |n| {
             ceConnected(p, n);
@@ -4236,7 +4460,8 @@ fn insertNode(p: *Page, parent: NodeId, child: NodeId, before_in: ?NodeId) Error
     } else {
         p.detachNode(child);
         doc.insertBefore(parent, child, before);
-        p.touch();
+        p.touchAt(.inserted, parent, if (doc.get(child).kind == .element) doc.get(child).name else "");
+        if (isConnected(doc, parent)) p.noteKeys(child);
         p.notifyWith(.child_list, parent, null, &.{child}, &.{}, .{ .prev = doc.get(child).prev, .next = before });
         if (isConnected(doc, parent)) {
             ceConnected(p, child);
@@ -4745,7 +4970,7 @@ fn setTextContent(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Val
                 const text = try docStr(vm, v);
                 if (text.len > 0) try insertNode(p, id, try p.doc.createText(text), null);
             }
-            p.touch();
+            p.touchAt(.text, id, "");
         },
         else => {},
     }
@@ -5012,7 +5237,7 @@ fn attachShadow(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value
     }
     const root = try p.doc.attachShadow(id, closed);
     p.doc.node(root).shadow_init = si;
-    p.touch();
+    p.touchAt(.shadow_root, id, "");
     p.slotsChanged();
     return p.wrapValue(root);
 }
@@ -5233,7 +5458,7 @@ fn setAdoptedSheets(vm: *Vm, this: Value, args: []const Value, _: Value) Error!V
     const arr = try vm.arrayFromList(list.items);
     try vm.defineValue(Vm.asObject(this), "__adopted", arr.asValue(), .hidden);
     p.markSheets();
-    p.touch();
+    p.touchAt(.sheet, dom.document_id, "adopted");
     return Value.undefined_;
 }
 
@@ -5256,7 +5481,7 @@ fn sheetSetConstructed(vm: *Vm, this: Value, text_v: Value) Error!void {
     if (doc.constructed.items[s.id]) |old| doc.a.free(old);
     doc.constructed.items[s.id] = text;
     p.markSheets();
-    p.touch();
+    p.touchAt(.sheet, dom.document_id, "constructed");
 }
 
 fn sheetReplaceSync(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
@@ -5357,7 +5582,7 @@ fn setTitle(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     };
     while (p.doc.get(t).first_child) |c| p.doc.detach(c);
     p.doc.appendChild(t, try p.doc.createText(text));
-    p.touch();
+    p.touchAt(.title, dom.document_id, "");
     if (p.host.changed) |f| f(p.host.ctx, .title, std.mem.trim(u8, text, " \t\r\n"));
     return Value.undefined_;
 }
@@ -5451,7 +5676,7 @@ fn reparseOpened(p: *Page) Error!void {
         p.doc.appendChild(dom.document_id, copy);
     }
     p.doc.quirks = parsed.quirks;
-    p.touch();
+    p.touchAt(.document, dom.document_id, "");
 }
 
 fn getPublicId(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
@@ -6043,7 +6268,7 @@ fn replaceChildren(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Va
     for (args) |a| try ids.append(sc.a(), try nodeOrText(vm, a));
     while (p.doc.get(parent).first_child) |c| p.detachNode(c);
     for (ids.items) |id| try insertNode(p, parent, id, null);
-    p.touch();
+    p.touchAt(.inserted, parent, "");
     return Value.undefined_;
 }
 
@@ -6122,7 +6347,7 @@ fn replaceWith(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value 
         try insertNode(p, parent, node, id);
         p.detachNode(id);
     } else try insertNode(p, parent, node, next);
-    p.touch();
+    p.touchAt(.inserted, parent, "");
     return Value.undefined_;
 }
 
@@ -6400,7 +6625,7 @@ fn setValueAttr(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value
         defer sc.deinit();
         const v = try strArg(vm, arg(args, 0), sc.a());
         try p.doc.setControlValue(id, v);
-        p.touch();
+        p.touchAt(.value, id, "");
         return Value.undefined_;
     }
     return attrSetter(vm, this, "value", arg(args, 0));
@@ -6654,7 +6879,7 @@ fn setChecked(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
         };
     };
     p.doc.setChecked(id, vm.toBoolean(arg(args, 0)));
-    p.touch();
+    p.touchAt(.checked, id, "");
     return Value.undefined_;
 }
 fn getDisabled(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
@@ -7940,7 +8165,7 @@ fn ceUpgradeElement(p: *Page, id: NodeId, di: u32) Error!void {
     }
     p.doc.node(id).flags.ce = .custom;
     // `:defined` matches it now.
-    p.touch();
+    p.touchAt(.defined, id, p.doc.get(id).name);
 }
 
 /// The HTML element constructor (§3.2.3): `super()` from a custom
@@ -8713,7 +8938,7 @@ fn formReset(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
         // Back to the defaults: what the user typed goes.
         p.doc.resetControlValue(c);
     };
-    p.touch();
+    p.touchAt(.form_reset, id, "");
     return Value.undefined_;
 }
 
@@ -9537,7 +9762,7 @@ fn rewriteSheet(vm: *Vm, id: NodeId, insert: ?[]const u8, index: usize, remove: 
         if (k >= p.doc.constructed.items.len) return;
         if (p.doc.constructed.items[k]) |old| p.doc.a.free(old);
         p.doc.constructed.items[k] = try p.doc.a.dupe(u8, out.items);
-        p.touch();
+        p.touchAt(.sheet, dom.document_id, "rule");
         p.markSheets();
         return;
     }
@@ -9553,7 +9778,7 @@ fn rewriteSheet(vm: *Vm, id: NodeId, insert: ?[]const u8, index: usize, remove: 
         while (p.doc.get(id).first_child) |c| p.doc.detach(c);
         p.doc.appendChild(id, try p.doc.createText(out.items));
     }
-    p.touch();
+    p.touchAt(.sheet, id, "rule");
     p.markSheets();
 }
 
@@ -11485,6 +11710,48 @@ test "script: inline scripts run in order and change the document" {
     try std.testing.expectEqual(@as(u32, 2), tp.page.scripts_run);
     try std.testing.expectEqual(@as(u32, 0), tp.page.script_errors);
     try std.testing.expectEqual(ReadyState.complete, tp.page.ready_state);
+}
+
+test "script: a change outside the document asks no relayout; one inside is named" {
+    const tp = try TestPage.open(
+        \\<!DOCTYPE html><html><body><div id="root" class="a"><p>one</p></div>
+        \\<script>
+        \\  window.root = document.getElementById('root');
+        \\  window.built = document.createElement('section');
+        \\</script>
+        \\</body></html>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    _ = tp.page.takeDirty();
+    _ = tp.page.takeKeyRoots();
+    // A fragment filled before it is inserted, a template's content, the
+    // same value set again: nothing laid out can see them.
+    tp.page.runSource(
+        \\built.className = 'x'; built.appendChild(document.createElement('b')).textContent = 't';
+        \\var t = document.createElement('template'); t.innerHTML = '<i class=y>z</i>';
+        \\root.setAttribute('class', 'a');
+    , "outside");
+    try std.testing.expect(!tp.page.takeDirty());
+    try std.testing.expectEqual(@as(usize, 0), tp.page.takeKeyRoots().?.len);
+    // A class on an element in the document: dirty, named, and its
+    // subtree is where new keys may be.
+    tp.page.runSource("root.classList.add('on');", "inside");
+    try std.testing.expect(tp.page.takeDirty());
+    var buf: [256]u8 = undefined;
+    const said = tp.page.describeTaken(&buf);
+    try std.testing.expect(std.mem.startsWith(u8, said, "attribute class <div id=root>"));
+    try std.testing.expect(!tp.page.taken_unseen);
+    const roots = tp.page.takeKeyRoots().?;
+    try std.testing.expectEqual(@as(usize, 1), roots.len);
+    // The built section inserted: its subtree is the root to read.
+    tp.page.runSource("document.body.appendChild(built);", "insert");
+    try std.testing.expect(tp.page.takeDirty());
+    try std.testing.expectEqual(@as(usize, 1), tp.page.takeKeyRoots().?.len);
+    // A picture's source paints where no box changes.
+    tp.page.runSource("var im = document.createElement('img'); document.body.appendChild(im); im.src = 'x.png';", "img");
+    try std.testing.expect(tp.page.takeDirty());
+    try std.testing.expect(tp.page.taken_unseen);
 }
 
 test "script: events dispatch in phases, bubble, cancel, and a click reaches the page" {

@@ -196,23 +196,36 @@ fn own(l: *const Layout, id: BoxId, ink: []const Ink, loose: []const Ink, frags:
     var fi = st.transform_fns.len;
     while (fi > 0) {
         fi -= 1;
+        // A function that only translates (an identity scale, rotation or
+        // skew among them) moves the subtree by that.
+        if (st.transform_fns[fi].asTranslation()) |t| {
+            const dx = @abs(resolveLP(t[0], b.w));
+            const dy = @abs(resolveLP(t[1], b.h));
+            r.x0 -= dx;
+            r.x1 += dx;
+            r.y0 -= dy;
+            r.y1 += dy;
+            if (esc.y0 <= esc.y1) esc = r;
+            continue;
+        }
         switch (st.transform_fns[fi]) {
-            .translate => |t| {
-                const dx = @abs(resolveLP(t[0], b.w));
-                const dy = @abs(resolveLP(t[1], b.h));
-                r.x0 -= dx;
-                r.x1 += dx;
-                r.y0 -= dy;
-                r.y1 += dy;
+            .translate => unreachable,
+            // A scale about the origin takes the rect to a rect: exactly
+            // there (a pixel of slack). The circle a rotation needs was
+            // 1.7 times as wide for Reddit's `scale(1.2)` backdrops, and
+            // reached the fixed sidebar beside them (2026-12-17).
+            .scale => |sc| {
+                const xa = ox + (r.x0 - ox) * sc[0];
+                const xb = ox + (r.x1 - ox) * sc[0];
+                const ya = oy + (r.y0 - oy) * sc[1];
+                const yb = oy + (r.y1 - oy) * sc[1];
+                if (!std.math.isFinite(xa + xb + ya + yb)) return .{ .ink = Ink.all, .loose = Ink.all };
+                r = .{ .x0 = @min(xa, xb) - 1, .y0 = @min(ya, yb) - 1, .x1 = @max(xa, xb) + 1, .y1 = @max(ya, yb) + 1 };
             },
-            .rotate, .scale => {
-                const k: f64 = switch (st.transform_fns[fi]) {
-                    .scale => |sc| @max(@abs(sc[0]), @abs(sc[1])),
-                    else => 1,
-                };
+            .rotate => {
                 const far_x = @max(@abs(r.x0 - ox), @abs(r.x1 - ox));
                 const far_y = @max(@abs(r.y0 - oy), @abs(r.y1 - oy));
-                const rad = @sqrt(far_x * far_x + far_y * far_y) * k + 1;
+                const rad = @sqrt(far_x * far_x + far_y * far_y) + 1;
                 if (!std.math.isFinite(rad)) return .{ .ink = Ink.all, .loose = Ink.all };
                 r = .{ .x0 = ox - rad, .y0 = oy - rad, .x1 = ox + rad, .y1 = oy + rad };
             },

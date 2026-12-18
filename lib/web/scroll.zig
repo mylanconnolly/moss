@@ -42,8 +42,12 @@ pub const Pins = struct {
     /// subtree.
     fixed: []const Pin = &.{},
     sticky: []const Pin = &.{},
-    /// A scroll can only be shown by painting the viewport whole.
+    /// A scroll can only be shown by painting the viewport whole; the box
+    /// that decided it, and how (for a host's log: "whole: layout" alone
+    /// left the board guessing which box, 2026-12-17).
     whole: bool = false,
+    whole_box: ?BoxId = null,
+    whole_why: WholeWhy = .none,
     /// The scroll containers that can scroll (a wheel over one may be
     /// its, not the page's); none means a wheel is always the page's.
     scrollers: []const BoxId = &.{},
@@ -77,6 +81,10 @@ pub const Pins = struct {
     /// it can be; `covers`: it is opaque over its border box and
     /// nothing above it reaches there.
     pub const Keep = enum { no, alone, covers };
+    /// Why a layout's scroll is painted whole: a background attached to
+    /// the viewport, or a pinned subtree holding a transform other than a
+    /// translation (the box whose transform it is).
+    pub const WholeWhy = enum { none, fixed_background, turned };
 
     /// Rings and carets reach a few pixels past a border box.
     const slack: f64 = 4;
@@ -88,6 +96,8 @@ pub const Pins = struct {
         var stack: std.ArrayList(BoxId) = .empty;
         defer stack.deinit(a);
         var whole = false;
+        var whole_box: ?BoxId = null;
+        var whole_why: WholeWhy = .none;
         const ink = try cull.compute(a, l);
         var bi: usize = 0;
         while (bi < l.boxes.len) {
@@ -99,10 +109,19 @@ pub const Pins = struct {
                 const id: BoxId = @intCast(base + k);
                 const st = b.style;
                 if (st.display == .none) continue;
-                if (st.background_attachment == .fixed and st.background_image != .none) whole = true;
+                if (st.background_attachment == .fixed and st.background_image != .none and !whole) {
+                    whole = true;
+                    whole_box = id;
+                    whole_why = .fixed_background;
+                }
                 if (layout.isScrollContainer(b) and b.laid_out and layout.scrollMax(l, id) > 0) try scrollers.append(a, id);
                 const list = if (st.position == .fixed) &fixed else if (st.position == .sticky and !layout.inFixed(l, id)) &sticky else continue;
-                var pin = try pinOf(a, l, id, &stack) orelse {
+                var turned: BoxId = id;
+                var pin = try pinOf(a, l, ink, id, &stack, &turned) orelse {
+                    if (!whole) {
+                        whole_box = turned;
+                        whole_why = .turned;
+                    }
                     whole = true;
                     continue;
                 };
@@ -110,7 +129,7 @@ pub const Pins = struct {
                 try list.append(a, pin);
             }
         }
-        return .{ .fixed = fixed.items, .sticky = sticky.items, .whole = whole, .scrollers = scrollers.items, .ink = ink };
+        return .{ .fixed = fixed.items, .sticky = sticky.items, .whole = whole, .whole_box = whole_box, .whole_why = whole_why, .scrollers = scrollers.items, .ink = ink };
     }
 
     /// A pinned subtree's rows; null when a transform other than a
@@ -118,7 +137,7 @@ pub const Pins = struct {
     /// What a box that clips its overflow holds counts only inside it (a
     /// sticky menu that scrolls holds a list many viewports long), but
     /// for an absolutely positioned box, which may be painted past it.
-    fn pinOf(a: std.mem.Allocator, l: *const Layout, id: BoxId, stack: *std.ArrayList(BoxId)) error{OutOfMemory}!?Pin {
+    fn pinOf(a: std.mem.Allocator, l: *const Layout, ink: []const cull.Ink, id: BoxId, stack: *std.ArrayList(BoxId), turned: *BoxId) error{OutOfMemory}!?Pin {
         const root = l.get(id);
         var left = root.x;
         var top = root.y;
@@ -137,13 +156,30 @@ pub const Pins = struct {
             const c = clips.pop().?;
             const b = l.get(cid);
             if (cid != id and b.style.position == .fixed) continue;
-            for (b.style.transform_fns) |f| switch (f) {
-                .translate => |t| {
+            // A turn or a scale: the subtree's ink (`cull`) holds where
+            // it can paint, the circle round its origin; a skew or a
+            // matrix reaches where only the painter knows.
+            var turns = false;
+            for (b.style.transform_fns) |f| {
+                if (f.asTranslation()) |t| {
                     reach_x += @abs(resolveLP(t[0], b.w));
                     reach += @abs(resolveLP(t[1], b.h));
-                },
-                else => return null,
-            };
+                } else turns = true;
+            }
+            if (turns) {
+                const k = if (cid < ink.len) ink[cid] else cull.Ink.all;
+                if (k.isAll()) {
+                    turned.* = cid;
+                    return null;
+                }
+                if (k.x0 <= k.x1 and k.y0 <= k.y1) {
+                    left = @min(left, @max(c.x0, k.x0));
+                    top = @min(top, @max(c.y0, k.y0));
+                    right = @max(right, @min(c.x1, k.x1));
+                    bottom = @max(bottom, @min(c.y1, k.y1));
+                }
+                continue;
+            }
             if (b.laid_out and b.kind != .text and b.kind != .inline_box) {
                 left = @min(left, @max(c.x0, b.x));
                 top = @min(top, @max(c.y0, b.y));
@@ -230,6 +266,11 @@ pub const Pins = struct {
             const anc = isAncestor(l, id, pin.box);
             const z = zone;
             if (!anc and b.style.position == .fixed) {
+                // An empty fixed box (no area, nothing in it, no outline)
+                // paints nothing: Reddit's sign-in prompt parked at the
+                // viewport's bottom edge, 0 px tall, kept its sidebar from
+                // being kept (2026-12-17).
+                if (b.children.items.len == 0 and b.lines.items.len == 0 and (b.w <= 0 or b.h <= 0) and b.style.outlineWidth() == 0) continue;
                 // Another fixed subtree, in the viewport's coordinates:
                 // over a fixed pin it is tested by the pin's own rect;
                 // over a sticky one, each step asks (`scrollTo`).
@@ -847,13 +888,58 @@ test "scroll: a page with nothing pinned paints only the band" {
     try std.testing.expectEqual(@as(usize, 1), res.rects);
 }
 
-test "scroll: a rotated fixed box paints whole" {
+test "scroll: a skewed fixed box paints whole; a turned or scaled one is a pin" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const r = try layOut(a, "<!DOCTYPE html><body style='margin:0'><div style='position:fixed;top:0;width:20px;height:20px;transform:rotate(30deg)'></div><div style='height:2000px'></div>", 100, 80);
+    const skewed = try layOut(a, "<!DOCTYPE html><body style='margin:0'><div style='position:fixed;top:0;width:20px;height:20px;transform:skewX(30deg)'></div><div style='height:2000px'></div>", 100, 80);
+    const sp = try Pins.collect(a, skewed.l);
+    try std.testing.expect(sp.whole);
+    try std.testing.expectEqual(Pins.WholeWhy.turned, sp.whole_why);
+    // A turn's reach is the circle round its origin (its ink): bounded,
+    // so the rows move and the pin's rows are painted.
+    const page = "<!DOCTYPE html><body style='margin:0'><div style='position:fixed;top:4px;left:30px;width:20px;height:20px;background:red;transform:rotate(30deg)'></div><div style='position:fixed;top:40px;left:4px;width:20px;height:10px;background:blue;transform:scale(1.5)'></div><div style='height:200px;background:linear-gradient(white,black)'></div><p>x</p><div style='height:2000px'></div>";
+    const r = try layOut(a, page, 100, 80);
     const pins = try Pins.collect(a, r.l);
-    try std.testing.expect(pins.whole);
+    try std.testing.expect(!pins.whole);
+    try std.testing.expectEqual(@as(usize, 2), pins.fixed.len);
+    const steps = [_]f64{ 7, 13, 30, -12, 60, -5 };
+    const t = try scrollsLikeWhole(page, &steps, true, 300, 300, .{});
+    try std.testing.expectEqual(t.steps, t.banded);
+}
+
+test "scroll: an identity transform on a fixed box (scale(1), rotate(0)) moves nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A utility sheet's `transform` with every part at rest (Reddit's
+    // skip link made every scroll step whole, 2026-12-17).
+    const page = "<!DOCTYPE html><body style='margin:0'><a style='position:fixed;top:2px;left:2px;width:30px;height:10px;background:green;transform:translate(0,0) rotate(0deg) skewX(0deg) scale(1,1)'>s</a><div style='height:2000px;background:linear-gradient(red,blue)'></div>";
+    const r = try layOut(a, page, 100, 80);
+    const pins = try Pins.collect(a, r.l);
+    try std.testing.expect(!pins.whole);
+    const steps = [_]f64{ 9, 21, -4 };
+    const t = try scrollsLikeWhole(page, &steps, false, 100, 80, .{});
+    try std.testing.expectEqual(t.steps, t.banded);
+}
+
+test "scroll: an empty fixed box keeps no other from being kept" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A fixed header with a solid ground, and a 0 px tall fixed box at
+    // the viewport's top edge (a navigation indicator, a parked prompt).
+    const page = "<!DOCTYPE html><body style='margin:0'><div style='position:fixed;top:0;left:0;width:100%;height:0'></div><div style='position:fixed;top:0;left:0;width:100%;height:16px;background:#eee'>h</div><div style='height:2000px;background:linear-gradient(red,blue)'></div>";
+    const r = try layOut(a, page, 100, 80);
+    const pins = try Pins.collect(a, r.l);
+    try std.testing.expect(!pins.whole);
+    var kept = false;
+    for (pins.fixed) |p| if (p.keep != null) {
+        kept = true;
+    };
+    try std.testing.expect(kept);
+    const steps = [_]f64{ 9, 21, -4 };
+    _ = try scrollsLikeWhole(page, &steps, true, 100, 80, .{});
 }
 
 test "scroll: a scroll container that can scroll is found under the point" {

@@ -7,7 +7,8 @@
 //! parser into `dom`; `selectors` matches CSS selectors against it; `text`
 //! is the readable text of a page; `css`, `color` and `media` are CSS
 //! syntax, colours and media queries, and `style` is the cascade that
-//! turns them into every element's computed values; `layout` places
+//! turns them into every element's computed values (`sheetcache` keeps a
+//! document's sheets parsed once across its relayouts); `layout` places
 //! boxes and lines from those, and `paint` draws them into the toolkit's
 //! canvas, and `scroll` moves a painted viewport, painting only what
 //! came into view and what does not move with the page, skipping the
@@ -28,6 +29,7 @@ pub const css = @import("web/css.zig");
 pub const color = @import("web/color.zig");
 pub const media = @import("web/media.zig");
 pub const style = @import("web/style.zig");
+pub const sheetcache = @import("web/sheetcache.zig");
 pub const layout = @import("web/layout.zig");
 pub const paint = @import("web/paint.zig");
 pub const scroll = @import("web/scroll.zig");
@@ -57,6 +59,7 @@ test {
     _ = color;
     _ = media;
     _ = style;
+    _ = sheetcache;
     _ = script;
     _ = observers;
     _ = boxes;

@@ -55,6 +55,15 @@
 //! scrolls the viewport to each Y in turn and settles after each (an
 //! infinite feed loading as it is scrolled), and the run says what the
 //! updates cost.
+//!
+//! A script's layouts read the sheets as the page domain does
+//! (`web.sheetcache`: parsed once, filtered by the keys the changes
+//! brought); WEBSHOT_WHY=1 says each one's parts (sheets, styles,
+//! layout) and what change made it, WEBSHOT_NOCACHE=1 reads every sheet
+//! again each time (as the page did before 2026-12-17), and
+//! WEBSHOT_CHECKCACHE=1 checks each layout from the kept sheets box for
+//! box against one from sheets read afresh. The scroll bench names the
+//! box that makes every step whole, when one does.
 const std = @import("std");
 const mosslib = @import("mosslib");
 const web = mosslib.web;
@@ -736,6 +745,11 @@ fn scrollBench(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, vh
     _ = pins.scrollerAt(l, @floatFromInt(vw / 2), @floatFromInt(vh / 2), 1000);
     const at_us = @divTrunc(ts.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us);
     std.debug.print("webshot: a hit test {d} us; the scrollers' check {d} us\n", .{ hit_us, at_us });
+    if (pins.whole_box) |wb| {
+        const bx = l.get(wb);
+        var nb: [96]u8 = undefined;
+        std.debug.print("webshot: every step whole ({s}) because of box {d} {s}: transform {any}\n", .{ @tagName(pins.whole_why), wb, if (bx.node) |nd| script.describeNode(l.doc, nd, &nb) else "(anonymous)", bx.style.transform_fns });
+    }
     for (pins.fixed, 0..) |pin, i| std.debug.print("webshot: fixed pin {d}: box {d} at {d:.0},{d:.0}..{d:.0},{d:.0}, keeps: {s}\n", .{ i, pin.box, pin.left, pin.top, pin.right, pin.bottom, @tagName(pin.why) });
     for (pins.sticky, 0..) |pin, i| std.debug.print("webshot: sticky pin {d}: box {d} at {d:.0},{d:.0}..{d:.0},{d:.0}, keeps: {s}\n", .{ i, pin.box, pin.left, pin.top, pin.right, pin.bottom, @tagName(pin.why) });
     for ([_][]const web.scroll.Pins.Pin{ pins.fixed, pins.sticky }) |list| for (list) |pin| if (pin.blocked_by) |bb| {
@@ -1043,6 +1057,12 @@ const ScriptCtx = struct {
     layout: ?*web.layout.Layout = null,
     layouts: usize = 0,
     layout_ms: i64 = 0,
+    /// The layouts' parts, in microseconds: reading the sheets, the
+    /// cascade, the layout.
+    sheets_us: i64 = 0,
+    style_us: i64 = 0,
+    layout_us: i64 = 0,
+    sheet_cache: web.sheetcache.Cache,
     requests: usize = 0,
     errors: usize = 0,
     lines: usize = 0,
@@ -1055,16 +1075,53 @@ const ScriptCtx = struct {
     obs_worst_us: i64 = 0,
 
     fn layoutNow(c: *ScriptCtx) void {
-        if (page.takeDirty() or c.layout == null) {
-            _ = page.takeSheetsDirty();
+        const dirty = page.takeDirty();
+        if (dirty or c.layout == null) {
+            const sheets_dirty = page.takeSheetsDirty();
             const t1 = std.Io.Clock.awake.now(io);
             var dummy: u8 = 0;
             const loader: web.style.Loader = .{ .ctx = @ptrCast(&dummy), .fetch = sheetFetch };
-            const sheets = web.style.collectDocumentSheetsLoading(gpa, c.doc, c.env, c.ua.*, loader) catch return;
+            // The sheets as the page domain keeps them (`web.sheetcache`):
+            // parsed once, filtered by the keys the changes brought;
+            // WEBSHOT_NOCACHE=1 reads them all again each time, as the
+            // page did before 2026-12-17 (to compare).
+            const roots = page.takeKeyRoots();
+            const sheets = if (std.c.getenv("WEBSHOT_NOCACHE") != null)
+                web.style.collectDocumentSheetsLoading(gpa, c.doc, c.env, c.ua.*, loader) catch return
+            else
+                c.sheet_cache.collect(gpa, c.doc, c.env, c.ua.*, loader, if (roots) |r| .{ .roots = r } else .all, sheets_dirty, null) catch return;
+            const t2 = std.Io.Clock.awake.now(io);
             const st = gpa.create(web.style.Styles) catch return;
             st.* = web.style.compute(gpa, c.doc, sheets, c.env) catch return;
+            const t3 = std.Io.Clock.awake.now(io);
             const images: web.layout.Images = .{ .ctx = @ptrCast(&dummy), .vtable = &images_vtable };
+            // WEBSHOT_CHECKCACHE=1: the layout from the kept sheets
+            // checked box by box against one from sheets read afresh.
+            if (std.c.getenv("WEBSHOT_CHECKCACHE") != null) {
+                const fresh = web.style.collectDocumentSheetsLoading(gpa, c.doc, c.env, c.ua.*, loader) catch return;
+                const st2 = gpa.create(web.style.Styles) catch return;
+                st2.* = web.style.compute(gpa, c.doc, fresh, c.env) catch return;
+                const la = web.layout.layoutDocumentWith(gpa, c.doc, st, c.faces.fonts(), images, @floatFromInt(c.vw), @floatFromInt(c.vh)) catch return;
+                const lb = web.layout.layoutDocumentWith(gpa, c.doc, st2, c.faces.fonts(), images, @floatFromInt(c.vw), @floatFromInt(c.vh)) catch return;
+                var differ: usize = 0;
+                if (la.boxes.len != lb.boxes.len) differ = std.math.maxInt(usize) else for (0..la.boxes.len) |bi| {
+                    const x = la.boxes.get(bi);
+                    const y = lb.boxes.get(bi);
+                    if (x.x != y.x or x.y != y.y or x.w != y.w or x.h != y.h or x.node != y.node or x.style.color.r != y.style.color.r or x.style.background_color.r != y.style.background_color.r) differ += 1;
+                }
+                std.debug.print("webshot: layout {d}: from kept sheets, {d} of {d} boxes differ from fresh sheets' ({d})\n", .{ c.layouts + 1, differ, la.boxes.len, lb.boxes.len });
+            }
             const l = web.layout.layoutDocumentWith(gpa, c.doc, st, c.faces.fonts(), images, @floatFromInt(c.vw), @floatFromInt(c.vh)) catch return;
+            const t4 = std.Io.Clock.awake.now(io);
+            c.sheets_us += @intCast(@divTrunc(t1.durationTo(t2).nanoseconds, 1000));
+            c.style_us += @intCast(@divTrunc(t2.durationTo(t3).nanoseconds, 1000));
+            c.layout_us += @intCast(@divTrunc(t3.durationTo(t4).nanoseconds, 1000));
+            // WEBSHOT_WHY=1: each layout's cause, as the page domain logs it.
+            if (std.c.getenv("WEBSHOT_WHY") != null) {
+                var wb: [320]u8 = undefined;
+                var sb: [160]u8 = undefined;
+                std.debug.print("webshot: layout {d} at {d} ms: sheets {d} us ({s}), style {d} us, layout {d} us; dirtied by {s}\n", .{ c.layouts + 1, @as(u64, @intFromFloat(fake_now)), @divTrunc(t1.durationTo(t2).nanoseconds, 1000), c.sheet_cache.last.describe(sheets_dirty, &sb), @divTrunc(t2.durationTo(t3).nanoseconds, 1000), @divTrunc(t3.durationTo(t4).nanoseconds, 1000), if (dirty) page.describeTaken(&wb) else "nothing (the first)" });
+            }
             c.styles = st;
             c.layout = l;
             c.layouts += 1;
@@ -1239,7 +1296,7 @@ fn scriptNow() f64 {
 /// domain does after parsing, then report.
 fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style.Env, faces: *web.fonts.FaceFonts, vw: usize, vh: usize) !void {
     const settle_ms: f64 = if (std.c.getenv("WEBSHOT_SETTLE")) |v| @floatFromInt(try std.fmt.parseInt(u32, std.mem.span(v), 10)) else 3000;
-    var ctx: ScriptCtx = .{ .doc = doc, .ua = ua, .env = env, .faces = faces, .vw = vw, .vh = vh };
+    var ctx: ScriptCtx = .{ .doc = doc, .ua = ua, .env = env, .faces = faces, .vw = vw, .vh = vh, .sheet_cache = web.sheetcache.Cache.init(gpa) };
     // WEBSHOT_META_MB / WEBSHOT_HEAP_MB: the bookkeeping and cell heaps'
     // sizes (the page's: 32 and 16).
     const meta_mb: usize = if (std.c.getenv("WEBSHOT_META_MB")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 32;
@@ -1368,6 +1425,10 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
         // The dozen callers holding the most, each named by its source line.
         std.debug.print("webshot: scripts: meta {d} KB allocated without a site (table full)\n", .{meta_unattributed / 1024});
         dumpTopSites(16);
+    }
+    if (ctx.layouts > 0) {
+        const nl: i64 = @intCast(ctx.layouts);
+        std.debug.print("webshot: scripts: a layout for script reads: sheets {d} us, style {d} us, layout {d} us\n", .{ @divTrunc(ctx.sheets_us, nl), @divTrunc(ctx.style_us, nl), @divTrunc(ctx.layout_us, nl) });
     }
     std.debug.print("webshot: scripts: {d} scripts ran in {d} ms, {d} errors; settled {d} ticks to {d} ms of page time in {d} ms wall ({d} timers left); {d} layouts for script reads ({d} ms); {d} requests; heap {d} KB of {d}, meta {d} KB of {d}\n", .{ page.scripts_run, @divTrunc(t0.durationTo(t_run).nanoseconds, std.time.ns_per_ms), page.script_errors, ticks, @as(u64, @intFromFloat(fake_now)), @divTrunc(t_run.durationTo(t_settle).nanoseconds, std.time.ns_per_ms), page.pendingTimers(), ctx.layouts, ctx.layout_ms, ctx.requests, vm.heap.live_bytes / 1024, js_region.len / 1024, js_meta.live / 1024, js_meta_buf.len / 1024 });
 }

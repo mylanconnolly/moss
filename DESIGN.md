@@ -22951,6 +22951,120 @@ fit 6 MB; fitted to 3 MB it is 800 by 600 in the frame plus under
 - The pixels a page keeps are budgeted twice (the scratch that decodes,
   the store that holds); one number sized from both is the honest one.
 
+### A heavy page's scroll and its forced layouts (as built, 2026-12-17)
+
+The board loaded Reddit's logged-out front page (8,300 nodes, a
+1920x902 view) correctly and slowly: every scroll step painted the
+whole viewport (`whole: layout`, 115-680 ms a step, "3 relayouts
+between steps"), and a script's forced layout cost 270-480 ms (five in
+the 1.35 MB bundle took 2.4 s). The host reproduces the page from the
+cached reply (`webshot` with `WEBSHOT_SCRIPTS=1`, ReleaseSafe); its
+numbers are the host's, the board's about six times them.
+
+*What the log could not say, it says now.* `whole: layout` meant
+`scroll.Pins.whole`, not a relayout: some pinned box held a transform
+other than a translation. `Pins` now names the box and why
+(`whole_box`, `whole_why`), and the page logs `webpage: every step whole
+for turned of box N <a id=…>`. A relayout's cause is a
+`script.Change`: the page records the first change that dirtied the
+document since the host last asked — its kind, node, attribute and the
+task it ran in (a script element, a timer, an animation frame, an
+intersection observer's callback, …: `Page.task`, set by `runDue`,
+`runScripts`, `updateObservers`, and by the observers' prelude around
+`deliverIO` through a native) — and `describeTaken` says it in one
+line. The page logs the first relayout's cause during a scroll
+(`webpage: that scroll's first relayout: …`, or "pictures arrived", or
+the `:hover` restyle), and for each script element the forced layouts'
+split and the costliest one's cause (`webpage: its forced layouts:
+sheets a ms, styles b, layout c; the costliest (d ms) for attribute
+class <div …> in a script element`). `webshot` prints the same per
+layout under `WEBSHOT_WHY=1`.
+
+*Causes found, with evidence.*
+- Every step whole: Reddit's fixed skip link carries Tailwind's
+  `transform: translate(…) rotate(…) skewX(…) skewY(…) scaleX(…)
+  scaleY(…)` with every part at rest, which the engine kept as
+  `scale(1, 1)`. `style.TransformFn.asTranslation` reads an identity
+  scale, rotation, skew or a matrix with an identity linear part as the
+  translation it is (`cull` and `scroll.Pins` both use it). A real turn
+  or scale in a pinned subtree no longer gives up either: its `cull`
+  ink (the circle round its origin for a rotation, now the exact
+  rectangle for a scale) bounds the pin; only a skew or a general
+  matrix still paints whole. Two more blockers were Reddit's: a 0 px
+  tall fixed box (a navigation indicator, a parked sign-in prompt) kept
+  other fixed boxes from being kept — an empty fixed box paints nothing
+  and is passed over — and `scale(1.2)` backdrop pictures whose
+  bounding circle reached the fixed sidebar. On the host a 90 px step
+  went from 1,731,840 px painted whole (8.1-9.0 ms) to 642,497 px in 3
+  rects (4.1-4.5 ms), every banded frame equal to a whole paint.
+- The relayouts between steps: the host's scroll of the page makes none
+  from scripts (no change reaches the document when it is scrolled to
+  400, 800, 1200 with the observers updated). The page's own candidates
+  are pictures arriving on `idle` (each batch was a whole relayout and
+  a whole paint) and the `:hover` restyle after the content moved
+  under a still pointer; the next board log names which. Pictures that
+  arrive are now laid out and painted by damage: the layout's
+  differences plus each new picture's box (`damage_nodes`).
+- Forced layouts: each one re-read every sheet. Reddit has 61 sources
+  and 707 KB of CSS (a style element per shadow root, constructed
+  sheets adopted by many roots); collecting them was 27.5 ms of a
+  62 ms forced layout, the cascade 15.5 and the layout 18.7. And many
+  changes that asked for one could not be seen: a component filling a
+  template or a fragment before inserting it, a render that sets an
+  attribute to the value it has.
+
+*As built.* `web.sheetcache.Cache` keeps a document's sheets parsed
+once. `style.forEachSource` walks the sources in cascade order (the
+quirks sheet; each `<style>` and `<link>`, a shadow tree's scoped to
+it; each constructed sheet for the document and for the shadow roots
+that adopted it) and `collectDocumentSheetsWatched` is now built on it
+too. Each source is keyed by its text, its URL, whether its imports
+are fetched and its origin; the first sighting parses it
+(`style.parseSource`, pieces and imports as before) into an entry of
+its own, deep-copied out of the scratch. The cascade gets a filtered
+view of each entry (`style.filterSheet`: shallow copies of the rules
+whose keys the document has; the cascade is a third slower without the
+filter on Reddit, 23 ms against 32). The document's keys are kept and
+grown from what changed: the page records the subtrees a change put
+keys into (`Page.takeKeyRoots`: an attribute's element, an inserted
+node; more than 64 is "all"), and only those are read. A key a dropped
+rule waited for marks the entries that dropped such a rule
+(`wanted`: key to serials) for filtering again — no text is parsed for
+it. With no source changed and nothing to filter again the list stands
+as it was (`Cache.stands`, which the page asks before it resets its
+layout arena, so a load whose last forced layout is current keeps it).
+An entry no collection uses is freed then; a new environment (`@media`
+is decided at parse time) parses everything again. `touchAt` replaces
+`touch`: a change outside the document (`isConnected`) asks nothing, a
+same-value `setAttribute` asks nothing, and `touchesSheets` now walks
+shadow trees and counts a shadow root's adopted sheets (a component
+inserted with adopted sheets did not ask for them to be read before).
+A script change is painted by damage unless some change paints where
+no box says (`Page.taken_unseen`: a replaced element's attributes, an
+svg's inside, a control's value, the focus); the layouts a task's reads
+forced keep a snapshot of the frame on the screen (`owed_snap`) so the
+task's end paints only what differs.
+
+Measured (host, ReleaseSafe): a forced layout after one attribute
+change on the page's `<main>` went from 77.6 ms (sheets 30.4, style
+22.3, layout 24.6) to 47 ms (sheets 0.6 — 1,506 elements read for
+keys, the subtree that changed — style 22.5, layout 23.9); over the
+load, 15 forced layouts in 951 ms became 13 in 524 ms (sheets 27.5 ms
+a layout to 3.9, the first one's 33 ms parse included), and the
+settle's wall time 2.1 s to 1.7 s. Every layout from the kept sheets
+matched one from sheets read afresh box for box (`WEBSHOT_CHECKCACHE`),
+and the final image is identical.
+
+*Lessons.*
+- A log word that names a mechanism ("layout") reads as a cause it is
+  not; a log line names the box, the attribute and the task.
+- What the document has is a set that only needs growing: walking the
+  subtrees a change touched answers "did a wanted key appear" in time
+  proportional to the change, and a key never taken out costs a rule
+  that cannot match one look.
+- Identity is common: utility CSS writes every transform function at
+  rest. Reading `scale(1)` as a transform cost every scroll step.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

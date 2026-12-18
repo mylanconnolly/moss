@@ -182,6 +182,24 @@ pub const TransformFn = union(enum) {
     rotate: f64,
     skew: [2]f64,
     matrix: [6]f64,
+
+    /// The function as a translation when that is all it does (a
+    /// `scale(1)`, a `rotate(0)`, a `skew(0)`, a matrix whose linear part
+    /// is the identity): no move at all is a translation by zero. A
+    /// utility sheet writes `transform: translate(…) rotate(…) skewX(…)
+    /// skewY(…) scaleX(…) scaleY(…)` with every part zero or one, and the
+    /// identity scale on Reddit's fixed skip link made every scroll step a
+    /// whole paint (2026-12-17).
+    pub fn asTranslation(f: TransformFn) ?[2]LengthPercent {
+        const zero: [2]LengthPercent = .{ .{ .px = 0 }, .{ .px = 0 } };
+        return switch (f) {
+            .translate => |t| t,
+            .scale => |s| if (s[0] == 1 and s[1] == 1) zero else null,
+            .rotate => |r| if (@mod(r, 360) == 0) zero else null,
+            .skew => |s| if (s[0] == 0 and s[1] == 0) zero else null,
+            .matrix => |m| if (m[0] == 1 and m[1] == 0 and m[2] == 0 and m[3] == 1) .{ .{ .px = m[4] }, .{ .px = m[5] } } else null,
+        };
+    }
 };
 
 /// `clip-path`: a basic shape over the border box.
@@ -895,37 +913,53 @@ fn parseSheetLayered(a: std.mem.Allocator, text: []const u8, origin: Origin, env
 /// sheet itself; a chain deeper than `max_import_depth` or a fetch that
 /// fails leaves that import out, never the sheet.
 /// Every id, class, tag and attribute name a document uses.
-const DocKeys = struct {
+pub const DocKeys = struct {
     set: std.StringHashMapUnmanaged(void) = .empty,
     /// Quirks mode matches classes and ids ignoring case.
     fold: bool = false,
 
-    fn of(a: std.mem.Allocator, doc: *const Document) Error!DocKeys {
+    pub fn of(a: std.mem.Allocator, doc: *const Document) Error!DocKeys {
         var k: DocKeys = .{ .fold = doc.quirks == .quirks };
         var w = doc.shadowWalk(dom.document_id);
         while (w.next()) |id| {
-            const n = doc.get(id);
-            if (n.kind != .element) continue;
-            try k.put(a, 't', n.name, true);
-            for (n.attrs.items) |at| {
-                try k.put(a, 'a', at.name, true);
-                // `name=value`, for `[name=value]` (short values only).
-                if (at.value.len < 128 and at.name.len < 64) {
-                    var buf: [200]u8 = undefined;
-                    const nv = std.fmt.bufPrint(&buf, "{s}={s}", .{ at.name, at.value }) catch continue;
-                    try k.put(a, 'v', nv, false);
-                }
-                if (std.mem.eql(u8, at.name, "id")) try k.put(a, '#', at.value, k.fold);
-                if (std.mem.eql(u8, at.name, "class")) {
-                    var it = std.mem.tokenizeAny(u8, at.value, " \t\r\n\x0c");
-                    while (it.next()) |c| try k.put(a, '.', c, k.fold);
-                }
-            }
+            if (doc.get(id).kind != .element) continue;
+            try elementKeys(doc, id, k.fold, Putting{ .k = &k, .a = a }, Putting.put);
         }
         return k;
     }
 
-    fn key(buf: []u8, kind: u8, name: []const u8, lower: bool) ?[]const u8 {
+    const Putting = struct {
+        k: *DocKeys,
+        a: std.mem.Allocator,
+        fn put(p: Putting, kind: u8, name: []const u8, lower: bool) Error!bool {
+            try p.k.put(p.a, kind, name, lower);
+            return false;
+        }
+    };
+
+    /// Each key one element gives (`put`'s kinds), to `f`, which stops
+    /// the walk by answering true; true when it did.
+    pub fn elementKeys(doc: *const Document, id: dom.NodeId, fold: bool, ctx: anytype, comptime f: fn (@TypeOf(ctx), u8, []const u8, bool) Error!bool) Error!void {
+        const n = doc.get(id);
+        if (try f(ctx, 't', n.name, true)) return;
+        for (n.attrs.items) |at| {
+            if (try f(ctx, 'a', at.name, true)) return;
+            // `name=value`, for `[name=value]` (short values only).
+            if (at.value.len < 128 and at.name.len < 64) {
+                var buf: [200]u8 = undefined;
+                if (std.fmt.bufPrint(&buf, "{s}={s}", .{ at.name, at.value })) |nv| {
+                    if (try f(ctx, 'v', nv, false)) return;
+                } else |_| {}
+            }
+            if (std.mem.eql(u8, at.name, "id")) if (try f(ctx, '#', at.value, fold)) return;
+            if (std.mem.eql(u8, at.name, "class")) {
+                var it = std.mem.tokenizeAny(u8, at.value, " \t\r\n\x0c");
+                while (it.next()) |c| if (try f(ctx, '.', c, fold)) return;
+            }
+        }
+    }
+
+    pub fn key(buf: []u8, kind: u8, name: []const u8, lower: bool) ?[]const u8 {
         if (name.len + 1 > buf.len) return null;
         buf[0] = kind;
         for (name, 0..) |c, i| buf[i + 1] = if (lower) std.ascii.toLower(c) else c;
@@ -1000,10 +1034,37 @@ pub const Wanted = struct {
     /// Whether the document now has any key a dropped rule needs.
     /// `scratch` holds the document's keys for the question.
     pub fn appeared(w: *const Wanted, scratch: std.mem.Allocator, doc: *const Document) Error!bool {
+        _ = scratch;
+        return w.appearedUnder(doc, &.{dom.document_id});
+    }
+
+    /// The same, asked only of the subtrees under `roots` (shadow trees
+    /// included): what a change put there is all that can have appeared
+    /// since the sheets were read. Nothing is gathered; the walk stops at
+    /// the first key wanted.
+    pub fn appearedUnder(w: *const Wanted, doc: *const Document, roots: []const dom.NodeId) bool {
         if (w.keys.set.count() == 0) return false;
-        const now = try DocKeys.of(scratch, doc);
-        var it = w.keys.set.keyIterator();
-        while (it.next()) |k| if (now.set.contains(k.*)) return true;
+        const fold = doc.quirks == .quirks;
+        const Asking = struct {
+            w: *const Wanted,
+            found: *bool,
+            fn ask(q: @This(), kind: u8, name: []const u8, lower: bool) Error!bool {
+                var buf: [256]u8 = undefined;
+                const kk = DocKeys.key(&buf, kind, name, lower) orelse return false;
+                if (q.w.keys.set.contains(kk)) q.found.* = true;
+                return q.found.*;
+            }
+        };
+        var found = false;
+        for (roots) |root| {
+            if (root >= doc.nodes.len) continue;
+            var it = doc.shadowWalk(root);
+            while (it.next()) |id| {
+                if (doc.get(id).kind != .element) continue;
+                DocKeys.elementKeys(doc, id, fold, Asking{ .w = w, .found = &found }, Asking.ask) catch {};
+                if (found) return true;
+            }
+        }
         return false;
     }
 };
@@ -1036,16 +1097,49 @@ const Filter = struct {
     }
 };
 
+/// One source's sheets (`forEachSource`) parsed in scratch `a` and each
+/// handed to `keep` as it is made — a big one in pieces, its `@import`s
+/// (through `loader`, unless the source takes none) before it — the list
+/// in `keep.a`. Nothing is filtered: a host keeping the parse for later
+/// collections filters a view of it (`filterSheet`).
+pub fn parseSource(a: std.mem.Allocator, src: Source, env: Env, loader: ?Loader, keep: Keep) Error![]const Sheet {
+    var sheets: std.ArrayList(Sheet) = .empty;
+    if (src.origin == .user_agent) {
+        try sheets.append(keep.a, try keep.keep(keep.ctx, try parseSheet(a, src.text, .user_agent, env)));
+    } else try appendSheetText(a, &sheets, src.text, env, src.base, if (src.imports) loader else null, keep, true);
+    return sheets.items;
+}
+
+/// A view of `sheet` with only the rules that can match a document with
+/// `has`, the rest's wanted keys noted in `wanted`: the rules are shallow
+/// copies in `a` (their selectors and declarations stay the sheet's).
+pub fn filterSheet(a: std.mem.Allocator, sheet: Sheet, has: *const DocKeys, wanted: ?*Wanted) Error!Sheet {
+    const rules = try a.alloc(Rule, sheet.rules.len);
+    var n: usize = 0;
+    for (sheet.rules) |r| {
+        if (has.missing(r.selector)) |m| {
+            if (wanted) |w| try w.add(m);
+            continue;
+        }
+        rules[n] = r;
+        n += 1;
+    }
+    // An arena gives the tail back.
+    _ = a.resize(rules, n);
+    var s = sheet;
+    s.rules = rules[0..n];
+    return s;
+}
+
 /// A sheet this big is parsed in pieces when its rules are kept
 /// elsewhere: a parse holds ~20 times the text (GitHub sends 700 KB).
 const piece_bytes = 64 << 10;
 
 /// An author sheet's text into the list: whole, or — when a keeper
-/// copies each parse out and frees the scratch — in pieces cut at
-/// top-level rule boundaries, sharing one layer registry.
-fn appendSheetText(a: std.mem.Allocator, sheets: *std.ArrayList(Sheet), text: []const u8, env: Env, base: ?[]const u8, loader: ?Loader, keep: ?Keep) Error!void {
+/// copies each parse out and frees the scratch (`pieces`) — in pieces
+/// cut at top-level rule boundaries, sharing one layer registry.
+fn appendSheetText(a: std.mem.Allocator, sheets: *std.ArrayList(Sheet), text: []const u8, env: Env, base: ?[]const u8, loader: ?Loader, keep: ?Keep, pieces: bool) Error!void {
     const k = keep orelse return appendSheetWithImports(a, sheets, try parseSheetAt(a, text, .author, env, base), env, loader, keep, 0);
-    const pieces = (@as(*Filter, @ptrCast(@alignCast(k.ctx)))).inner != null;
     if (text.len <= piece_bytes or !pieces) return appendSheetWithImports(a, sheets, try parseSheetAt(a, text, .author, env, base), env, loader, keep, 0);
     const list = try k.a.create(std.ArrayList([]const u8));
     list.* = .empty;
@@ -5389,40 +5483,78 @@ pub fn collectDocumentSheetsKept(a: std.mem.Allocator, doc: *const Document, env
 /// for: a host whose scripts change the tree asks it after a change
 /// whether the sheets must be read again.
 pub fn collectDocumentSheetsWatched(a: std.mem.Allocator, doc: *const Document, env: Env, ua: Sheet, loader: ?Loader, keep_in: ?Keep, wanted: ?*Wanted) Error![]const Sheet {
-    var sheets: std.ArrayList(Sheet) = .empty;
     const list_a = if (keep_in) |k| k.a else a;
     // What the document has, so rules that can never match it are not
     // kept — as it is now: a script may add what a dropped rule needs,
     // which `wanted` records.
     const has = try DocKeys.of(list_a, doc);
     var filter: Filter = .{ .has = has, .inner = keep_in, .wanted = wanted };
-    const keep: ?Keep = .{ .ctx = @ptrCast(&filter), .a = list_a, .keep = Filter.keepFn };
-    try sheets.append(list_a, ua);
-    // A document in quirks mode: the rules the HTML Standard keeps for it.
-    if (doc.quirks == .quirks) {
-        const q = try parseSheet(a, quirks_sheet, .user_agent, env);
-        try sheets.append(list_a, if (keep) |k| try k.keep(k.ctx, q) else q);
+    var ctx: Collecting = .{ .a = a, .list_a = list_a, .env = env, .loader = loader, .keep = .{ .ctx = @ptrCast(&filter), .a = list_a, .keep = Filter.keepFn }, .pieces = keep_in != null };
+    try ctx.sheets.append(list_a, ua);
+    // Where it survives the scratch being reset between pieces.
+    try forEachSource(a, list_a, doc, env, loader, &ctx, Collecting.add);
+    return ctx.sheets.items;
+}
+
+/// `collectDocumentSheetsWatched`'s sources parsed and kept in turn.
+const Collecting = struct {
+    a: std.mem.Allocator,
+    list_a: std.mem.Allocator,
+    env: Env,
+    loader: ?Loader,
+    keep: Keep,
+    pieces: bool,
+    sheets: std.ArrayList(Sheet) = .empty,
+
+    fn add(c: *Collecting, src: Source) Error!void {
+        const first = c.sheets.items.len;
+        if (src.origin == .user_agent) {
+            const q = try parseSheet(c.a, src.text, .user_agent, c.env);
+            try c.sheets.append(c.list_a, try c.keep.keep(c.keep.ctx, q));
+        } else try appendSheetText(c.a, &c.sheets, src.text, c.env, src.base, if (src.imports) c.loader else null, c.keep, c.pieces);
+        for (c.sheets.items[first..]) |*sh| sh.scopes = src.scopes;
     }
-    // Shadow trees' `<style>`s and links too, each sheet scoped to its
-    // tree (CSS Scoping §3); then the constructed sheets adopted.
+};
+
+/// One source of a document's sheets (`forEachSource`): its text, the
+/// URL it was fetched from (null for a `<style>`'s, a `data:` sheet's, a
+/// constructed one's), whether its `@import`s are fetched (not for a
+/// constructed sheet), the shadow roots it styles (none: the document),
+/// and its origin (the quirks sheet is the user agent's).
+pub const Source = struct {
+    text: []const u8,
+    base: ?[]const u8 = null,
+    imports: bool = true,
+    scopes: []const NodeId = &.{},
+    origin: Origin = .author,
+};
+
+/// Every source of the document's sheets for `env`, in cascade order:
+/// the quirks sheet in quirks mode; each `<style>` and
+/// `<link rel=stylesheet>` (fetched through `loader`) in shadow-including
+/// tree order, a shadow tree's scoped to it (CSS Scoping §3); then each
+/// constructed sheet once for the document if it adopted it and once for
+/// the shadow roots that did. A `<style>`'s text and a `data:` sheet's
+/// are made in `text_a`; `a` is scratch.
+pub fn forEachSource(a: std.mem.Allocator, text_a: std.mem.Allocator, doc: *const Document, env: Env, loader: ?Loader, ctx: anytype, comptime f: fn (@TypeOf(ctx), Source) Error!void) Error!void {
+    // A document in quirks mode: the rules the HTML Standard keeps for it.
+    if (doc.quirks == .quirks) try f(ctx, .{ .text = quirks_sheet, .origin = .user_agent });
     var w = doc.shadowWalk(dom.document_id);
     while (w.next()) |id| {
         const is_style = doc.isHtml(id, "style");
         const is_link = doc.isHtml(id, "link");
         if (!is_style and !is_link) continue;
-        const first = sheets.items.len;
-        defer if (doc.shadow_roots > 0) {
-            const root = doc.treeRoot(id);
-            if (doc.isShadowRoot(root)) {
-                const one = list_a.alloc(NodeId, 1) catch null;
-                if (one) |o| {
-                    o[0] = root;
-                    for (sheets.items[first..]) |*sh| sh.scopes = o;
-                }
-            }
-        };
         // Only what is in the document or one of its shadow trees.
         if (doc.shadow_roots > 0 and !doc.isConnected(id)) continue;
+        var scopes: []const NodeId = &.{};
+        if (doc.shadow_roots > 0) {
+            const root = doc.treeRoot(id);
+            if (doc.isShadowRoot(root)) {
+                const one = try text_a.alloc(NodeId, 1);
+                one[0] = root;
+                scopes = one;
+            }
+        }
         if (is_link) {
             if (!linkIsStylesheet(doc.getAttr(id, "rel") orelse continue)) continue;
             if (doc.getAttr(id, "disabled") != null) continue;
@@ -5432,23 +5564,21 @@ pub fn collectDocumentSheetsWatched(a: std.mem.Allocator, doc: *const Document, 
             if (!q.matches(env)) continue;
         }
         if (is_style) {
-            // Where it survives the scratch being reset between pieces.
             // An XHTML page's `<![CDATA[ … ]]>` around the text is the
             // XML parser's to remove; without one, it is removed here
             // (WPT's shared references are XHTML, 2026-10-07).
-            const text = stripCdata(try doc.textContent(id, if (keep) |k| k.a else a));
-            try appendSheetText(a, &sheets, text, env, null, loader, keep);
+            try f(ctx, .{ .text = stripCdata(try doc.textContent(id, text_a)), .scopes = scopes });
         } else {
             const href = std.mem.trim(u8, doc.getAttr(id, "href") orelse continue, " \t\n\r");
             if (href.len == 0) continue;
             // A `data:` sheet needs no loader (Acid2's appendix sheet).
-            if (weburl.decodeData(a, href) catch null) |d| {
-                if (std.ascii.startsWithIgnoreCase(d.mime, "text/css")) try appendSheetText(a, &sheets, d.bytes, env, null, loader, keep);
+            if (weburl.decodeData(text_a, href) catch null) |d| {
+                if (std.ascii.startsWithIgnoreCase(d.mime, "text/css")) try f(ctx, .{ .text = d.bytes, .scopes = scopes });
                 continue;
             }
             const ld = loader orelse continue;
             const got = ld.fetch(ld.ctx, href, null) orelse continue;
-            try appendSheetText(a, &sheets, got.text, env, got.url, loader, keep);
+            try f(ctx, .{ .text = got.text, .base = got.url, .scopes = scopes });
         }
     }
     // Constructed sheets (`new CSSStyleSheet()`, `replaceSync`), each
@@ -5461,21 +5591,12 @@ pub fn collectDocumentSheetsWatched(a: std.mem.Allocator, doc: *const Document, 
         for (doc.adopted.items) |ad| if (ad.sheet == k) {
             if (ad.scope == dom.document_id) {
                 document_too = true;
-            } else if (doc.isConnected(ad.scope)) try scopes.append(list_a, ad.scope);
+            } else if (doc.isConnected(ad.scope)) try scopes.append(text_a, ad.scope);
         };
         std.mem.sort(NodeId, scopes.items, {}, std.sort.asc(NodeId));
-        if (document_too) {
-            const first = sheets.items.len;
-            try appendSheetText(a, &sheets, text, env, null, null, keep);
-            for (sheets.items[first..]) |*sh| sh.scopes = &.{};
-        }
-        if (scopes.items.len > 0) {
-            const first = sheets.items.len;
-            try appendSheetText(a, &sheets, text, env, null, null, keep);
-            for (sheets.items[first..]) |*sh| sh.scopes = scopes.items;
-        }
+        if (document_too) try f(ctx, .{ .text = text, .imports = false });
+        if (scopes.items.len > 0) try f(ctx, .{ .text = text, .imports = false, .scopes = scopes.items });
     }
-    return sheets.items;
 }
 
 test "style: linked sheets and their @imports join the cascade in order" {
