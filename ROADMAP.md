@@ -193,6 +193,44 @@ is a plan.
 
 ### Open
 
+**The Pi's speed, after 2026-12-18 (DESIGN "Measuring the machine:
+bench").** Fixed from the code: a person's session had half of ONE core
+for everything it ran (now half the machine), and the clock policy
+raised late and said little. Waiting on the board's numbers
+(`bench: machine` and `bench: pixels` at every boot's serial log;
+`thermal: processor clock to` lines with the measured clock; `gpu:
+perf`, `webpage: perf viewport`): whether the clock delivered matches
+the clock asked for, what a TLB miss and a fault cost there, and how
+far the page's paint is from the loops' own speed. **For the owner to
+decide:**
+1. *Large pages for large lazy ranges.* A domain's `.bss` (the page's
+   266 MB of arenas) faulted in 2 MB at a time, as one L2 block, where
+   the 2 MB-aligned span lies wholly inside the lazy range and pmem has
+   an aligned run (else 4 KB, as now). Accounting is unchanged (the
+   whole `.bss` is charged at spawn); teardown, `userPagePresent`,
+   `unmapUserPages` and the IOMMU's shared walk learn block entries,
+   on both ports (x86_64: the PDE's PS bit). The cost is memory: a
+   sparse arena touched once per 2 MB holds 2 MB, not 4 KB, of frames
+   (the page's working set would be its arenas' spans, hundreds of MB
+   rather than tens), and the first touch zeroes 2 MB. Worth it only if
+   `tlb-4096p` is far above `tlb-256p` on the board and the page's
+   style and layout miss the TLB; the contiguous hint (64 KB, 16
+   entries in one) is the smaller step with no memory cost beyond
+   aligned 64 KB runs.
+2. *The console driver's transmit.* `uart` polls the FIFO, keeping a
+   core busy while the log outruns 115200 baud. Interrupt-driven
+   transmit needs bytes queued in the driver, and `console_read`
+   acknowledges everything before its `from`, so queued bytes would be
+   lost to a panic's replay: either a separate acknowledgement in
+   `console_read` (a kernel ABI change, small), or a bounded queue
+   (a few KB) accepted as the replay's loss.
+3. *`bench web`.* The unit `benchweb`: the perf fixture
+   (tools/testdata/web/perf/heavy.html) in a real page domain at
+   1920x902 with the host step's cases. A page loads only over its
+   host's broker, so it needs a fixture server on loopback (the
+   webfix pattern) or a host that answers a load from the archive;
+   neither is built, and `bench web` says it could not start the unit.
+
 **Asked for and queued (2026-12-11), in this order.** After the notice
 rounds (4 to 6, below: 4 the machine hub with the network, unit-failed, home-full and heat sources; 5 the fabric; 6 timed notices, Clock, Calendar reminders, update-available) and the display work (measure and fix the software
 drawing path in the compositor, then a userspace driver for the Pi's
@@ -7372,6 +7410,24 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The Pi measured, and its sessions given the machine (2026-12-18).**
+  `bench` (msh, the `benchboot` unit at every serial-profile boot,
+  the `bench` drill, `zig build bench-host` and `benchcmp`) prints
+  one line a result in one format on the three machines; `gpusvc`
+  and the page measure their own buffers once at start. Read in the
+  source while the board's numbers were awaited: a person's session
+  held 500 permille of ONE core for everything in it, charged up the
+  parent chain, under a comment that said half the machine: a page's
+  layouts spent it in half a second and the session's every thread
+  waited for the next second (a 55 ms scroll step took 564). Now half
+  of every core, an earlier record's 500 read as the default and
+  said. The thermal service reads the load twenty times a second,
+  raises the clock on a quarter-busy core, holds it three seconds and
+  says every change with the measured clock. Memory attributes,
+  faults and the log's return were read and are as they should be
+  (DESIGN's table); large pages and the console driver's polling are
+  decisions (Open).
 
 - ✅ **Reddit's logged-out page against Chrome, the first list worked
   down (2026-12-17).** `tools/webref` takes a saved page from disk

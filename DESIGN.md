@@ -26413,6 +26413,145 @@ boots at EL1 as before; guests are a TCG-only affair until real
 hardware. The move to a v8.2 CPU model also brought PAN; it is on (see
 "Kernel model" and `kernel/arch/aarch64/uaccess.zig`).
 
+### Measuring the machine: bench, and why the Pi was slow (as built, 2026-12-18)
+
+The question: the page domain did the same work on the development host
+and on the Raspberry Pi 5 (Cortex-A76 at 2.4 GHz), and the board was 15
+to 30 times slower where 2 to 4 would be expected, with a scroll step of
+the same pixels taking 55 ms once and 564 ms the next. What was read in
+the source, what was changed, and what only the board can answer:
+
+**The session's processor share was half of one core (fixed, from the
+code).** `usersvc` gives a user made at the login screen
+`person_budget`, whose comment said "half the machine's processor time"
+and whose `cpu` said 500. A budget's `cpu` is permille of one core per
+one-second period (`cpuLimitCycles`), charged up the parent chain
+(`CpuAccount.charge`): the session's init, its desktop, the Web app, the
+app's page domains and their script domains all spent from one account
+of half a second a second. A page's forced layouts spend that within
+the first half of each second, after which `overBudget` parks every
+thread of the session until the period resets: work of 55 ms took 564
+when it started past the line, and a whole restyle of 20 ms on the host
+took 740. The host's `tools/webshot` has no budget at all. Now the
+default is half the machine, worked out at start from the cores
+(`sysinfo`): 2000 on the Pi's four. A stored record that holds exactly
+the earlier default (500 with the default memory) is read as the
+present one and said once (`usersvc: NAME's record holds the earlier
+default processor share`), as an earlier memory default already was;
+any other number is someone's choice and stands. `usersvc` says every
+session's budget as it starts it (`usersvc: the session's budget: 620
+MB of memory, processor 2000 permille of a core`). The drills' users
+(conf/system.msh) are 2000 too. Lesson: a budget's unit belongs in the
+same sentence as its number, and a limit that only makes threads wait
+must be said where it is set, because nothing else ever says it.
+
+**The processor's clock (changed, the effect needs the board's
+numbers).** The thermal service read the load four times a second,
+raised the clock when one core had been busy half of a tick and dropped
+it after two quiet seconds, and logged its first six changes and no
+more: a page load's bursts could each begin at 1500 MHz with nothing on
+the console to say so. Now it reads twenty times a second, raises the
+clock when any core is busy a quarter of a tick (12 ms of 50), holds it
+until every core has been under a tenth for three seconds, and says
+every change (the first two hundred, then one in fifty), each with the
+busiest core's load, the clock the firmware says, the clock it
+measures (`FwReq.power`'s `measured_hz`) and its throttle record
+(under-voltage, a capped clock). The repo's `config.txt` sets none of
+`arm_boost`, `over_voltage` or `force_turbo`; the firmware's own
+record at boot says 1500 MHz while measuring 2400 (`vcfw: ... processor
+clock 1500000000 Hz now (2400030464 measured)`), so what runs is read,
+not assumed: `bench: machine clock-cold`/`clock-busy`.
+
+**Memory attributes (read, nothing wrong).** The pixel path's buffers,
+who makes each, how it is mapped on aarch64 (`mmu.UserPerms`), and who
+reads it:
+
+| Buffer | Made by | Mapping | Read by |
+|---|---|---|---|
+| A domain's image, `.bss` (lazy) and stack | spawn | `.data`: Normal write-back (MAIR idx1), inner shareable | the domain |
+| The page's two viewport buffers | `webhost.pageBuffers`, `shm_create` | `.data` (an shm's `uncached` is false) | the page (paints and blends into it), the host |
+| A surface's pixels | `gpusvc` `shm_create` | `.data` | the compositor (composes from it) |
+| The compositor's backing (the composition target) | `gpusvc` `dma_alloc` | `.data` (and from the platform pool, `mapFrames(.data)`) | the compositor (blends into it), virtio's host |
+| The firmware's frame buffer | the firmware; `mmio_map` of the `framebuffer` device | `.framebuffer`: Normal non-cacheable (MAIR idx2), gathering | the display; `gpusvc` only writes it (`copyRect`), reads only under `debug=gfx` |
+| The display driver's two scanout buffers | `hvsdrv` `dma_shm` | `.framebuffer` wherever mapped (`Shm.uncached`) | the HVS; `gpusvc` only writes it, a frame's damage at a time |
+
+Everything software composes in is cached; the two uncached buffers are
+written once a frame by a copy and never read back in normal operation.
+`gpusvc` and the page now measure their own buffers once at start
+(`gpu: perf backing N MB: read X MB/s, blend Y ns/px`, `gpu: perf whole
+copy to the firmware's screen` / `into the display driver's buffer`,
+`webpage: perf viewport WxH: fill X ns/px, fill 50% Y ns/px`), beside
+bench's own `pixels` group, so a wrong attribute would show on the
+board as a figure several times its neighbour's.
+
+**Caches, TLB, page size (read; large pages are a decision).** The boot
+sets SCTLR's M, C, I (and UCI), MAIR 0x44ff00, TCR's walks inner
+write-back; at EL2 (the Pi's firmware enters there) the VHE host's
+SCTLR_EL2 is the one set, and stage 2 is off under TGE. CPUECTLR and
+the prefetchers are as the firmware leaves them (enabled by default on
+the A76; not read). All user memory is 4 KB pages: the A76's L2 TLB
+holds 1280 entries, 5 MB of reach, against a page domain whose arenas
+span 266 MB. `bench: machine tlb-256p` against `tlb-4096p` is the cost
+of a miss on the board; whether 2 MB blocks for large lazy ranges are
+worth their memory is ROADMAP's decision, below.
+
+**Faults and zeroing (read, nothing wrong).** A lazy page is faulted
+once (`domain.faultIn`: a frame from `pmem.allocZeroed`, zeroed with
+`dc zva`) and never unmapped while the domain lives; nothing re-zeroes
+an arena on reuse (the page's arenas are reset by their allocators,
+not unmapped). A new page domain faults in what it touches afresh:
+`bench: machine fault-4K` is the price a page.
+
+**The log (read; one cost found and left for a decision).** `usys.log`
+returns once the line is in the kernel's ring (`log.print`: formatted,
+appended, the kept ring framed); while the console's UART driver holds
+the console the kernel never transmits, and nobody waits for the line's
+bytes. The driver itself transmits by polling: `put` spins on the
+FIFO's full flag, so while the log runs ahead of 115200 baud (11.5 KB a
+second) the `uart` domain keeps one core busy, which the scheduler
+places work around but which is a core of four. Making it wait on the
+transmit interrupt instead is simple except for one thing: the driver
+acknowledges log bytes to the kernel by reading past them
+(`console_read`'s `from`), so bytes queued but not yet sent would be
+lost to a panic's replay. ROADMAP has it.
+
+**bench.** One program, `user/bench.zig`, over loops in
+`lib/perfloops.zig` that the host build (`tools/benchhost.zig`, `zig
+build bench-host`) runs too, so the three machines print the same
+lines: `bench: GROUP CASE VALUE UNIT`, at most 120 bytes, after
+`bench: start VERSION on BOARD, N cores, M MB, C MHz` and before
+`bench: done N results in S s, C MHz`. `machine`: the clock from a
+chain of dependent adds (one a cycle on every core named), before and
+after 200 ms of work; the counter's rate and step; a fresh page's first
+touch; copy, fill and read at 64 KB, 8 MB and a large buffer (8 MB
+shared buffers, the most one may be: 64 MB at boot, 32 from a shell);
+dependent walks over 256 and 4096 pages (one cache line each: the
+lines fit the cache, the translations do not) and over every page of
+the large buffer, in order and at random; a system call; a call to a
+thread of its own. `pixels`: a fill, a half-transparent fill and a
+blend of 8 MB in the program's statics and in a shared buffer, and a
+copy between them. It runs three ways: `bench` at msh (the shell runs
+it as `run bench`, from a manifest that grants a log and the boot
+archive, and hands it its own figures for the cores and memory as
+words: the program holds no introspection), the `benchboot` unit of the
+serial profile (six seconds after its start, to the log only: the
+Pi's serial console), and the `bench` drill (QEMU; the shared buffer's
+half-transparent fill within three times the statics'). `bench script`
+and `bench web` start units (`benchjs`: an mshrun script that runs
+each program under the archive's `bench/js/` in a script domain of its
+own and logs one line each; `benchweb` is not built yet) because their
+domains need budgets no shell has. `zig build benchcmp -- A B` compares
+two result files or serial logs case by case. Under QEMU's TCG the
+figures are the emulator's, not a machine's: it models no caches, so
+the drill guards the loop, not the mapping, and a blend between two
+shared buffers 8 MB apart is five times slower than from one there
+(softmmu's direct-mapped TLB: the two windows alias), which no board
+does.
+The first tables, host and QEMU, already showed one thing worth
+knowing: `memset-*` runs at a tenth of `memcpy-*` on both (5.6 against
+56 GB/s on the host), about the speed of a byte a cycle; a fill of pixels (`@memset` of
+u32s) is not affected (`fill-8M-own` 0.16 ns/px on the host).
+
 ## Virtual machines
 
 **As built (2026-09-02, first cut).** `kernel/arch/aarch64/vm.zig` runs an EL1 guest
