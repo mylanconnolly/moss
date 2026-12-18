@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const check_filter = @import("tools/check_filter.zig");
 const script_lib = @import("lib/script.zig");
+const families_lib = @import("lib/web/families.zig");
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
@@ -1064,6 +1065,7 @@ pub fn build(b: *std.Build) void {
         "web/components-style.js",           "web/feed.html",
         "web/portal.html",                   "web/portal.js",
         "web/img/sprite.svg",                "web/scripts.html",
+        "web/families.html",
         "conf/units/svc-pub.msh",            "scripts/svc-pub.msh",
         "conf/units/doubler.msh",            "scripts/doubler.msh",
         "conf/units/gpusvc.msh",             "conf/units/gpucli.msh",
@@ -1337,6 +1339,18 @@ pub fn build(b: *std.Build) void {
         if (face != .han) {
             pack.addPrefixedFileArg(b.fmt("assets/{s}=", .{face.path()}), b.path(b.fmt("assets/fonts/{s}", .{face.file()})));
         }
+    }
+    // The named families' faces (Apache-2.0 and OFL; assets/fonts/README):
+    // Arimo, Tinos, Cousine, Carlito and Caladea, four styles each, the
+    // metric-compatible stand-ins for the desktop families pages name
+    // (lib/web/families.zig). Under families/, where neither fontsvc's
+    // registry nor the scripts' view looks: a web host reads one for its
+    // pages the first time a page's style names it. The host's archive
+    // only, as the scripts' faces.
+    for (0..families_lib.Face.count) |i| {
+        var nb: [32]u8 = undefined;
+        const file = families_lib.Face.at(i).?.file(&nb);
+        pack.addPrefixedFileArg(b.fmt("assets/{s}/{s}=", .{ families_lib.dir, file }), b.path(b.fmt("assets/fonts/{s}", .{file})));
     }
 
     const user_blobs = b.addWriteFiles();

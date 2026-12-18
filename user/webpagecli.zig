@@ -674,6 +674,27 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
         host.destroy(e);
     }
 
+    // 9. The named families (2026-12-17): no page before this one named
+    // Arial or its kin, so the host has read none of their faces; the
+    // families page names each family in each style, and each face is
+    // read for it — Arimo for Arial, Tinos for serif.
+    {
+        const F = mosslib.web.families.Face;
+        var read_before: usize = 0;
+        for (host.family_shm) |c| read_before += @intFromBool(c != 0);
+        // long.html's serif is Tinos: that one face may be read already.
+        demand(read_before <= 1, "a family's face was read for a page that named none", 194);
+        const e = host.spawn(stage.handle, 800, 600) orelse fail("spawn refused for the families", 195);
+        loadPage(e, "http://www.moss.test:8080/families.html");
+        const ink = countColour(e, 0x2244aa);
+        var read: usize = 0;
+        for (host.family_shm) |c| read += @intFromBool(c != 0);
+        webhost.logf(glog, "webpagecli: families: {d} ink pixels, {d} of {d} faces read", .{ ink, read, F.count });
+        demand(ink > 400, "the families' lines were not painted", 196);
+        demand(read == F.count, "a family's face the families page names was not read", 197);
+        host.destroy(e);
+    }
+
     _ = usys.log(glog, "webpagecli: page domains ok");
     host.deinit();
     usys.exit(0);

@@ -100,6 +100,11 @@ pub const PageReq = union(enum(u64)) {
     /// holding the one file (`len` bytes, the host's own copy, mapped by
     /// every page of the host that asks), or `none`.
     attach_face: struct { face: u64 },
+    /// A named family's face (`lib/web/families`' `Face`, by its index:
+    /// Arimo Bold for `font: bold 16px Arial`), the first time a style
+    /// asks for it: `fonts` with the cap of a buffer holding the file, as
+    /// `attach_face`, or `none`.
+    attach_family: struct { face: u64 },
 };
 
 pub const HostResp = union(enum(u64)) {

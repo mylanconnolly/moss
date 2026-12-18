@@ -19854,6 +19854,142 @@ Terminal's text: cells of clusters", below).
   three faces. One segmenter now serves both, so the toolkit and the web
   agree on which face draws a letter.
 
+### Named families: Arial is Arimo (as built, 2026-12-17)
+
+Pages name the desktop's families — Reddit's stack is `-apple-system,
+BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial,
+sans-serif`, a news site's `Georgia, 'Times New Roman', serif` — and moss
+had none of them, so everything fell to IBM Plex Sans: other widths,
+other line breaks, a page that looks off. The owner's decision
+(2026-12-17): ship what Linux browsers use, the metric-compatible
+stand-ins.
+
+**The faces.** Five families, four faces each (Regular, Bold, Italic,
+Bold Italic), 20 files, 9,031,720 bytes, copied unmodified from the
+Gentoo packages on the build machine (`assets/fonts/README`: versions,
+sources, each licence verbatim beside the files):
+
+| Family | Version | Licence | Stands in for |
+|---|---|---|---|
+| Arimo | 1.31 | Apache 2.0 | Arial, Helvetica, Helvetica Neue, Liberation Sans |
+| Tinos | 1.31 | Apache 2.0 | Times New Roman, Times, Liberation Serif |
+| Cousine | 1.21 | Apache 2.0 | Courier New, Courier, Liberation Mono |
+| Carlito | 1.103 | OFL 1.1 | Calibri |
+| Caladea | 1.002 | Apache 2.0 | Cambria |
+
+Each licence was read from two places that agree: every face's `name`
+table (IDs 0, 13, 14) and the ebuild's `LICENSE=`.
+
+**Resolution** (`lib/web/families.zig`, the one table; `FaceFonts.chosen`
+asks it). A computed `font-family` list is walked first to last and the
+first entry that names something wins, case-insensitively (the cascade
+has already unquoted names and joined idents with single spaces):
+
+1. a face the page declared with `@font-face` by that name (a page's own
+   "Arial" beats ours);
+2. a generic family or a name for the system face: `sans-serif`,
+   `system-ui`, `-apple-system`, `BlinkMacSystemFont`, `ui-sans-serif` →
+   IBM Plex Sans; `monospace`, `ui-monospace` → IBM Plex Mono; `serif`,
+   `ui-serif` → **Tinos** — moss has no system serif (IBM Plex Serif is
+   only an installable for the `fontrescan` drill), and Tinos is what
+   `serif` is on a Linux desktop with these fonts;
+3. an alias in the table — the packages' own fontconfig files
+   (`62-croscore-*.conf`, `62-crosextra-*.conf`) and fontconfig's
+   `30-metric-aliases.conf` (Helvetica as Arial, Times as Times New
+   Roman, Courier as Courier New); Helvetica Neue has no metric twin
+   here and takes Arimo, its nearest;
+4. anything else (`Segoe UI`, `Roboto`, `Georgia`) names nothing: the
+   list goes on, as in any browser without that font.
+
+A list with nothing that resolves is IBM Plex Sans (Plex Mono when the
+layout calls it monospace). The face within a family is the style's:
+bold from weight 600, italic for `italic` and `oblique`. A family whose
+face cannot be had (no view, an unreadable file, no mapping window left)
+is passed over like an unknown name — the next entry decides — and the
+page domain warns when a mapping fails, so that is never silent. So
+Reddit's stack stays in Plex Sans: `-apple-system` comes first and means
+"the system's UI face", which on a Mac is San Francisco and here is
+Plex; a page that starts with `Arial` or `Helvetica` is now set in
+Arimo. The desktop's own UI font is unchanged: fontsvc never sees these
+files.
+
+**Bold and italic.** A run set in a real bold face is not emboldened
+(`FaceFonts.realBold`, by face index, per run — a Hangul letter in a
+bold Arial run falls back to Plex Sans KR and is still emboldened, as
+it has no bold face). Italic was never synthesized and still is not
+where no italic face exists. Missing glyphs fall back through the world
+scripts' chain exactly as from a system face (`pickFace`).
+
+**Who owns the bytes, and how a page gets them** — the scripts' faces'
+path, unchanged in kind. The files are in the boot archive under
+`assets/families/` (the host archive only, as the scripts' faces; a
+guest node's web host has no such view and its pages fall through). The
+web host (`webhost`, inside the browser, `webnode`, `webpagecli`,
+`web-render`) derives at font-pack time a read-only view of
+`<assets>/families` alone — the capability — next to its `scripts` view,
+both sharing one 32 KB transfer buffer (both are read only by the
+serving thread). A page asks `PageReq.attach_family { face }` (the face's
+index, `families.Face.index`) the first time a style resolves to that
+face — from inside layout's measure, the page calling its host as for
+`attach_face`; the host reads that one file on the first ask
+(`webhost: face Arimo-Regular.ttf read for the pages (569 KB)`), keeps
+the buffer for its life and hands every asking page the cap; the page
+maps it and parses the table directory alone. No kernel change, no new
+syscall, no file access for a page, no new ambient path: the page holds
+only its host channel, and the host only a read-only view of one
+directory. `webshot` sets the same `family_loader` over the files in
+`assets/fonts/`, so the host tool resolves the same way.
+
+**Costs** (measured against 11ad732).
+
+- *The boot image* grows by the files: aarch64 `moss-kernel.bin`
+  81,829,904 → 90,890,256 bytes (+9,060,352, 8.6 MB), x86_64
+  `moss-kernel.elf` 91,818,168 → 100,878,520 (+9,060,352). The archive
+  is in memory for the machine's life, so that is 8.6 MB of RAM whether
+  a page names a family or not — the price of having them at all.
+- *A page that names none*: code and slots only, charged at spawn inside
+  its fixed budget — aarch64 `webpage` +5.8 KB text, +1.0 KB rodata,
+  +7.7 KB BSS (20 unparsed `Font` slots and their flags); x86_64 +6.2 KB
+  text, +1.3 KB rodata, +7.7 KB BSS. It asks for nothing and maps
+  nothing; its host reads nothing (the `webpage` drill holds the
+  host to having read at most Tinos Regular — `long.html`'s `serif` —
+  before its families page, and every one of the twenty after it; the
+  unit test `a page that names no family asks for none` holds the
+  page to it).
+- *A page that uses one family in one style*: one mapping of the file
+  (Arimo Regular 583 KB, the largest face Carlito Bold Italic 817 KB),
+  charged once per host to the shared buffers, plus the page's page-table
+  pages and one of its 64 mapping windows. Four styles of Arimo are
+  2.3 MB; the drill's page with all twenty faces maps 9 MB in 20 windows.
+  Each browser window's host reads its own copy, as for the scripts.
+
+**Against Chrome** (`boot/web/families.html`, each family in each style
+by its own name, then by the names pages use; `tools/webref
+http://www.moss.test:8080/families.html --size 900x1000 --cache <a
+fixture cache>` with `WEBSHOT_CACHE` now naming webshot's cache).
+Chrome on the build machine, with its own fontconfig (slight hinting,
+fractional advances), sets the same files (its Arial is Microsoft's,
+whose advances Arimo copies): every one of the 26 named
+spans is within 1.8 px of Chrome's width at 16 px (Arimo and Cousine
+exact in every style; Tinos, Carlito and Caladea 0.6–1.6 px wider —
+Chrome kerns, and moss's ASCII path does not). `--same-fonts` (whose
+fontconfig now sends `serif` to Tinos and carries the alias table, read
+from `families.zig`) disagrees by up to 25 px on Cousine: that
+fontconfig sets no hint style, so FreeType hints fully and Chrome rounds
+every advance to a whole pixel (Cousine's 9.6 px becomes 10). That is
+the reference's configuration, not moss's layout.
+
+**Lessons.**
+- The fonts are 9.0 MB, not the 5–6 MB guessed: hinted TrueType with
+  Greek, Cyrillic and Hebrew. Measure the files before quoting a budget.
+- Caladea Bold Italic's own subfamily record (name ID 2) says "Italic";
+  its full name and typographic subfamily say Bold Italic. Picking a
+  face by the file it came from, not by what it calls itself, is what
+  keeps four styles four.
+- A reference browser's widths depend on its hinting as much as on its
+  faces: compare under the configuration users have before believing a
+  25 px gap.
+
 ### The shaper joined (as built, 2026-12-15)
 
 The three pieces of 2026-12-15 — the run entry point (`lib/textrun.zig`),

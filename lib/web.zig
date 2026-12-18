@@ -34,6 +34,7 @@ pub const scroll = @import("web/scroll.zig");
 pub const cull = @import("web/cull.zig");
 pub const damage = @import("web/damage.zig");
 pub const fonts = @import("web/fonts.zig");
+pub const families = @import("web/families.zig");
 pub const store = @import("web/store.zig");
 pub const script = @import("web/script.zig");
 pub const observers = @import("web/observers.zig");
@@ -68,5 +69,6 @@ test {
     _ = damage;
     _ = animate;
     _ = fonts;
+    _ = families;
     _ = https_first;
 }

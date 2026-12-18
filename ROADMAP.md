@@ -2569,6 +2569,19 @@ not fix, each verified by reading:
   with `fill: url(#gradient) fallback` and radial gradients)~~ — SVG
   gradients paint since 2026-12-17 (a gradient stroke is still its
   stops' mean).
+- **What the named families left (2026-12-17; DESIGN, "Named families:
+  Arial is Arimo").** ASCII text is set unkerned, so a Tinos, Carlito or
+  Caladea line is 1–2 px wider than Chrome's (which kerns); kerning the
+  fast path is a measured trade, not free. A quoted generic name
+  (`"serif"`) is still the generic: the cascade drops the quotes. No
+  Georgia, Verdana, Segoe UI or Roboto stand-in ships (Gelasio is
+  fontconfig's for Georgia, not packaged here). The faces ride the host
+  archive only: a guest node's pages fall through to Plex. Each browser
+  window's host reads its own copy of a face; one copy for the machine
+  wants fontsvc's buffer shared read-only, as for the scripts.
+  `tools/webref --same-fonts` hints fully, so its Chrome rounds every
+  advance to a pixel; a `hintstyle` of slight there would compare as
+  users see.
 - **What the TodoMVC corpus left (2026-12-17; DESIGN, "The TodoMVC
   corpus").** No vendored app persists (TodoMVC 2.0 keeps its todos in
   memory), so a stored state's return is tested only as "comes back
@@ -6980,6 +6993,27 @@ What medit has that the Editor does not, after the editing core
   `feed.html` is told its far post is out of view at load and loads its
   feed twice as it is wheeled (DESIGN, "The page reads its own
   layout").
+- ✅ **Arial is Arimo: the web's named families (2026-12-17).** The
+  ChromeOS core fonts (Arimo, Tinos, Cousine; Apache 2.0) and the two
+  extra families (Carlito, OFL; Caladea, Apache 2.0), four real faces
+  each, vendored in `assets/fonts/` with their licences and packed under
+  `assets/families/`; `lib/web/families.zig` is the one alias table
+  (Arial, Helvetica, Helvetica Neue, Liberation Sans → Arimo; Times New
+  Roman, Times, Liberation Serif → Tinos; Courier New, Courier,
+  Liberation Mono → Cousine; Calibri → Carlito; Cambria → Caladea) and
+  the generic families (`serif` → Tinos; `sans-serif`, `system-ui` and
+  its vendor spellings stay IBM Plex Sans, `monospace` Plex Mono;
+  `Segoe UI` and `Roboto` fall through). A bold or italic style takes
+  the family's real face, and a run in a real bold face is not
+  emboldened. The page asks its host for a face the first time a style
+  needs it (`PageReq.attach_family`; the host's read-only view of
+  `families/`, as the scripts' faces): a page that names none maps
+  nothing. 8.6 MB of boot image and RAM; 14.5 KB of page domain. On
+  `boot/web/families.html` every named span is within 1.8 px of
+  Chrome's width (DESIGN, "Named families: Arial is Arimo"). Reddit's
+  stack opens with `-apple-system`, the system's own face, and stays in
+  Plex Sans.
+
 - ✅ **The TodoMVC corpus: eleven framework-built apps, driven as a
   user would (2026-12-17).** TodoMVC's prebuilt apps — plain ES6 and
   ES5, jQuery, Backbone, React 19, Preact, Vue 3, Svelte 5, Lit 3,

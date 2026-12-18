@@ -1020,6 +1020,27 @@ fn loadScriptFace(face: mosslib.script.Face) ?[]const u8 {
     return @as([*]const u8, @ptrFromInt(m.data[0]))[0..@min(len, m.data[1] * 4096)];
 }
 
+/// A named family's face (Arimo for Arial, and the rest), the first
+/// time a style asks for it: mapped from the host as a script's face.
+fn loadFamilyFace(face: web.families.Face) ?[]const u8 {
+    const f = callCap(.{ .attach_family = .{ .face = face.index() } });
+    if (f.cap == 0) return null;
+    defer _ = usys.capDrop(f.cap);
+    const len = switch (f.rep) {
+        .fonts => |ff| ff.len,
+        else => return null,
+    };
+    const m = usys.shmMap(f.cap);
+    if (m.err != .ok) {
+        // Out of mapping windows or memory: the page's list goes on.
+        var nb: [32]u8 = undefined;
+        var line: [96]u8 = undefined;
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: could not map {s}", .{face.file(&nb)}) catch "webpage: could not map a family's face");
+        return null;
+    }
+    return @as([*]const u8, @ptrFromInt(m.data[0]))[0..@min(len, m.data[1] * 4096)];
+}
+
 /// What the page drew as boxes, said once a load is laid out: the
 /// characters no face had, or whose script is not shaped yet, by script
 /// (a board log then says what a page still lacks).
@@ -3645,6 +3666,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
     page_fonts.initIn(&glyph_heap);
     page_fonts.on_web_face_used = webFaceUsed;
     page_fonts.face_loader = loadScriptFace;
+    page_fonts.family_loader = loadFamilyFace;
     // The shaper's scratch and run cache, mapped when a page first needs
     // them (a page whose text needs no shaping never does).
     page_fonts.shaper_block = usys.lifeBlock;

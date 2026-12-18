@@ -2,7 +2,9 @@
 //! `layout.Fonts` provider the page domain (and the host's `webshot`)
 //! set a page in. The system faces come first — sans, then mono, then
 //! any fallbacks — and the `@font-face` faces a page fetched are picked
-//! by the family names its styles list. Text is set in runs
+//! by the family names its styles list, as are the named families
+//! (`families.zig`: Arial is Arimo, attached through `family_loader` in
+//! the style's real bold or italic face). Text is set in runs
 //! (`lib/textrun`): itemized by script, cut where the face that has the
 //! next code point changes, and each run shaped in its face. A code
 //! point the chosen face lacks is looked for in its script's bundled
@@ -27,6 +29,7 @@ const ui = @import("../ui.zig");
 const script = @import("../script.zig");
 const shape = @import("../textrun.zig");
 const layout = @import("layout.zig");
+const families = @import("families.zig");
 
 pub const max_system = 6;
 pub const max_web = 8;
@@ -64,6 +67,15 @@ pub const FaceFonts = struct {
     script_faces: [script.Face.count]?font.Font = @splat(null),
     script_asked: [script.Face.count]bool = @splat(false),
     face_loader: ?*const fn (face: script.Face) ?[]const u8 = null,
+    /// The named families' faces (`families.Face`: Arimo for Arial, and
+    /// the rest), each attached the first time a style asks for that
+    /// family in that style: `family_loader` hands back the file's bytes
+    /// (the page domain asks its host; `webshot` reads the file), or null
+    /// for none — the family is then passed over, as a name a browser
+    /// lacks. A page that names none of them never asks.
+    family_faces: [families.Face.count]?font.Font = @splat(null),
+    family_asked: [families.Face.count]bool = @splat(false),
+    family_loader: ?*const fn (face: families.Face) ?[]const u8 = null,
     /// The characters drawn as boxes since the page began: no face had
     /// them, or their script's shaping is not built yet.
     missing: Missing = .{},
@@ -87,7 +99,8 @@ pub const FaceFonts = struct {
     const cache_fill = cache_slots * 3 / 4;
     const empty_key: u64 = 0;
     const script_base: u8 = max_system;
-    const web_base: u8 = max_system + script.Face.count;
+    const family_base: u8 = max_system + script.Face.count;
+    const web_base: u8 = family_base + families.Face.count;
 
     pub fn init(glyph_heap: []u8) FaceFonts {
         var self: FaceFonts = .{ .glyph_fba = std.heap.FixedBufferAllocator.init(glyph_heap) };
@@ -185,6 +198,7 @@ pub const FaceFonts = struct {
 
     fn faceAt(self: *FaceFonts, idx: u8) *const font.Font {
         if (idx >= web_base) return &self.web[idx - web_base].face;
+        if (idx >= family_base) return &self.family_faces[idx - family_base].?;
         if (idx >= script_base) return &self.script_faces[idx - script_base].?;
         return &self.system[idx].?;
     }
@@ -202,20 +216,67 @@ pub const FaceFonts = struct {
         return if (self.script_faces[i] != null) script_base + i else null;
     }
 
-    /// The face the style asks for: the computed family list, first
-    /// choice first — a web face by its declared name wins; the generic
-    /// families fall to the system ones.
-    fn chosen(self: *FaceFonts, f: layout.Font) u8 {
-        for (f.families) |fam| {
-            for (self.web[0..self.n_web], 0..) |*w, i| {
-                if (std.ascii.eqlIgnoreCase(w.name[0..w.name_len], fam)) return web_base + @as(u8, @intCast(i));
-            }
-            if (std.ascii.eqlIgnoreCase(fam, "monospace") and self.system[1] != null) return 1;
-            if (std.ascii.eqlIgnoreCase(fam, "sans-serif") or std.ascii.eqlIgnoreCase(fam, "serif")) break;
+    /// A named family's face in a style, attached on its first use (once:
+    /// a face the loader has not is not asked for again).
+    fn familyFace(self: *FaceFonts, fam: families.Family, st: families.Style) ?u8 {
+        const i = (families.Face{ .family = fam, .style = st }).index();
+        if (!self.family_asked[i]) {
+            self.family_asked[i] = true;
+            if (self.family_loader) |load| if (load(.{ .family = fam, .style = st })) |bytes| {
+                self.family_faces[i] = font.Font.parse(bytes) catch null;
+            };
         }
-        if (f.monospace and self.system[1] != null) return 1;
+        return if (self.family_faces[i] != null) family_base + @as(u8, @intCast(i)) else null;
+    }
+
+    /// A face index that is a real bold face: no emboldening for it.
+    fn realBold(idx: u8) bool {
+        if (idx < family_base or idx >= web_base) return false;
+        return families.Face.at(idx - family_base).?.style.isBold();
+    }
+
+    fn webIndex(self: *FaceFonts, name: []const u8) ?usize {
+        for (self.web[0..self.n_web], 0..) |*w, i| {
+            if (std.ascii.eqlIgnoreCase(w.name[0..w.name_len], name)) return i;
+        }
+        return null;
+    }
+
+    fn firstSystem(self: *FaceFonts) u8 {
         for (self.system, 0..) |s, i| if (s != null) return @intCast(i);
         unreachable; // fonts() hands out this vtable only with a face
+    }
+
+    /// The face the style asks for: the computed family list, first
+    /// choice first (`families.resolve`) — a web face by its declared
+    /// name wins; a named family (Arial: Arimo) in the style's weight and
+    /// slant, if its face can be had, else the list goes on; `serif` is
+    /// Tinos; the other generic families and the system UI's names are
+    /// the system faces.
+    fn chosen(self: *FaceFonts, f: layout.Font) u8 {
+        const st = families.Style.of(f.weight, f.italic);
+        var skip: [families.Family.count]bool = @splat(false);
+        while (true) {
+            switch (families.resolve(f.families, self, webIndex, skip)) {
+                .web => |i| return web_base + @as(u8, @intCast(i)),
+                .family => |fam| {
+                    if (self.familyFace(fam, st)) |idx| return idx;
+                    skip[@intFromEnum(fam)] = true;
+                },
+                .generic => |g| switch (g) {
+                    .mono => return if (self.system[1] != null) 1 else self.firstSystem(),
+                    .sans => return self.firstSystem(),
+                    .serif => {
+                        if (self.familyFace(.tinos, st)) |idx| return idx;
+                        skip[@intFromEnum(families.Family.tinos)] = true;
+                    },
+                },
+                .none => {
+                    if (f.monospace and self.system[1] != null) return 1;
+                    return self.firstSystem();
+                },
+            }
+        }
     }
 
     /// The face for one code point in a run of `run` script, in a text of
@@ -336,21 +397,23 @@ pub const FaceFonts = struct {
         return size / @as(f64, @floatFromInt(face.units_per_em));
     }
 
-    /// Bold without a bold face: every face here is a regular one, so a
-    /// weight of 600 or more is synthesized — the glyph drawn again this
-    /// many pixels to the right, each advance that much wider.
+    /// Bold without a bold face: a weight of 600 or more set in a regular
+    /// face is synthesized — the glyph drawn again this many pixels to
+    /// the right, each advance that much wider. A run in a real bold face
+    /// (a named family's: `realBold`) is not.
     fn emboldening(f: layout.Font) f64 {
         if (f.weight < 600) return 0;
         return @max(1, @round(f.size / 20));
     }
 
     const Measure = struct { size: f64, bold: f64, total: f64 = 0 };
-    fn measureRun(m: *Measure, _: u8, face: *const font.Font, glyphs: []const shape.Glyph, _: usize) bool {
+    fn measureRun(m: *Measure, idx: u8, face: *const font.Font, glyphs: []const shape.Glyph, _: usize) bool {
         const scale = scaleOf(face, m.size);
+        const bold = if (realBold(idx)) 0 else m.bold;
         for (glyphs) |g| {
             m.total += @as(f64, @floatFromInt(g.x_advance)) * scale;
             // Emboldening widens what has width (a mark has none).
-            if (g.x_advance != 0) m.total += m.bold;
+            if (g.x_advance != 0) m.total += bold;
         }
         return true;
     }
@@ -363,9 +426,10 @@ pub const FaceFonts = struct {
     }
 
     const StopPen = struct { size: f64, bold: f64, pen: f32 = 0, out: []shape.Stop, n: usize = 0, rtl: bool = false };
-    fn stopRun(p: *StopPen, _: u8, face: *const font.Font, glyphs: []const shape.Glyph, base: usize) bool {
+    fn stopRun(p: *StopPen, idx: u8, face: *const font.Font, glyphs: []const shape.Glyph, base: usize) bool {
         const f = if (p.rtl) &shape.appendStopsRtl else &shape.appendStops;
-        p.pen = f(glyphs, base, p.pen, @floatCast(scaleOf(face, p.size)), @floatCast(p.bold), p.out, &p.n);
+        const bold = if (realBold(idx)) 0 else p.bold;
+        p.pen = f(glyphs, base, p.pen, @floatCast(scaleOf(face, p.size)), @floatCast(bold), p.out, &p.n);
         return true;
     }
 
@@ -473,7 +537,8 @@ pub const FaceFonts = struct {
     fn drawRun(p: *Pen, idx: u8, face: *const font.Font, glyphs: []const shape.Glyph, _: usize) bool {
         const canvas = p.canvas;
         const scale = scaleOf(face, p.f.size);
-        const smear: usize = @intFromFloat(p.bold);
+        const bold = if (realBold(idx)) 0 else p.bold;
+        const smear: usize = @intFromFloat(bold);
         const space = face.glyphIndex(' ');
         const nbsp = face.glyphIndex(0xa0);
         for (glyphs) |sg| {
@@ -518,7 +583,7 @@ pub const FaceFonts = struct {
                 }
             };
             p.pen += @as(f64, @floatFromInt(sg.x_advance)) * scale;
-            if (sg.x_advance != 0) p.pen += p.bold;
+            if (sg.x_advance != 0) p.pen += bold;
         }
         return true;
     }
@@ -638,8 +703,154 @@ pub fn testFaces(heap: []u8) !*FaceFonts {
     ff.setSystem(0, try font.Font.parse(sans));
     ff.setSystem(1, try font.Font.parse(@embedFile("../tthint/plexmono.ttf")));
     ff.face_loader = testLoader;
+    ff.family_loader = testFamilyLoader;
     ff.shaper_block = testShaperBlock;
     return ff;
+}
+
+// The named families' faces, read from assets/fonts likewise; counted,
+// so a test can say which were asked for.
+var family_bytes: [families.Face.count]?[]u8 = @splat(null);
+var family_loads: usize = 0;
+fn testFamilyLoader(f: families.Face) ?[]const u8 {
+    family_loads += 1;
+    const i = f.index();
+    if (family_bytes[i] == null) {
+        var name: [32]u8 = undefined;
+        var path: [128]u8 = undefined;
+        const p = std.fmt.bufPrint(&path, "assets/fonts/{s}", .{f.file(&name)}) catch return null;
+        family_bytes[i] = std.Io.Dir.cwd().readFileAlloc(std.testing.io, p, std.heap.page_allocator, .limited(2 << 20)) catch return null;
+    }
+    return family_bytes[i];
+}
+
+fn familyIdx(fam: families.Family, st: families.Style) u8 {
+    return FaceFonts.family_base + @as(u8, @intCast((families.Face{ .family = fam, .style = st }).index()));
+}
+
+/// The advance of ASCII `text` in `face` at `size`, summed from its
+/// hmtx: what a browser measures, unkerned.
+fn hmtxWidth(face: *const font.Font, text: []const u8, size: f64) f64 {
+    var units: u64 = 0;
+    for (text) |c| units += face.advance(face.glyphIndex(c));
+    return @as(f64, @floatFromInt(units)) * size / @as(f64, @floatFromInt(face.units_per_em));
+}
+
+test "fonts: Arial, Times New Roman, Courier New, Calibri and Cambria set in their stand-ins, in each style" {
+    const heap = try std.testing.allocator.alloc(u8, 2 << 20);
+    defer std.testing.allocator.free(heap);
+    const ff = try testFaces(heap);
+    defer std.testing.allocator.destroy(ff);
+    const fs = ff.fonts();
+    const text = "The quick brown fox jumps over the lazy dog";
+    const cases = [_]struct { name: []const u8, family: families.Family }{
+        .{ .name = "Arial", .family = .arimo },
+        .{ .name = "times new roman", .family = .tinos },
+        .{ .name = "Courier New", .family = .cousine },
+        .{ .name = "Calibri", .family = .carlito },
+        .{ .name = "Cambria", .family = .caladea },
+    };
+    for (cases) |c| {
+        for ([_]struct { w: u16, i: bool, st: families.Style }{
+            .{ .w = 400, .i = false, .st = .regular },
+            .{ .w = 700, .i = false, .st = .bold },
+            .{ .w = 400, .i = true, .st = .italic },
+            .{ .w = 700, .i = true, .st = .bold_italic },
+        }) |v| {
+            const fams = [_][]const u8{ "Segoe UI", c.name, "sans-serif" };
+            const f: layout.Font = .{ .size = 16, .weight = v.w, .italic = v.i, .families = &fams };
+            const idx = ff.chosen(f);
+            try std.testing.expectEqual(familyIdx(c.family, v.st), idx);
+            // Its own name, from its name table.
+            var nb: [64]u8 = undefined;
+            try std.testing.expectEqualStrings(c.family.name(), ff.faceAt(idx).familyName(&nb));
+            // A string's width at 16 px is the sum of the face's own
+            // advances: a real bold face is not emboldened again.
+            try std.testing.expectApproxEqAbs(hmtxWidth(ff.faceAt(idx), text, 16), fs.advance(f, text), 0.001);
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 0), ff.missing.distinct);
+}
+
+test "fonts: Arial at 16 px measures with Arimo's metrics" {
+    const heap = try std.testing.allocator.alloc(u8, 2 << 20);
+    defer std.testing.allocator.free(heap);
+    const ff = try testFaces(heap);
+    defer std.testing.allocator.destroy(ff);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layOutWith(a, ff, "<body style='margin:0'><span style='font: 16px Arial'>Hello, world</span>", 400);
+    const arimo = ff.faceAt(familyIdx(.arimo, .regular));
+    // Arial's advances, which Arimo keeps, in 2048ths of an em: H 1479,
+    // e 1139, l 455, o 1139, comma and space 569, w 1479, r 682, d 1139 —
+    // "Hello, world" is 10,699 units, 83.586 px at 16 px.
+    const want = hmtxWidth(arimo, "Hello, world", 16);
+    try std.testing.expectEqual(@as(f64, 10699.0 * 16.0 / 2048.0), want);
+    // The text as laid out spans that much: its fragments (words) from
+    // the first's left edge to the last's right.
+    var x0: f64 = std.math.inf(f64);
+    var x1: f64 = -std.math.inf(f64);
+    for (0..l.fragments.len) |fi| {
+        const fr = l.fragments.get(fi);
+        if (fr.kind != .text or fr.text.len == 0) continue;
+        x0 = @min(x0, fr.x);
+        x1 = @max(x1, fr.x + fr.w);
+    }
+    try std.testing.expectApproxEqAbs(want, x1 - x0, 0.001);
+}
+
+test "fonts: a page that names no family asks for none; generic families and fall-through" {
+    const heap = try std.testing.allocator.alloc(u8, 2 << 20);
+    defer std.testing.allocator.free(heap);
+    const ff = try testFaces(heap);
+    defer std.testing.allocator.destroy(ff);
+    const fs = ff.fonts();
+    const before = family_loads;
+    const plain = [_][]const u8{ "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Roboto", "Helvetica Neue", "Arial", "sans-serif" };
+    _ = fs.advance(.{ .size = 16, .families = &plain }, "Reddit");
+    _ = fs.advance(.{ .size = 16, .weight = 700, .families = &[_][]const u8{"system-ui"} }, "Bold");
+    _ = fs.advance(.{ .size = 16 }, "Hello");
+    try std.testing.expectEqual(before, family_loads);
+    try std.testing.expectEqual(@as(u8, 0), ff.chosen(.{ .size = 16, .families = &plain }));
+    try std.testing.expectEqual(@as(u8, 1), ff.chosen(.{ .size = 16, .families = &[_][]const u8{ "Menlo", "monospace" } }));
+    try std.testing.expectEqual(@as(u8, 0), ff.chosen(.{ .size = 16, .families = &[_][]const u8{ "Segoe UI", "Roboto" } }));
+    // Bold in the system face is still synthesized: a pixel wider a glyph.
+    const w4 = fs.advance(.{ .size = 16 }, "Bold");
+    const b4 = fs.advance(.{ .size = 16, .weight = 700 }, "Bold");
+    try std.testing.expectApproxEqAbs(w4 + 4, b4, 0.001);
+    // serif is Tinos, in the style asked; the first name that resolves wins.
+    const tinos_i = familyIdx(.tinos, .italic);
+    try std.testing.expectEqual(tinos_i, ff.chosen(.{ .size = 16, .italic = true, .families = &[_][]const u8{ "Georgia", "serif" } }));
+    const cousine = familyIdx(.cousine, .regular);
+    try std.testing.expectEqual(cousine, ff.chosen(.{ .size = 16, .families = &[_][]const u8{ "Consolas", "Courier", "monospace" } }));
+    try std.testing.expectEqual(before + 2, family_loads);
+    // A Hangul letter in an Arial run falls back through the scripts' faces.
+    _ = fs.advance(.{ .size = 16, .families = &[_][]const u8{"Arial"} }, "Hi 한국어");
+    try std.testing.expectEqual(@as(u32, 0), ff.missing.distinct);
+    try std.testing.expect(ff.script_faces[@intFromEnum(script.Face.hangul)] != null);
+}
+
+test "fonts: a family whose face cannot be had is passed over, never asked twice" {
+    const heap = try std.testing.allocator.alloc(u8, 2 << 20);
+    defer std.testing.allocator.free(heap);
+    const ff = try testFaces(heap);
+    defer std.testing.allocator.destroy(ff);
+    const Refuse = struct {
+        var asked: usize = 0;
+        fn load(f: families.Face) ?[]const u8 {
+            asked += 1;
+            if (f.family == .arimo) return null;
+            return testFamilyLoader(f);
+        }
+    };
+    ff.family_loader = Refuse.load;
+    const fams = [_][]const u8{ "Arial", "Times", "sans-serif" };
+    const tinos = familyIdx(.tinos, .regular);
+    try std.testing.expectEqual(tinos, ff.chosen(.{ .size = 16, .families = &fams }));
+    try std.testing.expectEqual(tinos, ff.chosen(.{ .size = 16, .families = &fams }));
+    try std.testing.expectEqual(@as(usize, 2), Refuse.asked);
+    try std.testing.expectEqual(@as(u8, 0), ff.chosen(.{ .size = 16, .families = &[_][]const u8{"Helvetica"} }));
 }
 
 test "fonts: Korean, Armenian, Georgian, Amharic, Tifinagh and Ol Chiki set in their own faces" {

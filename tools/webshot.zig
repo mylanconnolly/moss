@@ -65,7 +65,12 @@ const dom = web.dom;
 const script = web.script;
 const js = mosslib.js;
 
-const cache_dir = "zig-out/webshot-cache";
+const default_cache_dir = "zig-out/webshot-cache";
+/// WEBSHOT_CACHE: another cache directory (a local fixture's, kept apart
+/// from the sites' cache; tools/webref --cache passes it).
+fn cacheDir() []const u8 {
+    return if (std.c.getenv("WEBSHOT_CACHE")) |v| std.mem.span(v) else default_cache_dir;
+}
 const user_agent = mosslib.web.agent.user_agent;
 
 var io: std.Io = undefined;
@@ -81,8 +86,8 @@ fn fetch(url_text: []const u8) ?Fetched {
     var h = std.hash.Fnv1a_64.init();
     h.update(url_text);
     const key = h.final();
-    const body_path = std.fmt.allocPrint(gpa, cache_dir ++ "/{x:0>16}.body", .{key}) catch return null;
-    const meta_path = std.fmt.allocPrint(gpa, cache_dir ++ "/{x:0>16}.meta", .{key}) catch return null;
+    const body_path = std.fmt.allocPrint(gpa, "{s}/{x:0>16}.body", .{ cacheDir(), key }) catch return null;
+    const meta_path = std.fmt.allocPrint(gpa, "{s}/{x:0>16}.meta", .{ cacheDir(), key }) catch return null;
     if (cwd.readFileAlloc(io, meta_path, gpa, .limited(1 << 16))) |meta| {
         const body = cwd.readFileAlloc(io, body_path, gpa, .limited(64 << 20)) catch return null;
         return parseMeta(meta, body);
@@ -91,7 +96,7 @@ fn fetch(url_text: []const u8) ?Fetched {
         std.debug.print("webshot: not fetched (host not allowed, cache only): {s}\n", .{url_text});
         return null;
     }
-    cwd.createDirPath(io, cache_dir) catch {};
+    cwd.createDirPath(io, cacheDir()) catch {};
     const r = std.process.run(gpa, io, .{ .argv = &.{ "curl", "-sL", "--max-time", "30", "-A", user_agent, "-o", body_path, "-w", "%{http_code}\n%{content_type}\n%{url_effective}", url_text } }) catch return null;
     if (r.term != .exited or r.term.exited != 0) {
         std.debug.print("webshot: fetch failed: {s}\n", .{url_text});
@@ -282,6 +287,8 @@ pub fn main(init: std.process.Init) !u8 {
     }
     // The scripts' faces, on first use, as a page asks its host.
     faces.face_loader = scriptFace;
+    // The named families' faces (Arimo for Arial, ...), likewise.
+    faces.family_loader = familyFace;
     // The shaper's block, as the page domain maps it on first need;
     // WEBSHOT_NOSHAPE=1 leaves it out (every run unshaped, to compare).
     if (std.c.getenv("WEBSHOT_NOSHAPE") == null) faces.shaper_block = shaperBlock;
@@ -1629,6 +1636,12 @@ fn shaperBlock(len: usize) ?[]u8 {
 
 fn scriptFace(f: mosslib.script.Face) ?[]const u8 {
     const path = std.fmt.allocPrint(gpa, "assets/fonts/{s}", .{f.file()}) catch return null;
+    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 << 20)) catch null;
+}
+
+fn familyFace(f: web.families.Face) ?[]const u8 {
+    var nb: [32]u8 = undefined;
+    const path = std.fmt.allocPrint(gpa, "assets/fonts/{s}", .{f.file(&nb)}) catch return null;
     return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 << 20)) catch null;
 }
 
