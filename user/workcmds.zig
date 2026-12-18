@@ -519,7 +519,11 @@ fn remoteConnect(it: *mshl.Interp, node: u64, name: []const u8) mshl.Error!Value
     };
 }
 
-const max_unit_rows = 128;
+/// As many as init keeps (256), and as the four-page buffer holds at 64
+/// bytes a record. It was 128 until init knew more units than that
+/// (2026-12-18): the list was cut and the units read last, the session's
+/// own apps, had no row.
+const max_unit_rows = 256;
 const UnitSort = enum { name, state, cpu, mem, threads, restarts };
 
 /// What the table logged last time, so the log carries only changes: the
