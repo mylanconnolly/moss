@@ -2,7 +2,8 @@
 """webref: headless Chrome as the reference for moss's web layout.
 
     tools/webref URL [--size WxH] [--dark] [--click SELECTOR]
-                 [--same-fonts] [--settle MS] [--tol PX] [--name NAME]
+                 [--same-fonts] [--no-scripts] [--settle MS] [--tol PX]
+                 [--name NAME | --out DIR]
 
 One page, one viewport, two renderers over the same bytes:
 
@@ -23,6 +24,14 @@ One page, one viewport, two renderers over the same bytes:
     the CSS features Chrome says the element uses; and a picture: moss |
     Chrome | the pixels that differ, the top structural causes boxed and
     numbered on both renderings.
+
+URL may be a file:// page (a saved page, a synthetic reduction): both
+read it from disk, and what it asks for comes from the cache as above.
+--no-scripts compares the markup as served: moss without
+WEBSHOT_SCRIPTS, Chrome with script execution disabled (custom
+elements stay undefined in both). --out puts the output somewhere
+other than zig-out/webref (a private page's renderings kept out of
+the tree).
 
 --same-fonts runs Chrome with a fontconfig that knows only moss's own
 faces (IBM Plex Sans, IBM Plex Mono, Droid Sans Fallback, and the
@@ -275,6 +284,11 @@ def run_chrome(a, out, cache):
         m, p, s = msg.get("method"), msg.get("params", {}), msg.get("sessionId")
         if m == "Fetch.requestPaused":
             url = p["request"]["url"]
+            if url.startswith("file:"):
+                # A local file is the disk's, never the network's.
+                requests.append(("file", p.get("resourceType", ""), url))
+                c.send("Fetch.continueRequest", {"requestId": p["requestId"]}, s)
+                return
             got = None if url.startswith("data:") else cache.lookup(url)
             if got is None:
                 requests.append(("refused", p.get("resourceType", ""), url))
@@ -311,6 +325,8 @@ def run_chrome(a, out, cache):
         c.call("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": False}, sid)
         c.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "dark" if a.dark else "light"}]}, sid)
         c.call("Network.setUserAgentOverride", {"userAgent": user_agent()}, sid)
+        if a.no_scripts:
+            c.call("Emulation.setScriptExecutionDisabled", {"value": True}, sid)
         c.call("Page.navigate", {"url": a.url}, sid)
         end = time.time() + 30
         while not state["loaded"] and time.time() < end:
@@ -387,6 +403,11 @@ def run_moss(a, out):
     w, h = a.size
     env = dict(os.environ)
     env.update({"WEBSHOT_SCRIPTS": "1", "WEBSHOT_VH": str(h), "WEBSHOT_GEOM": os.path.join(out, "moss.json")})
+    if a.no_scripts:
+        env.pop("WEBSHOT_SCRIPTS")
+    # Cache only: no host is allowed a fetch (the namespace has no
+    # network either; this keeps webshot from even trying).
+    env["WEBSHOT_ALLOW_HOSTS"] = "cache.only.invalid"
     if a.dark:
         env["WEBSHOT_DARK"] = "1"
     else:
@@ -404,7 +425,7 @@ def run_moss(a, out):
     if r.returncode != 0:
         sys.exit("webref: webshot failed (see %s)" % os.path.join(out, "webshot.log"))
     logtxt = open(os.path.join(out, "webshot.log"), errors="replace").read()
-    refused = re.findall(r"webshot: fetch failed: (\S+)", logtxt)
+    refused = re.findall(r"webshot: (?:fetch failed|not fetched \(host not allowed, cache only\)): (\S+)", logtxt)
     clicked = re.findall(r"webshot: click at .*", logtxt)
     return json.load(open(os.path.join(out, "moss.json"))), refused, clicked
 
@@ -731,7 +752,7 @@ def fmt_rect(r):
 def report(res, a, refused_c, refused_m, clicked, netlog, out_txt, top):
     L = []
     w, h = a.size
-    L.append("webref %s at %dx%d%s%s%s" % (a.url, w, h, " dark" if a.dark else "", (" click " + a.click + (" x%d" % a.clicks if a.clicks > 1 else "")) if a.click else "", " same-fonts" if a.same_fonts else ""))
+    L.append("webref %s at %dx%d%s%s%s%s" % (a.url, w, h, " dark" if a.dark else "", (" click " + a.click + (" x%d" % a.clicks if a.clicks > 1 else "")) if a.click else "", " same-fonts" if a.same_fonts else "", " no-scripts" if a.no_scripts else ""))
     L.append("document: moss %gx%g, Chrome %gx%g" % tuple(round(v) for v in res["doc"][0] + res["doc"][1]))
     L.append("elements: moss %d, Chrome %d; %d matched with a box in both, %d differ in size or in place within their parent by more than %g px" % (
         res["elements"][0], res["elements"][1], res["matched_with_boxes"], res["differ"], a.tol))
@@ -838,6 +859,8 @@ def main():
     ap.add_argument("--click", help="click this element's centre once the page settles (moss: #id only)")
     ap.add_argument("--clicks", type=int, default=1, help="click it this many times, settling after each (1)")
     ap.add_argument("--same-fonts", action="store_true", help="Chrome sees only moss's faces")
+    ap.add_argument("--no-scripts", action="store_true", help="scripts off in both: the served markup's layout")
+    ap.add_argument("--out", help="output directory (default zig-out/webref/NAME)")
     ap.add_argument("--settle", type=int, default=3000, help="ms to let timers run, after load and after the click")
     ap.add_argument("--tol", type=float, default=2.0, help="px a rect may differ by (2)")
     ap.add_argument("--top", type=int, default=25, help="causes listed (25)")
@@ -847,13 +870,13 @@ def main():
     ap.add_argument("--compare-only", action="store_true", help="redo the comparison from the last run's JSON")
     a = ap.parse_args()
     a.size = tuple(int(v) for v in a.size.lower().split("x"))
-    name = a.name or re.sub(r"[^\w.-]+", "_", a.url.split("://")[-1]).strip("_")[:60] + "-%dx%d" % a.size + ("-dark" if a.dark else "") + (("-click" + (str(a.clicks) if a.clicks > 1 else "")) if a.click else "") + ("-samefonts" if a.same_fonts else "")
-    out = os.path.join(ROOT, "zig-out/webref", name)
+    name = a.name or re.sub(r"[^\w.-]+", "_", a.url.split("://")[-1]).strip("_")[:60] + "-%dx%d" % a.size + ("-dark" if a.dark else "") + (("-click" + (str(a.clicks) if a.clicks > 1 else "")) if a.click else "") + ("-samefonts" if a.same_fonts else "") + ("-noscripts" if a.no_scripts else "")
+    out = os.path.abspath(a.out) if a.out else os.path.join(ROOT, "zig-out/webref", name)
     os.makedirs(out, exist_ok=True)
     if not os.path.isdir(a.cache):
         sys.exit("webref: no cache at %s (render the page once with `zig build webshot`)" % a.cache)
     cache = Cache(a.cache)
-    if cache.lookup(a.url) is None:
+    if not a.url.startswith("file:") and cache.lookup(a.url) is None:
         sys.exit("webref: %s is not in the cache; webref never fetches" % a.url)
     if a.compare_only:
         moss, chrome = json.load(open(os.path.join(out, "moss.json"))), json.load(open(os.path.join(out, "chrome.json")))
