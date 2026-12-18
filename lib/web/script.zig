@@ -1086,6 +1086,10 @@ pub const Page = struct {
     scrollend_elements: std.ArrayList(NodeId) = .empty,
     /// Node wrappers by (document, node).
     wrappers: std.AutoHashMapUnmanaged(u64, *Object) = .empty,
+    /// The wrappers `trace` did not root (their nodes out of a live
+    /// tree), for the ephemeron pass that keeps a detached tree's
+    /// wrappers together (`detachedEphemerons`); rebuilt per collection.
+    gc_detached: std.ArrayList(u64) = .empty,
     /// The page's own document (the one `reclaim` sweeps), whatever
     /// `doc` currently is.
     main_doc: *dom.Document = undefined,
@@ -1341,6 +1345,7 @@ pub const Page = struct {
         for (p.docs.items) |*d| d.write_buf.deinit(p.a);
         p.docs.deinit(p.a);
         p.wrappers.deinit(p.a);
+        p.gc_detached.deinit(p.a);
         p.timers.deinit(p.a);
         for (p.history.items) |h| p.a.free(h.url);
         p.history.deinit(p.a);
@@ -1394,6 +1399,7 @@ pub const Page = struct {
         // can reach it. Until 2026-12-18 every wrapper of every other
         // document was a root, so no made document ever went: WPT's
         // Range-deleteContents kept 1,364 of them, 64 MB.
+        p.gc_detached.clearRetainingCapacity();
         var it = p.wrappers.iterator();
         while (it.next()) |e| {
             const k = e.key_ptr.*;
@@ -1407,7 +1413,7 @@ pub const Page = struct {
                 p.inDocTree(di, id)
             else
                 false;
-            if (rooted) m.markCell(e.value_ptr.*.cell());
+            if (rooted) m.markCell(e.value_ptr.*.cell()) else p.gc_detached.append(p.a, k) catch {};
         }
         for (p.protos) |o| m.markCell(o.cell());
         for (p.ctors) |o| m.markCell(o.cell());
@@ -2243,6 +2249,68 @@ pub const Page = struct {
     /// listeners and expandos are the document's).
     fn madeEphemerons(vm: *Vm, m: *js.heap.Marker) bool {
         const p: *Page = @ptrCast(@alignCast(vm.host_data orelse return false));
+        const detached = p.detachedEphemerons(m);
+        return p.madeDocEphemerons(m) or detached;
+    }
+
+    /// A tree out of the document (a fragment a framework is filling, a
+    /// subtree removed and kept) lives while any wrapper of it is marked:
+    /// a script that holds the fragment reaches every node in it, and
+    /// each must come back as the wrapper it had, with its expandos and
+    /// listeners. Before this, a detached node's wrapper lived only while
+    /// a script held that very wrapper: Svelte sets its delegated
+    /// handlers (a symbol-keyed object on each element) on a template's
+    /// clone, lets go of the elements and inserts the clone; a collection
+    /// between freed the elements' wrappers, the inserted nodes got
+    /// fresh ones, and a double-click found no handler (TodoMVC's Svelte
+    /// under TODOMVC_GC_STRESS, 2026-12-18).
+    fn detachedEphemerons(p: *Page, m: *js.heap.Marker) bool {
+        if (p.gc_detached.items.len == 0) return false;
+        var live: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer live.deinit(p.a);
+        for (p.gc_detached.items) |k| {
+            const o = p.wrappers.get(k) orelse continue;
+            if (!o.header.marked) continue;
+            live.put(p.a, p.detachedRootKey(k) orelse continue, {}) catch return false;
+        }
+        if (live.count() == 0) return false;
+        var changed = false;
+        for (p.gc_detached.items) |k| {
+            const o = p.wrappers.get(k) orelse continue;
+            if (o.header.marked) continue;
+            const rk = p.detachedRootKey(k) orelse continue;
+            if (!live.contains(rk)) continue;
+            m.markCell(o.cell());
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// The (document, root) of the tree a wrapper's node is in, through
+    /// shadow roots to their hosts; null for a node that is gone.
+    fn detachedRootKey(p: *const Page, k: u64) ?u64 {
+        const di: u32 = @truncate(k >> 32);
+        if (di >= p.docs.items.len) return null;
+        const d = if (di == 0) p.main_doc else p.docs.items[di].doc;
+        var cur: NodeId = @truncate(k);
+        if (cur >= d.nodes.len or d.get(cur).flags.freed) return null;
+        var steps: usize = 0;
+        while (steps < 1 << 20) : (steps += 1) {
+            const n = d.get(cur);
+            if (n.parent) |par| {
+                cur = par;
+                continue;
+            }
+            if (n.kind == .fragment) if (n.shadow) |host| {
+                cur = host;
+                continue;
+            };
+            break;
+        }
+        return (@as(u64, di) << 32) | cur;
+    }
+
+    fn madeDocEphemerons(p: *Page, m: *js.heap.Marker) bool {
         const n = p.docs.items.len;
         if (n <= 1) return false;
         var live = p.a.alloc(u8, n / 8 + 1) catch return false;
@@ -14377,6 +14445,54 @@ test "script: the wrappers survive a collection at every safe point" {
     try std.testing.expect(tp.page.click(div));
     try std.testing.expectEqualStrings("yes", tp.doc.getAttr(div, "clicked").?);
     try std.testing.expectEqualStrings("log:202 true n1\n", tp.host.lines.items);
+    try std.testing.expect(tp.vm.heap.collections > 0);
+}
+
+test "script: a detached tree's wrappers live while the script holds any of it" {
+    // Svelte's shape: expandos (a symbol-keyed object, a listener, an
+    // identity kept in a Map) set on the elements of a template's clone,
+    // the elements let go, collections, then the clone inserted and the
+    // elements found again from the document.
+    const tp = try TestPage.open(
+        \\<body><ul id=list></ul><script>
+        \\  var key = Symbol('events');
+        \\  var t = document.createElement('template');
+        \\  t.innerHTML = '<li><label>a</label><button>x</button></li>';
+        \\  var seen = new Map();
+        \\  function make(i) {
+        \\    var frag = t.content.cloneNode(true);
+        \\    var label = frag.firstChild.firstChild;
+        \\    label[key] = { dblclick: 'h' + i };
+        \\    label.addEventListener('click', function () { label.setAttribute('heard', 'yes'); });
+        \\    seen.set(frag.firstChild.lastChild, i);
+        \\    return frag;
+        \\  }
+        \\  var frags = [];
+        \\  for (var i = 0; i < 3; i++) frags.push(make(i));
+        \\  for (var j = 0; j < 3000; j++) { var junk = { a: [j], b: 'x' + j }; }
+        \\  var list = document.getElementById('list');
+        \\  frags.forEach(function (f) { list.appendChild(f); });
+        \\  frags = null;
+        \\  var out = [];
+        \\  for (var k = 0; k < 3; k++) {
+        \\    var li = list.children[k];
+        \\    out.push(li.firstChild[key] && li.firstChild[key].dblclick, seen.get(li.lastChild));
+        \\  }
+        \\  console.log(out.join(','));
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.vm.heap.stress = true;
+    tp.page.runScripts();
+    try std.testing.expectEqualStrings("log:h0,0,h1,1,h2,2\n", tp.host.lines.items);
+    var w = tp.doc.walk(dom.document_id);
+    var label: NodeId = 0;
+    while (w.next()) |id| if (tp.doc.isHtml(id, "label")) {
+        label = id;
+        break;
+    };
+    try std.testing.expect(tp.page.click(label));
+    try std.testing.expectEqualStrings("yes", tp.doc.getAttr(label, "heard").?);
     try std.testing.expect(tp.vm.heap.collections > 0);
 }
 
