@@ -178,7 +178,13 @@ pub const Func = struct {
 const StackKey = [stack_frames]u32;
 const StackStat = struct { ns: u64 = 0, w_ns: u64 = 0 };
 
+/// What asked for a collection: the cells allocated since the last
+/// (the threshold), the bookkeeping allocated (its stride), the region
+/// nearly full, or something else (a rescue, stress, an embedder).
+pub const GcWhy = enum(u8) { cells, bookkeeping, room, other };
+
 pub const Gc = struct {
+    why: [4]u32 = @splat(0),
     collections: u64 = 0,
     pause_ns: u64 = 0,
     max_pause_ns: u64 = 0,
@@ -468,8 +474,9 @@ pub const Profiler = struct {
     }
 
     /// A collection ran: its pause and phases (from `Heap.collect`).
-    pub fn collected(p: *Profiler, pause: u64, mark: u64, sweep: u64, allocated: u64, live: u64) void {
+    pub fn collected(p: *Profiler, pause: u64, mark: u64, sweep: u64, allocated: u64, live: u64, why: GcWhy) void {
         inline for (.{ &p.gc, &p.w_gc }) |g| {
+            g.why[@intFromEnum(why)] += 1;
             g.collections += 1;
             g.pause_ns += pause;
             g.max_pause_ns = @max(g.max_pause_ns, pause);
@@ -615,7 +622,7 @@ pub const Profiler = struct {
         inline for (@typeInfo(GetMiss).@"enum".fields, 0..) |fld, k| try w.print(" {s} {d};", .{ fld.name, gm[k] });
         try w.print("\n", .{});
         const g = if (which == .all) &p.gc else &p.w_gc;
-        try w.print("profile: collector: {d} collections, {d:.1} ms paused ({d:.1}% of sampled; mark {d:.1}, sweep {d:.1}), longest {d:.2} ms, {d} KB allocated between them, {d} KB live after the last\n", .{ g.collections, ms(g.pause_ns), pct(g.pause_ns, total), ms(g.mark_ns), ms(g.sweep_ns), ms(g.max_pause_ns), g.allocated / 1024, g.live_last / 1024 });
+        try w.print("profile: collector: {d} collections, {d:.1} ms paused ({d:.1}% of sampled; mark {d:.1}, sweep {d:.1}), longest {d:.2} ms, {d} KB allocated between them, {d} KB live after the last; asked for by cells {d}, bookkeeping {d}, room {d}, other {d}\n", .{ g.collections, ms(g.pause_ns), pct(g.pause_ns, total), ms(g.mark_ns), ms(g.sweep_ns), ms(g.max_pause_ns), g.allocated / 1024, g.live_last / 1024, g.why[0], g.why[1], g.why[2], g.why[3] });
     }
 
     fn reportStacks(p: *Profiler, w: *std.Io.Writer, which: Which, n: usize) std.Io.Writer.Error!void {

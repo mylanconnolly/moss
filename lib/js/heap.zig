@@ -182,10 +182,14 @@ pub const Heap = struct {
         try h.roots.append(h.meta, r);
     }
 
-    /// The bookkeeping allocator, counted: what the runtime takes through
+    /// The bookkeeping allocator, counted: what the runtime keeps through
     /// it adds to `foreign_since`, so bookkeeping pressure reaches the
-    /// next safe point. Growth in place counts too; frees do not (what a
-    /// collection frees is the point).
+    /// next safe point. The count is net: a free or a shrink takes back
+    /// what it gives back. It counted only growth until 2026-12-18, and a
+    /// heavy load's compiles — scratch chunks taken and given back within
+    /// the compile, 3,192 lazy ones — asked for 24 of its 29 collections
+    /// with little kept; what a collection frees is what dead objects
+    /// hold, which is growth that was not given back.
     pub fn counted(h: *Heap) std.mem.Allocator {
         return .{ .ptr = h, .vtable = &counted_vtable };
     }
@@ -197,17 +201,23 @@ pub const Heap = struct {
     }
     fn countedResize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
         const h: *Heap = @ptrCast(@alignCast(ctx));
-        if (new_len > memory.len) h.foreign_since += new_len - memory.len;
-        return h.meta.rawResize(memory, alignment, new_len, ra);
+        if (!h.meta.rawResize(memory, alignment, new_len, ra)) return false;
+        h.countResize(memory.len, new_len);
+        return true;
     }
     fn countedRemap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
         const h: *Heap = @ptrCast(@alignCast(ctx));
-        if (new_len > memory.len) h.foreign_since += new_len - memory.len;
-        return h.meta.rawRemap(memory, alignment, new_len, ra);
+        const r = h.meta.rawRemap(memory, alignment, new_len, ra) orelse return null;
+        h.countResize(memory.len, new_len);
+        return r;
     }
     fn countedFree(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
         const h: *Heap = @ptrCast(@alignCast(ctx));
+        h.foreign_since -|= memory.len;
         h.meta.rawFree(memory, alignment, ra);
+    }
+    fn countResize(h: *Heap, old: usize, new: usize) void {
+        if (new > old) h.foreign_since += new - old else h.foreign_since -|= old - new;
     }
 
     /// Keep `c` alive until the matching `tempRelease`.
@@ -408,11 +418,13 @@ pub const Heap = struct {
         const g_mark = profile.enter(prof, "gc mark", true);
         var g_sweep: profile.Guard = .{ .p = null };
         const allocated = h.allocated_since;
+        // What asked for it (the profiler counts each).
+        const why: profile.GcWhy = if (h.allocated_since >= h.threshold) .cells else if (h.foreign_since >= h.foreign_stride) .bookkeeping else if (h.region.len - h.top < h.region.len / 8) .room else .other;
         var t_mark: u64 = 0;
         defer if (prof) |p| {
             g_sweep.leave();
             const t1 = p.clock();
-            p.collected(t1 -% t0, t_mark -% t0, t1 -% t_mark, allocated, h.live_bytes);
+            p.collected(t1 -% t0, t_mark -% t0, t1 -% t_mark, allocated, h.live_bytes, why);
         };
         // The mark stack is kept between collections: a fresh list each
         // time grew through every size class again — cheap with a bump
@@ -421,10 +433,16 @@ pub const Heap = struct {
         var m: Marker = .{ .heap = h, .stack = h.mark_stack };
         m.stack.clearRetainingCapacity();
         defer h.mark_stack = m.stack;
-        for (h.temps.items) |c| m.markCell(c);
-        for (h.roots.items) |r| r.trace(r.ctx, &m);
+        {
+            const g = profile.enter(prof, "gc mark: roots", false);
+            defer g.leave();
+            for (h.temps.items) |c| m.markCell(c);
+            for (h.roots.items) |r| r.trace(r.ctx, &m);
+        }
         // The native stack, registers included (spilled here first).
         if (h.stack_hi != 0 and h.cell_map.len > 0) {
+            const g = profile.enter(prof, "gc mark: native stack", false);
+            defer g.leave();
             var spill: [16]usize = @splat(0);
             spillRegisters(&spill);
             const lo = @min(@intFromPtr(&spill), @frameAddress());
@@ -433,8 +451,14 @@ pub const Heap = struct {
         // Drain; then let weak tables mark what their live keys keep,
         // and drain again, until nothing new is marked.
         while (true) {
-            while (m.stack.pop()) |c| h.traceCell(c, &m);
+            {
+                const g = profile.enter(prof, "gc mark: trace", false);
+                defer g.leave();
+                while (m.stack.pop()) |c| h.traceCell(c, &m);
+            }
             const w = h.weak orelse break;
+            const g = profile.enter(prof, "gc mark: weak", false);
+            defer g.leave();
             if (!w.ephemerons(w.ctx, &m)) break;
         }
         if (h.weak) |w| w.clear(w.ctx);
