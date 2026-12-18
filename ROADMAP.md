@@ -2849,12 +2849,10 @@ not fix, each verified by reading:
   byte (measured on thirteen cached site bundles and TodoMVC with
   `JS_MEM=1 zig build js`): a dropped body is parsed whole before its
   summary is made, and the script's top level and an IIFE whole before
-  they compile. Two cuts were built and measured (an eighth to two
-  fifths off the peak: 40-byte nodes, the compiler's tables and the
-  analysis out of the arena) and not landed: either one alone made WPT's
-  `Range-deleteContents` run its nearly full 64 MB heap out and drop
-  below its floor, for a reason not yet found. Open: find it and land
-  them; then a pre-parser that builds no tree for a body it
+  they compile. Two cuts (40-byte nodes; the compiler's tables and the analysis out
+  of the arena) took an eighth to two fifths off the peak and landed
+  2026-12-18, once the WPT page they had tipped over no longer kept every
+  document its scripts made. Open: a pre-parser that builds no tree for a body it
   drops (the summary gathered as the tokens go, the parser's scope
   tables out of the arena so a statement's nodes can go back after
   it), and a top level and IIFE compiled a statement at a time after a

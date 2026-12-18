@@ -24076,41 +24076,39 @@ remained was where the transient memory went:
   until its summary is made (a UMD factory: 4.4 MB of scratch for a
   354 KB file), or the script's top level or an IIFE compiled with it.
 
-*Tried, measured, and not landed.* Two cuts were built: the larger
-forms of a node boxed (`Call`, `For`, `ForOf`, `Try`, `RegExp`,
-`Template`, `Import`, `Export`: a node of 40 bytes), and the compiler's
-tables and the scope analysis's maps taken from the scratch's own
-coalescing allocator so a table that moves gives its old buffer back
-(and the analysis freed as it ends). Bytes of bookkeeping heap at the
-compile's peak per source byte, before -> with both, lazily compiled:
+*As built (landed 2026-12-18, after "A document a script drops goes").*
+The larger forms of a node are boxed (`Call`, `For`, `ForOf`, `Try`,
+`RegExp`, `Template`, `Import`, `Export`: a node of 40 bytes), and the
+compiler's tables and the scope analysis's maps come from the scratch's
+own coalescing allocator, so a table that moves gives its old buffer back
+(the analysis freed as it ends, a binding a lazy compile removes too).
+Bytes of bookkeeping heap at the compile's peak per source byte, before
+-> after, lazily compiled:
 
 | script | size | peak KB | peak B/B | kept KB | ms |
 |---|---|---|---|---|---|
-| bundle A (module) | 1,600,681 | 6,263 -> 4,550 | 4.0 -> 2.9 | 1,164 | 57-66 -> 58-66 |
-| bundle B (UMD factory) | 353,585 | 5,377 -> 4,353 | 15.6 -> 12.6 | 180 | 18 -> 18 |
-| bundle C | 283,390 | 2,112 -> 1,728 | 7.6 -> 6.2 | 186 | 11 -> 10 |
+| bundle A (module) | 1,600,681 | 6,263 -> 4,550 | 4.0 -> 2.9 | 1,164 | 57-66 -> 68 |
+| bundle B (UMD factory) | 353,585 | 5,377 -> 4,002 | 15.6 -> 11.6 | 180 | 18 -> 18 |
+| bundle C | 283,390 | 2,112 -> 1,646 | 7.6 -> 5.9 | 186 | 11 -> 12 |
 | TodoMVC Angular | 250,065 | 7,467 -> 5,129 | 30.6 -> 21.0 | 1,103 | 20-22 -> 21 |
-| TodoMVC React | 236,914 | 1,408 -> 1,216 | 6.1 -> 5.3 | 181 | 14-15 -> 13 |
-| bundle D | 111,554 | 704 -> 576 | 6.5 -> 5.3 | 78 | 5 -> 4 |
+| TodoMVC React | 236,914 | 1,408 -> 1,030 | 6.1 -> 4.5 | 181 | 14-15 -> 15 |
+| bundle D | 111,554 | 704 -> 550 | 6.5 -> 5.1 | 78 | 5 -> 5 |
 | TodoMVC Vue | 92,842 | 1,981 -> 1,435 | 21.9 -> 15.8 | 253 | 7 -> 7 |
-| jQuery | 89,795 | 1,088 -> 896 | 12.4 -> 10.2 | 53 | 5-6 -> 5 |
+| jQuery | 89,795 | 1,088 -> 848 | 12.4 -> 9.7 | 53 | 5-6 -> 6-8 |
 | bundle E | 71,279 | 2,199 -> 1,288 | 31.6 -> 18.5 | 191 | 4 -> 3 |
 
 What is kept did not change (the code, its constants and sites, the
 source once, LZ4-packed above 16 KB and shared by every function of the
-script, the stubs); the peaks fell by an eighth to two fifths. But WPT's
-`dom/ranges/Range-deleteContents.html` fell below its floor with either
-cut alone: that page clones documents into its 64 MB bookkeeping heap
-until it holds 64,029 KB, and with either change it ran out instead
-(every later script "out of memory", the file incomplete, one subtest
-lost). The unchanged engine leaves it 1.5 MB; why a compile's smaller
-tree or its tables in the coalescing heap need more of that last 1.5 MB
-was not found (a table growing in the heap needs one free block of its
-whole size where the arena's chunks halve down into the holes; that is
-the likely half of it). A floor may not drop, so neither is in; both
-are in ROADMAP's Open list with these numbers. The board's script is
-not in the cache; at the measured 4 to 31 bytes a source byte its
-compile peaks at 3.5 to 27 MB. Not built either: a body is still parsed
+script, the stubs); the peaks fell by an eighth to two fifths (the
+1.6 MB bundle's measured again after landing: 4,550 KB, 2.9 bytes a
+source byte; the UMD bundle 4,002 KB, 11.6, with the per-function
+summary's analysis from the arena's child as well). On 2026-12-17 they
+were measured and held back: either alone made WPT's
+`Range-deleteContents` run its nearly full 64 MB heap out. The page held
+1,364 made documents nothing could free ("A document a script drops
+goes"); with that fixed both cuts fit with room to spare. The board's
+script is not in the cache; at the measured 3 to 21 bytes a source byte
+its compile peaks at 2.5 to 18 MB. Not built: a body is still parsed
 whole before it is dropped, and the script's top level and an IIFE are
 parsed whole before they compile; a pre-parser that builds no tree for a
 dropped body, and a top level compiled a statement at a time, would
