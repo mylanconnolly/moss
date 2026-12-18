@@ -1917,6 +1917,18 @@ pub const Vm = struct {
         const o = asObject(v);
         const len = try vm.lengthOfArrayLike(o);
         if (len > 1 << 24) return vm.throwRangeError("Too many arguments");
+        // A dense array with no holes in its length: its elements as they
+        // are (a hole would read through the prototype chain).
+        if (o.class == .array) if (o.elements) |e| if (len <= e.len) {
+            const items = e.items()[0..@intCast(len)];
+            const dense = for (items) |it| {
+                if (it.isEmpty()) break false;
+            } else true;
+            if (dense) {
+                try out.appendSlice(vm.meta, items);
+                return;
+            }
+        };
         var i: u32 = 0;
         while (i < len) : (i += 1) try out.append(vm.meta, try vm.get(o, .{ .index = i }, v));
     }
