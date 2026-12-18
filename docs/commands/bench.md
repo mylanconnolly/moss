@@ -35,7 +35,7 @@ groups to run only those; `bench list` names them all.
 
 | Group | What it measures |
 |---|---|
-| `machine` | The clock (from a chain of additions, before and after 200 ms of work), the counter's rate and step, a first touch of a fresh page, copying, filling and reading 64 KB, 8 MB and a large buffer, walks through memory that find the translation buffer's cost (`tlb-256p` against `tlb-4096p`) and memory's (`walk-rand-*`), a system call and a call to a thread of its own. |
+| `machine` | The clock (from a chain of additions, before and after 200 ms of work), the counter's rate and step, a first touch of a fresh page, copying, filling and reading 64 KB, 8 MB and a large buffer, walks through memory that find the translation buffer's cost (`tlb-256p` against `tlb-4096p`) and memory's (`walk-rand-*`), and a system call. |
 | `pixels` | A fill, a half-transparent fill and a blend of 8 MB of pixels in the program's own memory and in a shared buffer, and a copy from one to the other: the loops a page paints and a compositor composes with. |
 | `script` | JavaScript programs, each in a script domain of its own. Run as the unit `benchjs`. |
 | `web` | A page's style, layout and paint, as the unit `benchweb`. Not built yet: the line says the unit could not be started. |

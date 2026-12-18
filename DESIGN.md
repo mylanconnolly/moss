@@ -26527,8 +26527,9 @@ touch; copy, fill and read at 64 KB, 8 MB and a large buffer (8 MB
 shared buffers, the most one may be: 64 MB at boot, 32 from a shell);
 dependent walks over 256 and 4096 pages (one cache line each: the
 lines fit the cache, the translations do not) and over every page of
-the large buffer, in order and at random; a system call; a call to a
-thread of its own. `pixels`: a fill, a half-transparent fill and a
+the large buffer, in order and at random; a system call (not an IPC
+round trip: a domain may not call a channel it serves, `self_call`,
+and bench holds nothing to spawn a partner with). `pixels`: a fill, a half-transparent fill and a
 blend of 8 MB in the program's statics and in a shared buffer, and a
 copy between them. It runs three ways: `bench` at msh (the shell runs
 it as `run bench`, from a manifest that grants a log and the boot

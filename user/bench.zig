@@ -103,22 +103,6 @@ fn signalSelf() void {
     _ = usys.notifySignal(notif, 1);
 }
 
-var ipc_a: u64 = 0;
-var ipc_b: u64 = 0;
-var server_stack: [16 << 10]u8 align(16) = undefined;
-
-fn server(_: u64) callconv(.c) void {
-    while (true) {
-        const r = usys.recvMsg(ipc_a);
-        if (r.err != .ok) return;
-        _ = usys.replyRaw(ipc_a, .{ 1, 0, 0, 0 }, 0);
-    }
-}
-
-fn callServer() void {
-    _ = usys.callRaw(ipc_b, .{ 0, 0, 0, 0 }, 0);
-}
-
 /// The first quoted value after `key` in the build record.
 fn field(rec: []const u8, comptime key: []const u8) []const u8 {
     const at = std.mem.indexOf(u8, rec, key ++ ": \"") orelse return "?";
@@ -193,14 +177,8 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
 
     const n = usys.notifyCreate();
     if (n.err == .ok) notif = n.data[0];
-    const ch = usys.chanCreate();
-    var have_ipc = false;
-    if (ch.err == .ok) {
-        ipc_a = ch.data[0];
-        ipc_b = ch.data[1];
-        have_ipc = usys.threadCreate(server, 0, &server_stack) == .ok;
-    }
-
+    // No IPC round trip: a domain may not call a channel it serves
+    // (`self_call`), and this one holds nothing to spawn a partner with.
     // The memory: every buffer touched before it is timed, but `fresh`.
     @memset(&own, 1);
     const second = shmBuffer((8 << 20) / 4096) orelse {
@@ -234,7 +212,6 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
         .big = pieces[0..npieces],
         .fresh = &fresh,
         .syscall = if (notif != 0) signalSelf else null,
-        .ipc = if (have_ipc) callServer else null,
         .case_ms = if (arg & mode_drill != 0) 60 else 120,
     };
     var b: [perf.line_max]u8 = undefined;
