@@ -1837,7 +1837,12 @@ fn decodePicture(scratch: std.mem.Allocator, bytes: []const u8, href: []const u8
     // whole inflated image beside the whole frame (2026-12-17).
     const room = picture_scratch.len - picture_scratch_fba.end_index;
     const budget = @min(room -| picture_working, pstore.capacity());
-    const fit = mosslib.image.decodeCover(scratch, bytes, budget, want[0], want[1]) catch |e| {
+    // Drawn at a size not known yet (no `width` and `height`, no CSS
+    // size): at most what covers the view, never the file's size beyond
+    // it (a 4000x3000 photograph is kept 2000x1500 under a 1920x902 view
+    // until its box says how small it is drawn).
+    const cover = web.picstore.decodeWant(want, .{ @intCast(vw), @intCast(vh) });
+    const fit = mosslib.image.decodeCover(scratch, bytes, budget, cover[0], cover[1]) catch |e| {
         _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: image not decoded ({s}): {s} ({d} KB of the {d} KB picture scratch used, {d} KB of file)", .{ @errorName(e), href[0..@min(href.len, 120)], picture_scratch_fba.end_index / 1024, picture_scratch.len / 1024, bytes.len / 1024 }) catch "webpage: image not decoded");
         return null;
     };
@@ -1866,27 +1871,16 @@ fn viewKey() [2]f64 {
 /// kept reduced, and says so; one near the view that does not fit
 /// waits for the view to move.
 fn keepPixels(i: usize, d: Decoded, href: []const u8) bool {
-    if (pstore.keepPixels(i, d.bm, d.size) != null) return true;
     var line: [320]u8 = undefined;
-    const p = &pstore.pics[i];
-    if (!p.in_view) {
-        store_full_at = viewKey();
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: picture not kept yet: {s} {d}x{d} wants {d} KB; the store's {d} KB of {d} KB are pictures in view or near it", .{ href[0..@min(href.len, 120)], d.bm.w, d.bm.h, @as(usize, d.bm.w) * d.bm.h * 4 / 1024, pstore.used() / 1024, pstore.capacity() / 1024 }) catch "webpage: picture not kept yet");
-        return false;
-    }
-    // Halved in the scratch (in place) until it fits.
-    var bm = d.bm;
-    var k: u32 = 1;
-    while (bm.w > 1 and bm.h > 1 and k < 64) {
-        const img = mosslib.image.reduce(.{ .w = bm.w, .h = bm.h, .rgba = @constCast(bm.rgba) }, 2);
-        bm = .{ .w = img.w, .h = img.h, .rgba = img.rgba, .density = bm.density / 2 };
-        k *= 2;
-        if (pstore.keepPixels(i, bm, d.size) != null) {
-            _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: picture reduced 1:{d} in view: {s} kept as {d}x{d}; the store's {d} KB of {d} KB are all pictures in view", .{ k, href[0..@min(href.len, 120)], bm.w, bm.h, pstore.used() / 1024, pstore.capacity() / 1024 }) catch "webpage: picture reduced in view");
-            return true;
+    const kept = web.picstore.keepFitting(&pstore, i, d.bm, d.size) orelse {
+        if (!pstore.pics[i].in_view) {
+            store_full_at = viewKey();
+            _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: picture not kept yet: {s} {d}x{d} wants {d} KB; the store's {d} KB of {d} KB are pictures in view or near it; it waits until the store could hold it", .{ href[0..@min(href.len, 120)], d.bm.w, d.bm.h, @as(usize, d.bm.w) * d.bm.h * 4 / 1024, pstore.used() / 1024, pstore.capacity() / 1024 }) catch "webpage: picture not kept yet");
         }
-    }
-    return false;
+        return false;
+    };
+    if (kept.k > 1) _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: picture reduced 1:{d} in view: {s} kept as {d}x{d}; the store's {d} KB of {d} KB are all pictures in view", .{ kept.k, href[0..@min(href.len, 120)], kept.bm.w, kept.bm.h, pstore.used() / 1024, pstore.capacity() / 1024 }) catch "webpage: picture reduced in view");
+    return true;
 }
 
 /// What the store's lines call picture `i`: its URL, or what it is.
@@ -1903,7 +1897,7 @@ fn storeName(_: ?*anyopaque, i: usize, buf: []u8) []const u8 {
 }
 
 fn storeLog(_: ?*anyopaque, text: []const u8) void {
-    var line: [400]u8 = undefined;
+    var line: [600]u8 = undefined;
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: {s}", .{text}) catch "webpage: picture let go");
 }
 
@@ -2029,7 +2023,11 @@ fn loadPictures(budget: usize) void {
             const i = pstore.add(.img) orelse continue;
             page.pictures[page.n_pictures] = .{ .node = node, .pic = i };
             page.n_pictures += 1;
-            pstore.see(i, .{ 0, 0 }, b.y + b.h > page.scroll_y and b.y < page.scroll_y + vhf);
+            // A box laid out before its picture is known has the size
+            // its attributes or its style give it (else it is 0 by 0):
+            // the first decode is at that size, not the file's (a 720x480
+            // picture drawn 300x200 asked 1350 KB on the board).
+            pstore.see(i, contentSize(b), b.y + b.h > page.scroll_y and b.y < page.scroll_y + vhf);
             fetched += 1;
             if (decodeImage(i, doc, node, base, is_object)) {
                 sized += 1;
@@ -2081,7 +2079,9 @@ fn decodeImage(i: usize, doc: *const dom.Document, node: dom.NodeId, base: *cons
     const href = u.href(scratch) catch return failed(i, first);
     const kept_file = p.file;
     const bytes = kept_file orelse (fetchPicture(scratch, href, 2 << 20) orelse return failed(i, first));
-    const d = decodePicture(scratch, bytes, href, if (first) .{ 0, 0 } else p.drawn) orelse return failed(i, first);
+    // The size it is drawn at, its first time too when its box has one
+    // before the picture is known (`width` and `height`, a CSS size).
+    const d = decodePicture(scratch, bytes, href, p.drawn) orelse return failed(i, first);
     if (!keepPixels(i, d, href)) return false;
     if (kept_file == null) pstore.keepFile(i, bytes);
     var line: [240]u8 = undefined;

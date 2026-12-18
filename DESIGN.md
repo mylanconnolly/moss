@@ -24167,6 +24167,84 @@ tens of MB.
   files, the session, init and root together, or the next spawn fails
   somewhere else.
 
+### The picture store cannot fragment (as built, 2026-12-17)
+
+On the board, with the store of "A picture store that keeps what is
+near the view": `picture not kept yet: … 720x480 wants 1350 KB; the
+store's 2210 KB of 6144 KB are pictures in view or near it` for
+seconds; `picture reduced 1:2 in view … the store's 2552 KB of 6144 KB
+are all pictures in view`, then 1:4, on a grid of a dozen pictures;
+`webpage: picture let go` with nothing after it; `picture let go: an
+inline svg: its pixels (1 KB…)` many times in a row for another
+picture; and one JPEG decoded, refused, decoded again four times in ten
+seconds.
+
+*Causes.*
+- The store was a free-list heap of 6 MB holding pictures of every size
+  from 1 KB icons to megabyte photographs, freed in no order: its free
+  bytes were in pieces, and a picture larger than the largest piece was
+  refused with 3.9 MB free; in view, the halving loop reduced it until
+  a piece took it. Nothing was wrong with the rule dividing the store;
+  the store could not use its room.
+- A picture's first decode is before its box knows its size, and was at
+  its file's size: the 720x480 picture drawn about 300x200 asked 1350 KB.
+- The line was built in 320 bytes from two names of up to 160 each: a
+  long URL overflowed it and the fallback was the bare words.
+- Room was made by letting go of the least recently near first, of
+  equal nearness the largest — so a far icon went before a far
+  photograph, one at a time, and nothing checked whether letting go of
+  everything allowed would make the room at all.
+- A refusal was remembered as "the view has not moved", keyed by the
+  scroll and the relayout count; a page whose scripts lay it out again
+  every second made every refused picture be decoded again.
+
+*As built.* The store is one run of bytes (`web.picstore.Store`): a
+block is cut from the top; a block freed below the top is a hole; when
+a block does not fit above the top and the free bytes would hold it,
+every live block slides down over the holes in address order and its
+owner's slice moves with it (`compact`: each block has one owner, a
+picture's pixels or its file; the paint asks for a picture's pixels as
+it draws, so nothing holds a stale pointer). A first decode covers the
+box's size when the layout gave it one before the picture was known
+(`width`/`height`, a CSS size), else the view's (`decodeWant`: never
+more than covers the view), and `fitToDrawn` cuts it down once laid
+out (a shrink in place; its tail is a hole). A picture kept smaller
+than it is drawn, though its file is larger, is wanted again.
+`keepFitting` is the in-view rule shared by the page and `webshot`:
+halved only when the store holds nothing it may let go. Before letting
+anything go, the store checks that the free bytes and everything it
+may let go would hold the block (`roomFor`); a picture refused records
+what it asked (`Pic.refused`) and is not wanted again until the store
+could hold that for it (`couldKeep`). A victim is, within its tier, the
+least recently near of those that alone make the room, else the
+largest; pictures under 64 KB let go for one are said in one line
+(`picture let go: 234 small pictures' pixels or files (899 KB, …) for
+…`). Names are cut to their first 60 and last 30 bytes with an
+ellipsis, in a 512-byte line.
+
+The host tests (`picstore.zig`): eight 600 KB pictures, every other
+one's node gone, then a near picture of 1350 KB — kept, nothing let go,
+every moved picture's bytes intact; twelve 720x480 PNGs all in view,
+first decoded with their boxes unknown, then drawn 300x200 — after the
+passes every one is kept covering 300x200 and under twice it; 200 far
+icons and two far photographs, then a photograph in view — one
+photograph goes, no icon, and the long names make a whole line; and a
+refused picture not wanted until a pass leaves its room free.
+
+*Sized* in "A compile's memory, and a page's memory, sized" above: 12 MB
+holds a 1920x1200 view covered edge to edge at drawn size and 3 MB
+near it.
+
+*Lessons.*
+- A store of mixed sizes freed in no order needs either one size or a
+  way to move what it keeps; a store that owns every pointer into it
+  can move them, and then it never fragments.
+- "Is there room?" has to be asked before anything is thrown away for
+  the answer.
+- A refusal is remembered by what would change it (room for that many
+  bytes), not by a proxy for change (the view's key) that something
+  else keeps moving.
+
 ## Distribution: the fabric
 ## Distribution: the fabric
 

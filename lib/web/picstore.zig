@@ -8,15 +8,24 @@
 //! is never let go for another, and nothing in view is reduced below
 //! the size it is drawn while a picture out of view holds pixels.
 //!
+//! The store's bytes are one run that cannot fragment: blocks are cut
+//! from its top, a block freed below the top is a hole, and when a
+//! block does not fit above the top but the store's free bytes would
+//! hold it, the live blocks are slid down over the holes (every block
+//! has one owner, a picture's pixels or its file, so moving one is
+//! updating one slice). The free-list heap it had been refused a
+//! 1.35 MB picture with 3.9 MB free (the board, 2026-12-17).
+//!
 //! The page host does the fetching, decoding and drawing; this decides
 //! what is kept. A pass over the pictures near the view (`begin`, then
 //! `see` for each, then the loads) marks what is near and what is in
 //! view before anything is let go, so a pass never evicts a picture it
 //! is about to want. Whatever is kept, the layout gets a picture's size
 //! (`bitmap`): a picture let go is a 1 by 1 transparent stand-in of its
-//! own size, so nothing on the page moves when its pixels go.
+//! own size, so nothing on the page moves when its pixels go. The paint
+//! asks for a picture's pixels as it draws (`bitmap` again), so a block
+//! moved between two paints is found where it went.
 const std = @import("std");
-const heapalloc = @import("../heapalloc.zig");
 const layout = @import("layout.zig");
 
 pub const Kind = enum { img, background, svg };
@@ -38,14 +47,28 @@ pub const Pic = struct {
     in_view: bool = false,
     /// Times its pixels were let go and decoded again.
     evictions: u32 = 0,
+    /// The pixel bytes it last asked for and was refused (0: none): it is
+    /// not decoded again until the store could hold that many for it.
+    refused: usize = 0,
 };
 
 /// What `bitmap` hands the layout for a picture whose pixels are not
 /// kept: one transparent pixel, its size the picture's.
 const clear_pixel = [4]u8{ 0, 0, 0, 0 };
 
+/// A block's bytes in the store: its length rounded up to 16.
+fn blockLen(len: usize) usize {
+    return std.mem.alignForward(usize, @max(len, 1), 16);
+}
+
 pub const Store = struct {
-    heap: heapalloc.Allocator,
+    region: []u8,
+    /// The end of the last block; above it the store is empty.
+    top: usize = 0,
+    /// The bytes of the live blocks (each rounded to 16).
+    live: usize = 0,
+    /// Times the live blocks were slid down over the holes.
+    compactions: u64 = 0,
     pics: []Pic,
     n: usize = 0,
     pass: u64 = 1,
@@ -56,22 +79,23 @@ pub const Store = struct {
     name: ?*const fn (ctx: ?*anyopaque, index: usize, buf: []u8) []const u8 = null,
 
     pub fn init(region: []u8, pics: []Pic) Store {
-        return .{ .heap = heapalloc.Allocator.init(region), .pics = pics };
+        return .{ .region = region, .pics = pics };
     }
 
     /// Everything goes (a navigation).
     pub fn reset(s: *Store) void {
-        s.heap = heapalloc.Allocator.init(s.heap.region);
+        s.top = 0;
+        s.live = 0;
         s.n = 0;
         s.pass = 1;
     }
 
-    /// The bytes the store holds now (headers included) and can hold.
+    /// The bytes the store holds now and can hold.
     pub fn used(s: *const Store) usize {
-        return s.heap.live;
+        return s.live;
     }
     pub fn capacity(s: *const Store) usize {
-        return s.heap.region.len;
+        return s.region.len;
     }
 
     /// A new picture's slot, or null when every slot is taken.
@@ -118,25 +142,71 @@ pub const Store = struct {
         return .{ .w = 1, .h = 1, .rgba = &clear_pixel, .density = 1, .size = sz };
     }
 
-    /// Whether picture `i` wants decoding: near the view and its pixels
-    /// not kept.
+    /// Whether picture `i` wants decoding: near the view, and its pixels
+    /// not kept — or kept smaller than it is drawn though its file is
+    /// larger (a first decode before its box knew its size, one reduced
+    /// while the store was full). One refused is not tried again until
+    /// the store could hold what it asked for: a decode that cannot be
+    /// kept is not repeated for nothing (the board decoded one JPEG four
+    /// times in ten seconds, each refused).
     pub fn wanted(s: *const Store, i: usize) bool {
         const p = &s.pics[i];
-        return p.near == s.pass and p.pixels == null and p.state != .failed;
+        if (p.near != s.pass or p.state == .failed) return false;
+        if (p.pixels) |bm| {
+            if (!smallerThanDrawn(p, bm)) return false;
+        }
+        if (p.refused > 0 and !s.couldKeep(i, p.refused)) return false;
+        return true;
+    }
+
+    fn smallerThanDrawn(p: *const Pic, bm: layout.Bitmap) bool {
+        if (p.kind != .img or p.drawn[0] == 0 or p.drawn[1] == 0) return false;
+        const sz = p.size orelse return false;
+        return bm.w < p.drawn[0] and bm.h < p.drawn[1] and @as(f64, @floatFromInt(bm.w)) < sz[0];
+    }
+
+    /// Whether `len` bytes could be had for picture `i`'s pixels: free,
+    /// or held by what `alloc` may let go for it (its own pixels too,
+    /// which a new decode replaces).
+    pub fn couldKeep(s: *const Store, i: usize, len: usize) bool {
+        var room = s.roomFor(i, s.pics[i].in_view);
+        if (s.pics[i].pixels) |bm| room += blockLen(bm.rgba.len);
+        return room >= blockLen(len);
+    }
+
+    /// The free bytes and those `alloc` may let go for picture `i`.
+    fn roomFor(s: *const Store, i: usize, for_view: bool) usize {
+        var room = s.region.len - s.live;
+        for (s.pics[0..s.n], 0..) |*q, j| {
+            if (j == i or q.in_view) continue;
+            if (q.near == s.pass and !for_view) continue;
+            if (q.pixels) |bm| room += blockLen(bm.rgba.len);
+            if (q.file) |f| room += blockLen(f.len);
+        }
+        return room;
     }
 
     /// Keep decoded pixels for picture `i`, making room by letting go of
-    /// others (`makeRoom`); null when even that does not make room.
-    /// `size` is the picture's size in CSS pixels at zoom 1.
+    /// others (`alloc`); null when even that does not make room, and the
+    /// picture is not decoded again until it could (`wanted`). `size` is
+    /// the picture's size in CSS pixels at zoom 1.
     pub fn keepPixels(s: *Store, i: usize, bm: layout.Bitmap, size: [2]f64) ?layout.Bitmap {
         const len = @as(usize, bm.w) * bm.h * 4;
-        const mem = s.alloc(len, i, .pixels) orelse return null;
+        // Pixels kept before (a picture decoded again at a larger size)
+        // go first: their room is this one's.
+        const had = s.pics[i].pixels;
+        if (had) |old| if (blockLen(old.rgba.len) < blockLen(len)) s.dropPixels(i);
+        const mem = s.alloc(len, i, .pixels) orelse {
+            s.pics[i].refused = len;
+            return null;
+        };
         @memcpy(mem, bm.rgba[0..len]);
         s.dropPixels(i);
         const p = &s.pics[i];
         p.pixels = .{ .w = bm.w, .h = bm.h, .rgba = mem, .density = bm.density, .size = size };
         p.size = size;
         p.state = .loaded;
+        p.refused = 0;
         return p.pixels.?;
     }
 
@@ -161,80 +231,160 @@ pub const Store = struct {
         const mem: []u8 = @constCast(bm.rgba);
         const img = @import("../image.zig").reduce(.{ .w = bm.w, .h = bm.h, .rgba = mem }, k);
         const len = @as(usize, img.w) * img.h * 4;
-        // The reduced pixels are the buffer's start: it shrinks in place,
-        // or they move to a block of their size (or, with no room for
-        // one, stay where they are, the buffer whole).
-        const a = s.heap.allocator();
-        const kept: []u8 = if (a.resize(mem, len)) mem[0..len] else blk: {
-            const fresh = a.alloc(u8, len) catch {
-                p.pixels = .{ .w = img.w, .h = img.h, .rgba = mem, .density = bm.density / @as(f64, @floatFromInt(k)), .size = bm.size };
-                return;
-            };
-            @memcpy(fresh, mem[0..len]);
-            a.free(mem);
-            break :blk fresh;
-        };
-        p.pixels = .{ .w = img.w, .h = img.h, .rgba = kept, .density = bm.density / @as(f64, @floatFromInt(k)), .size = bm.size };
+        // The reduced pixels are the block's start: it shrinks in place
+        // (its tail is a hole the next compaction takes back).
+        s.shrink(mem, len);
+        p.pixels = .{ .w = img.w, .h = img.h, .rgba = mem[0..len], .density = bm.density / @as(f64, @floatFromInt(k)), .size = bm.size };
     }
 
     fn dropPixels(s: *Store, i: usize) void {
         const p = &s.pics[i];
         const bm = p.pixels orelse return;
-        s.heap.allocator().free(@constCast(bm.rgba));
+        s.release(bm.rgba);
         p.pixels = null;
     }
 
     fn dropFile(s: *Store, i: usize) void {
         const p = &s.pics[i];
         const f = p.file orelse return;
-        s.heap.allocator().free(f);
+        s.release(f);
         p.file = null;
+    }
+
+    // ------------------------------------------------------- the bytes
+
+    fn offsetOf(s: *const Store, b: []const u8) usize {
+        return @intFromPtr(b.ptr) - @intFromPtr(s.region.ptr);
+    }
+
+    /// A block of `len` bytes above the top, sliding the live blocks down
+    /// first when only that makes it fit; null when the free bytes do not.
+    fn carve(s: *Store, len: usize) ?[]u8 {
+        const r = blockLen(len);
+        if (s.region.len - s.top < r) {
+            if (s.region.len - s.live < r) return null;
+            s.compact();
+        }
+        const at = s.top;
+        s.top += r;
+        s.live += r;
+        return s.region[at .. at + len];
+    }
+
+    fn release(s: *Store, b: []const u8) void {
+        const r = blockLen(b.len);
+        s.live -= r;
+        if (s.offsetOf(b) + r == s.top) s.top -= r;
+    }
+
+    fn shrink(s: *Store, b: []const u8, len: usize) void {
+        const old = blockLen(b.len);
+        const new = blockLen(len);
+        s.live -= old - new;
+        if (s.offsetOf(b) + old == s.top) s.top -= old - new;
+    }
+
+    /// Every live block slid down over the holes, in address order, its
+    /// owner's slice moved with it; the top is then the live bytes.
+    fn compact(s: *Store) void {
+        s.compactions += 1;
+        var cursor: usize = 0;
+        while (true) {
+            // The live block lowest at or above the cursor.
+            var best: ?struct { j: usize, file: bool, at: usize } = null;
+            for (s.pics[0..s.n], 0..) |*q, j| {
+                if (q.pixels) |bm| {
+                    const at = s.offsetOf(bm.rgba);
+                    if (at >= cursor and (best == null or at < best.?.at)) best = .{ .j = j, .file = false, .at = at };
+                }
+                if (q.file) |f| {
+                    const at = s.offsetOf(f);
+                    if (at >= cursor and (best == null or at < best.?.at)) best = .{ .j = j, .file = true, .at = at };
+                }
+            }
+            const b = best orelse break;
+            const q = &s.pics[b.j];
+            const len = if (b.file) q.file.?.len else q.pixels.?.rgba.len;
+            if (b.at != cursor) std.mem.copyForwards(u8, s.region[cursor .. cursor + len], s.region[b.at .. b.at + len]);
+            const moved = s.region[cursor .. cursor + len];
+            if (b.file) q.file = moved else q.pixels.?.rgba = moved;
+            cursor += blockLen(len);
+        }
+        s.top = cursor;
+        std.debug.assert(s.top == s.live);
     }
 
     const For = enum { pixels, file };
 
     /// `len` bytes from the store for picture `i`, letting go of others
     /// in turn until they fit: first the pixels of the pictures not near
-    /// the view, least recently near first, then their files; then — for
-    /// pixels of a picture in view — the pixels of pictures near but not
-    /// in view, and their files. A file is kept only with what is not
-    /// near; pictures in view are never let go.
+    /// the view, then their files; then — for pixels of a picture in
+    /// view — the pixels of pictures near but not in view, and their
+    /// files. A file is kept only with what is not near; pictures in
+    /// view are never let go.
     fn alloc(s: *Store, len: usize, i: usize, what: For) ?[]u8 {
-        const a = s.heap.allocator();
         const for_view = what == .pixels and s.pics[i].in_view;
+        // Nothing is let go for a block that would not fit after all: the
+        // board let go of icon after icon for a photograph that was then
+        // refused anyway.
+        if (s.region.len - s.live < blockLen(len) and s.roomFor(i, for_view) < blockLen(len)) return null;
+        var small: struct { n: usize = 0, bytes: usize = 0 } = .{};
+        defer if (small.n > 0) s.sayGone(i, len, small.n, small.bytes);
         while (true) {
-            if (a.alloc(u8, len)) |m| return m else |_| {}
-            const v = s.nextVictim(i, for_view) orelse return null;
-            s.letGo(v, i, len);
+            if (s.carve(len)) |m| return m;
+            const short = blockLen(len) - (s.region.len - s.live);
+            const v = s.nextVictim(i, for_view, short) orelse return null;
+            const bytes = bytesOf(&s.pics[v.index], if (v.what == .pixels) 0 else 1);
+            // A small one is counted, not said: a line each for two
+            // hundred icons is the log's room, not the store's.
+            if (bytes < small_line) {
+                small.n += 1;
+                small.bytes += bytes;
+                s.letGo(v, i, len, false);
+            } else s.letGo(v, i, len, true);
         }
+    }
+
+    /// Pictures under this let go for one are said in one line.
+    const small_line: usize = 64 << 10;
+
+    fn sayGone(s: *Store, for_i: usize, need: usize, n: usize, bytes: usize) void {
+        const f = s.log orelse return;
+        var line: [400]u8 = undefined;
+        var nb: [160]u8 = undefined;
+        var sb: [96]u8 = undefined;
+        const for_who = shortName(s.nameOf(for_i, &nb), &sb);
+        f(s.log_ctx, std.fmt.bufPrint(&line, "picture let go: {d} small pictures' pixels or files ({d} KB, out of view or near it) for {s}'s {d} KB (the store has {d} KB of {d} KB used)", .{ n, bytes / 1024, for_who, need / 1024, s.live / 1024, s.region.len / 1024 }) catch "picture let go: small pictures");
     }
 
     const Victim = struct { index: usize, what: For };
 
-    /// The next thing to let go, in the order `alloc` says.
-    fn nextVictim(s: *const Store, for_i: usize, for_view: bool) ?Victim {
+    /// The next thing to let go, in the order `alloc` says. Within a
+    /// tier: of those that alone make the room, the least recently near
+    /// (and of those the smallest); when none does, the largest. Letting
+    /// go of one icon after another for a photograph is churn: each is
+    /// drawn again a moment later, and the photograph still waits.
+    fn nextVictim(s: *const Store, for_i: usize, for_view: bool, short: usize) ?Victim {
         // Tiers: 0 far pixels, 1 far files, 2 near pixels, 3 near files.
-        // A file makes room only of what is far (it is a sixteenth of
-        // its pixels, and saves a fetch when its picture comes back).
         const tiers: usize = if (for_view) 4 else 2;
         var tier: usize = 0;
         while (tier < tiers) : (tier += 1) {
-            var best: ?usize = null;
+            var enough: ?usize = null;
+            var largest: ?usize = null;
             for (s.pics[0..s.n], 0..) |*p, j| {
                 if (j == for_i or p.in_view) continue;
                 const near = p.near == s.pass;
                 if (near != (tier >= 2)) continue;
-                const has = if (tier % 2 == 0) p.pixels != null else p.file != null;
-                if (!has) continue;
-                // Least recently near first; of those, the largest.
-                if (best) |b| {
-                    const q = &s.pics[b];
-                    if (p.near > q.near) continue;
-                    if (p.near == q.near and bytesOf(p, tier) <= bytesOf(q, tier)) continue;
+                const bytes = bytesOf(p, tier);
+                if (bytes == 0) continue;
+                if (blockLen(bytes) >= short) {
+                    const better = if (enough) |b| (p.near < s.pics[b].near or (p.near == s.pics[b].near and bytes < bytesOf(&s.pics[b], tier))) else true;
+                    if (better) enough = j;
                 }
-                best = j;
+                const bigger = if (largest) |b| (bytes > bytesOf(&s.pics[b], tier) or (bytes == bytesOf(&s.pics[b], tier) and p.near < s.pics[b].near)) else true;
+                if (bigger) largest = j;
             }
-            if (best) |b| return .{ .index = b, .what = if (tier % 2 == 0) .pixels else .file };
+            if (enough orelse largest) |b| return .{ .index = b, .what = if (tier % 2 == 0) .pixels else .file };
         }
         return null;
     }
@@ -247,22 +397,25 @@ pub const Store = struct {
         return if (p.file) |f| f.len else 0;
     }
 
-    fn letGo(s: *Store, v: Victim, for_i: usize, need: usize) void {
+    fn letGo(s: *Store, v: Victim, for_i: usize, need: usize, say: bool) void {
         const p = &s.pics[v.index];
         const bytes = bytesOf(p, if (v.what == .pixels) 0 else 1);
         if (v.what == .pixels) {
             p.evictions += 1;
             s.dropPixels(v.index);
         } else s.dropFile(v.index);
+        if (!say) return;
         const f = s.log orelse return;
-        var line: [320]u8 = undefined;
+        var line: [512]u8 = undefined;
         var nb1: [160]u8 = undefined;
         var nb2: [160]u8 = undefined;
-        const who = s.nameOf(v.index, &nb1);
-        const for_who = s.nameOf(for_i, &nb2);
+        var sb1: [96]u8 = undefined;
+        var sb2: [96]u8 = undefined;
+        const who = shortName(s.nameOf(v.index, &nb1), &sb1);
+        const for_who = shortName(s.nameOf(for_i, &nb2), &sb2);
         const why = if (p.near == s.pass) "near the view, not in it" else "out of view";
         const ago = s.pass - p.near;
-        const text = std.fmt.bufPrint(&line, "picture let go: {s}: its {s} ({d} KB; {s}, last near {d} passes ago) for {s}'s {d} KB (the store has {d} KB of {d} KB used)", .{ who, if (v.what == .pixels) "pixels" else "file", bytes / 1024, why, ago, for_who, need / 1024, s.heap.live / 1024, s.heap.region.len / 1024 }) catch "picture let go";
+        const text = std.fmt.bufPrint(&line, "picture let go: {s}: its {s} ({d} KB; {s}, last near {d} passes ago) for {s}'s {d} KB (the store has {d} KB of {d} KB used)", .{ who, if (v.what == .pixels) "pixels" else "file", bytes / 1024, why, ago, for_who, need / 1024, s.live / 1024, s.region.len / 1024 }) catch "picture let go (a line too long)";
         f(s.log_ctx, text);
     }
 
@@ -271,6 +424,49 @@ pub const Store = struct {
         return std.fmt.bufPrint(buf, "picture {d}", .{i}) catch "a picture";
     }
 };
+
+/// What a picture's decode should cover, in device pixels: the size it
+/// is drawn at, or — drawn at a size not known yet (no `width` and
+/// `height`, no CSS size) — the view, never the file's size beyond it
+/// (a 4000x3000 photograph is kept 2000x1500 under a 1920x902 view until
+/// its box says how small it is drawn). The page host and `webshot`
+/// both decode by this.
+pub fn decodeWant(drawn: [2]u32, view: [2]u32) [2]u32 {
+    if (drawn[0] > 0 and drawn[1] > 0) return drawn;
+    return .{ @max(view[0], 1), @max(view[1], 1) };
+}
+
+/// Pixels kept, and by how much they were halved to fit (1: whole).
+pub const Kept = struct { bm: layout.Bitmap, k: u32 };
+
+/// Keep picture `i`'s decoded pixels; a picture in view that the store
+/// cannot hold whole — it holds nothing but pictures in view — is halved
+/// in its own buffer (`bm.rgba`, the decoder's) until it fits. Null for
+/// a picture not in view that does not fit: it waits (`wanted`).
+pub fn keepFitting(s: *Store, i: usize, bm0: layout.Bitmap, size: [2]f64) ?Kept {
+    if (s.keepPixels(i, bm0, size)) |kept| return .{ .bm = kept, .k = 1 };
+    if (!s.pics[i].in_view) return null;
+    var bm = bm0;
+    var k: u32 = 1;
+    while (bm.w > 1 and bm.h > 1 and k < 64) {
+        const img = @import("../image.zig").reduce(.{ .w = bm.w, .h = bm.h, .rgba = @constCast(bm.rgba) }, 2);
+        bm = .{ .w = img.w, .h = img.h, .rgba = img.rgba, .density = bm.density / 2 };
+        k *= 2;
+        if (s.keepPixels(i, bm, size)) |kept| return .{ .bm = kept, .k = k };
+    }
+    return null;
+}
+
+/// A name for a log line: a long URL keeps its first 60 bytes and its
+/// last 30, an ellipsis between (a line that did not fit had been
+/// printed as "picture let go" and nothing more).
+pub fn shortName(name: []const u8, out: *[96]u8) []const u8 {
+    if (name.len <= 93) return name;
+    @memcpy(out[0..60], name[0..60]);
+    @memcpy(out[60..63], "\u{2026}");
+    @memcpy(out[63..93], name[name.len - 30 ..]);
+    return out[0..93];
+}
 
 // ---------------------------------------------------------------- tests
 
@@ -397,4 +593,179 @@ test "picstore: a picture in view takes the room of one near it, never of one in
     try std.testing.expect(s.pics[0].pixels == null);
     try std.testing.expect(s.pics[3].pixels != null);
     try std.testing.expectEqual(@as(u32, 1), s.pics[0].evictions);
+}
+
+fn filled(len: usize, v: u8) ![]u8 {
+    const m = try std.testing.allocator.alloc(u8, len);
+    @memset(m, v);
+    return m;
+}
+
+test "picstore: free bytes in holes are room: the store slides what it keeps down, and nothing near is let go" {
+    // The board: a 720x480 picture (1350 KB) refused with 3.9 MB of a
+    // 6 MB free-list heap free, in pieces.
+    const region = try std.testing.allocator.alloc(u8, 6 << 20);
+    defer std.testing.allocator.free(region);
+    var pics: [9]Pic = undefined;
+    var s = Store.init(region, &pics);
+    for (0..9) |_| _ = s.add(.img).?;
+    s.begin();
+    for (0..9) |i| s.see(i, .{ 400, 375 }, false);
+    // Eight near pictures of 600 KB each, every one marked by its index.
+    const piece: usize = 600 << 10;
+    for (0..8) |i| {
+        const px = try filled(piece, @intCast(i + 1));
+        defer std.testing.allocator.free(px);
+        try std.testing.expect(s.keepPixels(i, .{ .w = 400, .h = 384, .rgba = px }, .{ 400, 384 }) != null);
+    }
+    // Every other one's node goes: 2.4 MB in four holes and 1.3 MB above.
+    var i: usize = 8;
+    while (i > 0) : (i -= 2) s.remove(i - 2);
+    try std.testing.expectEqual(@as(usize, 5), s.n);
+    try std.testing.expect(s.capacity() - s.used() > 3 << 20);
+    // A near picture of 1350 KB: no hole holds it, the room does.
+    const big = try filled(720 * 480 * 4, 0xee);
+    defer std.testing.allocator.free(big);
+    const at = s.add(.img).?;
+    s.see(at, .{ 720, 480 }, false);
+    try std.testing.expect(s.keepPixels(at, .{ .w = 720, .h = 480, .rgba = big }, .{ 720, 480 }) != null);
+    try std.testing.expect(s.compactions >= 1);
+    for (s.pics[0..s.n]) |p| try std.testing.expectEqual(@as(u32, 0), p.evictions);
+    // What moved kept its pixels: each slot's bytes are still its mark.
+    for (s.pics[0..s.n]) |p| {
+        const bm = p.pixels orelse continue;
+        const mark = bm.rgba[0];
+        for (bm.rgba) |b| try std.testing.expectEqual(mark, b);
+    }
+    try std.testing.expectEqual(s.used(), s.top);
+}
+
+test "picstore: a grid of twelve 720x480 photographs drawn 300x200, all in view, kept at their drawn size" {
+    // Yahoo's grid on the board: reduced 1:2, then 1:4, with the store
+    // not even full. In view and at the size drawn, a dozen of them
+    // fit a store sized for the view many times over.
+    const ta = std.testing.allocator;
+    const file = try image.testPng(ta, 720, 480, photo);
+    defer ta.free(file);
+    const region = try ta.alloc(u8, 12 << 20);
+    defer ta.free(region);
+    var pics: [12]Pic = undefined;
+    var s = Store.init(region, &pics);
+    for (0..12) |_| _ = s.add(.img).?;
+    const scratch_buf = try ta.alloc(u8, 10 << 20);
+    defer ta.free(scratch_buf);
+    // Pass 1: the boxes' sizes unknown (no `width`/`height`): decoded at
+    // the file's size, 1350 KB each — 16 MB for the twelve; what does not
+    // fit is refused, not reduced. Pass 2: laid out, each drawn 300x200;
+    // the kept ones are cut down to it and the refused ones now fit.
+    var pass: usize = 0;
+    while (pass < 3) : (pass += 1) {
+        s.begin();
+        for (0..12) |i| s.see(i, if (pass == 0) .{ 0, 0 } else .{ 300, 200 }, true);
+        for (0..12) |i| {
+            if (!s.wanted(i)) {
+                s.fitToDrawn(i);
+                continue;
+            }
+            var fba = std.heap.FixedBufferAllocator.init(scratch_buf);
+            const p = s.pics[i];
+            const fit = try image.decodeCover(fba.allocator(), file, s.capacity(), p.drawn[0], p.drawn[1]);
+            const bm: layout.Bitmap = .{ .w = fit.img.w, .h = fit.img.h, .rgba = fit.img.rgba, .density = @as(f64, @floatFromInt(fit.img.w)) / @as(f64, @floatFromInt(fit.src_w)) };
+            if (s.keepPixels(i, bm, .{ @floatFromInt(fit.src_w), @floatFromInt(fit.src_h) }) != null) s.fitToDrawn(i);
+        }
+    }
+    for (s.pics[0..12]) |p| {
+        const bm = p.pixels orelse return error.TestUnexpectedResult;
+        // Covers what is drawn; never reduced below it.
+        try std.testing.expect(bm.w >= 300 and bm.h >= 200);
+        try std.testing.expect(bm.w < 600 or bm.h < 400);
+        try std.testing.expectEqual(@as(u32, 0), p.evictions);
+    }
+    try std.testing.expect(s.used() <= 12 * 360 * 240 * 4 + 12 * 16);
+}
+
+var test_lines: [8][512]u8 = undefined;
+var test_line_lens: [8]usize = @splat(0);
+var test_n_lines: usize = 0;
+fn testLog(_: ?*anyopaque, text: []const u8) void {
+    const k = test_n_lines % 8;
+    const n = @min(text.len, 512);
+    @memcpy(test_lines[k][0..n], text[0..n]);
+    test_line_lens[k] = n;
+    test_n_lines += 1;
+}
+fn testName(_: ?*anyopaque, i: usize, buf: []u8) []const u8 {
+    // A CDN's picture URL: long, with a query.
+    var w = std.Io.Writer.fixed(buf);
+    w.print("https://images.example.test/a/very/long/path/to/the/picture/{d}/", .{i}) catch {};
+    while (w.end < buf.len - 12) w.writeAll("x") catch break;
+    w.writeAll("?w=640&q=85") catch {};
+    return w.buffered();
+}
+
+test "picstore: a photograph in view lets go of one large picture, not of the icons one by one; long names fit the line" {
+    const region = try std.testing.allocator.alloc(u8, 4 << 20);
+    defer std.testing.allocator.free(region);
+    var pics: [203]Pic = undefined;
+    var s = Store.init(region, &pics);
+    s.log = testLog;
+    s.name = testName;
+    test_n_lines = 0;
+    // 200 inline svg icons of 4 KB and two photographs of 1200 KB,
+    // all seen on an earlier pass, now far from the view.
+    for (0..203) |_| _ = s.add(.svg).?;
+    s.begin();
+    for (0..202) |i| s.see(i, .{ 32, 32 }, false);
+    const icon = try filled(32 * 32 * 4, 1);
+    defer std.testing.allocator.free(icon);
+    const photo_px = try filled(600 * 512 * 4, 2);
+    defer std.testing.allocator.free(photo_px);
+    for (0..200) |i| try std.testing.expect(s.keepPixels(i, .{ .w = 32, .h = 32, .rgba = icon }, .{ 32, 32 }) != null);
+    s.pics[200].kind = .img;
+    s.pics[201].kind = .img;
+    try std.testing.expect(s.keepPixels(200, .{ .w = 600, .h = 512, .rgba = photo_px }, .{ 600, 512 }) != null);
+    try std.testing.expect(s.keepPixels(201, .{ .w = 600, .h = 512, .rgba = photo_px }, .{ 600, 512 }) != null);
+    // The view moves: a 720x480 photograph in view, 1350 KB, with about
+    // 800 KB free.
+    s.begin();
+    s.pics[202].kind = .img;
+    s.see(202, .{ 720, 480 }, true);
+    const big = try filled(720 * 480 * 4, 3);
+    defer std.testing.allocator.free(big);
+    try std.testing.expect(s.keepPixels(202, .{ .w = 720, .h = 480, .rgba = big }, .{ 720, 480 }) != null);
+    var icons_gone: usize = 0;
+    for (s.pics[0..200]) |p| icons_gone += p.evictions;
+    try std.testing.expectEqual(@as(usize, 0), icons_gone);
+    try std.testing.expectEqual(@as(u32, 1), s.pics[200].evictions + s.pics[201].evictions);
+    // Its line is whole: the names cut short in the middle.
+    try std.testing.expectEqual(@as(usize, 1), test_n_lines);
+    const line = test_lines[0][0..test_line_lens[0]];
+    try std.testing.expect(std.mem.startsWith(u8, line, "picture let go: https://images.example.test/"));
+    try std.testing.expect(std.mem.indexOf(u8, line, "\u{2026}") != null);
+    try std.testing.expect(std.mem.endsWith(u8, line, "of 4096 KB used)"));
+}
+
+test "picstore: a picture refused is not decoded again until the store could hold it" {
+    const region = try std.testing.allocator.alloc(u8, 1 << 20);
+    defer std.testing.allocator.free(region);
+    var pics: [3]Pic = undefined;
+    var s = Store.init(region, &pics);
+    for (0..3) |_| _ = s.add(.img).?;
+    const px = try filled(400 * 400 * 4, 5);
+    defer std.testing.allocator.free(px);
+    s.begin();
+    for (0..3) |i| s.see(i, .{ 400, 400 }, false);
+    try std.testing.expect(s.keepPixels(0, .{ .w = 400, .h = 400, .rgba = px }, .{ 400, 400 }) != null);
+    try std.testing.expect(s.keepPixels(1, .{ .w = 400, .h = 400, .rgba = px }, .{ 400, 400 }) == null);
+    // Laid out again, scrolled a little: the same pictures near, the
+    // store as full. Not wanted: the decode would be refused again.
+    s.begin();
+    for (0..3) |i| s.see(i, .{ 400, 400 }, false);
+    try std.testing.expect(!s.wanted(1));
+    // Picture 0 leaves the view's neighbourhood: its room could be had.
+    s.begin();
+    s.see(1, .{ 400, 400 }, false);
+    try std.testing.expect(s.wanted(1));
+    try std.testing.expect(s.keepPixels(1, .{ .w = 400, .h = 400, .rgba = px }, .{ 400, 400 }) != null);
+    try std.testing.expect(!s.wanted(1));
 }

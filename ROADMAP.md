@@ -2817,7 +2817,10 @@ not fix, each verified by reading:
   a fetch; left: a background is kept at its file's size (its tile size
   is the paint's to work out), a page knows at most 512 pictures and 64
   backgrounds, a picture let go and fetched again goes to the network
-  (no HTTP cache), and `webshot`'s page mode does not use the store. A
+  (no HTTP cache), and `webshot`'s page mode does not use the store. The
+  store could refuse a picture with half its bytes free (a free-list
+  heap's pieces) until 2026-12-17 (DESIGN, "The picture store cannot
+  fragment"). A
   closed shadow root's nodes still show in `composedPath()`; focus does
   not delegate into a shadow tree (`delegatesFocus` is recorded only);
   `::part`, `:host-context` across a closed root, manual slot assignment
