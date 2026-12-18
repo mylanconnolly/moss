@@ -23984,6 +23984,46 @@ root and the cache is what keeps the siblings cheap.
   a box no tree walk reaches still has a style a scan by index reads.
 - "By size" read as a property of the step; it was a heuristic (three
   quarters) that a page's pinned boxes alone could meet.
+### A second tab's page keeps the window's height (as built, 2026-12-17)
+
+On the board, maximized: one tab's page was `1920x902` at y 95; after
+New Tab the second tab's page and, switched back, the first's were
+`1920x472` at y 134, and the lower 430 px of the window were black. The
+browser's pages are one gap-less column of `page` leaves, every one
+`grow: true`, the hidden tabs' `visible: false`. The toolkit's column
+(`lib/ui/layout.zig`) shares its spare height among the children that
+grow by weight — and a hidden leaf, which takes no room whatever it is
+offered, still had its weight: two tabs, 863 px of room, 431 for each,
+and the shown page took the larger of its share and its leaf's `h`
+(520 less the strip's 48: 472). With one tab there was nothing to share
+with; a closed tab put it right.
+
+*As built.* `Engine.growOf`: a column child's share of the spare height
+is its `grow` weight unless, offered the column's whole offer, it takes
+no room at all — it then has none, in `column` and `edgeColumn` alike.
+The toolkit test lays out a strip, a column of a hidden and a shown
+page, and a status line, both ways round: the hidden leaf is offered
+nothing and the shown one the whole room. The browser drill maximizes
+the window, opens a tab, and requires the page to end where the single
+tab's did, for either tab, and to be as before once the tab is closed
+(without the fix: `1920x328`/`1280x273`, a failure).
+
+The page hears it. A hidden tab's page (the leaf resized to 0 by 0)
+keeps the size it had — no pixels, its layout, `innerHeight` and its
+observers' geometry unchanged — where it had been laid out again at
+1024x768 on every hide and at its real size on every show (a page that
+never had a size still takes 1024x768). A shown page whose size changed
+owes the window a `resize` at its next turn (`Page.resize_owed`, HTML's
+resize steps before the scroll steps; the first size a page is told is
+not a resize), and `innerWidth`/`innerHeight` are the size it is laid
+out at (they were set before the pixel buffer said its real size).
+
+*Lessons.*
+- "Takes no room" and "takes no share of the room" are one rule; a
+  container that knows only the first gives the hidden child's share to
+  nobody.
+- A drill that never maximizes cannot see a fault in shared spare
+  height: unmaximized, the leaf's own `h` hid it.
 
 ## Distribution: the fabric
 

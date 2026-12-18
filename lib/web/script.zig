@@ -1050,6 +1050,13 @@ pub const Page = struct {
     /// opportunity, however many steps the wheel took), and the
     /// elements of the page's document whose own offset moved.
     scroll_owed: bool = false,
+    /// The viewport's size changed since the page last heard it (HTML's
+    /// "run the resize steps": one `resize` at the window a rendering
+    /// opportunity, before the scroll steps).
+    resize_owed: bool = false,
+    /// The host has said the viewport's size (the first saying is not a
+    /// resize: the document never had another).
+    viewport_said: bool = false,
     scrolled_elements: std.ArrayList(NodeId) = .empty,
     /// When `scrollend` is due (page time): this long after the last
     /// `scroll`, the gesture is taken to be over; and at whom.
@@ -1827,6 +1834,8 @@ pub const Page = struct {
 
     /// The viewport size the window reports.
     pub fn setViewport(p: *Page, w: u32, h: u32) void {
+        if (p.viewport_said and (w != p.viewport_w or h != p.viewport_h)) p.resize_owed = true;
+        p.viewport_said = true;
         p.viewport_w = w;
         p.viewport_h = h;
         p.vm.defineValue(p.vm.global, "innerWidth", Value.fromInt(@intCast(w)), .hidden) catch {};
@@ -1858,6 +1867,19 @@ pub const Page = struct {
     /// How long after the last `scroll` a `scrollend` follows: a wheel's
     /// steps come tens of milliseconds apart, a gesture's end is a pause.
     const scrollend_after_ms: f64 = 150;
+
+    /// HTML's resize steps: a viewport whose size changed since the last
+    /// rendering opportunity owes the window one `resize` (2026-12-17: a
+    /// tab's page made smaller by the tab strip heard nothing).
+    fn runResizeSteps(p: *Page) bool {
+        if (!p.resize_owed) return false;
+        p.resize_owed = false;
+        p.switchTo(0);
+        _ = p.fireSimple(p.vm.global.asValue(), "resize", false, false);
+        p.runJobs();
+        p.resetDoc();
+        return true;
+    }
 
     /// CSSOM View's scroll steps, part of a rendering opportunity (the
     /// host's turn, `runDue`): the owed `scroll` events — at each moved
@@ -3493,7 +3515,8 @@ pub const Page = struct {
         const task_was = p.task;
         defer p.task = task_was;
         p.task = .script;
-        var ran = p.runScrollSteps(now_ms);
+        var ran = p.runResizeSteps();
+        ran = p.runScrollSteps(now_ms) or ran;
         // Scripts a script inserted, in order.
         while (p.pending_scripts.items.len > 0) {
             const item = p.pending_scripts.orderedRemove(0);
@@ -3578,7 +3601,7 @@ pub const Page = struct {
     /// When the next timer is due, or null with none pending.
     pub fn nextDue(p: *Page) ?f64 {
         if (p.pending_loads.items.len > 0 or p.pending_scripts.items.len > 0 or p.posted.items.len > 0) return p.now();
-        if (p.scroll_owed or p.scrolled_elements.items.len > 0) return p.now();
+        if (p.scroll_owed or p.resize_owed or p.scrolled_elements.items.len > 0) return p.now();
         var best: ?f64 = p.scrollend_at;
         for (p.timers.items) |t| if (best == null or t.when < best.?) {
             best = t.when;

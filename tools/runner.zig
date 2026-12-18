@@ -2895,6 +2895,7 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         if (!try waitLogN(log_path, "download d6 progress: ", progress + 1, "closing the tab stopped its download", spec, polls)) return false;
     }
     sleepMs(300);
+    if (!try browserTabsMaximized(spec, log_path, polls, &q)) return false;
     // The session's two network checkers (scripts/netcheck.msh), asking
     // the fixture beside each other and the Browser: each request read
     // as written and each answer its own. Until 2026-12-11 a session's
@@ -3383,6 +3384,62 @@ fn browserOfferIn(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, field:
 
 /// Press Save… on the second tab's offer and name the file in the
 /// Save dialog (the `n_dialog`th of the boot).
+/// The page's rect for tab `id` once it differs from `was` (or exists,
+/// with `was` null): the window lays its leaves out again on a render.
+fn browserNewPageRect(log_path: []const u8, id: []const u8, was: ?[4]u32) ?[4]u32 {
+    for (0..60) |_| {
+        if (pageRect(readLog(log_path), id)) |r| {
+            if (was == null or !std.mem.eql(u32, &r, &was.?)) return r;
+        }
+        sleepMs(250);
+    }
+    return null;
+}
+
+/// Two tabs in a maximized window (2026-12-17, the Pi): the second tab's
+/// page was laid out at 1920x472 under the tab strip and the lower half
+/// of the window was left black, because the hidden tab's page leaf took
+/// half the room. Maximized, the page runs to the window's bottom; with
+/// the strip shown it is as tall as before less the strip, for either
+/// tab; with the second tab closed it is as before.
+fn browserTabsMaximized(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bool {
+    const before = pageRect(readLog(log_path), "t1") orelse return sfail(spec, log_path, "find the first page's rect");
+    const max_dot = parseDot(readLog(log_path), "max=") orelse return sfail(spec, log_path, "find the browser's maximize dot");
+    const maxed = countOccurrences(readLog(log_path), "[browser] gui: maximized");
+    if (!clickScanout(q, max_dot[0], max_dot[1])) return sfail(spec, log_path, "click the browser's maximize dot");
+    if (!try waitLogN(log_path, "[browser] gui: maximized", maxed + 1, "the browser did not maximize", spec, polls)) return false;
+    const one = browserNewPageRect(log_path, "t1", before) orelse return sfail(spec, log_path, "the maximized window did not lay its page out again");
+    sleepMs(500);
+    const newtab = widgetCenter(readLog(log_path), "newtab") orelse return sfail(spec, log_path, "find New Tab in the maximized window");
+    if (!clickScanout(q, newtab[0], newtab[1])) return sfail(spec, log_path, "click New Tab in the maximized window");
+    const two = browserNewPageRect(log_path, "t3", null) orelse return sfail(spec, log_path, "the third tab's page was never laid out");
+    var b: [200]u8 = undefined;
+    if (two[1] <= one[1] or two[1] + two[3] != one[1] + one[3] or two[2] != one[2]) {
+        reportFailure(spec.name, std.fmt.bufPrint(&b, "with two tabs the page is {d}x{d} at y={d}; alone it was {d}x{d} at y={d}: it should end where that one did", .{ two[2], two[3], two[1], one[2], one[3], one[1] }) catch "two tabs: the page's size", log_path);
+        return false;
+    }
+    sleepMs(500);
+    const first = tabCenter(readLog(log_path), "tabs", 0) orelse return sfail(spec, log_path, "find the first tab");
+    if (!clickScanout(q, first[0], first[1])) return sfail(spec, log_path, "click the first tab");
+    const back = browserNewPageRect(log_path, "t1", one) orelse return sfail(spec, log_path, "the first tab's page was not laid out under the strip");
+    if (!std.mem.eql(u32, &back, &two)) {
+        reportFailure(spec.name, std.fmt.bufPrint(&b, "switched back, the first tab's page is {d}x{d} at y={d}; the second's was {d}x{d} at y={d}", .{ back[2], back[3], back[1], two[2], two[3], two[1] }) catch "switched back: the page's size", log_path);
+        return false;
+    }
+    sleepMs(500);
+    const close = tabClose(readLog(log_path), "tabs", 1) orelse return sfail(spec, log_path, "find the third tab's close glyph");
+    if (!clickScanout(q, close[0], close[1])) return sfail(spec, log_path, "click the third tab's close glyph");
+    if (!try waitLogN(log_path, "page t3: reaped", 1, "closing the third tab did not reap its page", spec, polls)) return false;
+    const alone = browserNewPageRect(log_path, "t1", back) orelse return sfail(spec, log_path, "the page was not laid out again with one tab");
+    if (!std.mem.eql(u32, &alone, &one)) {
+        reportFailure(spec.name, std.fmt.bufPrint(&b, "one tab again, the page is {d}x{d} at y={d}; it was {d}x{d} at y={d}", .{ alone[2], alone[3], alone[1], one[2], one[3], one[1] }) catch "one tab again: the page's size", log_path);
+        return false;
+    }
+    std.debug.print("[note] {s}: maximized, one tab {d}x{d}, two tabs {d}x{d} for either\n", .{ spec.name, one[2], one[3], two[2], two[3] });
+    sleepMs(300);
+    return true;
+}
+
 fn browserSaveOffer(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, name: []const u8, n_dialog: usize) !bool {
     const save = widgetCenter(readLog(log_path), "save-ot2") orelse return sfail(spec, log_path, "find the offer's Save button");
     if (!clickScanout(q, save[0], save[1])) return sfail(spec, log_path, "click Save on the offer");

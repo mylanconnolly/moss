@@ -148,17 +148,17 @@ pub fn Engine(comptime Tree: type) type {
             // their natural height.
             var fixed: usize = g * (children.len -| 1);
             var grow_total: usize = 0;
+            const offer = avail_h -| 2 * inset;
             for (children) |child| {
-                const weight = t.grow(child);
+                const weight = growOf(t, child, width, offer);
                 if (weight == 0) fixed += layout(t, child, 0, 0, width, 0, false).h else grow_total += weight;
             }
-            const offer = avail_h -| 2 * inset;
             const spare = if (grow_total > 0 and offer > fixed) offer - fixed else 0;
             var height: usize = 0;
             var before: usize = 0;
             for (children, 0..) |child, i| {
                 if (i > 0) height += g;
-                const weight = t.grow(child);
+                const weight = growOf(t, child, width, offer);
                 const share = if (weight == 0) 0 else flow.trackWidth(spare, grow_total, before, weight);
                 height += layout(t, child, 0, 0, width, share, false).h;
                 before += weight;
@@ -178,7 +178,7 @@ pub fn Engine(comptime Tree: type) type {
                 before = 0;
                 for (children, 0..) |child, i| {
                     if (i > 0) yy += g;
-                    const weight = t.grow(child);
+                    const weight = growOf(t, child, width, offer);
                     const share = if (weight == 0) 0 else flow.trackWidth(spare, grow_total, before, weight);
                     const dx = switch (t.alignOf(child)) {
                         .start => 0,
@@ -189,6 +189,18 @@ pub fn Engine(comptime Tree: type) type {
                 }
             }
             return .{ .w = avail_w, .h = total };
+        }
+
+        /// A column child's share of the spare height: its `grow` weight,
+        /// unless, offered the column's whole offer, it takes no room at
+        /// all — a hidden tab's page leaf. Such a child had its share all
+        /// the same, and the page shown beside it got half the room
+        /// (2026-12-17: two tabs, a 1920x902 page laid out 1920x472 and
+        /// the window's lower half left black).
+        fn growOf(t: *Tree, child: Node, w: usize, offer: usize) usize {
+            const weight = t.grow(child);
+            if (weight == 0 or offer == 0) return weight;
+            return if (layout(t, child, 0, 0, w, offer, false).h == 0) 0 else weight;
         }
 
         /// The edge a column keeps around what does not bleed (0: none;
@@ -230,7 +242,7 @@ pub fn Engine(comptime Tree: type) type {
                 const b = bleedOf(t, child);
                 const w = if (b) |bi| avail_w -| 2 * bi else inner;
                 if (b) |bi| fixed += 2 * bi;
-                const weight = t.grow(child);
+                const weight = growOf(t, child, w, avail_h);
                 if (weight == 0) fixed += layout(t, child, 0, 0, w, 0, false).h else grow_total += weight;
             }
             if (children.len > 0 and bleedOf(t, children[children.len - 1]) == null) fixed += e;
@@ -246,7 +258,7 @@ pub fn Engine(comptime Tree: type) type {
                 const pad = b orelse 0;
                 const cx = if (b != null) x + pad else x + e;
                 const w = if (b) |bi| avail_w -| 2 * bi else inner;
-                const weight = t.grow(child);
+                const weight = growOf(t, child, w, avail_h);
                 const share = if (weight == 0) 0 else flow.trackWidth(spare, grow_total, before, weight);
                 before += weight;
                 const h = if (do_paint) blk: {
@@ -415,11 +427,15 @@ const TestNode = struct {
     left_w: usize = 0,
     edge: usize = 0,
     bleed: ?usize = null,
+    /// Takes no room whatever it is offered (a hidden tab's page).
+    hidden: bool = false,
 };
 const Paint = struct { node: *const TestNode, x: usize, y: usize, w: usize };
 const TestTree = struct {
     pub const Node = *const TestNode;
     paints: [32]Paint = undefined,
+    /// The height each painted leaf was offered.
+    offers: [32]usize = undefined,
     n: usize = 0,
     sections: [8][4]usize = undefined,
     nsections: usize = 0,
@@ -474,11 +490,14 @@ const TestTree = struct {
         return n.left_w;
     }
     fn leafMeasure(_: *TestTree, n: Node, avail_w: usize, avail_h: usize) Size {
+        if (n.hidden) return .{};
         return .{ .w = @min(n.w, avail_w), .h = if (n.grow > 0) @max(n.h, avail_h) else n.h };
     }
     fn leafPaint(t: *TestTree, n: Node, x: usize, y: usize, avail_w: usize, avail_h: usize) Size {
         t.paints[t.n] = .{ .node = n, .x = x, .y = y, .w = avail_w };
+        t.offers[t.n] = avail_h;
         t.n += 1;
+        if (n.hidden) return .{};
         return .{ .w = @min(n.w, avail_w), .h = if (n.grow > 0) @max(n.h, avail_h) else n.h };
     }
     fn childPaint(t: *TestTree, n: Node, x: usize, y: usize, avail_w: usize, avail_h: usize) Size {
@@ -776,4 +795,37 @@ test "an edge column insets its ordinary children and lets the bleeding ones run
     var v = TestTree{};
     _ = E.paint(&v, &plain, 0, 0, 600, 0);
     try std.testing.expectEqual(Paint{ .node = &status, .x = 0, .y = 38, .w = 600 }, v.paints[1]);
+}
+
+test "a growing child that takes no room has no share: a hidden tab's page leaves the shown one the whole column" {
+    // The browser's pages: one gap-less column of page leaves, each
+    // growing, every one but the shown tab's hidden; above it the tab
+    // strip, below it the status line (the window's root column).
+    const strip = TestNode{ .w = 600, .h = 39 };
+    const shown = TestNode{ .w = 600, .h = 472, .grow = 1 };
+    const hidden = TestNode{ .w = 600, .h = 472, .grow = 1, .hidden = true };
+    const pages = TestNode{ .kind = .column, .grow = 1, .bleed = 0, .children = &.{ &hidden, &shown } };
+    const status = TestNode{ .w = 600, .h = 20, .bleed = 4 };
+    const root = TestNode{ .kind = .column, .gap = 8, .edge = 24, .children = &.{ &strip, &pages, &status } };
+    var t = TestTree{};
+    _ = E.paint(&t, &root, 0, 0, 600, 1100);
+    // strip at 24 (39 tall), its edge of 24 below, the pages column, the
+    // status line with its 4 above and below: 1100 - (24+39+24) - 28.
+    const room: usize = 1100 - (24 + 39 + 24) - (4 + 20 + 4);
+    try std.testing.expectEqual(@as(usize, 0), t.offers[1]); // the hidden page: offered nothing
+    try std.testing.expectEqual(&shown, t.paints[2].node);
+    try std.testing.expectEqual(room, t.offers[2]);
+    try std.testing.expectEqual(@as(usize, 24 + 39 + 24), t.paints[2].y);
+    try std.testing.expectEqual(@as(usize, 24 + 39 + 24 + room + 4), t.paints[3].y);
+    // The other tab shown: the same room, whichever leaf it is.
+    const shown2 = TestNode{ .w = 600, .h = 472, .grow = 1 };
+    const hidden2 = TestNode{ .w = 600, .h = 472, .grow = 1, .hidden = true };
+    const pages2 = TestNode{ .kind = .column, .grow = 1, .bleed = 0, .children = &.{ &shown2, &hidden2 } };
+    const root2 = TestNode{ .kind = .column, .gap = 8, .edge = 24, .children = &.{ &strip, &pages2, &status } };
+    var u = TestTree{};
+    _ = E.paint(&u, &root2, 0, 0, 600, 1100);
+    try std.testing.expectEqual(room, u.offers[1]);
+    try std.testing.expectEqual(@as(usize, 0), u.offers[2]);
+    // Measure and paint agree.
+    try std.testing.expectEqual(Size{ .w = 600, .h = 1100 }, E.measure(&u, &root2, 600, 1100));
 }

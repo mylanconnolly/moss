@@ -2780,31 +2780,42 @@ fn resize(w: u64, h: u64) void {
         has_back = false;
     }
     front = 0;
-    vw = @intCast(w);
-    vh = @intCast(h);
-    if (scripts_up) scripts.setViewport(@intCast(vw), @intCast(vh));
-    if (w > 0 and h > 0) {
-        const p = callCap(.attach_pixels);
-        switch (p.rep) {
-            .pixels => |pp| if (p.cap != 0) {
-                const pm = usys.shmMap(p.cap);
-                _ = usys.capDrop(p.cap);
-                if (pm.err == .ok and pp.w * pp.h * 4 <= pm.data[1] * 4096) {
-                    px = @ptrFromInt(pm.data[0]);
-                    has_pixels = true;
-                    vw = @intCast(pp.w);
-                    vh = @intCast(pp.h);
-                    attachBack();
-                }
-            },
-            else => if (p.cap != 0) {
-                _ = usys.capDrop(p.cap);
-            },
-        }
-    } else {
+    // Hidden (a tab not shown): no pixels, and the page keeps the size it
+    // had — its layout, `innerHeight` and its observers' geometry stay
+    // what they were, and nothing is laid out for a size nobody sees.
+    // (It had been laid out again at 1024x768 on every hide, and again
+    // at its real size on every show: two whole layouts a tab switch.)
+    // A page that never had a size lays out at 1024x768 until it is shown.
+    if (w == 0 or h == 0) {
+        if (vw > 0 and vh > 0) return;
         vw = 1024;
         vh = 768;
+        if (scripts_up) scripts.setViewport(@intCast(vw), @intCast(vh));
+        relayout(false);
+        return;
     }
+    vw = @intCast(w);
+    vh = @intCast(h);
+    const p = callCap(.attach_pixels);
+    switch (p.rep) {
+        .pixels => |pp| if (p.cap != 0) {
+            const pm = usys.shmMap(p.cap);
+            _ = usys.capDrop(p.cap);
+            if (pm.err == .ok and pp.w * pp.h * 4 <= pm.data[1] * 4096) {
+                px = @ptrFromInt(pm.data[0]);
+                has_pixels = true;
+                vw = @intCast(pp.w);
+                vh = @intCast(pp.h);
+                attachBack();
+            }
+        },
+        else => if (p.cap != 0) {
+            _ = usys.capDrop(p.cap);
+        },
+    }
+    // The script hears the size it is laid out at (and a change owes the
+    // window a `resize` at the page's next turn).
+    if (scripts_up) scripts.setViewport(@intCast(vw), @intCast(vh));
     relayout(false);
 }
 

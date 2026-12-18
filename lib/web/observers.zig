@@ -1090,3 +1090,30 @@ test "observers: a scroll container's own scroll is its event, not the document'
     try h.run("console.log(log.join(', '))");
     try std.testing.expectEqualStrings("box 60 false, end\n", try h.take());
 }
+
+test "observers: a viewport made smaller owes the window one resize, and innerHeight is the new height" {
+    // A browser's second tab: the strip takes 39 px from the page.
+    const h = try Harness.open(
+        \\<body><script>
+        \\  var log = [];
+        \\  window.addEventListener('resize', function () { log.push(innerWidth + 'x' + innerHeight); });
+        \\</script>
+    );
+    defer h.close();
+    _ = h.page.runDue(h.page.now());
+    // The first size the page was told is not a resize.
+    try h.run("console.log(log.length, innerHeight)");
+    try std.testing.expectEqualStrings("0 300\n", try h.take());
+    h.page.setViewport(400, 261);
+    h.page.setViewport(400, 261);
+    try std.testing.expect(h.page.nextDue() != null);
+    _ = h.page.runDue(h.page.now());
+    _ = h.page.runDue(h.page.now());
+    try h.run("console.log(log.join(', '))");
+    try std.testing.expectEqualStrings("400x261\n", try h.take());
+    // The same size again owes nothing.
+    h.page.setViewport(400, 261);
+    _ = h.page.runDue(h.page.now());
+    try h.run("console.log(log.length)");
+    try std.testing.expectEqualStrings("1\n", try h.take());
+}
