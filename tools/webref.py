@@ -202,6 +202,15 @@ def find_chrome():
     sys.exit("webref: no Chrome found (set WEBREF_CHROME)")
 
 
+def family_aliases():
+    """moss's alias table (lib/web/families.zig, read from the source so
+    there is one table): Arial is Arimo, and the rest, as fontconfig's."""
+    src = open(os.path.join(ROOT, "lib/web/families.zig")).read()
+    pairs = re.findall(r'\.name = "([^"]+)", \.family = \.(\w+)', src)
+    return "".join('<alias binding="same"><family>%s</family><accept><family>%s</family></accept></alias>\n'
+                   % (n, f.capitalize()) for n, f in pairs if n.lower() != f)
+
+
 def fontconfig(out):
     """A fontconfig that knows moss's system faces and nothing else."""
     fd = os.path.join(out, "fonts")
@@ -229,8 +238,9 @@ def fontconfig(out):
         fp.write('<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\n<fontconfig>\n'
                  "<dir>%s</dir>\n<cachedir>%s</cachedir>\n" % (fd, os.path.join(out, "fc-cache")) +
                  "".join("<alias><family>%s</family><prefer>%s</prefer></alias>\n" % (g, fams(f)) for g, f in (
-                     ("sans-serif", "IBM Plex Sans"), ("serif", "IBM Plex Sans"), ("system-ui", "IBM Plex Sans"),
+                     ("sans-serif", "IBM Plex Sans"), ("serif", "Tinos"), ("system-ui", "IBM Plex Sans"),
                      ("monospace", "IBM Plex Mono"))) +
+                 family_aliases() +
                  '<match target="pattern"><edit name="family" mode="append_last"><string>IBM Plex Sans</string></edit></match>\n' +
                  nastaliq +
                  '<match target="pattern"><edit name="family" mode="append_last"><string>IBM Plex Sans Arabic</string></edit></match>\n'
@@ -387,6 +397,7 @@ def run_moss(a, out):
             env["WEBSHOT_CLICKS"] = str(a.clicks)
         else:
             print("webref: moss clicks only an #id; no click on the engine's side")
+    env["WEBSHOT_CACHE"] = os.path.abspath(a.cache)
     cmd = NETNS + ["zig", "build", "webshot", "--", a.url, os.path.join(out, "moss.ppm"), str(w), str(a.max_h)]
     with open(os.path.join(out, "webshot.log"), "w") as log:
         r = subprocess.run(cmd, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)

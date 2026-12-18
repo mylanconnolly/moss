@@ -1002,7 +1002,9 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   a day of "no reference browser to compare against" was a day of
   guessing with one installed). Do not judge a rendering by eye: run
   `tools/webref URL --size W×H [--dark] [--click '#id' [--clicks N]]
-  [--same-fonts]` on a page webshot has cached. It renders the page in
+  [--same-fonts] [--cache DIR]` on a page webshot has cached (`--cache`
+  names another cache, for a local fixture: webshot reads it through
+  `WEBSHOT_CACHE`). It renders the page in
   both engines offline (both run under `unshare --user --net`, a
   namespace with no interface; Chrome's every request is answered from
   `zig-out/webshot-cache` over `--remote-debugging-pipe` or refused,
