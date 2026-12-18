@@ -4226,7 +4226,12 @@ fn replacedSize(l: *const Layout, id: BoxId, cb_w: f64) [2]f64 {
     // A percentage height is of the containing block's, when that is
     // definite (CSS 2.1 §10.5); else it behaves as auto. A picture in a
     // 540 px slide at `height: 100%` took its natural ratio's 933.
-    const pct_base: ?f64 = if (b.isPositioned()) null else if (b.parent) |p| definiteContentH(l, p) else null;
+    // An absolutely positioned one's is its containing block's padding
+    // box, laid out by the time it is (`layoutAbsolute` runs last).
+    const pct_base: ?f64 = if (b.isPositioned()) blk: {
+        const cbb = l.get(containingBlockFor(l, id));
+        break :blk if (cbb.kind == .root) l.viewport_h else @max(0, cbb.h - cbb.border[0] - cbb.border[2]);
+    } else if (b.parent) |p| definiteContentH(l, p) else null;
     var h: ?f64 = switch (st.height) {
         .px => |x| x,
         .percent, .calc => if (pct_base) |ph| resolveLA(st.height, ph) else null,
@@ -6976,7 +6981,10 @@ test "layout: a replaced element's percentage height and max-height are of its c
     const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0'>" ++
         "<div style='display:flex;height:40px;width:300px'><img id=a width=300 height=400 style='width:100%;height:100%'></div>" ++
         "<div style='height:60px;width:300px'><img id=b width=300 height=400 style='width:30px;height:50%'><img id=c width=300 height=400 style='max-height:50%'></div>" ++
-        "<div style='width:300px'><img id=d width=30 height=40 style='height:50%'></div></body>", 400);
+        "<div style='width:300px'><img id=d width=30 height=40 style='height:50%'></div>" ++
+        "<div style='position:relative;height:80px;width:300px;border-top:5px solid'><p style='margin:0;height:10px'><img id=e width=300 height=400 style='position:absolute;top:0;left:0;width:100%;height:100%'></p></div></body>", 400);
+    // Absolutely positioned: of its containing block, not its parent.
+    try std.testing.expectEqual(@as(f64, 80), boxOf(l, l.doc, "#e").h);
     try std.testing.expectEqual(@as(f64, 40), boxOf(l, l.doc, "#a").h);
     try std.testing.expectEqual(@as(f64, 30), boxOf(l, l.doc, "#b").h);
     // A max-height in percent caps it (the width is the attribute's).
