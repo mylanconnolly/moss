@@ -69,8 +69,11 @@ pub const noticetime = @import("noticetime.zig");
 pub const hub = @import("hub.zig");
 /// A browser download's pure parts (text parts, names, sentences).
 pub const download = @import("download.zig");
+/// Lists of known-bad sites: formats, compiled files, the lookup.
+pub const sitelist = @import("sitelist.zig");
 
 test {
+    _ = sitelist;
     _ = script;
     _ = shape;
     _ = download;

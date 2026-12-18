@@ -57,6 +57,105 @@ pub fn main(init: std.process.Init) !void {
 
     try primitives();
     try coreBench();
+    try sitelistBench();
+}
+
+/// The known-bad-site lists (lib/sitelist.zig, the `sitecheck` service):
+/// two million synthetic names compiled from text as the service does it,
+/// then looked up — by interpolation search (what the service uses), by
+/// binary search, and behind a one-cache-line Bloom filter, to say
+/// whether the filter earns its memory.
+fn sitelistBench() !void {
+    const sl = mosslib.sitelist;
+    const n: usize = 2_000_000;
+    const a = std.heap.page_allocator;
+    const text = try a.alloc(u8, n * 14);
+    defer a.free(text);
+    for (0..n) |i| _ = std.fmt.bufPrint(text[i * 14 ..][0..14], "s{d:0>7}.test\n", .{i}) catch unreachable;
+    const room = try a.alloc(u64, n);
+    defer a.free(room);
+    var key: sl.Key = undefined;
+    for (&key, 0..) |*k, i| k.* = @intCast(i * 7 + 3);
+    timer.reset();
+    var c = sl.Compiler.init(.domains, key, room);
+    var off: usize = 0;
+    while (off < text.len) : (off += 16 << 10) c.feed(text[off..@min(text.len, off + (16 << 10))]);
+    const count = c.finish();
+    const compile_ns = timer.read();
+    const arr = room[0..count];
+    std.debug.print("\n== site lists: {d} entries ({d} MB of text) ==\n", .{ count, text.len / meg });
+    std.debug.print("compile (parse+hash+sort)  {d} ms; file {d} bytes; RAM {d} bytes ({d} a entry)\n", .{ compile_ns / 1_000_000, sl.header_size + count * 8, count * 8, 8 });
+
+    // Questions: hosts three labels deep, half on the list (by their
+    // registrable part), half not.
+    const q = 1_000_000;
+    var prng = std.Random.DefaultPrng.init(99);
+    const r = prng.random();
+    var hits: usize = 0;
+    timer.reset();
+    for (0..q) |i| {
+        var hb: [64]u8 = undefined;
+        const id = r.uintLessThan(usize, n * 2);
+        const h = std.fmt.bufPrint(&hb, "a.b.s{d:0>7}.{s}", .{ id % n, if (i % 2 == 0) "test" else "fake" }) catch unreachable;
+        var t: sl.Target = .{ .host = "", .path = null };
+        _ = t.parse(h);
+        hits += @intFromBool(sl.listed(&t, .suffix, &key, arr));
+    }
+    const full_ns = timer.read();
+    std.debug.print("check (3 keys a host, hash+search)  {d} ns a question ({d} of {d} listed)\n", .{ full_ns / q, hits, q });
+
+    // The search alone, pre-hashed keys, half present.
+    const keys = try a.alloc(u64, q);
+    defer a.free(keys);
+    for (keys, 0..) |*k, i| k.* = if (i % 2 == 0) arr[r.uintLessThan(usize, count)] else r.int(u64);
+    var found: usize = 0;
+    timer.reset();
+    for (keys) |k| found += @intFromBool(sl.contains(arr, k));
+    const interp_ns = timer.read();
+    timer.reset();
+    for (keys) |k| found += @intFromBool(sl.containsBinary(arr, k));
+    const bin_ns = timer.read();
+    std.debug.print("search one key: interpolation {d} ns, binary {d} ns ({d})\n", .{ interp_ns / q, bin_ns / q, found });
+
+    // A blocked Bloom filter (512-bit blocks, 8 bits an entry, 6 probes
+    // in one block) in front of the search, for the keys not present.
+    const blocks = count * 8 / 512 + 1;
+    const bloom = try a.alloc([8]u64, blocks);
+    defer a.free(bloom);
+    @memset(bloom, @splat(0));
+    for (arr) |h| {
+        const b = &bloom[(h >> 32) % blocks];
+        var x = h;
+        for (0..6) |_| {
+            const bit: u9 = @truncate(x);
+            b[bit >> 6] |= @as(u64, 1) << @as(u6, @truncate(bit));
+            x = (x >> 9) | (x << 55);
+        }
+    }
+    var maybe: usize = 0;
+    timer.reset();
+    for (keys, 0..) |k, i| {
+        if (i % 2 == 0) continue;
+        const b = &bloom[(k >> 32) % blocks];
+        var x = k;
+        var all = true;
+        for (0..6) |_| {
+            const bit: u9 = @truncate(x);
+            if (b[bit >> 6] & (@as(u64, 1) << @as(u6, @truncate(bit))) == 0) all = false;
+            x = (x >> 9) | (x << 55);
+        }
+        if (all) maybe += @intFromBool(sl.contains(arr, k));
+    }
+    const bloom_ns = timer.read();
+    timer.reset();
+    for (keys, 0..) |k, i| {
+        if (i % 2 == 0) continue;
+        maybe += @intFromBool(sl.contains(arr, k));
+    }
+    const plain_ns = timer.read();
+    std.debug.print("absent keys: Bloom then search {d} ns, search alone {d} ns; the filter costs {d} bytes ({d})\n", .{ bloom_ns * 2 / q, plain_ns * 2 / q, blocks * 64, maybe });
+    // A false hit: a key equal to one of the n hashes by chance.
+    std.debug.print("a 64-bit hash's chance of a false hit: n/2^64 a key: {e} at 2M, {e} at 5M\n", .{ @as(f64, 2e6) / 18446744073709551616.0, @as(f64, 5e6) / 18446744073709551616.0 });
 }
 
 fn primitives() !void {
