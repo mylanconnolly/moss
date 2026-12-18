@@ -24623,10 +24623,12 @@ default and BYOB readers, byte streams, `tee`, `pipeTo`, `pipeThrough`,
 async iteration and `ReadableStream.from`; `WritableStream` and its
 writer; `TransformStream`; both queuing strategies; `TextEncoderStream`
 and `TextDecoderStream` (a UTF-8 sequence split across chunks is held
-over); `CompressionStream` and `DecompressionStream` over std's flate
-(the inflate the PNG and WOFF decoders use), through a native that takes
-the whole input and gives the whole output (`__flate`; not incremental:
-the transform gathers its chunks and answers at `flush`). Internal state
+over); `DecompressionStream` over std's inflate (the one the PNG and WOFF
+decoders use), through a native that takes the whole input and gives
+the whole output (`__flate`; not incremental: the transform gathers its
+chunks and answers at `flush`). `CompressionStream` is not built: std's
+deflater is 80 KB of code, and the page image is at its stage's edge
+(below). Internal state
 is in WeakMaps under the specification's slot names; nothing shows on an
 instance. Promises the specification marks handled are, so the page's
 unhandled-rejection log hears no stream internals. Not built: transferring
@@ -24786,7 +24788,8 @@ with its progress events. The window's single objects have their
 interfaces (`location instanceof Location`). User Timing is real: marks
 and measures are entries `getEntries*` read, delivered to a
 `PerformanceObserver` of their type as a task. `crypto.subtle.digest` is
-std's SHA-1/256/384/512 (`__digest`); SubtleCrypto's other methods reject
+std's SHA-1 and SHA-256 (`__digest`; SHA-384/512's 64-bit core is 10 KB
+the image has no room for); SubtleCrypto's other methods reject
 with NotSupportedError. `matchMedia` evaluates against the viewport with
 the style engine's media queries, every time `matches` is read. And
 `Intl` is a third chunk (`script_lazy.zig`, installed on the first read
@@ -24796,7 +24799,6 @@ grouping, fraction and significant digits, compact notation, sign
 display, `formatToParts`), PluralRules (CLDR en's cardinal and ordinal
 rules), DateTimeFormat (en-US's patterns, the options and the four
 styles, in UTC), Collator (sensitivity and `numeric`), ListFormat,
-Segmenter (graphemes by code point), DisplayNames (the code), Locale,
 and `Number`'s and `Date`'s `toLocale…` through them — English
 whatever the locale.
 
@@ -24806,9 +24808,9 @@ how likely a mainstream site needs one):
 | | names |
 |---|---|
 | present and real before | AbortController, AbortSignal (+timeout, any), queueMicrotask, TextEncoder/TextDecoder, URLSearchParams, FormData, Headers/Request/Response, Blob/File, MessageChannel, CustomEvent, EventTarget, DOMParser, XMLSerializer, DOMRect/DOMMatrix/DOMPoint (2D), CSSStyleSheet (constructable, replaceSync), MutationObserver, IntersectionObserver, ResizeObserver, requestIdleCallback, crypto.getRandomValues/randomUUID, WeakRef/FinalizationRegistry, Symbol.asyncIterator, Array at/findLast/toSorted, Object.groupBy, Promise.withResolvers/allSettled/any, String replaceAll/at, Error cause |
-| built now | ReadableStream and the Streams Standard, TextEncoderStream/TextDecoderStream, CompressionStream/DecompressionStream, Attr/NamedNodeMap, structuredClone (real), ErrorEvent, PromiseRejectionEvent, PointerEvent and the other event interfaces, FileReader, Location/History/Performance/Navigator/Screen/Crypto as interfaces, performance.mark/measure/getEntriesByType and PerformanceObserver, crypto.subtle.digest, matchMedia (real), CSS.supports (real), CSS.escape (CSSOM's), Intl NumberFormat/PluralRules/DateTimeFormat/Collator/ListFormat/Segmenter (English), Error stack, console.* |
+| built now | ReadableStream and the Streams Standard, TextEncoderStream/TextDecoderStream, DecompressionStream, Attr/NamedNodeMap, structuredClone (real), ErrorEvent, PromiseRejectionEvent, PointerEvent and the other event interfaces, FileReader, Location/History/Performance/Navigator/Screen/Crypto as interfaces, performance.mark/measure/getEntriesByType and PerformanceObserver, crypto.subtle.digest (SHA-1, SHA-256), matchMedia (real), CSS.supports (real), CSS.escape (CSSOM's), Intl NumberFormat/PluralRules/DateTimeFormat/Collator/ListFormat (English), Error stack, console.* |
 | stand-ins kept | BroadcastChannel (delivers nothing: one page, one context), Worker/SharedWorker (never start; workers are their own arc), WebSocket (fails at once), Notification (denied), navigator.clipboard (rejects NotAllowedError, as a page without permission does), navigator.locks (grants at once), navigator.sendBeacon (answers true, sends nothing) |
-| absent, by likelihood a site needs it | (1) `indexedDB`: storage; a site that needs it fails at open. (2) `navigator.serviceWorker`: absent is what a browser without it says; pages feature-test it. (3) `window.navigation` (the Navigation API): Chrome only; routers test for it. (4) `trustedTypes`: absent is the non-Chrome answer. (5) `crypto.subtle` beyond digest (keys, signing). (6) `navigator.userAgentData`: Chrome only. (7) `caches` (Cache Storage). (8) `ElementInternals`/`attachInternals` (form-associated elements). (9) `cookieStore`. (10) `Intl` beyond English; DOMMatrix in 3D. |
+| absent, by likelihood a site needs it | (1) `indexedDB`: storage; a site that needs it fails at open. (2) `navigator.serviceWorker`: absent is what a browser without it says; pages feature-test it. (3) `window.navigation` (the Navigation API): Chrome only; routers test for it. (4) `trustedTypes`: absent is the non-Chrome answer. (5) `crypto.subtle` beyond digest (keys, signing). (6) `navigator.userAgentData`: Chrome only. (7) `caches` (Cache Storage). (8) `ElementInternals`/`attachInternals` (form-associated elements). (9) `cookieStore`. (10) `Intl` beyond English and `Intl.Segmenter`/`DisplayNames`/`Locale`; `CompressionStream`; SHA-384/512; DOMMatrix in 3D. |
 
 ### Saying what failed when the page swallows it (as built, 2026-12-17)
 
@@ -24925,6 +24927,20 @@ inside the call. A fetch's response is now delivered as a task of its
 own, as the network's is, and a signal aborted before then rejects
 with its reason. Why the feed's next page does not load on the board is
 not answered by any of these; the log on the board will say.
+
+*The page image at its stage's edge.* After the rebase onto the
+incremental restyle and the picture store, the x86_64 browser drill
+failed: `page host: the image is larger than the program stage`. A
+host stages a program's flat image in `loader.Stage.default_pages`
+(1,280 pages, 5 MB) before spawning it; x86_64's page image had been
+5,011 KB, and this round's 258 KB (the chunks' sources, the natives,
+std's deflater for CompressionStream and its 64-bit SHA core) took it
+over. The chunks and the prelude are now carried minified (comment
+lines and indentation dropped at compile time, `lazy.minified`: 36 KB),
+the deflater, SHA-384/512 and Intl's Segmenter, DisplayNames and Locale
+are out, and the image is 5,237,912 bytes — 5 KB under the stage. The
+next addition to the page must raise the stage (the loader's comment
+records each time it has: 768, 1,024, 1,280 pages); ROADMAP says so.
 
 ## Distribution: the fabric
 

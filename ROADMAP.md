@@ -2747,13 +2747,22 @@ not fix, each verified by reading:
     requests a page made with status and timing, and the DOM as a tree:
     a window of the browser, reaching the page over the channel the
     host already has, never a second way into the page domain.
+- **The page image is 5 KB under its stage (2026-12-18; DESIGN, "What
+  the log said on Reddit's host loop").** x86_64's page image is
+  5,237,912 bytes against `loader.Stage.default_pages`' 5 MB (1,280
+  pages): the next growth of the page domain fails every page on
+  x86_64 with "the image is larger than the program stage". Raise the
+  stage (every host that stages a program pays it in the shm account),
+  or carry the chunks' JavaScript compressed and inflate on first use.
 - **What the Streams Standard left (2026-12-17; DESIGN, "Streams,
   attribute nodes").** WPT's `streams/` and `compression/` directories
   are not in the fetched tree, so there is no floor: add them to
   `tools/fetch-wpt.sh testharness` and set one. A fetched body arrives
   whole and its stream gives one chunk (the page's channel carries a
   resource at a time); a stream as a *request* body is refused;
-  compression is whole-input, answered at `flush`; streams do not
+  decompression is whole-input, answered at `flush`, and
+  `CompressionStream` is not built (the deflater would not fit the page
+  image); streams do not
   transfer through `postMessage`. A Blob holds text, so a Blob of bytes
   that are not UTF-8 is lossy; `FormData` is sent url-encoded, not
   multipart.
@@ -2766,8 +2775,10 @@ not fix, each verified by reading:
   `trustedTypes`; (5) `crypto.subtle` beyond `digest` (keys, signing,
   ciphers); (6) `navigator.userAgentData`; (7) Cache Storage (`caches`);
   (8) `ElementInternals`/`attachInternals` and form-associated custom
-  elements; (9) `cookieStore`; (10) `Intl` beyond English, `DOMMatrix`
-  in 3D. Stand-ins kept that a site could notice: `BroadcastChannel`
+  elements; (9) `cookieStore`; (10) `Intl` beyond English (and its
+  Segmenter, DisplayNames, Locale), `CompressionStream`, SHA-384/512,
+  `DOMMatrix` in 3D (the three middle ones left out for the page image's
+  room, below). Stand-ins kept that a site could notice: `BroadcastChannel`
   delivers nothing, `Worker` never starts (workers are an arc of their
   own), `WebSocket` fails at once, `navigator.sendBeacon` sends nothing,
   `navigator.locks` grants at once, a MediaQueryList never fires

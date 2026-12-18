@@ -61,9 +61,8 @@ pub const source =
     \\  ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString'].forEach(function (k) { lazyOverride(2, Date.prototype, k); });
     \\  // The Streams Standard (chunk 0), and the compression streams over
     \\  // std's flate (`__flate`), which the chunk defines when it finds these.
-    \\  def(g, '__inflate', function (u8, f) { return __u8(__flate(u8, f, false)); });
-    \\  def(g, '__deflate', function (u8, f) { return __u8(__flate(u8, f, true)); });
-    \\  lazyGlobal(0, ['ReadableStream', 'ReadableStreamDefaultReader', 'ReadableStreamDefaultController', 'ReadableStreamBYOBReader', 'ReadableByteStreamController', 'ReadableStreamBYOBRequest', 'WritableStream', 'WritableStreamDefaultWriter', 'WritableStreamDefaultController', 'TransformStream', 'TransformStreamDefaultController', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'TextEncoderStream', 'TextDecoderStream', 'CompressionStream', 'DecompressionStream']);
+    \\  def(g, '__inflate', function (u8, f) { return __u8(__flate(u8, f)); });
+    \\  lazyGlobal(0, ['ReadableStream', 'ReadableStreamDefaultReader', 'ReadableStreamDefaultController', 'ReadableStreamBYOBReader', 'ReadableByteStreamController', 'ReadableStreamBYOBRequest', 'WritableStream', 'WritableStreamDefaultWriter', 'WritableStreamDefaultController', 'TransformStream', 'TransformStreamDefaultController', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'TextEncoderStream', 'TextDecoderStream', 'DecompressionStream']);
     \\  // performance: a monotonic clock from the page's start.
     \\  if (miss('performance')) {
     \\    var t0 = __perfNow();

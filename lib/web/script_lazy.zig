@@ -13,10 +13,39 @@ pub const Chunk = enum(u8) { streams = 0, attrs = 1, intl = 2 };
 
 pub fn source(c: Chunk) []const u8 {
     return switch (c) {
-        .streams => @import("script_streams.zig").source,
-        .attrs => attrs_source,
-        .intl => intl_source,
+        .streams => comptime minified(@import("script_streams.zig").source),
+        .attrs => comptime minified(attrs_source),
+        .intl => comptime minified(intl_source),
     };
+}
+
+/// A JavaScript source as the page image carries it: its comment lines
+/// and indentation dropped at compile time (they are a sixth of the
+/// text, and every byte of the image is a byte of each page's budget).
+/// Only whole lines that start with `//` go, so a `//` inside a string
+/// or a regular expression is never touched; the sources keep no
+/// multi-line template literals, whose indentation would be content.
+pub fn minified(comptime src: []const u8) []const u8 {
+    comptime {
+        @setEvalBranchQuota(50_000_000);
+        var out: [src.len]u8 = undefined;
+        var n: usize = 0;
+        var it = std.mem.splitScalar(u8, src, '\n');
+        while (it.next()) |line| {
+            const t = std.mem.trimStart(u8, line, " ");
+            if (t.len == 0 or std.mem.startsWith(u8, t, "//")) continue;
+            @memcpy(out[n..][0..t.len], t);
+            n += t.len;
+            out[n] = '\n';
+            n += 1;
+        }
+        const final: [n]u8 = out[0..n].*;
+        return &final;
+    }
+}
+
+test "a minified source drops comment lines and indentation, nothing else" {
+    try std.testing.expectEqualStrings("var a = '// kept';\nf(1); // trailing kept\n", comptime minified("  // gone\n    var a = '// kept';\n\n  f(1); // trailing kept\n"));
 }
 
 /// Attribute nodes (DOM §4.9.2 NamedNodeMap, §4.9.2 Attr): the element
@@ -177,8 +206,8 @@ pub const attrs_source =
 ;
 
 /// Intl (ECMA-402) in English: NumberFormat, PluralRules, DateTimeFormat,
-/// Collator, ListFormat, Segmenter, DisplayNames, Locale and
-/// RelativeTimeFormat, and the language's toLocaleString methods through
+/// Collator, ListFormat and RelativeTimeFormat (Segmenter, DisplayNames
+/// and Locale are not built: the page image has no room to spare), and the language's toLocaleString methods through
 /// them. Installed on the first read of `Intl` or of a toLocale method.
 pub const intl_source =
     \\(function (g) {
@@ -381,32 +410,6 @@ pub const intl_source =
     \\  def(LF.prototype, 'formatToParts', function formatToParts(l) { return lfParts(this.__r, l); });
     \\  def(LF.prototype, 'resolvedOptions', function resolvedOptions() { return Object.assign({}, this.__r); });
     \\  def(LF, 'supportedLocalesOf', function () { return ['en-US']; });
-    \\  // ---- Segmenter (§18): graphemes by code point (clusters are not
-    \\  // joined), words and sentences by English punctuation.
-    \\  var Seg = function Segmenter(locales, options) {
-    \\    mustNew(this, Seg, 'Segmenter');
-    \\    var o = options === undefined ? {} : Object(options);
-    \\    def(this, '__r', { locale: locale(locales), granularity: opt(o, 'granularity', ['grapheme', 'word', 'sentence'], 'grapheme') });
-    \\  };
-    \\  def(Seg.prototype, 'segment', function segment(input) {
-    \\    input = String(input); var gr = this.__r.granularity, segs = [], i = 0;
-    \\    var re = gr === 'grapheme' ? /[\s\S]/gu : gr === 'word' ? /[\p{L}\p{N}_'’]+|\s+|[\s\S]/gu : /[^.!?]+[.!?]*\s*|[\s\S]/gu;
-    \\    var m; while ((m = re.exec(input))) { var s = { segment: m[0], index: m.index, input: input }; if (gr === 'word') s.isWordLike = /[\p{L}\p{N}]/u.test(m[0]); segs.push(s); }
-    \\    var res = { containing: function (k) { k = k === undefined ? 0 : Number(k); for (var j = 0; j < segs.length; j++) if (k >= segs[j].index && k < segs[j].index + segs[j].segment.length) return segs[j]; return undefined; } };
-    \\    res[Symbol.iterator] = function () { return segs[Symbol.iterator](); };
-    \\    return res;
-    \\  });
-    \\  def(Seg.prototype, 'resolvedOptions', function resolvedOptions() { return Object.assign({}, this.__r); });
-    \\  def(Seg, 'supportedLocalesOf', function () { return ['en-US']; });
-    \\  // ---- DisplayNames (§12): the code itself (no names are carried).
-    \\  var DN = function DisplayNames(locales, options) { mustNew(this, DN, 'DisplayNames'); var o = options === undefined ? {} : Object(options); if (o.type === undefined) throw new TypeError('Required option type is missing'); def(this, '__r', { locale: locale(locales), type: String(o.type), style: opt(o, 'style', ['narrow', 'short', 'long'], 'long'), fallback: opt(o, 'fallback', ['code', 'none'], 'code') }); };
-    \\  def(DN.prototype, 'of', function of(code) { return this.__r.fallback === 'none' ? undefined : String(code); });
-    \\  def(DN.prototype, 'resolvedOptions', function resolvedOptions() { return Object.assign({}, this.__r); });
-    \\  // ---- Locale (§14): the tag's parts.
-    \\  var Loc = function Locale(tag, options) { mustNew(this, Loc, 'Locale'); var p = String(tag).split(/[-_]/); def(this, '__t', String(tag)); this.language = p[0].toLowerCase(); this.region = p.find(function (x, i) { return i && /^[A-Za-z]{2}$|^\d{3}$/.test(x); }); if (this.region) this.region = this.region.toUpperCase(); this.baseName = this.language + (this.region ? '-' + this.region : ''); };
-    \\  def(Loc.prototype, 'toString', function toString() { return this.baseName; });
-    \\  def(Loc.prototype, 'maximize', function maximize() { return this; });
-    \\  def(Loc.prototype, 'minimize', function minimize() { return this; });
     \\  // ---- RelativeTimeFormat (§17 in ECMA-402 2024): CLDR en's forms.
     \\  var long = { second: ['second', 'seconds'], minute: ['minute', 'minutes'], hour: ['hour', 'hours'], day: ['day', 'days'], week: ['week', 'weeks'], month: ['month', 'months'], quarter: ['quarter', 'quarters'], year: ['year', 'years'] };
     \\  var short = { second: ['sec.', 'sec.'], minute: ['min.', 'min.'], hour: ['hr.', 'hr.'], day: ['day', 'days'], week: ['wk.', 'wk.'], month: ['mo.', 'mo.'], quarter: ['qtr.', 'qtrs.'], year: ['yr.', 'yr.'] };
@@ -436,7 +439,7 @@ pub const intl_source =
     \\  def(RTF.prototype, 'resolvedOptions', function resolvedOptions() { return { locale: 'en', style: this.__o.style, numeric: this.__o.numeric, numberingSystem: 'latn' }; });
     \\  def(RTF, 'supportedLocalesOf', function () { return ['en']; });
     \\  var Intl = {};
-    \\  [NF, PR, DTF, Coll, LF, Seg, DN, Loc, RTF].forEach(function (C) { def(Intl, C.name, C); Object.defineProperty(C.prototype, Symbol.toStringTag, { value: 'Intl.' + C.name, configurable: true }); });
+    \\  [NF, PR, DTF, Coll, LF, RTF].forEach(function (C) { def(Intl, C.name, C); Object.defineProperty(C.prototype, Symbol.toStringTag, { value: 'Intl.' + C.name, configurable: true }); });
     \\  def(Intl, 'getCanonicalLocales', function getCanonicalLocales(l) { return [].concat(l === undefined ? [] : l).map(String); });
     \\  def(Intl, 'supportedValuesOf', function supportedValuesOf(k) { return { calendar: ['gregory'], collation: ['default'], currency: Object.keys(symbols).sort(), numberingSystem: ['latn'], timeZone: ['UTC'], unit: [] }[k] || []; });
     \\  Object.defineProperty(Intl, Symbol.toStringTag, { value: 'Intl', configurable: true });

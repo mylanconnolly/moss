@@ -1876,7 +1876,7 @@ pub const Page = struct {
         _ = try vm.defineNative(g, "__u8", 1, u8Native);
         _ = try vm.defineNative(g, "__digest", 2, digestNative);
         _ = try vm.defineNative(g, "__mediaMatches", 1, mediaMatchesNative);
-        p.runSource(@import("script_prelude.zig").source, "the web APIs prelude");
+        p.runSource(comptime lazy.minified(@import("script_prelude.zig").source), "the web APIs prelude");
         if (frame_owner == null) p.stamp(3);
         if (frame_owner == null) p.scripts_run = 0; // the page's own count starts at its scripts
         try p.installDomException();
@@ -8557,8 +8557,10 @@ fn mediaMatchesNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Va
     return Value.fromBool(q.matches(.{ .width = @floatFromInt(p.viewport_w), .height = @floatFromInt(p.viewport_h) }));
 }
 
-/// `crypto.subtle.digest`'s hash (WebCrypto §14.3.5): SHA-1 and the
-/// SHA-2 family, std's, the whole input at once; a byte string out.
+/// `crypto.subtle.digest`'s hash (WebCrypto §14.3.5): SHA-1 and SHA-256,
+/// std's, the whole input at once; a byte string out. SHA-384 and
+/// SHA-512 are NotSupportedError: their 64-bit core is 10 KB of code the
+/// page image (5 MB of stage) has no room for.
 fn digestNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     var sc = Scratch.init(vm);
     defer sc.deinit();
@@ -8572,12 +8574,6 @@ fn digestNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     } else if (std.mem.eql(u8, name, "SHA-256")) blk: {
         sha.sha2.Sha256.hash(data, out[0..32], .{});
         break :blk 32;
-    } else if (std.mem.eql(u8, name, "SHA-384")) blk: {
-        sha.sha2.Sha384.hash(data, out[0..48], .{});
-        break :blk 48;
-    } else if (std.mem.eql(u8, name, "SHA-512")) blk: {
-        sha.sha2.Sha512.hash(data, out[0..64], .{});
-        break :blk 64;
     } else return throwDom(vm, .NotSupportedError, "Algorithm: Unrecognized name");
     return Value.fromCell((try vm.strings.fromLatin1(out[0..n])).cell());
 }
@@ -10792,39 +10788,29 @@ fn flateContainer(vm: *Vm, v: Value) Error!std.compress.flate.Container {
     return vm.throwTypeError("Unsupported compression format: must be gzip, deflate or deflate-raw");
 }
 
-/// The compression streams' natives (Compression §5): the whole input
-/// in, the whole output out as a byte string (`__flate(bytes, format,
-/// compress)`; the prelude makes it a Uint8Array). std's flate, the
-/// inflate the page's PNG and WOFF decoders already use. A page's
-/// output is bounded at 16 MB, the most a fetched body can be.
+/// DecompressionStream's native (Compression §5): the whole input in, the
+/// whole output out as a byte string (`__flate(bytes, format)`; the
+/// prelude makes it a Uint8Array) — std's inflate, the one the page's
+/// PNG and WOFF decoders already carry. Compressing is not built: the
+/// deflater is 80 KB of code the page image has no room for (its stage
+/// is 5 MB), so CompressionStream is absent. Output is bounded at 16 MB,
+/// the most a fetched body can be.
 fn flateNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     const flate = std.compress.flate;
     const input = try viewBytes(vm, arg(args, 0));
     const container = try flateContainer(vm, arg(args, 1));
-    const compress = vm.toBoolean(arg(args, 2));
     const a = vm.meta;
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
     const limit: usize = 16 << 20;
-    if (compress) {
-        const window = try a.alloc(u8, flate.max_window_len);
-        defer a.free(window);
-        const c = try a.create(flate.Compress);
-        defer a.destroy(c);
-        out.ensureUnusedCapacity(64) catch return error.OutOfMemory;
-        c.* = flate.Compress.init(&out.writer, window, container, .default) catch return error.OutOfMemory;
-        c.writer.writeAll(input) catch return error.OutOfMemory;
-        c.finish() catch return error.OutOfMemory;
-    } else {
-        const window = try a.alloc(u8, flate.max_window_len);
-        defer a.free(window);
-        var in: std.Io.Reader = .fixed(input);
-        var dc = flate.Decompress.init(&in, container, window);
-        _ = dc.reader.streamRemaining(&out.writer) catch |e| switch (e) {
-            error.WriteFailed => return error.OutOfMemory,
-            error.ReadFailed => return vm.throwTypeError("The compressed data was not valid"),
-        };
-    }
+    const window = try a.alloc(u8, flate.max_window_len);
+    defer a.free(window);
+    var in: std.Io.Reader = .fixed(input);
+    var dc = flate.Decompress.init(&in, container, window);
+    _ = dc.reader.streamRemaining(&out.writer) catch |e| switch (e) {
+        error.WriteFailed => return error.OutOfMemory,
+        error.ReadFailed => return vm.throwTypeError("The compressed data was not valid"),
+    };
     if (out.written().len > limit) return vm.throwRangeError("decompressed data too large");
     return Value.fromCell((try vm.strings.fromLatin1(out.written())).cell());
 }
@@ -10889,8 +10875,8 @@ fn watchedMiss(vm: *Vm, o: *Object, name: *js.vm.String) void {
     const who: []const u8 = if (o == vm.global) "window" else if (p.navigator_obj != null and o == p.navigator_obj.?) "navigator" else if (o.class == .dom) blk: {
         const s = o.internal(Slot);
         break :blk if (s.kind == slot_node and s.id == dom.document_id) "document" else if (s.kind == slot_node) "an element" else "a platform object";
-    } else for (p.protosOf().*, 0..) |pr, k| {
-        if (pr == o) break interfaceProtoName(k);
+    } else for (p.protosOf().*) |pr| {
+        if (pr == o) break "an interface's prototype";
     } else return;
     var nb: [128]u8 = undefined;
     const n = js.builtins.utf8Clip(vm, name, &nb);
@@ -10911,10 +10897,6 @@ fn watchedMiss(vm: *Vm, o: *Object, name: *js.vm.String) void {
     p.logf(.log, "caught: missing: {s}.{s} is a web API this engine lacks (read as undefined){s}", .{ who, n, site });
 }
 
-fn interfaceProtoName(k: usize) []const u8 {
-    inline for (interfaces, 0..) |iface, i| if (i == k) return iface.name ++ ".prototype";
-    return "a prototype";
-}
 
 /// `__attrs(el)`: whether `el` is an HTML element in an HTML document
 /// (attribute names are matched lowercased there), then five entries per
@@ -14202,7 +14184,7 @@ test "script: streams come in on first touch and carry the platform's bodies" {
         \\<body><script>
         \\  var o = [];
         \\  var log = function () { o.push(Array.prototype.join.call(arguments, ':')); };
-        \\  log('types', typeof ReadableStream, typeof WritableStream, typeof TransformStream, typeof TextDecoderStream, typeof CompressionStream, typeof Attr);
+        \\  log('types', typeof ReadableStream, typeof WritableStream, typeof TransformStream, typeof TextDecoderStream, typeof DecompressionStream, typeof Attr);
         \\  var chunks = ['a', 'b'];
         \\  var rs = new ReadableStream({ start: function (c) { chunks.forEach(function (x) { c.enqueue(x); }); c.close(); } });
         \\  (async function () {
@@ -14220,9 +14202,10 @@ test "script: streams come in on first touch and carry the platform's bodies" {
         \\    log('blob', await new Response(new Blob(['in a blob']).stream()).text());
         \\    var ts = new ReadableStream({ start: function (c) { var b = new TextEncoder().encode('\u20ac!'); c.enqueue(b.subarray(0, 2)); c.enqueue(b.subarray(2)); c.close(); } }).pipeThrough(new TextDecoderStream());
         \\    var parts = []; for await (var p of ts) parts.push(p); log('decoded', parts.join('|'));
-        \\    var packed = await new Response(new Blob(['hello hello hello']).stream().pipeThrough(new CompressionStream('gzip'))).bytes();
+        \\    var packed = new Uint8Array([31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 203, 72, 205, 201, 201, 87, 200, 64, 144, 0, 128, 136, 249, 229, 17, 0, 0, 0]);
         \\    var back = await new Response(new Response(packed).body.pipeThrough(new DecompressionStream('gzip'))).text();
-        \\    log('gzip', packed[0], packed[1], back);
+        \\    var raw = await new Response(new Response(new Uint8Array([203, 72, 205, 201, 201, 87, 200, 64, 144, 0])).body.pipeThrough(new DecompressionStream('deflate-raw'))).text();
+        \\    log('gzip', typeof CompressionStream, back, raw);
         \\    try { await new Response(new Response(new Uint8Array([1, 2, 3])).body.pipeThrough(new DecompressionStream('deflate'))).text(); } catch (e) { log('corrupt', e.name); }
         \\    var rq = new Request('/post', { method: 'POST', body: 'a=1' });
         \\    log('request', rq.url, rq.method, await rq.text(), rq.bodyUsed);
@@ -14233,7 +14216,7 @@ test "script: streams come in on first touch and carry the platform's bodies" {
         \\  })().catch(function (e) { console.log('failed', e, o.join(' ')); });
         \\</script></body>
     ,
-        "log:types:function:function:function:function:function:function iter:ab fetched:true:false:application/json:false read:true,8:true again:TypeError json:7:8 made:h\u{e9}llo bytes:3:12 blob:in a blob decoded:\u{20ac}! gzip:31:139:hello hello hello corrupt:TypeError request:http://example.test:8080/post:POST:a=1:true aborted:AbortError timeout:false\n",
+        "log:types:function:function:function:function:function:function iter:ab fetched:true:false:application/json:false read:true,8:true again:TypeError json:7:8 made:h\u{e9}llo bytes:3:12 blob:in a blob decoded:\u{20ac}! gzip:undefined:hello hello hello:hello hello hello corrupt:TypeError request:http://example.test:8080/post:POST:a=1:true aborted:AbortError timeout:false\n",
     );
 }
 
@@ -14304,7 +14287,7 @@ test "script: the globals a framework bundle expects are there and work" {
     // in `absent_ok`; anything else missing fails the test with its name.
     try expectPageLog(
         \\<body><script>
-        \\  var need = ['AbortController', 'AbortSignal', 'AggregateError', 'Attr', 'Blob', 'BroadcastChannel', 'ByteLengthQueuingStrategy', 'CSS', 'CSSStyleSheet', 'CompressionStream', 'CountQueuingStrategy', 'CustomEvent', 'DOMException', 'DOMMatrix', 'DOMParser', 'DOMPoint', 'DOMRect', 'DecompressionStream', 'Document', 'DocumentFragment', 'Element', 'ErrorEvent', 'Event', 'EventTarget', 'File', 'FileReader', 'FinalizationRegistry', 'FocusEvent', 'FormData', 'HTMLElement', 'Headers', 'History', 'Image', 'InputEvent', 'IntersectionObserver', 'IntersectionObserverEntry', 'Intl', 'KeyboardEvent', 'Location', 'MessageChannel', 'MessageEvent', 'MouseEvent', 'MutationObserver', 'NamedNodeMap', 'Node', 'NodeFilter', 'Notification', 'Performance', 'PerformanceObserver', 'PointerEvent', 'PromiseRejectionEvent', 'Range', 'ReadableStream', 'Request', 'ResizeObserver', 'Response', 'ShadowRoot', 'Text', 'TextDecoder', 'TextDecoderStream', 'TextEncoder', 'TextEncoderStream', 'TransformStream', 'URL', 'URLSearchParams', 'WeakRef', 'WebSocket', 'Worker', 'WritableStream', 'XMLHttpRequest', 'XMLSerializer', 'atob', 'btoa', 'cancelAnimationFrame', 'cancelIdleCallback', 'clearInterval', 'clearTimeout', 'crypto', 'customElements', 'fetch', 'getComputedStyle', 'matchMedia', 'performance', 'queueMicrotask', 'reportError', 'requestAnimationFrame', 'requestIdleCallback', 'setInterval', 'setTimeout', 'structuredClone', 'visualViewport'];
+        \\  var need = ['AbortController', 'AbortSignal', 'AggregateError', 'Attr', 'Blob', 'BroadcastChannel', 'ByteLengthQueuingStrategy', 'CSS', 'CSSStyleSheet', 'CountQueuingStrategy', 'CustomEvent', 'DOMException', 'DOMMatrix', 'DOMParser', 'DOMPoint', 'DOMRect', 'DecompressionStream', 'Document', 'DocumentFragment', 'Element', 'ErrorEvent', 'Event', 'EventTarget', 'File', 'FileReader', 'FinalizationRegistry', 'FocusEvent', 'FormData', 'HTMLElement', 'Headers', 'History', 'Image', 'InputEvent', 'IntersectionObserver', 'IntersectionObserverEntry', 'Intl', 'KeyboardEvent', 'Location', 'MessageChannel', 'MessageEvent', 'MouseEvent', 'MutationObserver', 'NamedNodeMap', 'Node', 'NodeFilter', 'Notification', 'Performance', 'PerformanceObserver', 'PointerEvent', 'PromiseRejectionEvent', 'Range', 'ReadableStream', 'Request', 'ResizeObserver', 'Response', 'ShadowRoot', 'Text', 'TextDecoder', 'TextDecoderStream', 'TextEncoder', 'TextEncoderStream', 'TransformStream', 'URL', 'URLSearchParams', 'WeakRef', 'WebSocket', 'Worker', 'WritableStream', 'XMLHttpRequest', 'XMLSerializer', 'atob', 'btoa', 'cancelAnimationFrame', 'cancelIdleCallback', 'clearInterval', 'clearTimeout', 'crypto', 'customElements', 'fetch', 'getComputedStyle', 'matchMedia', 'performance', 'queueMicrotask', 'reportError', 'requestAnimationFrame', 'requestIdleCallback', 'setInterval', 'setTimeout', 'structuredClone', 'visualViewport'];
         \\  var missing = need.filter(function (n) { return typeof window[n] === 'undefined'; });
         \\  var o = ['missing:' + missing.join(',')];
         \\  var check = function (name, f) { try { var r = f(); o.push(name + ':' + r); } catch (e) { o.push(name + ':threw ' + e.name + ' ' + e.message); } };
