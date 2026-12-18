@@ -1071,7 +1071,14 @@ fn sysNotifyWait(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
 
 fn sysShmCreate(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     const npages = frame.arg(0);
-    if (npages == 0 or npages > ipc.shm_max_pages) return errno(.bad_arg);
+    if (npages > ipc.shm_max_pages) {
+        // Said, since the refusal surfaces far away: a window's taller
+        // page buffer was refused here in silence and the page was
+        // black (the Pi, 2026-12-18).
+        log.info("shm: refused {d} pages for {s}: one buffer may be {d} pages at most", .{ npages, d.name, ipc.shm_max_pages });
+        return errno(.bad_arg);
+    }
+    if (npages == 0) return errno(.bad_arg);
     const s = ipc.createShmBy(@intCast(npages), d.name) orelse return errno(.no_space);
     const h = d.captable.?.insert(.shm, @intFromPtr(s)) orelse {
         ipc.unrefShm(s);

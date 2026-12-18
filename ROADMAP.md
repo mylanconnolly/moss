@@ -2714,6 +2714,16 @@ not fix, each verified by reading:
   Settings or msh lets an administrator set it for an existing user.
   Owed: that control (Settings' Users pane and a command), per user,
   for memory and processor both.
+- **One shared buffer may be 8.8 MB at most (`ipc.shm_max_pages`, 2,250
+  pages).** Every shm object carries a page array of that size in the
+  kernel's static table, so the bound is paid for 384 times over and
+  cannot simply be raised: a 4K display's surface (31.6 MB) and a
+  maximized page's taller tile at 1920 wide (11.1 MB, refused in
+  silence on the Pi, 2026-12-18: a black page) do not fit. The refusal
+  is logged now and the Web app sizes its tile under the bound. Owed,
+  and a decision: a leaner shape for a shared buffer's pages (a run
+  list or a table allocated with the object, charged to the buffer's
+  account) so the bound can be the machine's, not the table's.
 - **Shared memory is charged to one account for the whole machine.**
   `ipc.shm_account` (a quarter of the machine's memory since 2026-12-18,
   128 MB before and on small machines) is the only bound on shared
