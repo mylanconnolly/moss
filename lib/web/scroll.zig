@@ -465,6 +465,9 @@ pub const Result = struct {
     rects: usize = 0,
     /// Pixels a pinned box kept from the shown frame.
     kept: usize = 0,
+    /// Pixels moved from the shown frame (the rows that stay, less what
+    /// was painted over them): what a scroll step did not paint.
+    moved: usize = 0,
 };
 
 /// Paint the viewport whole at `y`.
@@ -481,8 +484,8 @@ fn paintWholeFor(l: *const Layout, f: Frame, y: f64, opts: paint.Options, why: W
     return r;
 }
 
-const max_rects = 16;
-const max_keeps = 4;
+const max_rects = 32;
+const max_keeps = 8;
 /// A rect of viewport pixels, [x0, x1) × [y0, y1).
 const Rect = struct {
     x0: usize,
@@ -558,7 +561,7 @@ const Rects = struct {
 
     fn put(rs: *Rects, r: Rect) bool {
         if (rs.n == max_rects) {
-            rs.join();
+            rs.joinBy(true);
             if (rs.n == max_rects) return false;
         }
         rs.items[rs.n] = r;
@@ -568,8 +571,12 @@ const Rects = struct {
 
     /// Join rects whose hull costs little more than the two (each rect
     /// is a walk of the layout, which costs more than a few pixels) and
-    /// does not reach into a kept rect.
-    fn join(rs: *Rects) void {
+    /// does not reach into a kept rect. `loose` (the list is full, or a
+    /// damage paint's): up to a quarter more and 32 rows; else a scroll
+    /// step's, whose walks the inks cut short: 4 rows more at most — the
+    /// loose join made Reddit's band, header and pinned columns one rect
+    /// that painted a 500 px step's moved rows over again (2026-12-18).
+    fn joinBy(rs: *Rects, loose: bool) void {
         var changed = true;
         while (changed) {
             changed = false;
@@ -582,7 +589,8 @@ const Rects = struct {
                     for (rs.keeps) |c| if (u.meets(c)) {
                         into_keep = true;
                     };
-                    if (!into_keep and u.area() <= (rs.items[i].area() + rs.items[j].area()) * 5 / 4 + 32 * rs.w) {
+                    const cost = if (loose) (rs.items[i].area() + rs.items[j].area()) * 5 / 4 + 32 * rs.w else rs.items[i].area() + rs.items[j].area() + 4 * rs.w;
+                    if (!into_keep and u.area() <= cost) {
                         rs.items[i] = u;
                         rs.items[j] = rs.items[rs.n - 1];
                         rs.n -= 1;
@@ -597,6 +605,50 @@ const Rects = struct {
         var t: usize = 0;
         for (rs.items[0..rs.n]) |r| t += r.area();
         return t;
+    }
+};
+
+/// What is left of a rect once others are cut out of it: at most 16
+/// pieces (what does not fit is dropped, and painted).
+const Pieces = struct {
+    items: [16]Rect = undefined,
+    n: usize = 0,
+
+    fn put(p: *Pieces, r: Rect) void {
+        if (r.empty() or p.n == p.items.len) return;
+        p.items[p.n] = r;
+        p.n += 1;
+    }
+
+    /// Each piece less `c`: what is above, below, left and right of it.
+    fn cut(p: *Pieces, c: Rect) void {
+        if (c.empty()) return;
+        var out: Pieces = .{};
+        for (p.items[0..p.n]) |r| {
+            if (!r.meets(c)) {
+                out.put(r);
+                continue;
+            }
+            const y0 = @max(r.y0, c.y0);
+            const y1 = @min(r.y1, c.y1);
+            out.put(.{ .x0 = r.x0, .y0 = r.y0, .x1 = r.x1, .y1 = y0 });
+            out.put(.{ .x0 = r.x0, .y0 = y1, .x1 = r.x1, .y1 = r.y1 });
+            out.put(.{ .x0 = r.x0, .y0 = y0, .x1 = @max(r.x0, @min(r.x1, c.x0)), .y1 = y1 });
+            out.put(.{ .x0 = @min(r.x1, @max(r.x0, c.x1)), .y0 = y0, .x1 = r.x1, .y1 = y1 });
+        }
+        p.* = out;
+    }
+
+    fn takeLargest(p: *Pieces) ?Rect {
+        if (p.n == 0) return null;
+        var best: usize = 0;
+        for (p.items[1..p.n], 1..) |r, i| if (r.area() > p.items[best].area()) {
+            best = i;
+        };
+        const r = p.items[best];
+        p.items[best] = p.items[p.n - 1];
+        p.n -= 1;
+        return r;
     }
 };
 
@@ -654,25 +706,28 @@ pub fn scrollTo(l: *const Layout, pins: *const Pins, f: Frame, old_y: f64, new_y
     const still = still_buf[0..n_still];
     for (still, 0..) |*s, i| {
         const k = s.keep orelse continue;
-        var ok = !k.empty() and opts.focus == null and n_keeps < max_keeps;
+        s.keep = null;
+        if (k.empty() or opts.focus != null) continue;
+        // What may not be kept of it is cut out of it, and the rest kept
+        // (a fixed header over a sticky column cost the column its keep,
+        // and Reddit's steps painted 70-100% of the view, 2026-12-17): a
+        // highlight where it was or is, a fixed box's ink over a sticky
+        // one, the rects another sticky box moves through.
+        var pieces: Pieces = .{};
+        pieces.put(k);
         for (opts.highlights) |hl| {
-            for ([_]f64{ old_y, new_y }) |y| if (Rect.out(f.w, f.h, hl.x, hl.y - y, hl.x + hl.w, hl.y - y + hl.h).meets(k)) {
-                ok = false;
-            };
+            for ([_]f64{ old_y, new_y }) |y| pieces.cut(Rect.out(f.w, f.h, hl.x, hl.y - y, hl.x + hl.w, hl.y - y + hl.h));
         }
-        if (i >= n_fixed) for (still[0..n_fixed]) |fx| if (fx.ink.meets(k)) {
-            ok = false;
-        };
-        // Moving rects (another sticky box) cross it: not kept.
-        for (rs.items[0..rs.n]) |r| if (r.meets(k)) {
-            ok = false;
-        };
-        if (!ok) {
-            s.keep = null;
-            continue;
+        if (i >= n_fixed) for (still[0..n_fixed]) |fx| pieces.cut(fx.ink);
+        for (rs.items[0..rs.n]) |r| pieces.cut(r);
+        // The largest pieces, while there is room; a sliver is painted.
+        while (n_keeps < max_keeps) {
+            const big = pieces.takeLargest() orelse break;
+            if (big.area() < 16 * f.w / 8) break;
+            keeps_buf[n_keeps] = big;
+            n_keeps += 1;
+            s.keep = big;
         }
-        keeps_buf[n_keeps] = k;
-        n_keeps += 1;
     }
     const keeps = keeps_buf[0..n_keeps];
     // The moving rects were added before any keep was known; none of
@@ -692,10 +747,14 @@ pub fn scrollTo(l: *const Layout, pins: *const Pins, f: Frame, old_y: f64, new_y
         if (!rs.addLess(carried, 0)) return paintWholeFor(l, f, new_y, opts, .rects);
         if (!rs.addLess(a, 0)) return paintWholeFor(l, f, new_y, opts, .rects);
     }
-    rs.join();
+    rs.joinBy(false);
     const painted = rs.area();
-    // Most of the viewport anyway: one walk beats several.
-    if (painted * 4 >= f.w * f.h * 3) return paintWholeFor(l, f, new_y, opts, .most);
+    // All of it: one walk, no copy. Short of that the rows that stay are
+    // moved, not painted: a 500 px step in a 902 px view keeps its 402
+    // rows (it was painted whole as "most" from three quarters, which
+    // every step over Reddit's fixed header and sticky columns came to,
+    // 2026-12-17).
+    if (painted >= f.w * f.h) return paintWholeFor(l, f, new_y, opts, .most);
     // The rows that stay, from the shown frame (overlapping when it is
     // the same buffer: the direction of the copy matters), around the
     // kept rects; those are copied as they are.
@@ -731,7 +790,7 @@ pub fn scrollTo(l: *const Layout, pins: *const Pins, f: Frame, old_y: f64, new_y
         canvas.fillRect(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, f.ground);
         try paint.paintWith(l, &canvas, new_y, opts);
     }
-    return .{ .pixels = painted, .rects = rs.n, .kept = kept };
+    return .{ .pixels = painted, .rects = rs.n, .kept = kept, .moved = (f.w * f.h) -| painted -| kept };
 }
 
 /// Show `l` at `y` where `f.src` shows the same document at the same
@@ -745,7 +804,7 @@ pub fn paintRects(l: *const Layout, f: Frame, y: f64, rects: []const damage.Rect
     var rs: Rects = .{ .w = f.w, .h = f.h };
     // Three pixels round each: the focus ring stands two outside its box.
     for (rects) |r| if (!rs.add(@max(0, r.x0 - 3), r.y0 - y - 3, @min(wf, r.x1 + 3), r.y1 - y + 3)) return paintWholeFor(l, f, y, opts, .rects);
-    rs.join();
+    rs.joinBy(true);
     // Nothing of it on the screen: `dst` is left as it is (the caller
     // shows `src` still).
     if (rs.n == 0) return .{};
@@ -872,6 +931,34 @@ test "scroll: banded steps over fixed and sticky boxes equal whole paints" {
     const steps = [_]f64{ 7, 13, 1, 40, 25, 60, 3, 90, 119, 33, -5, -48, -1, -100, -20, -77, -200, 300, -64 };
     try expectScrollsLikeWhole(long_page, &steps, false);
     try expectScrollsLikeWhole(long_page, &steps, true);
+}
+
+// A fixed header over a sticky column, and a step of more than half the
+// view: the rows that stay are moved (Reddit's 500 px steps in a 902 px
+// view were painted whole as "most", 2026-12-17), the column keeps all
+// of itself but what the header's ink covers, and every frame equals a
+// whole paint.
+const pinned_page =
+    \\<!DOCTYPE html><body style="margin:0;background:#fff">
+    \\<div style="position:fixed;top:0;left:0;right:0;height:16px;background:#123456;z-index:2"></div>
+    \\<div style="display:flex;padding-top:16px">
+    \\<div style="width:50px;flex:none"><div style="position:sticky;top:8px;height:200px;background:#00aa00"></div></div>
+    \\<div style="flex:1">
+    \\<div style="height:90px;background:#c00"></div><div style="height:90px;background:#0c0"></div>
+    \\<div style="height:90px;background:#00c"></div><div style="height:90px;background:#cc0"></div>
+    \\<div style="height:90px;background:#0cc"></div><div style="height:90px;background:#c0c"></div>
+    \\<div style="height:90px;background:#888"></div><div style="height:90px;background:#444"></div>
+    \\<div style="height:90px;background:#c00"></div><div style="height:90px;background:#0c0"></div>
+    \\</div></div></body>
+;
+
+test "scroll: a step past half the view moves the rows that stay; a sticky column under a fixed header keeps the rest of itself" {
+    const steps = [_]f64{ 130, 130, 130, 5, -130, 130 };
+    const t = try scrollsLikeWhole(pinned_page, &steps, true, 160, 240, .{});
+    try std.testing.expect(t.banded == steps.len);
+    try std.testing.expect(t.kept > 0);
+    // Each 130 px step of a 240 px view painted far less than the view.
+    try std.testing.expect(t.pixels < steps.len * 160 * 240 * 3 / 4);
 }
 
 test "scroll: a page with nothing pinned paints only the band" {
