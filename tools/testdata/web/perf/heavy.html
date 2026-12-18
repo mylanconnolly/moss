@@ -8,7 +8,8 @@
   and structural selectors — and a script that thrashes layout as it loads
   (a class toggled, `offsetHeight` read, in a loop). `zig build perf` (or
   `WEBSHOT_PERF=1` with webshot) loads it and times the forced layouts the
-  scenarios in `window.perf` make; nothing here is fetched.
+  scenarios in `window.perf` make, and a picture's size arriving for the
+  `img` mid-feed (the host gives it one); nothing here is fetched.
 -->
 <html lang="en">
 <head>
@@ -50,6 +51,7 @@
   .leaf.hot { color: #c03030; }
   .leaf.wide { padding-left: 20px; }
   .card-host:has(.badge) { outline: 1px solid transparent; }
+  .pic { display: block; max-width: 100%; }
 </style>
 </head>
 <body>
@@ -102,7 +104,8 @@
       '<div class="meta"><span>posted by someone</span><span>' + (i % 24) + ' hr. ago</span><span>' + (i * 7 % 300) + ' comments</span></div>' +
       '<p class="body">' + 'Body text of the card, a sentence or two of it to lay out in lines. '.repeat(1 + i % 3) + '</p>' +
       '<div class="flex gap-2 mt-1">' + tags + '<span class="leaf" id="leaf-' + i + '">leaf</span></div>' +
-      (i % 5 === 0 ? '<b class="badge">new</b>' : '');
+      (i % 5 === 0 ? '<b class="badge">new</b>' : '') +
+      (i === 62 ? '<img class="pic" id="pic-62" alt="">' : '');
     feed.appendChild(card);
   }
 
@@ -124,6 +127,9 @@
     headScript() { const s = document.createElement('script'); s.textContent = '/* nothing */'; document.head.appendChild(s); return document.body.offsetHeight; },
     append() { const li = document.createElement('li'); li.textContent = 'Appended ' + (appended++); list.appendChild(li); return list.offsetHeight; },
     attr() { document.getElementById('item-40').setAttribute('data-seen', String(appended++)); return document.body.offsetHeight; },
+    text() { const p = document.querySelector('#item-60 .body'); p.firstChild.data = (appended++ % 2) ? 'A short body now.' : 'Body text of the card, edited: a sentence or two of it, longer than it was, to lay out in lines again. '.repeat(2); return p.offsetHeight; },
+    hideCard() { const c = document.getElementById('item-60'); c.style.display = c.style.display ? '' : 'none'; return document.body.offsetHeight; },
+    flexGrow() { const f = document.getElementById('leaf-61'); f.setAttribute('style', f.getAttribute('style') ? '' : 'flex: 0 0 240px'); return f.offsetWidth; },
   };
 </script>
 </body>

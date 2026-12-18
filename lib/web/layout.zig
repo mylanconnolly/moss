@@ -451,6 +451,8 @@ pub const IncStats = struct {
     /// building the boxes, matching them with the layout before, the
     /// flow, the absolutes, settling the lists.
     us: [5]u64 = @splat(0),
+    /// Of the flow and the absolutes, the microseconds spent copying.
+    copy_us: u64 = 0,
 
     pub fn note(s: *IncStats, why: Fallback, boxes: u32) void {
         s.fallbacks[@intFromEnum(why)] += 1;
@@ -797,7 +799,8 @@ fn isReplaced(l: *const Layout, id: NodeId) bool {
         const p = n.parent orelse return true;
         return doc.get(p).namespace != .svg;
     }
-    return n.namespace == .html and (std.mem.eql(u8, n.name, "img") or std.mem.eql(u8, n.name, "input") or std.mem.eql(u8, n.name, "select") or std.mem.eql(u8, n.name, "textarea") or std.mem.eql(u8, n.name, "video") or std.mem.eql(u8, n.name, "canvas") or std.mem.eql(u8, n.name, "iframe") or std.mem.eql(u8, n.name, "svg") or std.mem.eql(u8, n.name, "embed") or std.mem.eql(u8, n.name, "object") or std.mem.eql(u8, n.name, "meter") or std.mem.eql(u8, n.name, "progress"));
+    if (n.namespace != .html or n.name.len < 3 or n.name.len > 8) return false;
+    return (std.mem.eql(u8, n.name, "img") or std.mem.eql(u8, n.name, "input") or std.mem.eql(u8, n.name, "select") or std.mem.eql(u8, n.name, "textarea") or std.mem.eql(u8, n.name, "video") or std.mem.eql(u8, n.name, "canvas") or std.mem.eql(u8, n.name, "iframe") or std.mem.eql(u8, n.name, "svg") or std.mem.eql(u8, n.name, "embed") or std.mem.eql(u8, n.name, "object") or std.mem.eql(u8, n.name, "meter") or std.mem.eql(u8, n.name, "progress"));
 }
 
 fn buildBoxes(l: *Layout, parent: BoxId, id: NodeId) Error!void {
@@ -3368,13 +3371,15 @@ fn fixTableParts(l: *Layout, id: BoxId) Error!void {
     const in_table = d == .table or d == .inline_table;
     const in_group = isRowGroupDisplay(d);
     const in_row = d == .table_row;
-    const old = try l.a.dupe(BoxId, l.get(id).children.items);
     var any_part = false;
-    for (old) |c| {
+    for (l.get(id).children.items) |c| {
         const cb = l.get(c);
         if (cb.kind != .text and isTablePart(cb.style.display)) any_part = true;
     }
     if (!any_part and !in_table and !in_group and !in_row) return;
+    // (Copied only now: every block container came here, and a copy of
+    // each one's children was a fifth of building the boxes.)
+    const old = try l.a.dupe(BoxId, l.get(id).children.items);
     var out: std.ArrayList(BoxId) = .empty;
     var run: ?BoxId = null; // the anonymous wrapper being filled
     for (old) |c| {
@@ -6216,7 +6221,7 @@ pub fn describeInc(l: *const Layout, buf: []u8) []const u8 {
     if (l.match.len == 0) return std.fmt.bufPrint(buf, "laid out {d} boxes from scratch ({s})", .{ l.boxes.len, s.whole_why orelse "no layout before" }) catch buf[0..0];
     var wb: [80]u8 = undefined;
     const widest: []const u8 = if (s.widest > 0) std.fmt.bufPrint(&wb, "; the widest laid out again: {s}, {d} boxes", .{ s.widest_why.describe(), s.widest }) catch "" else "";
-    return std.fmt.bufPrint(buf, "laid out {d} of {d} boxes ({d} subtrees copied, {d} intrinsic widths and {d} measured heights kept{s}; build {d} us, match {d}, flow {d}, absolutes {d}, settle {d})", .{ l.boxes.len - s.reused_boxes, l.boxes.len, s.reused, s.widths_reused, s.measures_reused, widest, s.us[0], s.us[1], s.us[2], s.us[3], s.us[4] }) catch buf[0..0];
+    return std.fmt.bufPrint(buf, "laid out {d} of {d} boxes ({d} subtrees copied, {d} intrinsic widths and {d} measured heights kept{s}; build {d} us, match {d}, flow {d}, absolutes {d}, settle {d}; copying {d} of the flow and absolutes)", .{ l.boxes.len - s.reused_boxes, l.boxes.len, s.reused, s.widths_reused, s.measures_reused, widest, s.us[0], s.us[1], s.us[2], s.us[3], s.us[4], s.copy_us }) catch buf[0..0];
 }
 
 /// Hash a float's bits (an optional one with its presence).
@@ -6345,7 +6350,9 @@ fn reuse(l: *Layout, id: BoxId, ctx_in: ?u64, ox: f64, oy: f64, outer_bfc: BoxId
         l.inc.note(.again, size);
         return false;
     }
+    const tc = now();
     try copySubtree(l, id, o, ox - e.ox, oy - e.oy, outer_bfc, e);
+    l.inc.copy_us += (now() -| tc) / 1000;
     l.inc.reused += 1;
     return true;
 }
