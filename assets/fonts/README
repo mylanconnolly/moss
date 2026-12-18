@@ -57,3 +57,41 @@ NotoNastaliqUrdu-Regular.ttf           4.000                Arabic in Nastaliq, 
 
 Source paths: ibm-plex/IBM-Plex-Sans-<KR|Arabic|Hebrew|Thai>/fonts/complete/ttf/
 (KR from its unhinted/ directory) and noto/<File>.
+
+The named families (assets/families/ in the archive, the host's only;
+lib/web/families.zig names each file and the names pages use for it).
+Metric-compatible stand-ins for the desktop families web pages name, as
+Linux browsers use them: the ChromeOS core fonts and the two ChromeOS
+"extra" families. A page's style that names a family, or one of the
+names in lib/web/families.zig's alias table (Arial, Helvetica, Times New
+Roman, Courier New, Calibri, Cambria, ...), is set in the family's real
+Regular, Bold, Italic or Bold Italic face; `serif` is Tinos. The desktop
+does not use them (fontsvc never registers them). Each file is copied
+unmodified from what the Gentoo packages install under /usr/share/fonts/,
+taken 2026-12-17. Beside each family, <Family>-Apache.txt or
+<Family>-OFL.txt holds the faces' own copyright (name ID 0), licence
+description (ID 13), licence URL (ID 14) and trademark (ID 7) as the
+fonts state them, then the licence text verbatim (Gentoo's
+licenses/Apache-2.0 and licenses/OFL-1.1, the licences the ebuilds
+declare). The licence was established from both: every face's name table
+and the ebuild's LICENSE= agree.
+
+Family   Files (each -Regular -Bold -Italic -BoldItalic .ttf)  Version (ID 5)  Licence     Metric-compatible with
+Arimo    Arimo-*.ttf                                        1.31            Apache 2.0  Arial (and Helvetica, Liberation Sans)
+Tinos    Tinos-*.ttf                                        1.31            Apache 2.0  Times New Roman (and Times, Liberation Serif)
+Cousine  Cousine-*.ttf                                      1.21            Apache 2.0  Courier New (and Courier, Liberation Mono)
+Carlito  Carlito-*.ttf                                      1.103 (Beta1)   OFL 1.1     Calibri
+Caladea  Caladea-*.ttf                                      1.002           Apache 2.0  Cambria
+
+Arimo, Tinos, Cousine: Copyright 2010-2014 Google Inc. (Cousine: 2010);
+Gentoo media-fonts/croscorefonts-1.31.0, from the ChromeOS distfile
+croscorefonts-1.31.0.tar.bz2 (commondatastorage.googleapis.com/
+chromeos-localmirror/distfiles/), installed in croscorefonts/.
+Carlito: Copyright (c) 2010-2013 tyPoland Lukasz Dziedzic, Reserved Font
+Name "Carlito"; media-fonts/crosextrafonts-carlito-20130920-r1, from the
+ChromeOS distfile crosextrafonts-carlito-20130920.tar.gz, installed in
+crosextrafonts-carlito/. Caladea: Copyright (c) 2012 Huerta Tipografia;
+media-fonts/crosextrafonts-caladea-20130214, from the ChromeOS distfile
+crosextrafonts-20130214.tar.gz, installed in crosextrafonts-caladea/.
+Caladea-BoldItalic.ttf's own subfamily record (name ID 2) says "Italic";
+moss picks it by its file, as Bold Italic.
