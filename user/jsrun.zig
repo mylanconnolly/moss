@@ -386,6 +386,11 @@ fn installHostObjects() Error!void {
     _ = try vm.defineNative(console, "warn", 1, consoleWarn);
     _ = try vm.defineNative(console, "error", 1, consoleError);
     try vm.defineValue(vm.global, "console", console.asValue(), .hidden);
+    // `performance.now()`: milliseconds since boot to the microsecond,
+    // from the cycle counter (what a benchmark times itself with).
+    const perf = try vm.newObject();
+    _ = try vm.defineNative(perf, "now", 0, perfNow);
+    try vm.defineValue(vm.global, "performance", perf.asValue(), .hidden);
     if (flags & wire.flag_fs != 0) {
         const fs = try vm.newObject();
         _ = try vm.defineNative(fs, "read", 1, fsRead);
@@ -408,6 +413,11 @@ fn installHostObjects() Error!void {
 /// is what a script measuring itself needs.
 fn hostNow() f64 {
     return @floatFromInt(usys.nowMs());
+}
+
+fn perfNow(_: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
+    const us = usys.cycles() * 1000 / @max(usys.cycleHz() / 1000, 1);
+    return Value.fromF64(@as(f64, @floatFromInt(us)) / 1e3);
 }
 
 /// `Date`'s time of day: the wall clock when it is set (`hostNow` is

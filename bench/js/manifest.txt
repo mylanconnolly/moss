@@ -1,0 +1,30 @@
+# The engine's micro-benchmarks (DESIGN, "The engine's benchmarks").
+# One line each: name, file (under bench/js/), whether it needs a page
+# (yes: run in a page with a document; no: the plain script runner).
+# Each file prints one line, `bench: script <name> <number> ms`, timed
+# with performance.now() around its measured loop after a warm-up; it
+# throws if its result is wrong. `zig build jsbench` reads this list, as
+# the machine's own `bench` command does: a benchmark is a file and a line.
+#
+# name          file                page
+prop-mono       prop-mono.js        no
+prop-poly       prop-poly.js        no
+prop-mega       prop-mega.js        no
+method-calls    method-calls.js     no
+closures        closures.js         no
+globals         globals.js          no
+array-basics    array-basics.js     no
+for-of          for-of.js           no
+array-hof       array-hof.js        no
+string-build    string-build.js     no
+string-ops      string-ops.js       no
+object-spread   object-spread.js    no
+destructuring   destructuring.js    no
+class-private   class-private.js    no
+try-catch       try-catch.js        no
+map-set         map-set.js          no
+json            json.js             no
+regexp          regexp.js           no
+dom-build       dom-build.js        yes
+dom-query       dom-query.js        yes
+dom-events      dom-events.js       yes

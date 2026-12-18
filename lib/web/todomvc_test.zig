@@ -439,7 +439,7 @@ const Load = struct {
     /// box: every user step of every app is a change the incremental
     /// layout must follow.
     fn checkLayout(l: *Load) !void {
-        if (l.stress) return;
+        if (l.stress or timing) return;
         if (l.lay_arena == null) l.lay_arena = std.heap.ArenaAllocator.init(l.a);
         const a = l.lay_arena.?.allocator();
         const st = try a.create(stylelib.Styles);
@@ -784,7 +784,7 @@ fn runApp(app: App, stress: bool) !void {
     if (env("TODOMVC_ONLY")) |only| if (!std.mem.eql(u8, only, app.dir)) return;
     const checks0 = layout_checks;
     const copied0 = layout_copied;
-    defer if (!stress) std.debug.print("todomvc {s}: {d} incremental layouts compared with layouts from scratch, 0 differ ({d} subtrees copied)\n", .{ app.dir, layout_checks - checks0, layout_copied - copied0 });
+    defer if (!stress and !timing) std.debug.print("todomvc {s}: {d} incremental layouts compared with layouts from scratch, 0 differ ({d} subtrees copied)\n", .{ app.dir, layout_checks - checks0, layout_copied - copied0 });
     const a = std.testing.allocator;
     var store: Store = .{ .a = a };
     defer store.deinit();
@@ -925,6 +925,38 @@ test "todomvc: angular" {
 }
 test "todomvc: web-components" {
     try runApp(apps[10], false);
+}
+
+/// The timing mode (`TODOMVC_TIMES=N`, `zig build todomvc-bench`): each
+/// app's whole session — two loads, the typing, clicks, edits and
+/// filters above — run N times without the layout check, the best time
+/// printed as the machine's `bench` command prints its rows. The repo's
+/// standing framework benchmark: Speedometer's shape, its apps vendored.
+var timing = false;
+
+fn monoMs() f64 {
+    return @as(f64, @floatFromInt(std.Io.Clock.awake.now(std.testing.io).nanoseconds)) / 1e6;
+}
+
+test "todomvc bench: every app" {
+    const times_text = env("TODOMVC_TIMES") orelse return;
+    const times = std.fmt.parseInt(usize, times_text, 10) catch 3;
+    timing = true;
+    defer timing = false;
+    var total: f64 = 0;
+    for (apps) |app| {
+        if (env("TODOMVC_ONLY")) |only| if (!std.mem.eql(u8, only, app.dir)) continue;
+        var best: f64 = std.math.inf(f64);
+        var k: usize = 0;
+        while (k < times) : (k += 1) {
+            const t0 = monoMs();
+            try runApp(app, false);
+            best = @min(best, monoMs() - t0);
+        }
+        total += best;
+        std.debug.print("bench: web todomvc-{s} {d:.1} ms\n", .{ app.dir, best });
+    }
+    std.debug.print("bench: web todomvc-all {d:.1} ms\n", .{total});
 }
 
 // Under stress: a collection and a reclaim between every task.

@@ -2073,6 +2073,22 @@ pub fn build(b: *std.Build) void {
         b.step("js", "Run JavaScript files on the host with the engine").dependOn(&jrun.step);
     }
 
+    // jsbench: the engine's own micro-benchmarks (bench/js/manifest.txt),
+    // ReleaseSafe as the page domain is built: `zig build jsbench --
+    // [NAME...]`, JSBENCH_SAVE/JSBENCH_BASE to compare two runs.
+    {
+        const jlib = b.createModule(.{ .root_source_file = b.path("lib/lib.zig"), .target = host_target, .optimize = .ReleaseSafe });
+        const jmod = b.createModule(.{ .root_source_file = b.path("tools/jsbench.zig"), .target = host_target, .optimize = .ReleaseSafe, .link_libc = true });
+        jmod.addImport("mosslib", jlib);
+        const jexe = b.addExecutable(.{ .name = "jsbench", .root_module = jmod });
+        const jinstall = b.addInstallArtifact(jexe, .{});
+        const jrun = b.addRunArtifact(jexe);
+        jrun.step.dependOn(&jinstall.step);
+        jrun.setCwd(b.path("."));
+        if (b.args) |args| jrun.addArgs(args);
+        b.step("jsbench", "The JavaScript engine's micro-benchmarks (bench/js): a table, JSBENCH_SAVE/JSBENCH_BASE to compare").dependOn(&jrun.step);
+    }
+
     // bench-js: the engine's bench row — Octane's Richards, DeltaBlue and
     // Crypto (tools/fetch-octane.sh, pinned) under Octane's own harness,
     // ReleaseFast, scores as Octane prints them (DESIGN's table).
@@ -2171,6 +2187,18 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(todomvc_tests).step);
     b.step("todomvc", "Run the TodoMVC corpus alone (TODOMVC_ONLY, TODOMVC_GC_STRESS, TODOMVC_VERBOSE, TODOMVC_EVENTS)").dependOn(&b.addRunArtifact(todomvc_tests).step);
+    // todomvc-bench: each app's session timed, ReleaseSafe as the page
+    // domain is built (`bench: web todomvc-APP MS ms`; TODOMVC_TIMES, 5).
+    {
+        const tb = b.addTest(.{
+            .root_module = b.createModule(.{ .root_source_file = b.path("lib/todomvc.zig"), .target = host_target, .optimize = .ReleaseSafe }),
+            .filters = &.{"todomvc bench"},
+        });
+        const run = b.addRunArtifact(tb);
+        run.setEnvironmentVariable("TODOMVC_TIMES", "5");
+        run.has_side_effects = true;
+        b.step("todomvc-bench", "Time each TodoMVC app's scripted session (the standing framework benchmark)").dependOn(&run.step);
+    }
 
     // ------------------------------------------------------------- check
     // `zig build check`: one kernel variant per OS test (built in
