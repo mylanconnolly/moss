@@ -171,7 +171,7 @@ var earlier_cpu_said: bool = false;
 /// What `person_budget.user_kb` was before (KB): a record holding one of
 /// these with the default's other numbers holds a default, not a limit
 /// someone chose (see `readRecord`).
-const earlier_person_user_kb = [_]u64{328 << 10};
+const earlier_person_user_kb = [_]u64{ 328 << 10, 620 << 10 };
 var earlier_default_said: bool = false;
 
 /// A record's or a description's `budget: { kobj, user, cpu, disk }`
