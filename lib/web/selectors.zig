@@ -66,6 +66,10 @@ pub const Pseudo = union(enum) {
     /// generated box's style.
     before,
     after,
+    /// `::placeholder` (CSS Pseudo-Elements 4 §4.2): an empty field's
+    /// placeholder text. Like the two above, matched for the element
+    /// (`matchesOneAs`); the cascade keeps its colour on the element.
+    placeholder,
     required,
     optional,
     read_write,
@@ -210,7 +214,7 @@ pub const Selector = struct {
 // -------------------------------------------------------------- matching
 
 /// The generated boxes a selector can style.
-pub const PseudoElement = enum { before, after };
+pub const PseudoElement = enum { before, after, placeholder };
 
 /// The pseudo-element a complex selector's subject names, if one of
 /// those this engine generates boxes for.
@@ -219,6 +223,7 @@ pub fn pseudoElementOf(c: Complex) ?PseudoElement {
     for (c.compounds[c.compounds.len - 1].simples) |sm| if (sm == .pseudo) switch (sm.pseudo) {
         .before => return .before,
         .after => return .after,
+        .placeholder => return .placeholder,
         else => {},
     };
     return null;
@@ -240,7 +245,7 @@ fn matchFromAs(doc: *const Document, id: NodeId, c: Complex, index: usize, ancho
     const comp = c.compounds[index];
     if (as_pseudo) {
         for (comp.simples) |sm| {
-            if (sm == .pseudo and (sm.pseudo == .before or sm.pseudo == .after or sm.pseudo == .slotted)) continue;
+            if (sm == .pseudo and (sm.pseudo == .before or sm.pseudo == .after or sm.pseudo == .placeholder or sm.pseudo == .slotted)) continue;
             if (!matchSimple(doc, id, sm)) return false;
         }
     } else if (!matchCompound(doc, id, comp.simples)) return false;
@@ -486,7 +491,7 @@ fn matchPseudo(doc: *const Document, id: NodeId, ps: Pseudo) bool {
         .active => return inChain(doc, doc.active, id),
         .focus => return doc.focused == id,
         .focus_within => return inChain(doc, doc.focused, id),
-        .never, .before, .after => return false,
+        .never, .before, .after, .placeholder => return false,
         .required => return isFormField(n.name) and attrValue(doc, id, "required") != null,
         .optional => return isFormField(n.name) and attrValue(doc, id, "required") == null,
         .read_write => return isEditable(doc, id),
@@ -717,7 +722,7 @@ pub fn specificity(c: Complex) u32 {
             },
             .where => {},
             // A pseudo-element counts as a type (Selectors 4 §17).
-            .before, .after => types += 1,
+            .before, .after, .placeholder => types += 1,
             // CSS Scoping: a pseudo-class (element) plus its argument.
             .host, .host_context, .slotted => {
                 if (ps == .slotted) types += 1 else classes += 1;
@@ -1000,6 +1005,7 @@ const Parser = struct {
         if (p.peek() == '(') try p.skipParens();
         if (std.ascii.eqlIgnoreCase(name, "before")) return .before;
         if (std.ascii.eqlIgnoreCase(name, "after")) return .after;
+        if (std.ascii.eqlIgnoreCase(name, "placeholder") or std.ascii.eqlIgnoreCase(name, "-webkit-input-placeholder")) return .placeholder;
         return .never;
     }
 

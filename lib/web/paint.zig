@@ -1643,7 +1643,14 @@ const Painter = struct {
         // field's `text-align` (Reddit's search field centres it).
         if (value.len == 0 and (kind == .text or kind == .textarea or kind == .password)) if (doc.getAttr(node, "placeholder")) |ph| {
             const at = tx + placeholderShift(st, cw, p.l.fonts.advance(font, ph), false);
-            p.l.fonts.draw(&q.canvas, font, at - p.dx, baseline - p.scroll, ph, 0x757575);
+            // In its `::placeholder` colour when the page gives one (a
+            // transparent one draws nothing), else the UA's grey.
+            var pf = font;
+            const pc = st.placeholder_color orelse color.Color.rgb(0x75, 0x75, 0x75);
+            if (pc.a > 0) {
+                pf.alpha = @intFromFloat(@round(@min(1, pc.a) * 255));
+                p.l.fonts.draw(&q.canvas, pf, at - p.dx, baseline - p.scroll, ph, pc.word());
+            }
         };
         if (value.len > 0) p.l.fonts.draw(&q.canvas, font, tx - p.dx, baseline - p.scroll, value, st.color.word());
         if (kind == .select) p.l.fonts.draw(&q.canvas, font, cx + cw - p.l.fonts.advance(font, "v") - p.dx, baseline - p.scroll, "v", p.opts.frame);
@@ -1666,11 +1673,14 @@ const Painter = struct {
             _ = kind;
             const pv = fieldVisual(q.l.fonts, font, ph, fdir, &cells);
             const px0 = cx + placeholderShift(st, cw, pv.width, pv.rtl);
+            const pcol = st.placeholder_color orelse color.Color.rgb(0x75, 0x75, 0x75);
             var j: usize = 0;
             while (pv.nextPiece(&j)) |pc| {
+                if (pcol.a <= 0) break;
                 var f = font;
                 f.rtl = pc.rtl;
-                q.l.fonts.draw(&q.canvas, f, px0 + pc.x - q.dx, baseline - q.scroll, ph[pc.start..pc.end], 0x757575);
+                f.alpha = @intFromFloat(@round(@min(1, pcol.a) * 255));
+                q.l.fonts.draw(&q.canvas, f, px0 + pc.x - q.dx, baseline - q.scroll, ph[pc.start..pc.end], pcol.word());
             }
         };
         const v = fieldVisual(q.l.fonts, font, value, fdir, &cells);
@@ -2108,6 +2118,35 @@ test "paint: a field's placeholder is placed by its text-align" {
     const before: f64 = @as(f64, @floatFromInt(c[0])) - 10;
     const after: f64 = 190 - @as(f64, @floatFromInt(c[1]));
     try std.testing.expect(@abs(before - after) <= 3);
+}
+
+// Reddit's search field (2026-12-17): its textarea's placeholder is
+// `color: transparent` (`::placeholder`), a centred copy drawn over it
+// instead; moss knew no `::placeholder` and drew both.
+test "paint: a field's placeholder takes its ::placeholder colour" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const w: usize = 120;
+    const head = "<!DOCTYPE html><style>input { border: 0; padding: 0; width: 120px; height: 30px; background: #fff; font-size: 16px } .hide::placeholder { color: transparent } .red::-webkit-input-placeholder { color: rgb(255, 0, 0) }</style><body style='margin:0;background:#fff'>";
+    const cases = [_]struct { cls: []const u8, ink: enum { none, red, grey } }{ .{ .cls = "hide", .ink = .none }, .{ .cls = "red", .ink = .red }, .{ .cls = "", .ink = .grey } };
+    for (cases) |cs| {
+        const got = try paintSource(a, try std.fmt.allocPrint(a, "{s}<input class='{s}' placeholder='XXXX'>", .{ head, cs.cls }), w, 30);
+        var red = false;
+        var grey = false;
+        for (got.px[0 .. w * 30]) |v| {
+            const c = v & 0xffffff;
+            if (c == 0xffffff) continue;
+            const r = c >> 16;
+            const g = (c >> 8) & 0xff;
+            if (r > g + 60) red = true else grey = true;
+        }
+        switch (cs.ink) {
+            .none => try std.testing.expect(!red and !grey),
+            .red => try std.testing.expect(red and !grey),
+            .grey => try std.testing.expect(grey and !red),
+        }
+    }
 }
 
 // Reddit's gallery (2026-12-17): a tall photo at `width: 100%; height:

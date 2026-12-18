@@ -300,6 +300,9 @@ pub const Computed = struct {
     outline_color: ?Color = null, // null: currentcolor (and `invert`)
     outline_offset: f64 = 0,
     color: Color = Color.rgb(0, 0, 0),
+    /// An empty field's placeholder colour, from its `::placeholder`
+    /// rules (their `color`, times their `opacity`); null: the UA's grey.
+    placeholder_color: ?Color = null,
     background_color: Color = Color.transparent,
     font_size: f64 = 16,
     font_weight: u16 = 400,
@@ -3414,7 +3417,7 @@ pub const Styles = struct {
 
     /// The style of `id`'s generated `pe` box, when it has one.
     pub fn pseudoOf(s: *const Styles, id: NodeId, pe: selectors.PseudoElement) ?*const Computed {
-        if (s.pseudo.count() == 0) return null;
+        if (s.pseudo.count() == 0 or pe == .placeholder) return null;
         const both = s.pseudo.get(id) orelse return null;
         return both[@intFromEnum(pe)];
     }
@@ -3552,7 +3555,7 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
     ancestors[dom.document_id] = @splat(0);
     var candidates: std.ArrayList(u32) = .empty;
     // The rules matched as `::before` / `::after` of the element at hand.
-    var pe_rules: [2]std.ArrayList(u32) = .{ .empty, .empty };
+    var pe_rules: [3]std.ArrayList(u32) = .{ .empty, .empty, .empty };
     var pseudo: std.AutoHashMapUnmanaged(NodeId, [2]?*const Computed) = .empty;
     var contents: std.ArrayList([]const ContentItem) = .empty;
     // With shadow trees: the tree each element is in (its root: 0 for
@@ -3582,6 +3585,7 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
         const have = ancestors[id];
         pe_rules[0].clearRetainingCapacity();
         pe_rules[1].clearRetainingCapacity();
+        pe_rules[2].clearRetainingCapacity();
         for (candidates.items) |gi| {
             const need = index.need_of[gi];
             if (@reduce(.Or, need & ~have) != 0) continue;
@@ -3720,12 +3724,20 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
         };
         // Equal family lists become one list, so equal styles can share.
         if (tmp.font_family.len > 0) tmp.font_family = try internFamily(a, &families, tmp.font_family);
+        // `::placeholder`: its cascade over the element's style; what the
+        // painter needs of it is its colour (Reddit's search field hides
+        // its own with `color: transparent` and centres a copy instead).
+        if (pe_rules[2].items.len > 0) if (try computePseudo(a, sheets, &index, pe_rules[2].items, &tmp, &interned, &families, &contents, &pending_scratch, env, false)) |ps| {
+            var pc = ps.color;
+            pc.a *= ps.opacity;
+            tmp.placeholder_color = pc;
+        };
         computed[id] = try intern(a, &interned, &tmp);
         if (parent_id == dom.document_id and doc.get(id).kind == .element) root_font_size = tmp.font_size;
         if (pe_rules[0].items.len > 0 or pe_rules[1].items.len > 0) {
             var both: [2]?*const Computed = .{ null, null };
-            for (&pe_rules, 0..) |list, k| if (list.items.len > 0) {
-                both[k] = try computePseudo(a, sheets, &index, list.items, computed[id], &interned, &families, &contents, &pending_scratch, env);
+            for (pe_rules[0..2], 0..) |list, k| if (list.items.len > 0) {
+                both[k] = try computePseudo(a, sheets, &index, list.items, computed[id], &interned, &families, &contents, &pending_scratch, env, true);
             };
             if (both[0] != null or both[1] != null) try pseudo.put(a, id, both);
         }
@@ -3834,8 +3846,9 @@ fn resolveInlineSides(c: *Computed, cb_dir: Direction) void {
 /// A generated box's style (CSS Pseudo-Elements 4 §2): the cascade of
 /// the rules that selected it, inheriting from its originating
 /// element. Null when it generates no box: `content` `none` or
-/// `normal`, or `display: none`.
-fn computePseudo(a: std.mem.Allocator, sheets: []const Sheet, index: *const RuleIndex, rules: []const u32, element: *const Computed, interned: *std.HashMapUnmanaged(*const Computed, void, InternCtx, 80), families: *std.ArrayList(FontFamily), contents: *std.ArrayList([]const ContentItem), pending_scratch: *ScratchFallback, env: Env) Error!?*const Computed {
+/// `normal`, or `display: none` — unless it is not `generated` (a
+/// `::placeholder`, whose text is the field's), when its style is all.
+fn computePseudo(a: std.mem.Allocator, sheets: []const Sheet, index: *const RuleIndex, rules: []const u32, element: *const Computed, interned: *std.HashMapUnmanaged(*const Computed, void, InternCtx, 80), families: *std.ArrayList(FontFamily), contents: *std.ArrayList([]const ContentItem), pending_scratch: *ScratchFallback, env: Env, generated: bool) Error!?*const Computed {
     var winners: [@typeInfo(Prop).@"enum".fields.len]?Candidate = undefined;
     @memset(&winners, null);
     // The custom-property winners are temporaries, in the scratch.
@@ -3860,7 +3873,7 @@ fn computePseudo(a: std.mem.Allocator, sheets: []const Sheet, index: *const Rule
     }
     // Most pseudo rules only restyle a box another rule makes: no
     // `content` among them, no box.
-    if (winners[@intFromEnum(Prop.content)] == null) return null;
+    if (generated and winners[@intFromEnum(Prop.content)] == null) return null;
     var customs = element.customs;
     if (custom_winners.items.len > 0) customs = try ownCustoms(a, element.customs, custom_winners.items);
     pending_scratch.reset();
@@ -3875,7 +3888,7 @@ fn computePseudo(a: std.mem.Allocator, sheets: []const Sheet, index: *const Rule
     resolveInlineSides(&tmp, element.direction);
     // A flex or grid container's ::before and ::after are its items.
     if (isItemContainer(element.display)) tmp.display = blockified(tmp.display);
-    if (tmp.content != .items or tmp.display == .none) return null;
+    if (generated and (tmp.content != .items or tmp.display == .none)) return null;
     if (winners[@intFromEnum(Prop.background_image)]) |c| if (tmp.background_image == .url) {
         tmp.background_base = c.base;
     };
