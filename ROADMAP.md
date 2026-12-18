@@ -2604,6 +2604,10 @@ not fix, each verified by reading:
   filtered to one row and that row clicked once) and passed three
   times alone: the drill's second click or the list's activation under
   load, not yet found.
+  And `guishell+1x` on aarch64 failed once in a whole gate
+  (2026-12-18: "a key of the calculator's did nothing", then the 240 s
+  hang) and passed twice alone: a click the drill sends before the
+  calculator's window takes it, most likely; not yet found.
 - **The browser's address bar and its tools (asked for 2026-12-17;
   after page correctness).** Built 2026-12-17 (DESIGN, "The address
   bar, search and the browser's Settings"; the `webbar` drill), struck
