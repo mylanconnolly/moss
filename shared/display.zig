@@ -4,6 +4,12 @@ const std = @import("std");
 pub const max_w = 1920;
 pub const max_h = 1200;
 pub const max_pages = (max_w * max_h * 4 + 4095) / 4096;
+/// The most pages one shared buffer may have that every program can
+/// count on: the kernel's bound (`ipc.shm_max_pages`) is asserted at
+/// least this, and a request past its own bound is refused. A program
+/// sizing a buffer by its own wants (a page's tile, `webhost.overRows`)
+/// bounds it by this, never by a number of its own.
+pub const shm_buffer_pages: u64 = max_pages;
 pub const Mode = struct { w: u32, h: u32 };
 pub const modes = [_]Mode{ .{ .w = 1024, .h = 768 }, .{ .w = 1280, .h = 720 }, .{ .w = 1280, .h = 800 }, .{ .w = 1280, .h = 1024 }, .{ .w = 1600, .h = 900 }, .{ .w = 1920, .h = 1080 }, .{ .w = 1920, .h = 1200 } };
 pub fn valid(w: u32, h: u32) bool {

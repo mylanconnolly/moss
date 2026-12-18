@@ -2676,9 +2676,14 @@ not fix, each verified by reading:
      counted as added, never as removed.
   4. *Scroll containers are the page's*: a wheel over one (Reddit's
      carousel, a code block) waits for the page; sixteen are listed.
-  5. *A page on another node* (stage 12) has no tile: its rows ship as
+  5. *The tile under the shared-buffer bound* (2026-12-18): one buffer
+     is at most `shared.display.shm_buffer_pages` (2,250 pages), so a
+     maximized 1920x902 leaf has 149 side rows each way and a
+     1920x1200 one none (the window then waits for the page, as before
+     the tile). Sides as buffers of their own would lift that.
+  6. *A page on another node* (stage 12) has no tile: its rows ship as
      the viewport's, and the window waits for it as before.
-  6. *Reduced motion*: no system setting yet; the smooth step should be
+  7. *Reduced motion*: no system setting yet; the smooth step should be
      its first reader.
 - **A desktop that runs out of frames (2026-12-17).** The x86_64
   browser drill's machine (512 MB, 413 usable, 277 free after boot)

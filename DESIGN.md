@@ -24693,6 +24693,52 @@ loop under `WEBSHOT_CHECKINC` 15 compared, 0 mismatched.
   by serial: offsets alone cannot say whether the page's frame already
   holds a scroll.
 
+### A maximized page was black: the tile past one shared buffer (2026-12-18)
+
+The board, the day the tile shipped: the Web app's page was black when
+the window was maximized and fine when it was not, the page alive and
+painting behind it. The maximized leaf was 1920x902; with 273 rows each
+way (the 1 Mpx cap) one buffer was 1920 x 1448 x 4 = 2,715 pages, and
+the kernel's bound for one shared object is 2,250 (`ipc.shm_max_pages`,
+asserted at least `shared.display.max_pages`). `shmCreate` refused it
+with `bad_arg` and no line anywhere; `pageBuffers` returned false with
+no word either, the resize was never sent, the leaf's next render found
+the size already recorded and went on, and the blit, with no buffer,
+drew nothing. The drills passed because their leaves were small enough
+(986x472 at 1.5x) or were not maximized when a page loaded (the +1x
+row's only maximized step checked sizes, not pixels).
+
+*As built.* The tile's rows come from `shared.web.tileRows`: half a
+view, the 1 Mpx cap, and what one buffer leaves under
+`shared.display.shm_buffer_pages` (the bound every program can count
+on: the kernel's is asserted at least it) — 149 rows each way at
+1920x902, none at 1920x1200. A buffer that cannot be had for any reason
+is asked again with half the side rows, then none (the viewport alone,
+as before the tile), each step said (`webhost: page N: no buffer of
+WxH (+S side rows): why; trying …`); with none at all the page is still
+told its size, the reason is kept (`Host.bufferWhy`), logged once
+(`page tN: …; the page cannot be shown`) and said in the leaf in words.
+And the window never shows ground over the whole leaf: where the tile
+holds none of what it wants it shows the page's latest frame as it is,
+and any ground is said once a second at most (`page tN: showing ground
+for R of H rows: tile at Y+G good rows (above A, below B), view wants
+V..W, page serial S, window serial T, buffer B of 2, size WxH`).
+Checked: `tileRows`' test (every size's buffer within the bound); the
+browser drill's `browserMaximizedBusy` — the maximized window, the
+address typed with the suggestions open, Enter, a dark interstitial
+that submits a form at once (boot/web/hop.html) to the busy page —
+which before the fix found 0 of 1,332,480 px of the page's colours in
+the +1x row's 1920x694 leaf, and after it finds them during and after
+the busy stretch.
+
+*Lessons.*
+- A size a program picks for a kernel object needs the kernel's bound,
+  from one constant both know, at the point it picks it; a refusal
+  must be said where it happens, and a fallback must exist before the
+  first refusal does.
+- A drill that checks a size is not a drill that checks pixels: the +1x
+  row had maximized the browser for weeks over a refused buffer.
+
 ### A second tab's page keeps the window's height (as built, 2026-12-17)
 
 On the board, maximized: one tab's page was `1920x902` at y 95; after

@@ -109,6 +109,12 @@ pub const Slot = struct {
     /// The page has left the user's input waiting `busy_after_ms` or
     /// more: the leaf says so over its foot (`busyChanged`).
     busy: bool = false,
+    /// When the window last said it showed ground (`sayGround`), and the
+    /// reason the page has no buffer, said once.
+    ground_said_ms: u64 = 0,
+    buf_said: bool = false,
+    buf_why: [96]u8 = undefined,
+    buf_why_len: usize = 0,
 
     pub fn idText(s: *const Slot) []const u8 {
         return s.id[0..s.id_len];
@@ -763,7 +769,18 @@ pub fn blit(s: *Slot, ctx: *anyopaque, row: *const fn (ctx: *anyopaque, index: u
     // of it by the scrolls the page has not taken (`shownY`); rows past
     // what the tile holds are the page's ground.
     const t_move = usys.cycles();
-    const d: i64 = if (p.over > 0) @as(i64, @intFromFloat(@round(shownY(s, p)))) - @as(i64, @intCast(p.tile.y)) else 0;
+    var d: i64 = if (p.over > 0) @as(i64, @intFromFloat(@round(shownY(s, p)))) - @as(i64, @intCast(p.tile.y)) else 0;
+    if (d != 0) {
+        // Where the tile holds none of what the window wants, the page's
+        // latest frame is shown as it is, never the ground over the
+        // whole leaf (a state to say, not to sit in).
+        const lo: i64 = -@as(i64, p.tile.above);
+        const hi: i64 = @as(i64, s.h) + @as(i64, p.tile.below);
+        const good = @max(0, @min(hi, @as(i64, s.h) + d) - @max(lo, d));
+        const ground_rows: u64 = @intCast(@as(i64, s.h) - good);
+        if (ground_rows > 0) sayGround(s, p, d, ground_rows);
+        if (good == 0) d = 0;
+    }
     if (d == 0) {
         for (0..s.h) |index| row(ctx, index, px[index * s.w .. index * s.w + s.w]);
     } else {
@@ -906,6 +923,35 @@ fn shownY(s: *Slot, p: *const webhost.Page) f64 {
     }
     s.shown_y = y;
     return y;
+}
+
+/// The window shows ground for some of the leaf's rows: the state that
+/// names why, once a second at most.
+fn sayGround(s: *Slot, p: *const webhost.Page, d: i64, rows: u64) void {
+    const now = usys.nowMs();
+    if (now -| s.ground_said_ms < 1000) return;
+    s.ground_said_ms = now;
+    const want: i64 = @as(i64, @intCast(p.tile.y)) + d;
+    webhost.logf(log_h, "page {s}: showing ground for {d} of {d} rows: tile at {d}+{d} good rows (above {d}, below {d}), view wants {d}..{d}, page serial {d}, window serial {d}, buffer {d} of 2, size {d}x{d}{s}", .{ s.idText(), rows, s.h, p.tile.y, p.tile.above + p.tile.below, p.tile.above, p.tile.below, want, want + s.h, p.tile.serial, p.scroll_serial, p.front, s.w, s.h, if (rows >= s.h) "; the page's latest frame is shown instead" else "" });
+}
+
+/// Why the slot's page has no buffer to show (null: it has one), said
+/// in the log once and in the leaf (`guicmds`).
+pub fn bufferWhy(s: *Slot) ?[]const u8 {
+    host.lock.acquire();
+    defer host.lock.release();
+    const why = host.bufferWhy(s.page);
+    if (why.len == 0) {
+        s.buf_said = false;
+        return null;
+    }
+    s.buf_why_len = @min(why.len, s.buf_why.len);
+    @memcpy(s.buf_why[0..s.buf_why_len], why[0..s.buf_why_len]);
+    if (!s.buf_said) {
+        s.buf_said = true;
+        webhost.logf(log_h, "page {s}: {s}; the page cannot be shown", .{ s.idText(), why });
+    }
+    return s.buf_why[0..s.buf_why_len];
 }
 
 /// A page whose shown place is easing toward its end: the window ticks

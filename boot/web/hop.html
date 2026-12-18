@@ -1,0 +1,11 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>moss fixture: hop</title>
+<style>body { margin: 0; background: #202124; color: #e8eaed; font: 16px sans-serif; }</style></head>
+<body><form action="/busy.html" method="get"><input type="hidden" name="from" value="hop"></form>
+<p>On the way.</p>
+<script>
+  // An interstitial: a small dark document that at once submits a form,
+  // so the page that loads next comes by a script's navigation.
+  document.addEventListener('DOMContentLoaded', function () { document.forms[0].requestSubmit(); });
+</script>
+</body></html>

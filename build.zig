@@ -1081,6 +1081,7 @@ pub fn build(b: *std.Build) void {
         "web/hello.txt.gz",                  "scripts/worker-demo.msh",
         "web/visits.html",                   "web/long.html",
         "web/busy.html",                     "web/wheel.html",
+        "web/hop.html",
         "web/entry.html",                    "web/landed.html",
         "web/keys.html",
         "web/components.html",               "web/components.js",

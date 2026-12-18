@@ -248,6 +248,33 @@ pub const Event = enum(u64) {
     scrolling = 16,
 };
 
+/// Rows above and below a `w` x `h` viewport a page's tile may have:
+/// half a view each way, at most `budget_px` pixels for both sides, and
+/// never so many that one buffer passes what one shared object may be
+/// (`display.shm_buffer_pages`): the sides take what the viewport
+/// leaves under it, none when it leaves nothing. A maximized window's
+/// 1920x902 leaf with 273 rows each way asked 2,715 pages of a bound of
+/// 2,250, was refused in silence, and the page was never shown (the
+/// board, 2026-12-18).
+pub fn tileRows(w: u32, h: u32, budget_px: u64) u32 {
+    if (w == 0 or h == 0) return 0;
+    const fit_rows = @import("display.zig").shm_buffer_pages * 4096 / (4 * @as(u64, w));
+    const spare = if (fit_rows > h) (fit_rows - h) / 2 else 0;
+    return @intCast(@min(@min(h / 2, budget_px / (2 * @as(u64, w))), spare));
+}
+
+test "a tile's buffer fits one shared object" {
+    const bound = @import("display.zig").shm_buffer_pages;
+    for ([_][2]u32{ .{ 1920, 902 }, .{ 1920, 694 }, .{ 1920, 1080 }, .{ 1920, 1200 }, .{ 1000, 520 }, .{ 986, 472 }, .{ 1920, 658 }, .{ 640, 2000 } }) |wh| {
+        const o = tileRows(wh[0], wh[1], 1 << 20);
+        const pages = (@as(u64, wh[0]) * (wh[1] + 2 * @as(u64, o)) * 4 + 4095) / 4096;
+        try std.testing.expect(pages <= bound);
+    }
+    try std.testing.expectEqual(@as(u32, 0), tileRows(1920, 1200, 1 << 20));
+    try std.testing.expectEqual(@as(u32, 149), tileRows(1920, 902, 1 << 20));
+    try std.testing.expectEqual(@as(u32, 236), tileRows(986, 472, 1 << 20));
+}
+
 pub const Tile = struct { y: u64, serial: u32, above: u32, below: u32, ground: u32, now: bool };
 
 pub fn packTile(t: Tile) [2]u64 {

@@ -1170,6 +1170,10 @@ fn layoutPage(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usi
             var msg: [256]u8 = undefined;
             const text = std.fmt.bufPrint(&msg, "This page stopped: {s}. Reload to try again.", .{why}) catch "This page stopped. Reload to try again.";
             drawStrTrunc(x + 16, y + 16, R_UI, text, avail_w -| 32, pal.text, pal.bg);
+        } else if (guipage.bufferWhy(s)) |why| {
+            var msg: [256]u8 = undefined;
+            const text = std.fmt.bufPrint(&msg, "This page cannot be shown: {s}. A smaller window may show it.", .{why}) catch "This page cannot be shown.";
+            drawStrTrunc(x + 16, y + 16, R_UI, text, avail_w -| 32, pal.text, pal.bg);
         }
     }
     if (s.busy) drawBusy(x, y, avail_w, h);

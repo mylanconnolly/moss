@@ -268,8 +268,7 @@ const Queued = struct {
 pub const over_budget_px: u64 = 1 << 20;
 
 pub fn overRows(w: u32, h: u32) u32 {
-    if (w == 0 or h == 0) return 0;
-    return @intCast(@min(h / 2, over_budget_px / (2 * @as(u64, w))));
+    return wire.tileRows(w, h, over_budget_px);
 }
 
 /// A scroll the window sent and the page has not acknowledged (its
@@ -352,6 +351,9 @@ pub const Page = struct {
     /// The focused element's kind, as the page last said (empty: none).
     focus_kind: [16]u8 = undefined,
     focus_kind_len: usize = 0,
+    /// Why its pixel buffers could not be had (empty: they were).
+    buf_why: [96]u8 = undefined,
+    buf_why_len: usize = 0,
     /// When the page last acknowledged a scroll of the window's (ms), and
     /// how long the scrolls it took had waited (for the window's line).
     caught_up_at: u64 = 0,
@@ -1114,43 +1116,90 @@ pub const Host = struct {
             p.data_len = dm.data[1] * 4096;
         }
         if (p.w > 0 and p.h > 0) {
-            // The tile's rows above and below, but for a page relayed to
-            // another node (its rows ship as the viewport's).
-            p.over = if (h.relay or p.remote != null or !h.tiles) 0 else overRows(p.w, p.h);
             p.tile = .{ .y = 0, .serial = 0, .above = 0, .below = 0, .ground = 0xffffff, .now = false };
             p.tile_next = null;
-            const pages = (@as(u64, p.w) * (p.h + 2 * @as(u64, p.over)) * 4 + 4095) / 4096;
-            const s = usys.shmCreate(pages);
-            if (s.err != .ok) return false;
-            const m = usys.shmMap(s.data[0]);
-            if (m.err != .ok) {
-                _ = usys.capDrop(s.data[0]);
-                return false;
-            }
-            p.px_shm = s.data[0];
-            p.px_va = m.data[0];
-            // The second buffer, so a frame is never shown half-painted.
-            const s2 = usys.shmCreate(pages);
-            if (s2.err != .ok) return false;
-            const m2 = usys.shmMap(s2.data[0]);
-            if (m2.err != .ok) {
-                _ = usys.capDrop(s2.data[0]);
-                return false;
-            }
-            p.back_shm = s2.data[0];
-            p.back_va = m2.data[0];
-            p.front = 0;
-            if (h.relay) {
-                const sh = usys.shmCreate(pages);
-                if (sh.err != .ok) return false;
-                const sm = usys.shmMap(sh.data[0]);
-                _ = usys.capDrop(sh.data[0]); // the mapping keeps its own ref
-                if (sm.err != .ok) return false;
-                p.shadow_va = sm.data[0];
-                p.shadow_len = pages * 4096;
+            p.buf_why_len = 0;
+            // The tile's rows above and below, but for a page relayed to
+            // another node (its rows ship as the viewport's). A buffer
+            // that cannot be had (the account, no frames) is asked again
+            // with half the sides, then none: the viewport alone, as
+            // before the tile; never nothing in silence.
+            var over: u32 = if (h.relay or p.remote != null or !h.tiles) 0 else overRows(p.w, p.h);
+            while (true) {
+                const why = h.pixelBuffers(p, over) orelse return true;
+                const want = over;
+                over = if (over > 64) over / 2 else 0;
+                if (want == 0) {
+                    const said: []const u8 = std.fmt.bufPrint(&p.buf_why, "no buffer of {d}x{d}: {s}", .{ p.w, p.h, why }) catch p.buf_why[0..0];
+                    p.buf_why_len = said.len;
+                    warnf(h.log, "webhost: page {d}: no buffer of {d}x{d}: {s}; the page cannot be shown", .{ p.badge, p.w, p.h, why });
+                    return false;
+                }
+                warnf(h.log, "webhost: page {d}: no buffer of {d}x{d} (+{d} side rows): {s}; trying {d}{s}", .{ p.badge, p.w, p.h, want, why, over, if (over == 0) " (the viewport alone)" else "" });
             }
         }
         return true;
+    }
+
+    /// The two pixel buffers (and a relay's shadow) with `over` side rows;
+    /// null when had, else why not, with nothing of them kept.
+    fn pixelBuffers(h: *Host, p: *Page, over: u32) ?[]const u8 {
+        p.over = over;
+        const pages = (@as(u64, p.w) * (p.h + 2 * @as(u64, over)) * 4 + 4095) / 4096;
+        if (pages > shared.display.shm_buffer_pages) return "larger than one shared buffer may be";
+        const a = mapPages2(pages) orelse return "the first buffer was refused (the account, or no frames)";
+        p.px_shm = a[0];
+        p.px_va = a[1];
+        // The second buffer, so a frame is never shown half-painted.
+        const b = mapPages2(pages) orelse {
+            h.dropPixels(p);
+            return "the second buffer was refused (the account, or no frames)";
+        };
+        p.back_shm = b[0];
+        p.back_va = b[1];
+        p.front = 0;
+        if (h.relay) {
+            const sh = mapPages(pages);
+            if (sh == 0) {
+                h.dropPixels(p);
+                return "the relay's shadow was refused";
+            }
+            p.shadow_va = sh;
+            p.shadow_len = pages * 4096;
+        }
+        return null;
+    }
+
+    /// A shared buffer of `pages`, mapped: its cap and address.
+    fn mapPages2(pages: u64) ?[2]u64 {
+        const sh = usys.shmCreate(pages);
+        if (sh.err != .ok) return null;
+        const m = usys.shmMap(sh.data[0]);
+        if (m.err != .ok) {
+            _ = usys.capDrop(sh.data[0]);
+            return null;
+        }
+        return .{ sh.data[0], m.data[0] };
+    }
+
+    fn dropPixels(h: *Host, p: *Page) void {
+        _ = h;
+        if (p.px_va != 0) _ = usys.shmUnmap(p.px_va);
+        if (p.px_shm != 0) _ = usys.capDrop(p.px_shm);
+        if (p.back_va != 0) _ = usys.shmUnmap(p.back_va);
+        if (p.back_shm != 0) _ = usys.capDrop(p.back_shm);
+        p.px_va = 0;
+        p.px_shm = 0;
+        p.back_va = 0;
+        p.back_shm = 0;
+        p.over = 0;
+    }
+
+    /// Why the page has no buffer to show (empty: it has one, or none
+    /// was asked).
+    pub fn bufferWhy(h: *Host, id: PageId) []const u8 {
+        const p = &h.pages[id];
+        return p.buf_why[0..p.buf_why_len];
     }
 
     /// Give a page a new viewport: a fresh pixel buffer of `w` × `h`
@@ -1182,7 +1231,9 @@ pub const Host = struct {
         p.dmg = null;
         p.w = w;
         p.h = height;
-        if (!h.pageBuffers(p)) return false;
+        // Without pixel buffers (logged, and said in the leaf: `bufferWhy`)
+        // the page is still told its size, and lays out with none.
+        _ = h.pageBuffers(p);
         return h.sendLocked(id, .{ .resize = .{ .w = w, .h = height } });
     }
 

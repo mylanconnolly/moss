@@ -2994,6 +2994,7 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     }
     sleepMs(300);
     if (!try browserTabsMaximized(spec, log_path, polls, &q)) return false;
+    if (!try browserMaximizedBusy(spec, log_path, polls, &q)) return false;
     // The session's two network checkers (scripts/netcheck.msh), asking
     // the fixture beside each other and the Browser: each request read
     // as written and each answer its own. Until 2026-12-11 a session's
@@ -3492,6 +3493,64 @@ fn browserNewPageRect(log_path: []const u8, id: []const u8, was: ?[4]u32) ?[4]u3
         sleepMs(250);
     }
     return null;
+}
+
+/// How many of a screendump's pixels inside a rect are one of busy.html's
+/// band colours: the page's own pixels, not a ground or a black leaf.
+fn countBands(img: Ppm, rect: [4]u32) usize {
+    const bands = [_][3]u8{ .{ 0x1f, 0x77, 0xb4 }, .{ 0xff, 0x7f, 0x0e }, .{ 0x2c, 0xa0, 0x2c }, .{ 0xd6, 0x27, 0x28 }, .{ 0x94, 0x67, 0xbd }, .{ 0x8c, 0x56, 0x4b }, .{ 0xe3, 0x77, 0xc2 }, .{ 0x7f, 0x7f, 0x7f }, .{ 0xbc, 0xbd, 0x22 }, .{ 0x17, 0xbe, 0xcf } };
+    var n: usize = 0;
+    var y: usize = rect[1];
+    while (y < rect[1] + rect[3] and y < img.h) : (y += 1) {
+        var x: usize = rect[0];
+        while (x < rect[0] + rect[2] and x < img.w) : (x += 1) {
+            const px = pixelAt(img, x, y);
+            for (bands) |b| if (std.mem.eql(u8, &px, &b)) {
+                n += 1;
+                break;
+            };
+        }
+    }
+    return n;
+}
+
+/// A maximized window's page, reached the way the board's black page was
+/// (2026-12-18): the address typed with the suggestions list open (it
+/// takes room from the page, so the leaf is resized as the load starts),
+/// Enter, a dark interstitial that navigates by a form at once
+/// (boot/web/hop.html) to a page that then stays busy for 3 s
+/// (busy.html). Its pixels must be on the screen before, during and
+/// after the busy stretch. At the +1x row's 1920-wide scanout the
+/// maximized leaf's buffer with a tile of 273 rows each way was past the
+/// kernel's bound for one shared buffer, refused in silence, and the leaf
+/// stayed black.
+fn browserMaximizedBusy(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bool {
+    const field = widgetCenter(readLog(log_path), "url-t1") orelse return sfail(spec, log_path, "find the first address field");
+    if (!webbarType(spec, log_path, q, field, "http://www.moss.test:8080/hop.html")) return false;
+    sleepMs(300);
+    const loops = countOccurrences(readLog(log_path), "page t1: title \"moss fixture: busy looping\"");
+    if (!q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "page t1: title \"moss fixture: hop\"", 1, "the interstitial never loaded", spec, polls)) return false;
+    if (!try waitLogN(log_path, "page t1: title \"moss fixture: busy looping\"", loops + 1, "the interstitial's navigation never reached the busy page's loop", spec, polls)) return false;
+    const r = pageRect(readLog(log_path), "t1") orelse return sfail(spec, log_path, "find the maximized page's rect");
+    const area = @as(usize, r[2]) * r[3];
+    var shots: [2]usize = .{ 0, 0 };
+    for (0..2) |k| {
+        if (k == 1 and !try waitLogN(log_path, "page t1: title \"moss fixture: busy done\"", loops + 1, "the busy page's loop never ended", spec, polls)) return false;
+        sleepMs(400);
+        const path = if (k == 0) check_dir ++ "/browser-maxbusy-0.ppm" else check_dir ++ "/browser-maxbusy-1.ppm";
+        _ = q.screendump(path);
+        const img = readPpm(path) orelse return sfail(spec, log_path, "read the maximized page's screendump");
+        shots[k] = countBands(img, r);
+        if (shots[k] * 3 < area) {
+            var b: [200]u8 = undefined;
+            reportFailure(spec.name, std.fmt.bufPrint(&b, "the maximized page ({d}x{d}) is not on the screen {s} its busy stretch: {d} of {d} px are its colours", .{ r[2], r[3], if (k == 0) "during" else "after", shots[k], area }) catch "the maximized page is not shown", log_path);
+            return false;
+        }
+    }
+    std.debug.print("{s}: the maximized page {d}x{d} after a script's navigation: {d} and {d} of {d} px its own during and after its busy stretch\n", .{ spec.name, r[2], r[3], shots[0], shots[1], area });
+    if (std.mem.indexOf(u8, readLog(log_path), "the page cannot be shown") != null) return sfail(spec, log_path, "a page had no buffer to be shown in");
+    return true;
 }
 
 /// Two tabs in a maximized window (2026-12-17, the Pi): the second tab's
