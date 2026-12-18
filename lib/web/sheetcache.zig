@@ -107,11 +107,19 @@ pub const Cache = struct {
     keys: style.DocKeys = .{},
     keys_built: bool = false,
     wanted: std.StringHashMapUnmanaged(Waiters) = .empty,
+    /// The keys a dropped rule waited for that the last changes brought
+    /// (`DocKeys.key` form), for a host to restyle where they came
+    /// (`web.invalidate.SheetDiff`). In the keys arena.
+    appeared: std.ArrayList([]const u8) = .empty,
     /// Some entry is to be filtered again (a key it waits for appeared).
     stale: bool = false,
     /// The last list, in its own arena (the list and scoped copies).
     list_arena: ?std.heap.ArenaAllocator = null,
     sheets: []const Sheet = &.{},
+    /// The entry each sheet of the list is a view of (its serial; 0 for
+    /// the user-agent sheet), for a host to tell which sheets a new list
+    /// added, dropped or filtered again (`web.invalidate.sheetChanges`).
+    serials: []const u32 = &.{},
     /// The user-agent sheet the list starts with (its address).
     ua_rules: usize = 0,
     last: Report = .{},
@@ -146,6 +154,7 @@ pub const Cache = struct {
         c.keys = .{};
         c.keys_built = false;
         c.wanted = .empty;
+        c.appeared = .empty;
     }
 
     fn freeEntry(gpa: std.mem.Allocator, e: *Entry) void {
@@ -175,6 +184,7 @@ pub const Cache = struct {
             .all => &all,
             .roots => |r| r,
         };
+        c.appeared.clearRetainingCapacity();
         if (!c.keys_built) c.keys.fold = doc.quirks == .quirks;
         c.keys_built = true;
         const Noting = struct {
@@ -186,6 +196,7 @@ pub const Cache = struct {
                 if (n.c.keys.set.contains(kk)) return false;
                 try n.c.keys.set.put(n.a, try n.a.dupe(u8, kk), {});
                 if (n.c.wanted.get(kk)) |ws| {
+                    try n.c.appeared.append(n.a, n.c.keys.set.getKey(kk).?);
                     n.c.stale = true;
                     n.c.unfilter(ws.first);
                     for (ws.more.items) |serial| n.c.unfilter(serial);
@@ -281,6 +292,7 @@ pub const Cache = struct {
         defer walk_arena.deinit();
         var ctx: Walking = .{ .c = c, .scratch = scratch, .list_a = list_a, .env = env, .loader = loader, .reset = reset };
         try ctx.list.append(list_a, ua);
+        try ctx.serials.append(list_a, 0);
         try style.forEachSource(scratch, walk_arena.allocator(), doc, env, loader, &ctx, Walking.add);
         // What this collection did not use goes.
         var i: usize = 0;
@@ -293,6 +305,7 @@ pub const Cache = struct {
             } else i += 1;
         }
         c.sheets = ctx.list.items;
+        c.serials = ctx.serials.items;
         c.ua_rules = @intFromPtr(ua.rules.ptr);
         return c.sheets;
     }
@@ -343,6 +356,7 @@ pub const Cache = struct {
         loader: ?style.Loader,
         reset: ?*const fn () void,
         list: std.ArrayList(Sheet) = .empty,
+        serials: std.ArrayList(u32) = .empty,
         /// The entry being parsed, for `keepFn`.
         parsing: ?*Entry = null,
 
@@ -385,12 +399,14 @@ pub const Cache = struct {
             e.used = c.gen;
             if (src.scopes.len == 0) {
                 try w.list.appendSlice(w.list_a, e.views);
+                for (e.views) |_| try w.serials.append(w.list_a, e.serial);
             } else {
                 const scopes = try w.list_a.dupe(NodeId, src.scopes);
                 for (e.views) |v| {
                     var s = v;
                     s.scopes = scopes;
                     try w.list.append(w.list_a, s);
+                    try w.serials.append(w.list_a, e.serial);
                 }
             }
         }

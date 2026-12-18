@@ -3402,6 +3402,9 @@ pub const Styles = struct {
     /// element: only those whose `content` makes a box (not `none` or
     /// `normal`, display not `none`).
     pseudo: std.AutoHashMapUnmanaged(NodeId, [2]?*const Computed) = .empty,
+    /// The style every node the cascade did not reach has (the
+    /// document's), by which `restyle` knows a node it must cascade.
+    placeholder: ?*const Computed = null,
 
     pub fn get(s: *const Styles, id: NodeId) *const Computed {
         return s.computed[id];
@@ -3412,7 +3415,7 @@ pub const Styles = struct {
     /// element list alone dropped every `::before`/`::after` from the
     /// frames.
     pub fn dupe(s: *const Styles, a: std.mem.Allocator) Error!Styles {
-        return .{ .computed = try a.dupe(*const Computed, s.computed), .pseudo = s.pseudo };
+        return .{ .computed = try a.dupe(*const Computed, s.computed), .pseudo = s.pseudo, .placeholder = s.placeholder };
     }
 
     /// The style of `id`'s generated `pe` box, when it has one.
@@ -3525,68 +3528,327 @@ const Candidate = struct {
 /// Compute the whole document's styles from the sheets (the user-agent
 /// sheet first), with `style` attributes as the last author rules.
 pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet, env: Env) Error!Styles {
-    const computed = try a.alloc(*const Computed, doc.nodes.len);
+    const index = try RuleIndex.build(a, sheets);
+    return computeIndexed(a, doc, sheets, &index, env);
+}
+
+/// What a restyle reuses between passes: the sheets' rules bucketed
+/// (`RuleIndex`), built once per list of sheets. A host keeps it beside
+/// the styles it computed with it (`Cascade.of`, `computeWith`) and
+/// restyles from it (`restyle`) while the list stands.
+pub const Cascade = struct {
+    sheets: []const Sheet,
+    index: RuleIndex,
+
+    pub fn of(a: std.mem.Allocator, sheets: []const Sheet) Error!Cascade {
+        return .{ .sheets = sheets, .index = try RuleIndex.build(a, sheets) };
+    }
+};
+
+/// `compute`, with the rules already bucketed.
+pub fn computeWith(a: std.mem.Allocator, doc: *const Document, c: *const Cascade, env: Env) Error!Styles {
+    return computeIndexed(a, doc, c.sheets, &c.index, env);
+}
+
+fn computeIndexed(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet, index: *const RuleIndex, env: Env) Error!Styles {
+    var k = try Cascader.init(a, doc, sheets, index, env, doc.nodes.len);
+    root_font_size = 16 * px_scale;
+    defer selectors.match_host = null;
+    var w = doc.flatWalk(dom.document_id);
+    while (w.next()) |id| {
+        if (id == dom.document_id) continue;
+        const parent_id = doc.flatParent(id) orelse dom.document_id;
+        k.enter(id, parent_id);
+        try k.cascadeNode(id, parent_id);
+    }
+    return .{ .computed = k.computed, .pseudo = k.pseudo, .placeholder = k.placeholder };
+}
+
+/// What a node a restyle must cascade again is marked with (`restyle`'s
+/// `marks`, one byte per node; `web.invalidate` sets them).
+pub const Mark = struct {
+    /// The node's own style may differ.
+    pub const self: u8 = 1;
+    /// And every node below it in the flat tree.
+    pub const subtree: u8 = 2;
+    /// The node left the document: its subtree's styles go back to the
+    /// placeholder a full cascade gives what it does not reach.
+    pub const gone: u8 = 4;
+};
+
+/// What an incremental restyle did, for a host's log.
+pub const RestyleStats = struct {
+    /// Nodes in the flat tree, nodes cascaded, and nodes whose style (or
+    /// a generated box's) came out different.
+    total: usize = 0,
+    cascaded: usize = 0,
+    changed: usize = 0,
+    /// The root's font size changed: every node was cascaded (`rem`).
+    root_font: bool = false,
+};
+
+/// The styles `computeWith(c)` would give, made from `old` — computed
+/// with the same cascade for the document as it was — by cascading only
+/// the nodes `marks` names (`Mark`), the nodes new since (an id past
+/// `old`'s, or one `old` never reached), and the children of every node
+/// whose style came out different (they inherit from it). A node whose
+/// style comes out equal to its old one keeps the old one, and its
+/// children are not visited (CSS Cascade 4's inheritance is all a child
+/// takes from its parent). `changed` (when given) gets every node whose
+/// style or generated boxes' style differ from `old`'s.
+pub fn restyle(a: std.mem.Allocator, doc: *const Document, c: *const Cascade, env: Env, old: *const Styles, marks: []const u8, changed: ?*std.ArrayList(NodeId), stats: *RestyleStats) Error!Styles {
+    const n = doc.nodes.len;
+    // Nothing marked and no node new: the styles stand as they are.
+    if (n == old.computed.len and std.mem.indexOfNone(u8, marks, &.{0}) == null) return old.*;
+    var k = try Cascader.init(a, doc, c.sheets, &c.index, env, n);
+    defer selectors.match_host = null;
+    const old_n = @min(n, old.computed.len);
+    @memcpy(k.computed[0..old_n], old.computed[0..old_n]);
+    k.pseudo = try old.pseudo.clone(a);
+    // Per node: 1, its children cascade (its style changed); 2, its
+    // whole subtree does (a mark).
+    const down = try a.alloc(u8, n);
+    @memset(down, 0);
+    root_font_size = 16 * px_scale;
+    var root_el: ?NodeId = null;
+    {
+        var ch = doc.get(dom.document_id).first_child;
+        while (ch) |cid| : (ch = doc.get(cid).next) if (doc.get(cid).kind == .element) {
+            root_el = cid;
+            break;
+        };
+    }
+    if (root_el) |r| if (r < old_n and old.computed[r] != old.placeholder) {
+        root_font_size = old.computed[r].font_size;
+    };
+    var all = false;
+    var w = doc.flatWalk(dom.document_id);
+    while (w.next()) |id| {
+        if (id == dom.document_id) continue;
+        const pid = doc.flatParent(id) orelse dom.document_id;
+        k.enter(id, pid);
+        stats.total += 1;
+        const m: u8 = if (id < marks.len) marks[id] else 0;
+        const was: ?*const Computed = if (id < old_n and old.computed[id] != old.placeholder) old.computed[id] else null;
+        if (down[pid] & 2 != 0 or m & Mark.subtree != 0) down[id] |= 2;
+        const need = all or was == null or down[id] & 2 != 0 or m & Mark.self != 0 or down[pid] & 1 != 0;
+        if (!need) continue;
+        stats.cascaded += 1;
+        const was_pseudo: ?[2]?*const Computed = if (was != null) old.pseudo.get(id) else null;
+        _ = k.pseudo.remove(id);
+        try k.cascadeNode(id, pid);
+        var now = k.computed[id];
+        if (was) |o| if (o != now and computedEql(o, now)) {
+            k.computed[id] = o;
+            now = o;
+        };
+        var pseudo_changed = false;
+        if (k.pseudo.getPtr(id)) |pp| {
+            for (0..2) |j| {
+                const op: ?*const Computed = if (was_pseudo) |wp| wp[j] else null;
+                if (pp[j]) |np| {
+                    if (op != null and op.? != np and computedEql(op.?, np)) pp[j] = op;
+                }
+                if (pp[j] != op) pseudo_changed = true;
+            }
+        } else if (was_pseudo != null) pseudo_changed = true;
+        const style_changed = was == null or was.? != now;
+        // A `display: contents` node passes its parent's change on: its
+        // children's blockification reads the box-generating ancestor.
+        if (style_changed or (down[pid] & 1 != 0 and (now.display == .contents or (was != null and was.?.display == .contents)))) down[id] |= 1;
+        if (style_changed or pseudo_changed) {
+            stats.changed += 1;
+            if (changed) |list| try list.append(a, id);
+        }
+        // `rem` is of the root's font size: when it changes, every style
+        // after it may.
+        if (id == root_el and was != null and was.?.font_size != now.font_size and !all) {
+            all = true;
+            stats.root_font = true;
+        }
+    }
+    // What left the document reads as a full cascade leaves it.
+    for (marks, 0..) |m, id| {
+        if (m & Mark.gone == 0 or id >= n or doc.isConnected(@intCast(id))) continue;
+        var gw = doc.shadowWalk(@intCast(id));
+        while (gw.next()) |g| {
+            k.computed[g] = k.placeholder;
+            _ = k.pseudo.remove(g);
+        }
+    }
+    return .{ .computed = k.computed, .pseudo = k.pseudo, .placeholder = k.placeholder };
+}
+
+/// Whether two computed styles say the same thing: field by field, and
+/// what their slices and pointers hold rather than where it is (two
+/// passes of the cascade intern into lists of their own).
+pub fn computedEql(x: *const Computed, y: *const Computed) bool {
+    if (x == y) return true;
+    return deepEql(Computed, x.*, y.*);
+}
+
+fn deepEql(comptime T: type, x: T, y: T) bool {
+    if (T == CustomScope) return customsEql(&x, &y);
+    switch (@typeInfo(T)) {
+        .pointer => |p| switch (p.size) {
+            .slice => {
+                if (x.len != y.len) return false;
+                if (x.ptr == y.ptr) return true;
+                for (x, y) |xi, yi| if (!deepEql(p.child, xi, yi)) return false;
+                return true;
+            },
+            .one => {
+                if (x == y) return true;
+                if (p.child == CustomScope) return customsEql(x, y);
+                if (@typeInfo(p.child) == .@"opaque") return false;
+                return deepEql(p.child, x.*, y.*);
+            },
+            else => return x == y,
+        },
+        .optional => |o| {
+            if (x == null) return y == null;
+            if (y == null) return false;
+            return deepEql(o.child, x.?, y.?);
+        },
+        .@"struct" => |s| {
+            inline for (s.fields) |f| if (!deepEql(f.type, @field(x, f.name), @field(y, f.name))) return false;
+            return true;
+        },
+        .@"union" => {
+            if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
+            switch (x) {
+                inline else => |px, tag| return deepEql(@TypeOf(px), px, @field(y, @tagName(tag))),
+            }
+        },
+        .array => |arr| {
+            for (x, y) |xi, yi| if (!deepEql(arr.child, xi, yi)) return false;
+            return true;
+        },
+        .float => return x == y or (std.math.isNan(x) and std.math.isNan(y)),
+        .vector => return @reduce(.And, x == y),
+        .void => return true,
+        else => return x == y,
+    }
+}
+
+fn customsEql(x: *const CustomScope, y: *const CustomScope) bool {
+    if (x == y) return true;
+    if (!deepEql([]const []const u8, x.names, y.names)) return false;
+    if (x.values.len != y.values.len) return false;
+    for (x.values, y.values) |p, q| if (!valuesEql(p, q)) return false;
+    if (x.parent == null) return y.parent == null;
+    if (y.parent == null) return false;
+    return customsEql(x.parent.?, y.parent.?);
+}
+
+/// The document's own style, what an unreached node reads.
+fn docStyle(a: std.mem.Allocator) Error!*Computed {
     const doc_style = try a.create(Computed);
     doc_style.* = .{};
     doc_style.color = env_text;
-    // Every slot reads: a node the walk does not reach (one a script made
-    // and never inserted, one under `display: none`) has the document's
-    // style rather than an undefined pointer (the animation engine's
-    // snapshot found one, 2026-10-07).
-    @memset(computed, doc_style);
     // The initial font size (`medium`), zoomed; `rem` is of it until
     // the root element has its own.
     doc_style.font_size = 16 * px_scale;
-    for (computed) |*c| c.* = doc_style;
-    var interned: std.HashMapUnmanaged(*const Computed, void, InternCtx, 80) = .empty;
-    var tmp: Computed = .{};
-    root_font_size = 16 * px_scale;
-    var winners: [@typeInfo(Prop).@"enum".fields.len]?Candidate = undefined;
-    var custom_winners: std.ArrayList(Candidate) = .empty;
+    return doc_style;
+}
+
+/// One pass of the cascade over a document's nodes, one at a time
+/// (`cascadeNode`), its scratch kept between them; `enter` keeps each
+/// node's ancestor filter and tree, so a pass may cascade only some
+/// nodes (`restyle`) as long as it enters every one in flat-tree order.
+const Cascader = struct {
+    a: std.mem.Allocator,
+    doc: *const Document,
+    sheets: []const Sheet,
+    index: *const RuleIndex,
+    env: Env,
+    computed: []*const Computed,
+    placeholder: *const Computed,
+    pseudo: std.AutoHashMapUnmanaged(NodeId, [2]?*const Computed) = .empty,
+    interned: std.HashMapUnmanaged(*const Computed, void, InternCtx, 80) = .empty,
+    tmp: Computed = .{},
+    winners: [@typeInfo(Prop).@"enum".fields.len]?Candidate = undefined,
+    custom_winners: std.ArrayList(Candidate) = .empty,
     // Inline-direction logical declarations, placed once the element's
     // direction is known.
-    var flips: std.ArrayList(Candidate) = .empty;
-    var order: u32 = 0;
-    const index = try RuleIndex.build(a, sheets);
-    var pending_scratch = try ScratchFallback.init(a, 64 << 10);
-    var families: std.ArrayList(FontFamily) = .empty;
-    // Each node's ancestors' keys (a parent is walked before its children).
-    const ancestors = try a.alloc(Bloom, doc.nodes.len);
-    ancestors[dom.document_id] = @splat(0);
-    var candidates: std.ArrayList(u32) = .empty;
-    // The rules matched as `::before` / `::after` of the element at hand.
-    var pe_rules: [3]std.ArrayList(u32) = .{ .empty, .empty, .empty };
-    var pseudo: std.AutoHashMapUnmanaged(NodeId, [2]?*const Computed) = .empty;
-    var contents: std.ArrayList([]const ContentItem) = .empty;
+    flips: std.ArrayList(Candidate) = .empty,
+    pending_scratch: ScratchFallback,
+    families: std.ArrayList(FontFamily) = .empty,
+    // Each node's ancestors' keys (a parent is entered before its children).
+    ancestors: []Bloom,
+    candidates: std.ArrayList(u32) = .empty,
+    // The rules matched as `::before` / `::after` / `::placeholder` of
+    // the element at hand.
+    pe_rules: [3]std.ArrayList(u32) = .{ .empty, .empty, .empty },
+    contents: std.ArrayList([]const ContentItem) = .empty,
     // With shadow trees: the tree each element is in (its root: 0 for
     // the document's), for the sheets' scopes. The walk is the flat
     // tree's, so a node's parent there — a host for its shadow tree's
     // top, a slot for what it was assigned — is whom it inherits from.
-    const scoped = doc.shadow_roots > 0;
-    const tree = try a.alloc(NodeId, if (scoped) doc.nodes.len else 0);
-    defer selectors.match_host = null;
-    var w = doc.flatWalk(dom.document_id);
-    while (w.next()) |id| {
-        const parent_id = doc.flatParent(id) orelse dom.document_id;
-        if (id == dom.document_id) continue;
-        var my_tree: NodeId = dom.document_id;
-        if (scoped) {
-            const dp = doc.get(id).parent orelse dom.document_id;
-            my_tree = if (dp == dom.document_id) dom.document_id else if (doc.isShadowRoot(dp)) dp else tree[dp];
-            tree[id] = my_tree;
+    scoped: bool,
+    tree: []NodeId,
+
+    fn init(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet, index: *const RuleIndex, env: Env, n: usize) Error!Cascader {
+        const computed = try a.alloc(*const Computed, n);
+        // Every slot reads: a node the walk does not reach (one a script
+        // made and never inserted, one under `display: none`) has the
+        // document's style rather than an undefined pointer (the
+        // animation engine's snapshot found one, 2026-10-07).
+        const doc_style = try docStyle(a);
+        @memset(computed, doc_style);
+        const scoped = doc.shadow_roots > 0;
+        var k: Cascader = .{
+            .a = a,
+            .doc = doc,
+            .sheets = sheets,
+            .index = index,
+            .env = env,
+            .computed = computed,
+            .placeholder = doc_style,
+            .pending_scratch = try ScratchFallback.init(a, 64 << 10),
+            .ancestors = try a.alloc(Bloom, n),
+            .scoped = scoped,
+            .tree = try a.alloc(NodeId, if (scoped) n else 0),
+        };
+        k.ancestors[dom.document_id] = @splat(0);
+        return k;
+    }
+
+    /// Note `id`'s ancestor filter and tree (its parent entered first).
+    fn enter(k: *Cascader, id: NodeId, parent_id: NodeId) void {
+        k.ancestors[id] = k.ancestors[parent_id] | bloomOfElement(k.doc, parent_id);
+        if (k.scoped) {
+            const dp = k.doc.get(id).parent orelse dom.document_id;
+            k.tree[id] = if (dp == dom.document_id) dom.document_id else if (k.doc.isShadowRoot(dp)) dp else k.tree[dp];
         }
+    }
+
+    /// The cascade for one node whose parent's style is in `computed`:
+    /// its style into `computed[id]`, its generated boxes' into `pseudo`.
+    fn cascadeNode(k: *Cascader, id: NodeId, parent_id: NodeId) Error!void {
+        const a = k.a;
+        const doc = k.doc;
+        const sheets = k.sheets;
+        const index = k.index;
+        const env = k.env;
+        const scoped = k.scoped;
+        const tree = k.tree;
+        const computed = k.computed;
+        const winners = &k.winners;
+        const pe_rules = &k.pe_rules;
+        const tmp = &k.tmp;
+        const my_tree: NodeId = if (scoped) tree[id] else dom.document_id;
         const parent = computed[parent_id];
-        @memset(&winners, null);
-        custom_winners.clearRetainingCapacity();
-        flips.clearRetainingCapacity();
-        order = 0;
-        try index.candidatesFor(a, doc, id, &candidates);
-        ancestors[id] = if (id == dom.document_id) @as(Bloom, @splat(0)) else ancestors[parent_id] | bloomOfElement(doc, parent_id);
-        const have = ancestors[id];
+        @memset(winners, null);
+        k.custom_winners.clearRetainingCapacity();
+        k.flips.clearRetainingCapacity();
+        var order: u32 = 0;
+        try index.candidatesFor(a, doc, id, &k.candidates);
+        const have = k.ancestors[id];
         pe_rules[0].clearRetainingCapacity();
         pe_rules[1].clearRetainingCapacity();
         pe_rules[2].clearRetainingCapacity();
-        for (candidates.items) |gi| {
+        for (k.candidates.items) |gi| {
             const need = index.need_of[gi];
             if (@reduce(.Or, need & ~have) != 0) continue;
             const sheet = sheets[index.sheet_of[gi]];
@@ -3639,11 +3901,11 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
                 order += 1;
                 const cand: Candidate = .{ .decl = d, .origin = sheet.origin, .specificity = rule.specificity, .order = order, .base = sheet.base, .layer = rule.layer, .inner = inner };
                 if (d.name.len > 0 and d.value != .pending) {
-                    try customCandidate(a, &custom_winners, cand);
+                    try customCandidate(a, &k.custom_winners, cand);
                     continue;
                 }
                 if (d.flip) {
-                    try flips.append(a, cand);
+                    try k.flips.append(a, cand);
                     continue;
                 }
                 const slot = &winners[@intFromEnum(d.prop)];
@@ -3663,11 +3925,11 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
                 order += 1;
                 const cand: Candidate = .{ .decl = d, .origin = .author, .specificity = 0x3fff_ffff, .order = order };
                 if (d.name.len > 0 and d.value != .pending) {
-                    try customCandidate(a, &custom_winners, cand);
+                    try customCandidate(a, &k.custom_winners, cand);
                     continue;
                 }
                 if (d.flip) {
-                    try flips.append(a, cand);
+                    try k.flips.append(a, cand);
                     continue;
                 }
                 const slot = &winners[@intFromEnum(d.prop)];
@@ -3678,7 +3940,7 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
         // else its parent's), then the logical declarations on the sides
         // it names, each against the physical one there by rank.
         const own_dir = elementDirection(doc, id, parent, winners[@intFromEnum(Prop.direction)]);
-        for (flips.items) |c| {
+        for (k.flips.items) |c| {
             const p = if (own_dir == .rtl) mirrorProp(c.decl.prop) else c.decl.prop;
             const slot = &winners[@intFromEnum(p)];
             if (slot.* == null or c.rank() > slot.*.?.rank()) slot.* = c;
@@ -3686,18 +3948,18 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
         // The custom properties first: the parent's, then this element's
         // own, each computed (its own `var()`s substituted) as it is set.
         var customs = parent.customs;
-        if (custom_winners.items.len > 0) customs = try ownCustoms(a, parent.customs, custom_winners.items);
+        if (k.custom_winners.items.len > 0) customs = try ownCustoms(a, parent.customs, k.custom_winners.items);
         // Then every declaration waiting on them: substituted, and a
         // shorthand's expanded again for the longhand it stands for.
         // What fails is invalid at computed-value time: `unset`.
         // `var()` substitution's temporaries: a scratch reset per element
         // (what the computed style keeps, applyValues copies into `a`).
-        pending_scratch.reset();
-        const sa = pending_scratch.allocator();
-        for (&winners) |*slot| if (slot.*) |*c| if (c.decl.value == .pending) {
+        k.pending_scratch.reset();
+        const sa = k.pending_scratch.allocator();
+        for (winners) |*slot| if (slot.*) |*c| if (c.decl.value == .pending) {
             c.decl.value = try resolvePending(sa, c.decl, customs);
         };
-        try computeOne(a, &tmp, parent, &winners, env);
+        try computeOne(a, tmp, parent, winners, env);
         tmp.customs = customs;
         // HTML §15.3.1: with scripting on, `noscript` is not rendered
         // (its content was raw text to the parser). Wikipedia's Main
@@ -3715,7 +3977,7 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
         // HTML's `dir` (beneath any `direction` the sheets declare), and
         // the logical floats by the containing block's direction.
         if (winners[@intFromEnum(Prop.direction)] == null) tmp.direction = own_dir;
-        resolveInlineSides(&tmp, parent.direction);
+        resolveInlineSides(tmp, parent.direction);
         if (winners[@intFromEnum(Prop.background_image)]) |c| if (tmp.background_image == .url) {
             tmp.background_base = c.base;
         };
@@ -3723,27 +3985,26 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
             tmp.mask_base = c.base;
         };
         // Equal family lists become one list, so equal styles can share.
-        if (tmp.font_family.len > 0) tmp.font_family = try internFamily(a, &families, tmp.font_family);
+        if (tmp.font_family.len > 0) tmp.font_family = try internFamily(a, &k.families, tmp.font_family);
         // `::placeholder`: its cascade over the element's style; what the
         // painter needs of it is its colour (Reddit's search field hides
         // its own with `color: transparent` and centres a copy instead).
-        if (pe_rules[2].items.len > 0) if (try computePseudo(a, sheets, &index, pe_rules[2].items, &tmp, &interned, &families, &contents, &pending_scratch, env, false)) |ps| {
+        if (pe_rules[2].items.len > 0) if (try computePseudo(a, sheets, index, pe_rules[2].items, tmp, &k.interned, &k.families, &k.contents, &k.pending_scratch, env, false)) |ps| {
             var pc = ps.color;
             pc.a *= ps.opacity;
             tmp.placeholder_color = pc;
         };
-        computed[id] = try intern(a, &interned, &tmp);
+        computed[id] = try intern(a, &k.interned, tmp);
         if (parent_id == dom.document_id and doc.get(id).kind == .element) root_font_size = tmp.font_size;
         if (pe_rules[0].items.len > 0 or pe_rules[1].items.len > 0) {
             var both: [2]?*const Computed = .{ null, null };
-            for (pe_rules[0..2], 0..) |list, k| if (list.items.len > 0) {
-                both[k] = try computePseudo(a, sheets, &index, list.items, computed[id], &interned, &families, &contents, &pending_scratch, env, true);
+            for (pe_rules[0..2], 0..) |list, j| if (list.items.len > 0) {
+                both[j] = try computePseudo(a, sheets, index, list.items, computed[id], &k.interned, &k.families, &k.contents, &k.pending_scratch, env, true);
             };
-            if (both[0] != null or both[1] != null) try pseudo.put(a, id, both);
+            if (both[0] != null or both[1] != null) try k.pseudo.put(a, id, both);
         }
     }
-    return .{ .computed = computed, .pseudo = pseudo };
-}
+};
 
 /// An element's direction before its style is computed (the logical
 /// properties need it): a `direction` its rules declare, else HTML's

@@ -790,6 +790,7 @@ fn scrollBench(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, vh
         var wholes: usize = 0;
         var visits: usize = 0;
         var kept: usize = 0;
+        var moved: usize = 0;
         while (y < max_y) {
             const ny = @min(max_y, y + step);
             const dst = shown ^ 1;
@@ -806,6 +807,7 @@ fn scrollBench(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, vh
             pixels += r.pixels;
             rects += r.rects;
             kept += r.kept;
+            moved += r.moved;
             if (r.whole) wholes += 1;
             n += 1;
             shown = dst;
@@ -849,7 +851,7 @@ fn scrollBench(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, vh
         }
         diff_said = false;
         if (n == 0) return;
-        std.debug.print("webshot: {s}: {d} steps, {d} us a step on average, worst {d} us; {d} pixels in {d} rects a step, {d} boxes entered a step, {d} px kept a step, {d} painted whole; {d} glyphs rasterized, the cache started over {d} times\n", .{ @tagName(mode), n, @divTrunc(total_us, @as(i64, @intCast(n))), worst_us, pixels / n, rects / n, visits / n, kept / n, wholes, web.fonts.rasterized - glyphs0, web.fonts.dropped - drops0 });
+        std.debug.print("webshot: {s}: {d} steps, {d} us a step on average, worst {d} us; {d} pixels painted in {d} rects a step, {d} moved, {d} boxes entered a step, {d} px kept a step, {d} painted whole; {d} glyphs rasterized, the cache started over {d} times\n", .{ @tagName(mode), n, @divTrunc(total_us, @as(i64, @intCast(n))), worst_us, pixels / n, rects / n, moved / n, visits / n, kept / n, wholes, web.fonts.rasterized - glyphs0, web.fonts.dropped - drops0 });
         if (mode != .whole) {
             _ = try web.scroll.paintWhole(l, .{ .dst = want.ptr, .src = want.ptr, .w = vw, .h = vh }, y, .{});
             var diff: usize = 0;
@@ -859,6 +861,100 @@ fn scrollBench(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, vh
             std.debug.print("webshot: the last {s} frame differs from a whole paint in {d} pixels\n", .{ @tagName(mode), diff });
         }
     }
+}
+
+/// WEBSHOT_PERF=1 (with scripts, on tools/testdata/web/perf/heavy.html or
+/// a page with a `perf` object like it): what the load's forced layouts
+/// cost, then each scenario's forced layout timed — a script's change
+/// (`perf.NAME()`, which ends in a read of a size), the pointer moving
+/// from one feed item to the next — and a 20-step scroll, each step
+/// said. Each scenario is run three times and the median said.
+fn perfScenarios(c: *ScriptCtx) void {
+    std.debug.print("webshot: perf: the load's forced layouts: {d} in {d} ms (sheets {d}, styles {d}, layout {d}); {d} from scratch, {d} laid out again, {d} kept, {d} with nothing to do\n", .{ c.layouts, @divTrunc(c.sheets_us + c.style_us + c.layout_us, 1000), @divTrunc(c.sheets_us, 1000), @divTrunc(c.style_us, 1000), @divTrunc(c.layout_us, 1000), c.inc.full, c.inc.relaid, c.inc.kept, c.inc.nothing });
+    const scen = [_]struct { name: []const u8, js: []const u8 }{
+        .{ .name = "a class on a leaf (a colour)", .js = "perf.leaf()" },
+        .{ .name = "a class on a leaf (its padding)", .js = "perf.leafWide()" },
+        .{ .name = "a class on <html>", .js = "perf.root()" },
+        .{ .name = "a <script> into <head>", .js = "perf.headScript()" },
+        .{ .name = "one item appended to a list of 500", .js = "perf.append()" },
+        .{ .name = "an attribute no rule names", .js = "perf.attr()" },
+    };
+    for (scen) |s| {
+        var times: [3]u64 = undefined;
+        for (&times) |*t| {
+            c.last = .{};
+            const out = page.evalText(s.js, gpa) orelse "(did not compile)";
+            _ = out;
+            t.* = c.last.us;
+        }
+        std.mem.sort(u64, &times, {}, std.sort.asc(u64));
+        sayPerf(c, s.name, times[1]);
+    }
+    // The pointer from one feed item to the next.
+    var times: [3]u64 = undefined;
+    var k: usize = 0;
+    while (k < 3) : (k += 1) {
+        var buf_a: [16]u8 = undefined;
+        var buf_b: [16]u8 = undefined;
+        const was = elementById(c.doc, std.fmt.bufPrint(&buf_a, "item-{d}", .{10 + k}) catch unreachable);
+        const now = elementById(c.doc, std.fmt.bufPrint(&buf_b, "item-{d}", .{11 + k}) catch unreachable);
+        c.doc.hovered = now;
+        c.extra = .{ .kind = .hover, .node = now orelse 0, .child = was orelse 0 };
+        c.last = .{};
+        c.layoutNow();
+        times[k] = c.last.us;
+    }
+    std.mem.sort(u64, &times, {}, std.sort.asc(u64));
+    sayPerf(c, "the pointer moving from one feed item to the next", times[1]);
+    const l = c.layout orelse return;
+    scrollBenchN(l, c.faces, c.vw, c.vh, 100, 20) catch {};
+}
+
+fn sayPerf(c: *const ScriptCtx, name: []const u8, us: u64) void {
+    const r = c.last;
+    if (r.whole) {
+        std.debug.print("webshot: perf: {s}: {d} us (styles {d}, layout {d}); restyled whole ({s}), {s}, {d} boxes laid out\n", .{ name, us, r.style_us, r.layout_us, r.why, r.how, r.boxes });
+    } else std.debug.print("webshot: perf: {s}: {d} us (styles {d}, layout {d}); restyled {d} of {d} elements (broadest: {s}), {s}, {d} boxes laid out\n", .{ name, us, r.style_us, r.layout_us, r.cascaded, r.total, r.why, r.how, r.boxes });
+}
+
+/// `n` scroll steps of `step` px from the top, banded as the page domain
+/// paints them, each step's time and pixels said.
+fn scrollBenchN(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, vh: usize, step: f64, n: usize) !void {
+    _ = faces;
+    const Clock = std.Io.Clock;
+    const bufs = [2][]u32{ try gpa.alloc(u32, vw * vh), try gpa.alloc(u32, vw * vh) };
+    const want = try gpa.alloc(u32, vw * vh);
+    const pins = try web.scroll.Pins.collect(gpa, l);
+    _ = try web.scroll.paintWhole(l, .{ .dst = bufs[0].ptr, .src = bufs[0].ptr, .w = vw, .h = vh }, 0, .{});
+    var shown: usize = 0;
+    var y: f64 = 0;
+    const max_y = @max(0, @floor(l.get(l.root).h - @as(f64, @floatFromInt(vh))));
+    var total_us: i64 = 0;
+    var painted: usize = 0;
+    var moved: usize = 0;
+    var differ: usize = 0;
+    var i: usize = 0;
+    while (i < n and y < max_y) : (i += 1) {
+        const ny = @min(max_y, y + step);
+        const dst = shown ^ 1;
+        const t = Clock.awake.now(io);
+        const r = try web.scroll.scrollTo(l, &pins, .{ .dst = bufs[dst].ptr, .src = bufs[shown].ptr, .w = vw, .h = vh }, y, ny, .{});
+        const us: i64 = @intCast(@divTrunc(t.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us));
+        total_us += us;
+        painted += r.pixels;
+        moved += r.moved;
+        shown = dst;
+        y = ny;
+        _ = try web.scroll.paintWhole(l, .{ .dst = want.ptr, .src = want.ptr, .w = vw, .h = vh }, y, .{});
+        var d: usize = 0;
+        for (bufs[shown], want) |g, w| if (g != w) {
+            d += 1;
+        };
+        if (d > 0) differ += 1;
+        std.debug.print("webshot: perf: scroll step {d} to {d}: {d} us, {d} px painted in {d} rects, {d} moved, {d} kept{s}{s}\n", .{ i + 1, @as(u64, @intFromFloat(y)), us, r.pixels, r.rects, r.moved, r.kept, if (r.whole) ", whole: " else "", if (r.whole) @tagName(r.why) else "" });
+    }
+    if (i == 0) return;
+    std.debug.print("webshot: perf: a {d}-step scroll of {d} px steps: {d} us a step, {d} px painted and {d} moved a step of {d}; {d} steps differ from a whole paint\n", .{ i, step, @divTrunc(total_us, @as(i64, @intCast(i))), painted / i, moved / i, vw * vh, differ });
 }
 
 // ------------------------------------------------------------ scripts
@@ -1076,10 +1172,39 @@ const ScriptCtx = struct {
     obs_updates: usize = 0,
     obs_us: i64 = 0,
     obs_worst_us: i64 = 0,
+    /// The cascade the styles were computed with (its rules bucketed and
+    /// what its selectors depend on), and the sheet cache's generation it
+    /// was built for: a restyle from them while the sheets stand.
+    cascade: ?*web.style.Cascade = null,
+    deps: web.invalidate.Deps = .{},
+    cascade_gen: u32 = 0,
+    sheet_list: web.invalidate.SheetList = .{},
+    /// How the layouts went: from scratch, restyled and laid out again,
+    /// restyled and kept (its boxes given the new styles), or nothing to
+    /// do at all; and the elements restyled of those in the tree.
+    inc: struct { full: usize = 0, relaid: usize = 0, kept: usize = 0, nothing: usize = 0, cascaded: usize = 0, total: usize = 0, checked: usize = 0, mismatched: usize = 0 } = .{},
+
+    /// A change the host makes itself (the element under the pointer),
+    /// restyled with the scripts' at the next layout.
+    extra: ?web.invalidate.Change = null,
+    /// The last layout: its time (sheets, styles and layout), how it went
+    /// and what it restyled and laid out (0 boxes: the layout was kept).
+    last: struct { us: u64 = 0, style_us: u64 = 0, layout_us: u64 = 0, how: []const u8 = "", why: []const u8 = "", whole: bool = true, cascaded: usize = 0, total: usize = 0, boxes: usize = 0 } = .{},
+    merged: [script.max_invals + 1]web.invalidate.Change = undefined,
+
+    fn changesNow(c: *ScriptCtx, took: bool) ?[]const web.invalidate.Change {
+        const theirs: []const web.invalidate.Change = if (took) (page.takenChanges() orelse return null) else &.{};
+        const e = c.extra orelse return theirs;
+        @memcpy(c.merged[0..theirs.len], theirs);
+        c.merged[theirs.len] = e;
+        return c.merged[0 .. theirs.len + 1];
+    }
 
     fn layoutNow(c: *ScriptCtx) void {
-        const dirty = page.takeDirty();
+        const took = page.takeDirty();
+        const dirty = took or c.extra != null;
         if (dirty or c.layout == null) {
+            defer c.extra = null;
             const sheets_dirty = page.takeSheetsDirty();
             const t1 = std.Io.Clock.awake.now(io);
             var dummy: u8 = 0;
@@ -1089,33 +1214,84 @@ const ScriptCtx = struct {
             // WEBSHOT_NOCACHE=1 reads them all again each time, as the
             // page did before 2026-12-17 (to compare).
             const roots = page.takeKeyRoots();
-            const sheets = if (std.c.getenv("WEBSHOT_NOCACHE") != null)
+            const nocache = std.c.getenv("WEBSHOT_NOCACHE") != null;
+            const sheets = if (nocache)
                 web.style.collectDocumentSheetsLoading(gpa, c.doc, c.env, c.ua.*, loader) catch return
             else
                 c.sheet_cache.collect(gpa, c.doc, c.env, c.ua.*, loader, if (roots) |r| .{ .roots = r } else .all, sheets_dirty, null) catch return;
             const t2 = std.Io.Clock.awake.now(io);
-            const st = gpa.create(web.style.Styles) catch return;
-            st.* = web.style.compute(gpa, c.doc, sheets, c.env) catch return;
-            const t3 = std.Io.Clock.awake.now(io);
             const images: web.layout.Images = .{ .ctx = @ptrCast(&dummy), .vtable = &images_vtable };
+            // A restyle of what changed (`web.invalidate`, `style.restyle`)
+            // while the sheets stand; WEBSHOT_NOINC=1 restyles and lays out
+            // everything every time (as before 2026-12-18).
+            const old_styles = c.styles;
+            var plan: web.invalidate.Plan = .{ .full = true, .why = "the first" };
+            var marks: []u8 = &.{};
+            if (old_styles != null and c.layout != null and !nocache and std.c.getenv("WEBSHOT_NOINC") == null and c.cascade != null) {
+                marks = gpa.alloc(u8, c.doc.nodes.len) catch return;
+                @memset(marks, 0);
+                // A new list of sheets: what it can restyle, against the
+                // list the styles were made with, by the new list's rules.
+                var diff: ?web.invalidate.SheetDiff = null;
+                if (c.cascade_gen != c.sheet_cache.gen) {
+                    diff = .{ .old = c.sheet_list, .new = sheets, .new_serials = c.sheet_cache.serials, .appeared = c.sheet_cache.appeared.items, .roots = roots };
+                    c.rebuildCascade(sheets) catch return;
+                }
+                plan = web.invalidate.mark(&c.deps, c.doc, old_styles.?, c.changesNow(took), diff, marks);
+            }
+            const st = gpa.create(web.style.Styles) catch return;
+            var changed: std.ArrayList(dom.NodeId) = .empty;
+            var rs: web.style.RestyleStats = .{};
+            if (plan.full) {
+                if (c.cascade == null or c.cascade_gen != c.sheet_cache.gen or nocache) c.rebuildCascade(sheets) catch return;
+                st.* = web.style.computeWith(gpa, c.doc, c.cascade.?, c.env) catch return;
+            } else {
+                st.* = web.style.restyle(gpa, c.doc, c.cascade.?, c.env, old_styles.?, marks, &changed, &rs) catch return;
+                c.inc.cascaded += rs.cascaded;
+                c.inc.total += rs.total;
+            }
+            const t3 = std.Io.Clock.awake.now(io);
+            // The layout: again unless nothing that moves a box changed;
+            // then the boxes take their new styles where they changed.
+            var how: []const u8 = "laid out from scratch";
+            var l: *web.layout.Layout = undefined;
+            const moved: ?dom.NodeId = if (plan.full) null else web.invalidate.layoutChange(c.doc, old_styles.?, st, changed.items);
+            if (!plan.full and !plan.layout and !plan.laysOut(st) and moved == null) {
+                l = c.layout.?;
+                const kept = if (changed.items.len == 0) blk: {
+                    l.styles = st;
+                    break :blk true;
+                } else web.layout.restyleBoxes(l, old_styles.?, st) catch return;
+                if (kept) {
+                    how = if (changed.items.len == 0) "nothing to lay out" else "kept, its boxes restyled";
+                    if (changed.items.len == 0) c.inc.nothing += 1 else c.inc.kept += 1;
+                } else {
+                    l = web.layout.layoutDocumentWith(gpa, c.doc, st, c.faces.fonts(), images, @floatFromInt(c.vw), @floatFromInt(c.vh)) catch return;
+                    how = "laid out again (boxes not restyled in place)";
+                    c.inc.relaid += 1;
+                }
+            } else {
+                l = web.layout.layoutDocumentWith(gpa, c.doc, st, c.faces.fonts(), images, @floatFromInt(c.vw), @floatFromInt(c.vh)) catch return;
+                if (plan.full) c.inc.full += 1 else {
+                    c.inc.relaid += 1;
+                    how = if (plan.layout) plan.layout_why else if (moved != null) "a style that moves a box" else "elements inserted where they show";
+                }
+            }
+            const t4 = std.Io.Clock.awake.now(io);
+            // WEBSHOT_CHECKINC=1: the styles and the layout checked node for
+            // node and box for box against ones made from scratch.
+            if (std.c.getenv("WEBSHOT_CHECKINC") != null) c.checkAgainstFresh(sheets, st, l, images);
             // WEBSHOT_CHECKCACHE=1: the layout from the kept sheets
             // checked box by box against one from sheets read afresh.
             if (std.c.getenv("WEBSHOT_CHECKCACHE") != null) {
                 const fresh = web.style.collectDocumentSheetsLoading(gpa, c.doc, c.env, c.ua.*, loader) catch return;
                 const st2 = gpa.create(web.style.Styles) catch return;
                 st2.* = web.style.compute(gpa, c.doc, fresh, c.env) catch return;
-                const la = web.layout.layoutDocumentWith(gpa, c.doc, st, c.faces.fonts(), images, @floatFromInt(c.vw), @floatFromInt(c.vh)) catch return;
                 const lb = web.layout.layoutDocumentWith(gpa, c.doc, st2, c.faces.fonts(), images, @floatFromInt(c.vw), @floatFromInt(c.vh)) catch return;
-                var differ: usize = 0;
-                if (la.boxes.len != lb.boxes.len) differ = std.math.maxInt(usize) else for (0..la.boxes.len) |bi| {
-                    const x = la.boxes.get(bi);
-                    const y = lb.boxes.get(bi);
-                    if (x.x != y.x or x.y != y.y or x.w != y.w or x.h != y.h or x.node != y.node or x.style.color.r != y.style.color.r or x.style.background_color.r != y.style.background_color.r) differ += 1;
-                }
-                std.debug.print("webshot: layout {d}: from kept sheets, {d} of {d} boxes differ from fresh sheets' ({d})\n", .{ c.layouts + 1, differ, la.boxes.len, lb.boxes.len });
+                var fb: [400]u8 = undefined;
+                const d = web.layout.firstDifference(l, lb, &fb);
+                std.debug.print("webshot: layout {d}: from kept sheets, {s}\n", .{ c.layouts + 1, d orelse "the same box for box as from fresh sheets" });
             }
-            const l = web.layout.layoutDocumentWith(gpa, c.doc, st, c.faces.fonts(), images, @floatFromInt(c.vw), @floatFromInt(c.vh)) catch return;
-            const t4 = std.Io.Clock.awake.now(io);
             c.sheets_us += @intCast(@divTrunc(t1.durationTo(t2).nanoseconds, 1000));
             c.style_us += @intCast(@divTrunc(t2.durationTo(t3).nanoseconds, 1000));
             c.layout_us += @intCast(@divTrunc(t3.durationTo(t4).nanoseconds, 1000));
@@ -1123,8 +1299,12 @@ const ScriptCtx = struct {
             if (std.c.getenv("WEBSHOT_WHY") != null) {
                 var wb: [320]u8 = undefined;
                 var sb: [160]u8 = undefined;
-                std.debug.print("webshot: layout {d} at {d} ms: sheets {d} us ({s}), style {d} us, layout {d} us; dirtied by {s}\n", .{ c.layouts + 1, @as(u64, @intFromFloat(fake_now)), @divTrunc(t1.durationTo(t2).nanoseconds, 1000), c.sheet_cache.last.describe(sheets_dirty, &sb), @divTrunc(t2.durationTo(t3).nanoseconds, 1000), @divTrunc(t3.durationTo(t4).nanoseconds, 1000), if (dirty) page.describeTaken(&wb) else "nothing (the first)" });
+                std.debug.print("webshot: layout {d} at {d} ms: sheets {d} us ({s}), style {d} us, layout {d} us; dirtied by {s}\n", .{ c.layouts + 1, @as(u64, @intFromFloat(fake_now)), @divTrunc(t1.durationTo(t2).nanoseconds, 1000), c.sheet_cache.last.describe(sheets_dirty, &sb), @divTrunc(t2.durationTo(t3).nanoseconds, 1000), @divTrunc(t3.durationTo(t4).nanoseconds, 1000), if (took) page.describeTaken(&wb) else if (c.extra != null) "the element under the pointer" else "nothing (the first)" });
+                if (plan.full) {
+                    std.debug.print("webshot:   restyled whole ({s}); laid out from scratch\n", .{plan.why});
+                } else std.debug.print("webshot:   restyled {d} of {d} elements ({d} changed; {d} of {d} changes asked nothing; broadest {s}{s}{s}; the highest subtree at depth {d} for {s}); {s}\n", .{ rs.cascaded, rs.total, rs.changed, plan.inert, plan.changes, @tagName(plan.broadest), if (plan.why.len > 0) ": " else "", plan.why, plan.top_depth, plan.top_why, how });
             }
+            c.last = .{ .us = @intCast(@divTrunc(t1.durationTo(t4).nanoseconds, 1000)), .style_us = @intCast(@divTrunc(t2.durationTo(t3).nanoseconds, 1000)), .layout_us = @intCast(@divTrunc(t3.durationTo(t4).nanoseconds, 1000)), .how = how, .why = if (plan.full) plan.why else if (plan.top_why.len > 0) plan.top_why else plan.why, .whole = plan.full, .cascaded = rs.cascaded, .total = rs.total, .boxes = if (std.mem.eql(u8, how, "nothing to lay out") or std.mem.startsWith(u8, how, "kept")) 0 else l.boxes.len };
             c.styles = st;
             c.layout = l;
             c.layouts += 1;
@@ -1132,6 +1312,48 @@ const ScriptCtx = struct {
             // A page that reads its layout after every change pays a
             // layout for each: said as it goes, so a long run is legible.
             if (c.layouts % 50 == 0) std.debug.print("webshot: scripts: {d} layouts for script reads so far ({d} ms; page time {d} ms)\n", .{ c.layouts, c.layout_ms, @as(u64, @intFromFloat(fake_now)) });
+        }
+    }
+
+    fn rebuildCascade(c: *ScriptCtx, sheets: []const web.style.Sheet) !void {
+        const cas = try gpa.create(web.style.Cascade);
+        cas.* = try web.style.Cascade.of(gpa, sheets);
+        c.cascade = cas;
+        c.deps = try web.invalidate.Deps.build(gpa, sheets);
+        c.cascade_gen = c.sheet_cache.gen;
+        c.sheet_list = try web.invalidate.SheetList.of(gpa, sheets, c.sheet_cache.serials);
+    }
+
+    /// The incremental result against a cascade and a layout from
+    /// scratch: the first node or box that differs, said with both
+    /// values (`WEBSHOT_CHECKINC`).
+    fn checkAgainstFresh(c: *ScriptCtx, sheets: []const web.style.Sheet, st: *const web.style.Styles, l: *const web.layout.Layout, images: web.layout.Images) void {
+        const fresh = gpa.create(web.style.Styles) catch return;
+        fresh.* = web.style.compute(gpa, c.doc, sheets, c.env) catch return;
+        c.inc.checked += 1;
+        var w = c.doc.flatWalk(dom.document_id);
+        while (w.next()) |id| {
+            if (id == dom.document_id) continue;
+            var bad = !web.style.computedEql(st.get(id), fresh.get(id));
+            for ([_]web.style.PseudoElement{ .before, .after }) |pe| {
+                const x = st.pseudoOf(id, pe);
+                const y = fresh.pseudoOf(id, pe);
+                if ((x == null) != (y == null) or (x != null and !web.style.computedEql(x.?, y.?))) bad = true;
+            }
+            if (bad) {
+                var nb: [120]u8 = undefined;
+                const a = st.get(id);
+                const b = fresh.get(id);
+                std.debug.print("webshot: layout {d}: INCREMENTAL MISMATCH: the style of node {d} {s}: display {s} against {s}, colour {d},{d},{d} against {d},{d},{d}, width {any} against {any}\n", .{ c.layouts + 1, id, script.describeNode(c.doc, id, &nb), @tagName(a.display), @tagName(b.display), a.color.r, a.color.g, a.color.b, b.color.r, b.color.g, b.color.b, a.width, b.width });
+                c.inc.mismatched += 1;
+                return;
+            }
+        }
+        const lb = web.layout.layoutDocumentWith(gpa, c.doc, fresh, c.faces.fonts(), images, @floatFromInt(c.vw), @floatFromInt(c.vh)) catch return;
+        var fb: [400]u8 = undefined;
+        if (web.layout.firstDifference(l, lb, &fb)) |d| {
+            std.debug.print("webshot: layout {d}: INCREMENTAL MISMATCH: {s}\n", .{ c.layouts + 1, d });
+            c.inc.mismatched += 1;
         }
     }
 };
@@ -1419,6 +1641,7 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
     if (ctx.obs_updates > 0) std.debug.print("webshot: observers: {d} updates for {d} targets, {d} us each (worst {d}), {d} passes over the boxes in {d} layouts\n", .{ ctx.obs_updates, page.obs.targets, @divTrunc(ctx.obs_us, @as(i64, @intCast(ctx.obs_updates))), ctx.obs_worst_us, box_cache.passes, ctx.layouts });
     // WEBSHOT_EVAL=EXPR: what the page's scripts concluded, asked once
     // they have settled (an expression, its value printed as text).
+    if (std.c.getenv("WEBSHOT_PERF") != null) perfScenarios(&ctx);
     if (std.c.getenv("WEBSHOT_EVAL")) |ez| {
         const out = page.evalText(std.mem.span(ez), gpa) orelse std.fmt.allocPrint(gpa, "(did not compile: {s})", .{js.compiler.last_error}) catch "(did not compile)";
         std.debug.print("webshot: eval: {s}\n", .{out});
@@ -1442,6 +1665,9 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
     if (ctx.layouts > 0) {
         const nl: i64 = @intCast(ctx.layouts);
         std.debug.print("webshot: scripts: a layout for script reads: sheets {d} us, style {d} us, layout {d} us\n", .{ @divTrunc(ctx.sheets_us, nl), @divTrunc(ctx.style_us, nl), @divTrunc(ctx.layout_us, nl) });
+        const ic = ctx.inc;
+        std.debug.print("webshot: scripts: the layouts: {d} from scratch, {d} restyled and laid out again, {d} restyled and kept, {d} with nothing to do; the restyles cascaded {d} of {d} elements; all of them {d} ms (sheets {d}, styles {d}, layout {d})\n", .{ ic.full, ic.relaid, ic.kept, ic.nothing, ic.cascaded, ic.total, @divTrunc(ctx.sheets_us + ctx.style_us + ctx.layout_us, 1000), @divTrunc(ctx.sheets_us, 1000), @divTrunc(ctx.style_us, 1000), @divTrunc(ctx.layout_us, 1000) });
+        if (ic.checked > 0) std.debug.print("webshot: scripts: checked against a cascade and layout from scratch: {d} layouts, {d} mismatched\n", .{ ic.checked, ic.mismatched });
     }
     std.debug.print("webshot: scripts: {d} scripts ran in {d} ms, {d} errors; settled {d} ticks to {d} ms of page time in {d} ms wall ({d} timers left); {d} layouts for script reads ({d} ms); {d} requests; heap {d} KB of {d}, meta {d} KB of {d}\n", .{ page.scripts_run, @divTrunc(t0.durationTo(t_run).nanoseconds, std.time.ns_per_ms), page.script_errors, ticks, @as(u64, @intFromFloat(fake_now)), @divTrunc(t_run.durationTo(t_settle).nanoseconds, std.time.ns_per_ms), page.pendingTimers(), ctx.layouts, ctx.layout_ms, ctx.requests, vm.heap.live_bytes / 1024, js_region.len / 1024, js_meta.live / 1024, js_meta_buf.len / 1024 });
 }

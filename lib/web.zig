@@ -46,10 +46,12 @@ pub const agent = @import("web/agent.zig");
 pub const animate = @import("web/animate.zig");
 pub const https_first = @import("web/https_first.zig");
 pub const keys = @import("web/keys.zig");
+pub const invalidate = @import("web/invalidate.zig");
 
 test {
     _ = url;
     _ = keys;
+    _ = invalidate;
     _ = encoding;
     _ = dom;
     _ = tokenizer;

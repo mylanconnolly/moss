@@ -5800,6 +5800,162 @@ fn isDescendant(l: *const Layout, id: BoxId, root_id: BoxId) bool {
     return false;
 }
 
+// ------------------------------------------------- restyle without layout
+
+/// The layout's boxes given the styles of `new` where `old` (the styles
+/// they were laid out with) differs only in what paints
+/// (`invalidate.paint_fields`): each box takes the style its element,
+/// generated box or anonymous parent has in `new`, and no box moves.
+/// False, the layout untouched, when a box's style cannot be said
+/// without building the boxes again (a copy the layout made of an
+/// element's style, an anonymous table part under a changed parent): the
+/// caller lays out. What the caller must have checked: every change
+/// from `old` to `new` paints only, and no node came or went.
+pub fn restyleBoxes(l: *Layout, old: *const style.Styles, new: *const style.Styles) Error!bool {
+    const n = l.boxes.len;
+    const ns = try l.a.alloc(*const Computed, n);
+    defer l.a.free(ns);
+    // Boxes are reached parents first (by the tree, not by index: an
+    // anonymous block is appended after the boxes it wraps).
+    var stack: std.ArrayList(BoxId) = .empty;
+    defer stack.deinit(l.a);
+    ns[l.root] = l.get(l.root).style;
+    try stack.append(l.a, l.root);
+    var reached: std.ArrayList(BoxId) = .empty;
+    defer reached.deinit(l.a);
+    while (stack.pop()) |id| {
+        for (l.get(id).children.items) |c| {
+            ns[c] = (try newStyleOf(l, c, old, new, ns)) orelse return false;
+            if (ns[c] != l.get(c).style) try reached.append(l.a, c);
+            try stack.append(l.a, c);
+        }
+    }
+    // A box no tree walk reaches (left behind by a relayout of its
+    // subtree: nothing paints it, but a scan by index finds it) takes
+    // its element's new style (a text run its parent element's), as a
+    // layout from scratch would have given the copy it is.
+    const seen = try l.a.alloc(bool, n);
+    defer l.a.free(seen);
+    @memset(seen, false);
+    seen[l.root] = true;
+    stack.clearRetainingCapacity();
+    try stack.append(l.a, l.root);
+    while (stack.pop()) |id| for (l.get(id).children.items) |c| {
+        seen[c] = true;
+        try stack.append(l.a, c);
+    };
+    for (seen, 0..) |s, i| if (!s) {
+        const b = l.box(@intCast(i));
+        var node = b.node orelse continue;
+        if (b.kind == .text) node = l.doc.flatParent(node) orelse continue;
+        if (node >= old.computed.len or node >= new.computed.len) continue;
+        if (b.style == old.computed[node]) try reached.append(l.a, @intCast(i));
+        ns[i] = new.computed[node];
+    };
+    for (reached.items) |c| l.box(c).style = ns[c];
+    l.styles = new;
+    return true;
+}
+
+/// The nearest ancestor of `id` with an element of its own.
+fn elementAbove(l: *const Layout, id: BoxId) ?BoxId {
+    var p = l.get(id).parent;
+    while (p) |pid| : (p = l.get(pid).parent) {
+        const b = l.get(pid);
+        if (b.node != null and b.kind != .text and !b.generated) return pid;
+    }
+    return null;
+}
+
+fn newStyleOf(l: *Layout, id: BoxId, old: *const style.Styles, new: *const style.Styles, ns: []*const Computed) Error!?*const Computed {
+    const b = l.get(id);
+    const was = b.style;
+    const parent = b.parent orelse return was;
+    switch (b.kind) {
+        .text, .marker, .br => if (b.kind == .text or b.node == null) {
+            // A run of text takes the style of the box it was built
+            // under: an ancestor whose style it shares (anonymous blocks
+            // may stand between).
+            var p: ?BoxId = parent;
+            while (p) |pid| : (p = l.get(pid).parent) if (l.get(pid).style == was) return ns[pid];
+            return null;
+        },
+        else => {},
+    }
+    if (b.node) |node| {
+        if (node >= old.computed.len or node >= new.computed.len) return null;
+        if (was == old.computed[node]) return new.computed[node];
+        // A copy the layout made (the root's or body's overflow given to
+        // the viewport): kept while the element's style stands.
+        if (old.computed[node] == new.computed[node]) return was;
+        return null;
+    }
+    if (b.generated) {
+        // A `::before`/`::after` box: its originating element is the
+        // element box it was built under.
+        const host_box = elementAbove(l, id) orelse return null;
+        const origin = l.get(host_box).node.?;
+        for ([_]style.PseudoElement{ .before, .after }) |pe| {
+            if (old.pseudoOf(origin, pe) == was) return new.pseudoOf(origin, pe);
+        }
+        return null;
+    }
+    // Anonymous: its parent's inherited values.
+    const ps_old = l.get(parent).style;
+    const ps_new = ns[parent];
+    if (ps_old == ps_new) return was;
+    const plain = style.anonymous(ps_old);
+    if (!style.computedEql(&plain, was)) return null;
+    const st = try l.a.create(Computed);
+    st.* = style.anonymous(ps_new);
+    return st;
+}
+
+/// The first way two layouts of one document differ — a box's kind,
+/// node, tree, geometry, lines or style, a fragment, the lists the
+/// painter reads — said in a line, or null when they are the same box
+/// for box. A check that an incremental layout equals one made from
+/// scratch (`WEBSHOT_CHECKINC`).
+pub fn firstDifference(x: *const Layout, y: *const Layout, buf: []u8) ?[]const u8 {
+    if (x.boxes.len != y.boxes.len) return std.fmt.bufPrint(buf, "{d} boxes against {d}", .{ x.boxes.len, y.boxes.len }) catch "box counts differ";
+    if (x.height != y.height) return std.fmt.bufPrint(buf, "height {d} against {d}", .{ x.height, y.height }) catch "heights differ";
+    for (0..x.boxes.len) |i| {
+        const a = x.get(@intCast(i));
+        const b = y.get(@intCast(i));
+        const what: ?[]const u8 = blk: {
+            if (a.kind != b.kind) break :blk "kind";
+            if (a.node != b.node) break :blk "node";
+            if (a.parent != b.parent) break :blk "parent";
+            if (!std.mem.eql(BoxId, a.children.items, b.children.items)) break :blk "children";
+            if (!std.mem.eql(u8, a.text, b.text)) break :blk "text";
+            if (!std.mem.eql(u8, a.marker_text, b.marker_text)) break :blk "marker";
+            if (a.x != b.x or a.y != b.y or a.w != b.w or a.h != b.h) break :blk "geometry";
+            if (a.rel_dx != b.rel_dx or a.rel_dy != b.rel_dy) break :blk "relative offset";
+            if (!std.mem.eql(f64, &a.margin, &b.margin) or !std.mem.eql(f64, &a.padding, &b.padding) or !std.mem.eql(f64, &a.border, &b.border)) break :blk "edges";
+            if (a.lines.items.len != b.lines.items.len) break :blk "line count";
+            for (a.lines.items, b.lines.items) |la, lb| if (!std.meta.eql(la, lb)) break :blk "a line";
+            if (!std.meta.eql(a.first_baseline, b.first_baseline) or !std.meta.eql(a.last_baseline, b.last_baseline)) break :blk "baselines";
+            if (a.generated != b.generated or a.split != b.split or a.item != b.item or a.multicol != b.multicol or a.col_split != b.col_split) break :blk "flags";
+            if (!std.meta.eql(a.stretched_h, b.stretched_h)) break :blk "stretched height";
+            if (!style.computedEql(a.style, b.style)) break :blk "style";
+            break :blk null;
+        };
+        if (what) |w| return std.fmt.bufPrint(buf, "box {d} ({s}, node {?d}): {s} differs: at {d},{d} {d}x{d} against {d},{d} {d}x{d}; colour {d},{d},{d} against {d},{d},{d}", .{ i, @tagName(a.kind), a.node, w, a.x, a.y, a.w, a.h, b.x, b.y, b.w, b.h, a.style.color.r, a.style.color.g, a.style.color.b, b.style.color.r, b.style.color.g, b.style.color.b }) catch "a box differs";
+    }
+    if (x.fragments.len != y.fragments.len) return std.fmt.bufPrint(buf, "{d} fragments against {d}", .{ x.fragments.len, y.fragments.len }) catch "fragment counts differ";
+    for (0..x.fragments.len) |i| {
+        const a = x.fragments.get(i);
+        const b = y.fragments.get(i);
+        if (a.box != b.box or a.kind != b.kind or a.dead != b.dead or a.x != b.x or a.y != b.y or a.w != b.w or a.h != b.h or a.baseline != b.baseline or a.level != b.level or !std.mem.eql(u8, a.text, b.text))
+            return std.fmt.bufPrint(buf, "fragment {d} (box {d}, \"{s}\") differs: at {d},{d} {d}x{d} against box {d} at {d},{d} {d}x{d}", .{ i, a.box, a.text[0..@min(a.text.len, 24)], a.x, a.y, a.w, a.h, b.box, b.x, b.y, b.w, b.h }) catch "a fragment differs";
+    }
+    if (x.absolutes.items.len != y.absolutes.items.len) return "the absolutes differ";
+    if (x.floats.items.len != y.floats.items.len) return "the floats differ";
+    if (x.has_fixed != y.has_fixed or x.has_sticky != y.has_sticky) return "fixed or sticky differs";
+    if (!std.meta.eql(x.viewport_overflow, y.viewport_overflow)) return "the viewport's overflow differs";
+    return null;
+}
+
 // ------------------------------------------------------------------ tests
 
 const html = @import("html.zig");

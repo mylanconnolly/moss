@@ -22,6 +22,7 @@ const selectors = @import("selectors.zig");
 const url = @import("url.zig");
 const css = @import("css.zig");
 const stylelib = @import("style.zig");
+const invalidate = @import("invalidate.zig");
 const observers = @import("observers.zig");
 pub const BoxQuery = observers.BoxQuery;
 pub const BoxAnswer = observers.BoxAnswer;
@@ -1017,6 +1018,19 @@ const DocEntry = struct {
 
 const ImportEntry = struct { key: []const u8, value: []const u8 };
 
+/// What a `class` or `id` change can match differently: the tokens one
+/// value has and the other lacks (null for any other attribute).
+fn tokenKeys(old: []const u8, new: []const u8, name: []const u8) ?invalidate.KeyBloom {
+    const kind: u8 = if (std.ascii.eqlIgnoreCase(name, "class")) '.' else if (std.ascii.eqlIgnoreCase(name, "id")) '#' else return null;
+    var b: invalidate.KeyBloom = .{ 0, 0, 0, 0 };
+    invalidate.tokenChange(&b, kind, old, new);
+    return b;
+}
+
+/// Change records kept between a host's restyles (`Page.invals`): a
+/// task that changes more than this restyles everything.
+pub const max_invals = 512;
+
 pub const Page = struct {
     vm: *Vm,
     /// The current document (see `DocEntry`).
@@ -1088,9 +1102,25 @@ pub const Page = struct {
     /// since the host last took them (`takeKeyRoots`): its sheet cache
     /// reads only these for keys a dropped rule waits for. More than fit
     /// make `key_roots_all`.
-    key_roots: [64]NodeId = undefined,
-    n_key_roots: u8 = 0,
+    key_roots: [256]NodeId = undefined,
+    n_key_roots: u16 = 0,
     key_roots_all: bool = false,
+    /// Every change since the host last took them, as records its
+    /// restyle reads (`web.invalidate`); more than fit make
+    /// `invals_all` (restyle everything). `takeDirty` moves them to
+    /// `taken_invals`.
+    invals: [max_invals]invalidate.Change = undefined,
+    n_invals: u16 = 0,
+    invals_all: bool = false,
+    taken_invals: [max_invals]invalidate.Change = undefined,
+    n_taken_invals: u16 = 0,
+    taken_invals_all: bool = false,
+    /// What the next `touchAt` records beyond its kind and node: the
+    /// node inserted or removed (the element that had the focus), and
+    /// the class or id tokens an attribute change added or took away.
+    pend_child: NodeId = 0,
+    pend_next: ?NodeId = null,
+    pend_keys: ?invalidate.KeyBloom = null,
     /// A stylesheet changed too (a `<style>`'s text, a `<link>`, a rule
     /// inserted): the embedder must read the sheets again, which costs
     /// a parse it should not pay for every other mutation.
@@ -1499,8 +1529,31 @@ pub const Page = struct {
             p.change = .{};
             p.changes = 0;
             p.unseen = false;
+            @memcpy(p.taken_invals[0..p.n_invals], p.invals[0..p.n_invals]);
+            p.n_taken_invals = p.n_invals;
+            p.taken_invals_all = p.invals_all;
+            p.n_invals = 0;
+            p.invals_all = false;
         }
         return d;
+    }
+
+    /// The changes the last dirty `takeDirty` took, as records for a
+    /// restyle (`web.invalidate.mark`); null when there were too many
+    /// to keep (restyle everything).
+    pub fn takenChanges(p: *const Page) ?[]const invalidate.Change {
+        if (p.taken_invals_all) return null;
+        return p.taken_invals[0..p.n_taken_invals];
+    }
+
+    fn record(p: *Page, c: invalidate.Change) void {
+        if (p.invals_all) return;
+        if (p.n_invals == max_invals) {
+            p.invals_all = true;
+            return;
+        }
+        p.invals[p.n_invals] = c;
+        p.n_invals += 1;
     }
 
     /// The last dirty `takeDirty` took, said for a log line: its first
@@ -2875,6 +2928,7 @@ pub const Page = struct {
             old = null;
         };
         if (old == new) return;
+        p.pend_child = new orelse 0;
         p.touchAt(.focus, dom.document_id, ""); // `:focus` and `:focus-within` match elsewhere now
         if (old) |o| {
             p.commitHere(o);
@@ -3633,8 +3687,37 @@ pub const Page = struct {
     /// fragments before inserting them, and every such change asked for
     /// a relayout (2026-12-17).
     fn touchAt(p: *Page, kind: Change.Kind, node: NodeId, name: []const u8) void {
+        const child = p.pend_child;
+        const next = p.pend_next;
+        p.pend_next = null;
+        const pkeys = p.pend_keys;
+        p.pend_child = 0;
+        p.pend_keys = null;
         if (p.cur != 0) return;
         if (node != dom.document_id and node < p.doc.nodes.len and !p.doc.isConnected(node)) return;
+        // The record a host's restyle reads (`web.invalidate`).
+        var rec: invalidate.Change = .{ .node = node, .child = child, .next = if (next) |nx| nx else 0, .next_known = next != null, .kind = switch (kind) {
+            .attribute, .attribute_removed => .attribute,
+            .inserted => .inserted,
+            .removed => .removed,
+            .text => .text,
+            .focus => .focus,
+            .shadow_root => .shadow_root,
+            .defined => .defined,
+            .value => .value,
+            .checked => .checked,
+            // A sheet's change is read through the sheets (the host's
+            // list changes, and everything restyles); a document's title
+            // shows nowhere in it; reclaimed nodes were not in it.
+            .sheet, .title, .reclaim => .title,
+            .none, .form_reset, .document => .other,
+        } };
+        if (kind == .attribute or kind == .attribute_removed) {
+            rec.setName(name);
+            rec.keys = pkeys;
+        }
+        if (kind == .focus) rec.node = if (p.doc.focused) |f| f else 0;
+        p.record(rec);
         p.changes +|= 1;
         if (!p.unseen and paintsUnseen(p.doc, kind, node, name)) p.unseen = true;
         if (!p.dirty) {
@@ -3974,8 +4057,12 @@ pub const Page = struct {
         if (watched or p.observers.items.len > 0) if (p.doc.getAttr(id, name)) |o| {
             old = try p.a.dupe(u8, o);
         };
+        const tok = tokenKeys(p.doc.getAttr(id, name) orelse "", value, name);
         try p.doc.setAttr(id, name, value);
-        if (!same) p.touchAt(.attribute, id, name);
+        if (!same) {
+            p.pend_keys = tok;
+            p.touchAt(.attribute, id, name);
+        }
         p.notifyWith(.attributes, id, name, &.{}, &.{}, .{ .old = old });
         if (watched) ceEnqueueCallback(p, id, .attribute_changed, name, old, value, false);
         if ((std.mem.eql(u8, name, "slot") or std.mem.eql(u8, name, "name")) and p.touchesSlots(id)) p.slotsChanged();
@@ -3988,7 +4075,9 @@ pub const Page = struct {
         defer if (old) |o| p.a.free(o);
         const watched = ceObserves(p, id, name);
         if (watched or p.observers.items.len > 0) old = p.a.dupe(u8, p.doc.getAttr(id, name).?) catch null;
+        const tok = tokenKeys(p.doc.getAttr(id, name) orelse "", "", name);
         p.doc.removeAttr(id, name);
+        p.pend_keys = tok;
         p.touchAt(.attribute_removed, id, name);
         p.notifyWith(.attributes, id, name, &.{}, &.{}, .{ .old = old });
         if (watched) ceEnqueueCallback(p, id, .attribute_changed, name, old, null, false);
@@ -4004,6 +4093,8 @@ pub const Page = struct {
         const prev = p.doc.get(id).prev;
         const next = p.doc.get(id).next;
         p.doc.detach(id);
+        p.pend_child = id;
+        p.pend_next = next orelse 0;
         p.touchAt(.removed, parent, if (p.doc.get(id).kind == .element) p.doc.get(id).name else "");
         p.notifyWith(.child_list, parent, null, &.{}, &.{id}, .{ .prev = prev, .next = next });
         if (was_connected) ceDisconnected(p, id);
@@ -4531,7 +4622,11 @@ fn insertNode(p: *Page, parent: NodeId, child: NodeId, before_in: ?NodeId) Error
             try added.append(p.a, cid);
             c = next;
         }
-        p.touchAt(.inserted, parent, "");
+        if (added.items.len == 0) p.touchAt(.inserted, parent, "");
+        for (added.items) |n| {
+            p.pend_child = n;
+            p.touchAt(.inserted, parent, "");
+        }
         if (isConnected(doc, parent)) for (added.items) |n| p.noteKeys(n);
         if (added.items.len > 0) p.notifyWith(.child_list, parent, null, added.items, &.{}, .{ .prev = doc.get(added.items[0]).prev, .next = before });
         if (isConnected(doc, parent)) for (added.items) |n| {
@@ -4541,6 +4636,7 @@ fn insertNode(p: *Page, parent: NodeId, child: NodeId, before_in: ?NodeId) Error
     } else {
         p.detachNode(child);
         doc.insertBefore(parent, child, before);
+        p.pend_child = child;
         p.touchAt(.inserted, parent, if (doc.get(child).kind == .element) doc.get(child).name else "");
         if (isConnected(doc, parent)) p.noteKeys(child);
         p.notifyWith(.child_list, parent, null, &.{child}, &.{}, .{ .prev = doc.get(child).prev, .next = before });

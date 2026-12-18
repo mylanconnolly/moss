@@ -224,6 +224,12 @@ fn resetLayout() void {
     page.pins = .{};
     page.styles = null;
     page.base_styles = null;
+    // The cascade lived there; the restyles since, in the overlay.
+    cascade = null;
+    deps = .{};
+    sheet_list = .{};
+    styled_env = null;
+    freeOverlay();
 }
 
 fn resetDocument() void {
@@ -271,6 +277,14 @@ const Costs = struct {
     storage_us: u64 = 0,
     requests: u64 = 0,
     request_us: u64 = 0,
+    /// What the restyles did: elements cascaded of those in the tree,
+    /// boxes laid out, layouts kept (their boxes restyled in place), and
+    /// restyles of everything.
+    cascaded: u64 = 0,
+    elements: u64 = 0,
+    boxes: u64 = 0,
+    kept: u64 = 0,
+    whole_styles: u64 = 0,
 
     fn since(now: Costs, then: Costs) Costs {
         var d: Costs = .{};
@@ -293,31 +307,56 @@ fn scriptRan(_: *anyopaque, name: []const u8, t: script.ScriptTimes) void {
     worst_forced_us = 0;
     if (t.fetch_ms + t.compile_ms + t.run_ms < 10) return;
     const base = if (std.mem.lastIndexOfScalar(u8, name, '/')) |i| name[i + 1 ..] else name;
-    var line: [320]u8 = undefined;
+    var line: [400]u8 = undefined;
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: script {s} ({d} KB): fetch {d} ms, compile {d}, run {d}; in it {d} forced layouts ({d} ms), {d} storage calls ({d} ms), {d} requests ({d} ms)", .{ base[0..@min(base.len, 80)], t.bytes / 1024, t.fetch_ms, t.compile_ms, t.run_ms, d.forced, d.forced_us / 1000, d.storage, d.storage_us / 1000, d.requests, d.request_us / 1000 }) catch "webpage: script ran");
-    // Where the forced layouts' time went, and what made the costliest:
-    // "5 forced layouts (2398 ms)" was all the board said (2026-12-17).
-    if (d.forced > 0) _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: its forced layouts: sheets {d} ms, styles {d}, layout {d}; the costliest ({d} ms) for {s}", .{ d.sheets_us / 1000, d.style_us / 1000, d.layout_us / 1000, worst_us / 1000, worst_forced_buf[0..worst_forced_len] }) catch "webpage: its forced layouts");
+    // Where the forced layouts' time went, what they restyled and laid
+    // out, and what made the costliest: "5 forced layouts (2398 ms)" was
+    // all the board said (2026-12-17).
+    if (d.forced > 0) _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: its forced layouts: sheets {d} ms, styles {d}, layout {d}; restyled {d} of {d} elements ({d} whole), {d} kept their layout, {d} boxes laid out; the costliest ({d} ms) for {s}", .{ d.sheets_us / 1000, d.style_us / 1000, d.layout_us / 1000, d.cascaded, d.elements, d.whole_styles, d.kept, d.boxes, worst_us / 1000, worst_forced_buf[0..worst_forced_len] }) catch "webpage: its forced layouts");
+}
+
+/// What the last restyle did, said after its cause: "restyled 12 of
+/// 2,300 elements (broadest: …), kept the layout" — for the costliest
+/// forced layout's line.
+fn describeRestyle(buf: []u8) []const u8 {
+    const r = last_restyle;
+    if (r.whole) return std.fmt.bufPrint(buf, "; restyled whole ({s}), {d} boxes laid out", .{ r.why[0..@min(r.why.len, 70)], r.boxes }) catch buf[0..0];
+    if (r.kept) return std.fmt.bufPrint(buf, "; restyled {d} of {d} elements (broadest: {s}), the layout kept", .{ r.cascaded, r.total, r.why[0..@min(r.why.len, 60)] }) catch buf[0..0];
+    return std.fmt.bufPrint(buf, "; restyled {d} of {d} elements (broadest: {s}), {d} boxes laid out", .{ r.cascaded, r.total, r.why[0..@min(r.why.len, 60)], r.boxes }) catch buf[0..0];
+}
+
+/// A restyle's account in the running totals (`Costs`).
+fn countRestyle() void {
+    const r = last_restyle;
+    costs.cascaded += r.cascaded;
+    costs.elements += r.total;
+    costs.boxes += r.boxes;
+    if (r.kept) costs.kept += 1;
+    if (r.whole) costs.whole_styles += 1;
 }
 
 /// A relayout a script's read forced: timed as one.
 fn forcedRelayout() void {
     const t = usys.cycles();
-    restyle(sheetsStale(), .later);
+    restyleFor(sheetsStale(), .later, .{ .changes = scripts.takenChanges() });
     costs.forced += 1;
     const us = usSince(t);
     costs.forced_us += us;
-    // The costliest one a script element's run forced, and what made
-    // it, for its line (`scriptRan`).
+    // The costliest one a script element's run forced, what made it and
+    // what it did, for its line (`scriptRan`).
     if (us >= worst_forced_us) {
         worst_forced_us = us;
-        worst_forced_len = cause_len;
-        @memcpy(worst_forced_buf[0..cause_len], cause_buf[0..cause_len]);
+        var rb: [160]u8 = undefined;
+        const said = describeRestyle(&rb);
+        const n = @min(cause_len, worst_forced_buf.len - said.len);
+        @memcpy(worst_forced_buf[0..n], cause_buf[0..n]);
+        @memcpy(worst_forced_buf[n..][0..said.len], said);
+        worst_forced_len = n + said.len;
     }
 }
 
 var worst_forced_us: u64 = 0;
-var worst_forced_buf: [200]u8 = undefined;
+var worst_forced_buf: [360]u8 = undefined;
 var worst_forced_len: usize = 0;
 
 fn scriptFetch(_: *anyopaque, abs_url: []const u8) ?[]const u8 {
@@ -702,7 +741,7 @@ fn afterScript() void {
 /// scroll's line (`sayScrollStats`).
 fn relayoutChanged() void {
     noteScrollCause(cause());
-    restyle(sheetsStale(), .damage);
+    restyleFor(sheetsStale(), .damage, .{ .changes = scripts.takenChanges() });
 }
 
 fn noteScrollCause(text: []const u8) void {
@@ -1531,6 +1570,7 @@ fn fresh() void {
     page = .{};
     sheets_kept = null; // the document heap it lived in is reset below
     owed_snap = null;
+    overlay = null; // over the document heap too
     dirty_unseen = false;
     n_damage_nodes = 0;
     field_node = null;
@@ -1704,16 +1744,31 @@ fn collectSheets(doc: *dom.Document) []const web.style.Sheet {
     const sk = &sheets_kept.?;
     // The keys a change may have brought: only the subtrees the scripts
     // touched (all of it when they touched too many to list).
-    const changed: web.sheetcache.Changed = if (!scripts_up) .none else if (scripts.takeKeyRoots()) |r| .{ .roots = r } else .all;
+    key_roots = if (!scripts_up) &.{} else scripts.takeKeyRoots();
+    const changed: web.sheetcache.Changed = if (!scripts_up) .none else if (key_roots) |r| .{ .roots = r } else .all;
     const sources_changed = scripts_up and scripts.takeSheetsDirty();
     // The list as it was: the layout in the arena stays.
     if (sk.stands(doc, env(), uaSheet(env()), changed, sources_changed) catch outOfMemory()) return sk.sheets;
-    // Each parse in the layout arena, reset after each piece is kept.
-    resetLayout();
-    const kept = sk.collect(layoutArena(), doc, env(), uaSheet(env()), sheetLoader(), .none, sources_changed, resetLayout) catch outOfMemory();
+    // Each parse in the layout arena below what is there (the styles
+    // and layout a restyle may start from), given back after each piece
+    // is kept.
+    // Little room below them: the layout goes first, as it did before
+    // restyles could start from it (a whole restyle follows).
+    if (reg_hi - doc_heap.top < 8 << 20) resetLayout();
+    parse_mark = reg_hi;
+    const kept = sk.collect(layoutArena(), doc, env(), uaSheet(env()), sheetLoader(), .none, sources_changed, backToParseMark) catch outOfMemory();
     sayKept(sources_changed);
-    resetLayout();
+    backToParseMark();
     return kept;
+}
+
+/// The subtrees the changes the last reading of the sheets took put keys
+/// into (null: too many to list); valid until the scripts change more.
+var key_roots: ?[]const dom.NodeId = &.{};
+/// Where the layout arena stood when the sheets began to be parsed.
+var parse_mark: usize = 0;
+fn backToParseMark() void {
+    setHi(parse_mark);
 }
 
 /// A reading of the sheets that parsed anything (the first, a new
@@ -1982,7 +2037,7 @@ fn loadPictures(budget: usize) void {
         // and a whole paint between steps (2026-12-17).
         noteCause("pictures arrived");
         noteScrollCause("pictures arrived");
-        restyle(false, if (returned > 0) .whole else .damage);
+        restyleFor(false, if (returned > 0) .whole else .damage, .{ .changes = &.{}, .layout = true });
     }
 }
 
@@ -2193,13 +2248,76 @@ var paint_owed = false;
 /// painted styles changed (`web.damage`): a press on Wikipedia's
 /// portal button repainted the 1920x902 viewport twice, for a
 /// button's background (2026-12-15).
-fn restyleState() void {
+fn restyleState(kind: web.invalidate.Change.Kind, now: ?dom.NodeId, was: ?dom.NodeId) void {
     noteCause("the element under the pointer or pressed changed (:hover, :active)");
     noteScrollCause(cause());
-    restyle(false, .damage);
+    // The elements whose state changed and what their state's rules
+    // reach (`web.invalidate`): a hover moving from one feed item to the
+    // next restyled the whole page (2026-12-17).
+    const one = [_]web.invalidate.Change{.{ .kind = kind, .node = now orelse 0, .child = was orelse 0 }};
+    restyleFor(false, .damage, .{ .changes = &one });
+}
+
+/// The changes an incremental restyle is for, with what the scripts
+/// changed and the host has not taken yet (their records join, so the
+/// styles never fall behind the document).
+var merged_changes: [script.max_invals + 8]web.invalidate.Change = undefined;
+fn withScriptChanges(own: ?[]const web.invalidate.Change) ?[]const web.invalidate.Change {
+    const mine = own orelse return null;
+    if (!scripts_up or !scripts.dirty) return mine;
+    if (mine.len > merged_changes.len) return null;
+    // Copied first: `mine` may be the scripts' last taken list, which
+    // taking theirs writes over.
+    std.mem.copyForwards(web.invalidate.Change, merged_changes[0..mine.len], mine);
+    _ = scriptsDirty();
+    const theirs = scripts.takenChanges() orelse return null;
+    if (mine.len + theirs.len > merged_changes.len) return null;
+    @memcpy(merged_changes[mine.len..][0..theirs.len], theirs);
+    return merged_changes[0 .. mine.len + theirs.len];
 }
 
 fn restyle(recollect: bool, show_in: Show) void {
+    restyleFor(recollect, show_in, null);
+}
+
+/// What an incremental restyle is for: the changes since the styles on
+/// the screen (null: too many to list, restyle everything), and whether
+/// the layout must be made again whatever the styles say (pictures came
+/// and their boxes take their sizes).
+const Inc = struct { changes: ?[]const web.invalidate.Change, layout: bool = false };
+
+/// The cascade the base styles were made with (its rules bucketed),
+/// what its selectors depend on, and the list of sheets it was built
+/// from (the sheet cache's generation then): an incremental restyle
+/// uses them while the list stands and builds them again (in `overlay`)
+/// when it changes. In the layout arena with the base styles after a
+/// whole restyle; gone with it.
+var cascade: ?*web.style.Cascade = null;
+var deps: web.invalidate.Deps = .{};
+var cascade_gen: u32 = 0;
+var sheet_list: web.invalidate.SheetList = .{};
+/// What the restyles since the last whole one made: their styles, a new
+/// cascade when the sheets changed. Over the document heap; freed when
+/// the layout arena is reset (a whole restyle), and a whole restyle is
+/// made instead once it holds `overlay_max`.
+var overlay: ?std.heap.ArenaAllocator = null;
+const overlay_max = 4 << 20;
+/// The viewport and zoom the base styles were made for: another means a
+/// whole restyle.
+var styled_env: ?web.style.Env = null;
+var styled_scale: f64 = 0;
+
+fn freeOverlay() void {
+    if (overlay) |*o| o.deinit();
+    overlay = null;
+}
+
+/// The last restyle, for the log: how many elements it cascaded of how
+/// many, how many boxes it laid out (0: the layout was kept, its boxes
+/// given their new styles), and the broadest fallback it took.
+var last_restyle: struct { cascaded: usize = 0, total: usize = 0, boxes: usize = 0, kept: bool = false, whole: bool = true, why: []const u8 = "" } = .{};
+
+fn restyleFor(recollect: bool, show_in: Show, inc: ?Inc) void {
     const doc = page.doc orelse return;
     // A change that paints where no box says so: whole.
     const show: Show = if (show_in == .damage and dirty_unseen) .whole else show_in;
@@ -2218,21 +2336,43 @@ fn restyle(recollect: bool, show_in: Show) void {
     // What the cascade gave the elements with transitions, before the
     // arena goes.
     if (page.base_styles) |old| anim.snapshot(doc, old);
-    resetLayout();
-    page.layout = null;
-    page.styles = null;
-    if (recollect) {
+    // What the scripts changed and the host has not taken joins the
+    // changes (and their sheets are read).
+    const scripts_pending = inc != null and scripts_up and scripts.dirty;
+    const changes_in: ?[]const web.invalidate.Change = if (inc) |i| withScriptChanges(i.changes) else null;
+    if (recollect or scripts_pending) {
         const t_sheets = usys.cycles();
         page.sheets = collectSheets(doc);
         page.interactive = web.style.sheetsInteractive(page.sheets);
         costs.sheets_us += usSince(t_sheets);
     }
-    const a = layoutArena();
     web.style.px_scale = zoomScale();
+    last_restyle.why = if (inc == null) "the page as a whole (a load, a resize, a zoom)" else if (changes_in == null) "too many changes to list" else "nothing to restyle from";
+    if (inc) |i| if (restyleIncremental(doc, .{ .changes = changes_in, .layout = i.layout }, show, snap)) {
+        if (web_check) checkAgainstFresh(doc);
+        countRestyle();
+        return;
+    };
+    const a = layoutArena();
+    resetLayout();
+    page.layout = null;
+    page.styles = null;
     const t_layout = usys.nowMs();
     const t_style = usys.cycles();
+    // The cascade for the restyles that follow: built here, with the
+    // base styles, and kept with them.
+    const cas = a.create(web.style.Cascade) catch outOfMemory();
+    cas.* = web.style.Cascade.of(a, page.sheets) catch outOfMemory();
+    cascade = cas;
+    deps = web.invalidate.Deps.build(a, page.sheets) catch outOfMemory();
+    if (sheets_kept) |*sk| {
+        cascade_gen = sk.gen;
+        sheet_list = web.invalidate.SheetList.of(a, page.sheets, sk.serials) catch outOfMemory();
+    }
+    styled_env = env();
+    styled_scale = web.style.px_scale;
     const base = a.create(web.style.Styles) catch outOfMemory();
-    base.* = web.style.compute(a, doc, page.sheets, env()) catch outOfMemory();
+    base.* = web.style.computeWith(a, doc, cas, env()) catch outOfMemory();
     // Transitions start from the change; animations from their names;
     // then this frame's values go into a copy the layout reads.
     const now_ms: f64 = @floatFromInt(usys.nowMs());
@@ -2244,12 +2384,157 @@ fn restyle(recollect: bool, show_in: Show) void {
     style_mark = reg_hi;
     const styles = animated(base, now_ms);
     costs.style_us += usSince(t_style);
+    last_restyle = .{ .whole = true, .why = last_restyle.why, .total = doc.nodes.len, .cascaded = doc.nodes.len };
     layoutAndShow(styles, snap, show == .later);
+    last_restyle.boxes = if (page.layout) |l| l.boxes.len else 0;
+    countRestyle();
     last_layout_ms = usys.nowMs() - t_layout -| last_paint_ms;
     // A transition or animation a restyle started wants its frames.
     if (anim.running()) scheduleWake();
 }
 
+/// `-Dweb-check`: every incremental restyle's styles and the layout it
+/// kept or made, against a cascade and a layout from scratch, in the
+/// layout arena below what is there (given back after); the first node
+/// or box that differs is logged with both values.
+const web_check = @import("webopts").check;
+var check_stats: struct { compared: u64 = 0, mismatched: u64 = 0 } = .{};
+
+fn checkAgainstFresh(doc: *dom.Document) void {
+    const base = page.base_styles orelse return;
+    const l = page.layout orelse return;
+    if (anim.running()) return; // the layout's values are not the cascade's
+    const mark = reg_hi;
+    defer setHi(mark);
+    const a = layoutArena();
+    const from_scratch = a.create(web.style.Styles) catch return;
+    from_scratch.* = web.style.compute(a, doc, page.sheets, env()) catch return;
+    check_stats.compared += 1;
+    var line: [400]u8 = undefined;
+    var w = doc.flatWalk(dom.document_id);
+    while (w.next()) |id| {
+        if (id == dom.document_id) continue;
+        if (!web.style.computedEql(base.get(id), from_scratch.get(id))) {
+            check_stats.mismatched += 1;
+            var nb: [100]u8 = undefined;
+            _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: INCREMENTAL MISMATCH: the style of {s}: display {s} against {s}", .{ script.describeNode(doc, id, &nb), @tagName(base.get(id).display), @tagName(from_scratch.get(id).display) }) catch "webpage: INCREMENTAL MISMATCH");
+            return;
+        }
+    }
+    const lb = web.layout.layoutDocumentWith(a, doc, from_scratch, page_fonts.fonts(), imagesProvider(), @floatFromInt(vw), @floatFromInt(vh)) catch return;
+    var fb: [300]u8 = undefined;
+    if (web.layout.firstDifference(l, lb, &fb)) |d| {
+        check_stats.mismatched += 1;
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: INCREMENTAL MISMATCH: {s}", .{d}) catch "webpage: INCREMENTAL MISMATCH");
+    }
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: restyle check: {d} compared with a cascade and layout from scratch, {d} mismatched", .{ check_stats.compared, check_stats.mismatched }) catch "webpage: restyle check");
+}
+
+/// A restyle of what `inc` changed (`web.invalidate`, `style.restyle`)
+/// from the base styles on the screen, its styles in `overlay`; the
+/// layout made again only when a change can move a box, else kept with
+/// its boxes given their new styles. False when it cannot be made that
+/// way (nothing to start from, the environment changed, the overlay is
+/// full, a change asks for everything): the caller restyles whole. The
+/// snapshot is consumed when true.
+fn restyleIncremental(doc: *dom.Document, inc: Inc, show: Show, snap_in: ?web.damage.Snapshot) bool {
+    var snap = snap_in;
+    const old = page.base_styles orelse return false;
+    const old_styles = page.styles orelse return false;
+    const l = page.layout orelse return false;
+    if (cascade == null or style_mark == 0) return false;
+    const changes = inc.changes orelse return false;
+    if (styled_env == null or !std.meta.eql(styled_env.?, env()) or styled_scale != web.style.px_scale) return false;
+    if (overlay) |*o| if (o.queryCapacity() > overlay_max) {
+        last_restyle.why = "the restyles' memory is full";
+        return false;
+    };
+    if (overlay == null) overlay = std.heap.ArenaAllocator.init(arena());
+    const oa = overlay.?.allocator();
+    const t_layout = usys.nowMs();
+    const t_style = usys.cycles();
+    const marks = oa.alloc(u8, doc.nodes.len) catch outOfMemory();
+    @memset(marks, 0);
+    // A new list of sheets: what it can restyle, by its own rules.
+    var diff: ?web.invalidate.SheetDiff = null;
+    const sk = &sheets_kept.?;
+    if (cascade_gen != sk.gen) {
+        diff = .{ .old = sheet_list, .new = page.sheets, .new_serials = sk.serials, .appeared = sk.appeared.items, .roots = key_roots };
+        const cas = oa.create(web.style.Cascade) catch outOfMemory();
+        cas.* = web.style.Cascade.of(oa, page.sheets) catch outOfMemory();
+        cascade = cas;
+        deps = web.invalidate.Deps.build(oa, page.sheets) catch outOfMemory();
+        cascade_gen = sk.gen;
+        sheet_list = web.invalidate.SheetList.of(oa, page.sheets, sk.serials) catch outOfMemory();
+    }
+    const plan = web.invalidate.mark(&deps, doc, old, changes, diff, marks);
+    if (plan.full) {
+        last_restyle.why = plan.why;
+        costs.style_us += usSince(t_style);
+        return false;
+    }
+    var changed: std.ArrayList(dom.NodeId) = .empty;
+    var rs: web.style.RestyleStats = .{};
+    const base = oa.create(web.style.Styles) catch outOfMemory();
+    base.* = web.style.restyle(oa, doc, cascade.?, env(), old, marks, &changed, &rs) catch outOfMemory();
+    const now_ms: f64 = @floatFromInt(usys.nowMs());
+    const was_running = anim.running();
+    anim.onRestyle(oa, doc, page.sheets, base, now_ms);
+    page.base_styles = base;
+    last_restyle = .{ .whole = false, .cascaded = rs.cascaded, .total = rs.total, .why = if (plan.top_why.len > 0) plan.top_why else plan.why };
+    // The layout stands unless a change can move a box (or something
+    // animates: its values are not the cascade's).
+    const moves = inc.layout or plan.layout or plan.laysOut(base) or was_running or anim.running() or
+        web.invalidate.layoutChange(doc, old, base, changed.items) != null;
+    if (!moves) {
+        const styles = animated(base, now_ms);
+        const kept = if (changed.items.len == 0) blk: {
+            l.styles = styles;
+            break :blk true;
+        } else web.layout.restyleBoxes(l, old_styles, styles) catch outOfMemory();
+        costs.style_us += usSince(t_style);
+        if (kept) {
+            last_restyle.kept = true;
+            last_restyle.boxes = 0;
+            page.layout = l;
+            page.pins = web.scroll.Pins.collect(layoutArena(), l) catch outOfMemory();
+            applyContainerScrolls();
+            if (page.find_len > 0) collectMatches();
+            costs.relayouts += 1;
+            if (show == .later) {
+                paint_owed = true;
+                if (owed_snap != null and owed_scroll_y == null) owed_scroll_y = page.scroll_y;
+                if (snap) |s| s.deinit(arena());
+                return true;
+            }
+            paint_owed = false;
+            const t_paint = usys.cycles();
+            defer costs.paint_us += usSince(t_paint);
+            if (snap) |sn| {
+                snap = null;
+                if (showDamage(l, sn)) return true;
+            }
+            paintAll();
+            return true;
+        }
+    } else costs.style_us += usSince(t_style);
+    // Laid out again over the base styles: what lay below them (the old
+    // layout, its animated styles) goes.
+    setHi(style_mark);
+    web.layout.in_progress = null;
+    dropKeptSnapshot();
+    page.layout = null;
+    page.pins = .{};
+    page.styles = null;
+    const t2 = usys.cycles();
+    const styles = animated(base, now_ms);
+    costs.style_us += usSince(t2);
+    layoutAndShow(styles, snap, show == .later);
+    last_restyle.boxes = if (page.layout) |nl| nl.boxes.len else 0;
+    last_layout_ms = usys.nowMs() - t_layout -| last_paint_ms;
+    if (anim.running()) scheduleWake();
+    return true;
+}
 /// Where the layout arena stood once the last restyle's cascade was
 /// done: an animation frame starts over from there. 0: no restyle yet.
 var style_mark: usize = 0;
@@ -2558,7 +2843,7 @@ fn hoverChanged(now: ?dom.NodeId) void {
     if (doc.hovered == now) return;
     const was = doc.hovered;
     doc.hovered = now;
-    if (page.interactive and stateMatters(doc, was, now)) restyleState();
+    if (page.interactive and stateMatters(doc, was, now)) restyleState(.hover, now, was);
 }
 
 fn activeChanged(now: ?dom.NodeId) void {
@@ -2566,7 +2851,7 @@ fn activeChanged(now: ?dom.NodeId) void {
     if (doc.active == now) return;
     const was = doc.active;
     doc.active = now;
-    if (page.interactive and stateMatters(doc, was, now)) restyleState();
+    if (page.interactive and stateMatters(doc, was, now)) restyleState(.active, now, was);
 }
 
 /// Whether any `:hover` or `:active` rule can match differently now the
@@ -2713,6 +2998,8 @@ const ScrollStats = struct {
     dist: u64 = 0,
     visits: u64 = 0,
     kept: u64 = 0,
+    /// Pixels the steps moved from the frame shown instead of painting.
+    moved: u64 = 0,
     events: u64 = 0,
     moves_held: u64 = 0,
     /// The steps' commits: the call to the host that shows the frame
@@ -2759,11 +3046,14 @@ fn sayScrollStats() void {
     scroll_stats = .{};
     if (st.steps == 0) return;
     var line: [256]u8 = undefined;
-    // `painted whole (by size J)`: J of them were a step of three
-    // quarters of the viewport or more (notches folded while the page
-    // was busy); the rest the layout forced. Two lines: a log line is
-    // at most 256 bytes.
-    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: scrolled {d} px in {d} steps at {d}x{d}: {d} us a step (worst {d}; hit test {d}, paint {d}), {d} px painted a step in {d} rects, {d} boxes entered, {d} px kept, {d} painted whole (by size {d})", .{ st.dy, st.steps, vw, vh, st.total_us / st.steps, st.worst_us, st.hit_us / st.steps, st.paint_us / st.steps, st.pixels / st.steps, st.rects / st.steps, st.visits / st.steps, st.kept / st.steps, st.whole, st.whole_jump + st.whole_most }) catch "webpage: scrolled");
+    // `whole (J a view or more)`: J of them were a step of a viewport or
+    // more, or one whose every pixel needed painting (until 2026-12-18
+    // "by size" counted three quarters of the view as a reason to paint
+    // it all, and a 500 px step over Reddit's pinned header and columns
+    // always was: nothing moved). The rest the layout forced. "moved":
+    // the pixels the step took from the frame shown, not painting them.
+    // Two lines: a log line is at most 256 bytes.
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: scrolled {d} px in {d} steps at {d}x{d}: {d} us a step (worst {d}; hit {d}, paint {d}); a step painted {d} px in {d} rects ({d} boxes), moved {d}, kept {d}; {d} whole ({d} a view or more)", .{ st.dy, st.steps, vw, vh, st.total_us / st.steps, st.worst_us, st.hit_us / st.steps, st.paint_us / st.steps, st.pixels / st.steps, st.rects / st.steps, st.visits / st.steps, st.moved / st.steps, st.kept / st.steps, st.whole, st.whole_jump + st.whole_most }) catch "webpage: scrolled");
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll moved {d} px both ways; its worst step painted {d} px for {d} px (whole: {s}); commits {d} us a step (worst {d}); {d} relayouts between steps; {d} events to the app, {d} pointer moves held", .{ st.dist, st.worst_px, st.worst_dy, @tagName(st.worst_why), st.commit_us / st.steps, st.worst_commit_us, costs.relayouts -| st.relayouts, st.events, st.moves_held }) catch "webpage: that scroll");
     // What made the first relayout between its steps, and which box
     // makes every step whole: "whole: layout" and a count of relayouts
@@ -2818,6 +3108,7 @@ fn scrollBy(dy: f64) void {
     scroll_stats.rects += r.rects;
     scroll_stats.visits += visits;
     scroll_stats.kept += r.kept;
+    scroll_stats.moved += r.moved;
     last_step.px = r.pixels;
     last_step.why = r.why;
     if (r.whole) scroll_stats.whole += 1;

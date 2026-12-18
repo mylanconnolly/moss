@@ -1384,6 +1384,13 @@ pub fn build(b: *std.Build) void {
         });
         prog_mod.addImport("shared", shared_mod);
         prog_mod.addImport("mosslib", lib_mod);
+        // The page domain's check of its restyles and kept layouts against
+        // ones made from scratch (`-Dweb-check`): slow, for a drill run.
+        if (std.mem.eql(u8, p.name, "webpage")) {
+            const wopts = b.addOptions();
+            wopts.addOption(bool, "check", b.option(bool, "web-check", "The page domain checks every incremental restyle and kept layout against one from scratch (slow; for a drill)") orelse false);
+            prog_mod.addOptions("webopts", wopts);
+        }
         // The time service is told when its source was committed: no
         // server's answer earlier than that is believed. The commit's
         // date and not the build's, so the same source builds the same
@@ -1946,6 +1953,23 @@ pub fn build(b: *std.Build) void {
         const wrun = b.addRunArtifact(wexe);
         if (b.args) |args| wrun.addArgs(args);
         b.step("webshot", "Render a URL on the host with moss's web engine into a PPM").dependOn(&wrun.step);
+        // perf: the standing performance fixture for style and layout
+        // (tools/testdata/web/perf/heavy.html) loaded with its scripts at
+        // 1920x902 and its scenarios timed (`WEBSHOT_PERF`); offline.
+        const prun = b.addRunArtifact(wexe);
+        prun.setEnvironmentVariable("WEBSHOT_SCRIPTS", "1");
+        prun.setEnvironmentVariable("WEBSHOT_PERF", "1");
+        prun.setEnvironmentVariable("WEBSHOT_VH", "902");
+        prun.setEnvironmentVariable("WEBSHOT_ALLOW_HOSTS", "none.invalid");
+        prun.addArg(b.fmt("file://{s}", .{b.pathFromRoot("tools/testdata/web/perf/heavy.html")}));
+        prun.addArg(b.pathJoin(&.{ b.install_prefix, "perf-heavy.ppm" }));
+        prun.addArgs(&.{ "1920", "902" });
+        if (b.args) |args| for (args) |arg| {
+            // `zig build perf -- NAME=VALUE`: another switch for the run
+            // (WEBSHOT_NOINC=1 for the numbers before).
+            if (std.mem.indexOfScalar(u8, arg, '=')) |eq| prun.setEnvironmentVariable(arg[0..eq], arg[eq + 1 ..]);
+        };
+        b.step("perf", "Time style and layout on the standing heavy page (tools/testdata/web/perf/heavy.html)").dependOn(&prun.step);
     }
 
     // test262: the JavaScript engine against the conformance suite at its

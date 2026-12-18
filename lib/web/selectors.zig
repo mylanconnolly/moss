@@ -647,6 +647,18 @@ pub fn stateCouldMatch(doc: *const Document, c: Complex, chain: []const NodeId) 
     return false;
 }
 
+/// Whether `id` meets a compound's type, id, classes and attributes (its
+/// pseudo-classes are taken to match): false is a promise that no state
+/// makes the compound match it.
+pub fn meetsCompound(doc: *const Document, id: NodeId, simples: []const Simple) bool {
+    if (doc.get(id).kind != .element) return false;
+    for (simples) |sm| {
+        if (sm == .pseudo) continue;
+        if (!matchSimple(doc, id, sm)) return false;
+    }
+    return true;
+}
+
 test "selectors: a press can change only rules whose state compound meets the chain" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
