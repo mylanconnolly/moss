@@ -1653,6 +1653,13 @@ fn layoutBlockContents(l: *Layout, id: BoxId, bfc: *Bfc, cb_w: f64) Error!void {
         content_h = floatsContained(l, id, bfc, try layoutMulticol(l, id, bfc));
     } else if (hasInlineContent(l, id)) {
         content_h = try layoutInlineContent(l, id, bfc);
+        // Lines with no text, no preserved white space and no inline box
+        // with margins, padding or borders are zero-height (CSS 2.1
+        // §9.4.2). A block that is not a formatting context of its own
+        // collapses through instead (`collapsesThrough`); a flex item or
+        // any other is laid out here, and kept a strut's height: Reddit's
+        // empty post-flair line, 21 px under every post title.
+        if (!hasVisibleInline(l, id)) content_h = 0;
         content_h = floatsContained(l, id, bfc, content_h);
     } else {
         const end = try layoutBlockChildren(l, id, bfc);

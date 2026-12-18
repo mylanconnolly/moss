@@ -1,0 +1,9 @@
+<!DOCTYPE html><html><head><title>empty-line-in-flex-item</title>
+<!-- A line with no text, no preserved white space and no inline box
+     with padding or borders is zero-height (CSS 2.1 §9.4.2): in a flex
+     item, which is its own formatting context and cannot collapse
+     through, as in a block. -->
+<style>body{margin:0;font-size:14px;line-height:21px} .col{display:flex;flex-direction:column;width:100px} .e{background:#f00} p{margin:0;height:10px;background:#00f}</style></head><body>
+<div class=col><div class=e> <span></span> </div><p></p></div>
+<div style='display:flex'><div class=e style='width:50px'> <span> </span> </div><p style='width:50px'></p></div>
+</body></html>
