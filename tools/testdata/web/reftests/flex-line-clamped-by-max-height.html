@@ -1,0 +1,9 @@
+<!DOCTYPE html><html><head><title>flex-line-clamped-by-max-height</title>
+<!-- A single-line flex row of indefinite height clamps its line's cross
+     size by its max-height and min-height (css-flexbox-1 §9.4 step 8):
+     the items stretch to the clamped line, and a percentage inside one
+     resolves against it. -->
+<style>body{margin:0} .fx{display:flex;max-height:60px;margin-bottom:10px;background:#ccc;width:200px} .fx>div{width:50px} .full{height:100%;background:#f80}</style></head><body>
+<div class=fx><div style='background:#0a0'><div style='height:150px;visibility:hidden'></div></div><div><div class=full></div></div></div>
+<div class=fx style='min-height:40px;max-height:none'><div><div style='height:10px;background:#00f'></div></div><div><div class=full></div></div></div>
+</body></html>

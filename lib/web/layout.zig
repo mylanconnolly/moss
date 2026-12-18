@@ -5329,6 +5329,24 @@ fn layoutFlexContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
     }
     // A single line in a container with a definite cross size fills it.
     if (lines.items.len == 1 and cross_avail != null and st.flex_wrap == .nowrap) lines.items[0].cross = cross_avail.?;
+    // A single line in one of indefinite height is clamped by the
+    // container's min and max height (§9.4 step 8): Reddit's carousel,
+    // `max-height: 540px`, stretched its slide to the picture's 933 px.
+    if (lines.items.len == 1 and cross_avail == null and st.flex_wrap == .nowrap and row) {
+        const bs_extra = if (st.box_sizing == .border_box) verticalExtras(container) else 0;
+        const ln = &lines.items[0];
+        switch (st.max_height) {
+            .none => {},
+            .px => |x| ln.cross = @min(ln.cross, x - bs_extra),
+            .percent => |pc| if (parent_h) |ph| {
+                ln.cross = @min(ln.cross, ph * pc / 100 - bs_extra);
+            },
+            .calc => |m| if (parent_h != null or m.pct == 0) {
+                ln.cross = @min(ln.cross, m.of(parent_h orelse 0) - bs_extra);
+            },
+        }
+        ln.cross = @max(0, @max(ln.cross, resolveLP(st.min_height, parent_h orelse 0) - bs_extra));
+    }
 
     // `align-content`: where the lines go in the cross axis.
     var lines_cross: f64 = 0;
