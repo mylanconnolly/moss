@@ -2507,6 +2507,15 @@ not fix, each verified by reading:
   The drill rows have 768 MB now. Owed: say "out of memory" when a
   dialog's surface is refused, and an account of where a browser
   desktop's 270 MB goes (the 82 MB boot image is kept whole in RAM).
+- **Fonts held twice, and a drill that fails now and then
+  (2026-12-17).** The assets tier is seeded from the boot archive onto
+  the system disk, so the 24 MB of fonts (the system's, the world
+  scripts', the named families) are in RAM as archive and on disk as
+  files; the archive's copy is dead weight once the tier is seeded.
+  Owed: the archive's assets given back after seeding, or read in place.
+  And `noticefab` on x86_64 failed in two whole gates ("the follow list
+  did not say node 2 shares nothing") and passed four times alone: a
+  race in the drill or in the hub's first exchange, not yet found.
 - **The browser's address bar and its tools (asked for 2026-12-17;
   after page correctness).**
   - *The address shows its start.* A long URL is shown from its end

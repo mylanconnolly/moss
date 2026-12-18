@@ -22,16 +22,20 @@ fn uPanic(_: []const u8, _: ?usize) noreturn {
     usys.exit(255);
 }
 
-/// 32 MB, the size of the drills' disk images: the program store plus
-/// room for a home. In .bss, so a page costs memory when first written.
-const disk_bytes = 32 << 20;
+/// 48 MB: the program store, the assets tier and room for a home. It was
+/// 32 MB, the size of the drills' disk images, until the named font
+/// families joined the assets tier (9 MB, 2026-12-17): the store left
+/// 11.6 MB, the tier no longer fitted, and the serial drill's first
+/// write after it failed. In .bss, so a page costs memory when first
+/// written.
+const disk_bytes = 48 << 20;
 const sectors: u64 = disk_bytes / 512;
 var disk: [disk_bytes]u8 align(4096) = undefined;
 
 export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     _ = boot.take(chan_h);
     blkserve.init(sectors);
-    _ = usys.log(log_h, "ramblk: a 32 MB disk in memory, serving both transports; nothing on it survives a reboot");
+    _ = usys.log(log_h, "ramblk: a 48 MB disk in memory, serving both transports; nothing on it survives a reboot");
 
     while (true) {
         const r = usys.recvMsg(chan_h);
