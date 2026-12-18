@@ -7011,8 +7011,8 @@ What medit has that the Editor does not, after the editing core
   nothing. 8.6 MB of boot image and RAM; 14.5 KB of page domain. On
   `boot/web/families.html` every named span is within 1.8 px of
   Chrome's width (DESIGN, "Named families: Arial is Arimo"). Reddit's
-  stack opens with `-apple-system`, the system's own face, and stays in
-  Plex Sans.
+  stack passes over Apple's names, Segoe UI and Roboto and is set in
+  Arimo.
 
 - ✅ **The TodoMVC corpus: eleven framework-built apps, driven as a
   user would (2026-12-17).** TodoMVC's prebuilt apps — plain ES6 and

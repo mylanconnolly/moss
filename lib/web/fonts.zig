@@ -807,7 +807,7 @@ test "fonts: a page that names no family asks for none; generic families and fal
     defer std.testing.allocator.destroy(ff);
     const fs = ff.fonts();
     const before = family_loads;
-    const plain = [_][]const u8{ "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Roboto", "Helvetica Neue", "Arial", "sans-serif" };
+    const plain = [_][]const u8{ "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Roboto", "system-ui", "Arial", "sans-serif" };
     _ = fs.advance(.{ .size = 16, .families = &plain }, "Reddit");
     _ = fs.advance(.{ .size = 16, .weight = 700, .families = &[_][]const u8{"system-ui"} }, "Bold");
     _ = fs.advance(.{ .size = 16 }, "Hello");

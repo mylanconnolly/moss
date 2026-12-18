@@ -142,8 +142,11 @@ pub fn generic(family_name: []const u8) ?Generic {
     const table = [_]struct { []const u8, Generic }{
         .{ "sans-serif", .sans },
         .{ "system-ui", .sans },
-        .{ "-apple-system", .sans },
-        .{ "BlinkMacSystemFont", .sans },
+        // `-apple-system` and `BlinkMacSystemFont` are not here: they
+        // name the system face only on Apple's systems, and a browser
+        // anywhere else passes them over. A page that lists them and
+        // then Arial (Reddit's does) is set in Arial's stand-in here as
+        // it is in Chrome on Linux, with the line breaks it was made for.
         .{ "ui-sans-serif", .sans },
         .{ "monospace", .mono },
         .{ "ui-monospace", .mono },
@@ -215,8 +218,8 @@ test "families: the alias table, case-insensitively" {
 test "families: generic families and the system face's names" {
     try std.testing.expectEqual(Generic.sans, generic("sans-serif").?);
     try std.testing.expectEqual(Generic.sans, generic("system-ui").?);
-    try std.testing.expectEqual(Generic.sans, generic("-apple-system").?);
-    try std.testing.expectEqual(Generic.sans, generic("blinkmacsystemfont").?);
+    try std.testing.expect(generic("-apple-system") == null);
+    try std.testing.expect(generic("blinkmacsystemfont") == null);
     try std.testing.expectEqual(Generic.serif, generic("Serif").?);
     try std.testing.expectEqual(Generic.mono, generic("monospace").?);
     try std.testing.expect(generic("Segoe UI") == null);
@@ -224,12 +227,12 @@ test "families: generic families and the system face's names" {
 }
 
 test "families: a list resolves to its first entry that names something" {
-    // Reddit's stack: -apple-system names the system's UI face (as it
-    // names San Francisco on a Mac), before Helvetica Neue is reached.
+    // Reddit's stack: Apple's names for its system face, Segoe UI and
+    // Roboto are passed over, and Helvetica Neue is reached.
     const reddit = [_][]const u8{ "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Roboto", "Helvetica Neue", "Arial", "sans-serif" };
-    try std.testing.expectEqual(Choice{ .generic = .sans }, resolve(&reddit, {}, noWeb, none_skipped));
-    // Without the system names, Segoe UI and Roboto fall through to Helvetica Neue.
-    try std.testing.expectEqual(Choice{ .family = .arimo }, resolve(reddit[2..], {}, noWeb, none_skipped));
+    try std.testing.expectEqual(Choice{ .family = .arimo }, resolve(&reddit, {}, noWeb, none_skipped));
+    // system-ui is the system's own face, wherever it stands.
+    try std.testing.expectEqual(Choice{ .generic = .sans }, resolve(&[_][]const u8{ "system-ui", "Arial" }, {}, noWeb, none_skipped));
     const georgia = [_][]const u8{ "Georgia", "Times New Roman", "serif" };
     try std.testing.expectEqual(Choice{ .family = .tinos }, resolve(&georgia, {}, noWeb, none_skipped));
     try std.testing.expectEqual(Choice{ .generic = .serif }, resolve(&[_][]const u8{"serif"}, {}, noWeb, none_skipped));

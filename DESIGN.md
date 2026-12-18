@@ -19888,8 +19888,9 @@ has already unquoted names and joined idents with single spaces):
 1. a face the page declared with `@font-face` by that name (a page's own
    "Arial" beats ours);
 2. a generic family or a name for the system face: `sans-serif`,
-   `system-ui`, `-apple-system`, `BlinkMacSystemFont`, `ui-sans-serif` →
-   IBM Plex Sans; `monospace`, `ui-monospace` → IBM Plex Mono; `serif`,
+   `system-ui`, `ui-sans-serif` → IBM Plex Sans (not `-apple-system` or
+   `BlinkMacSystemFont`: those are Apple's names, passed over here as in
+   any browser off a Mac); `monospace`, `ui-monospace` → IBM Plex Mono; `serif`,
    `ui-serif` → **Tinos** — moss has no system serif (IBM Plex Serif is
    only an installable for the `fontrescan` drill), and Tinos is what
    `serif` is on a Linux desktop with these fonts;
@@ -19907,10 +19908,12 @@ bold from weight 600, italic for `italic` and `oblique`. A family whose
 face cannot be had (no view, an unreadable file, no mapping window left)
 is passed over like an unknown name — the next entry decides — and the
 page domain warns when a mapping fails, so that is never silent. So
-Reddit's stack stays in Plex Sans: `-apple-system` comes first and means
-"the system's UI face", which on a Mac is San Francisco and here is
-Plex; a page that starts with `Arial` or `Helvetica` is now set in
-Arimo. The desktop's own UI font is unchanged: fontsvc never sees these
+Reddit's stack lands on Arimo: `-apple-system`, `BlinkMacSystemFont`,
+`Segoe UI` and `Roboto` are passed over and `Helvetica Neue` is reached,
+as in Chrome on a Linux machine without Roboto. (The first cut read
+Apple's two names as "the system's UI face" and left Reddit in Plex;
+the owner had been told Arimo, and a page's line breaks are made for
+the faces a browser on this kind of system would pick.) The desktop's own UI font is unchanged: fontsvc never sees these
 files.
 
 **Bold and italic.** A run set in a real bold face is not emboldened
