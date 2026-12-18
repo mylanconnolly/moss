@@ -986,10 +986,10 @@ const Painter = struct {
             if (st.borderColor(side).a <= 0) continue;
             const c = borderShade(st.borderColor(side), st.border_style[side], side);
             switch (side) {
-                0 => p.fill(b.x, b.y, b.w, w, c),
-                1 => p.fill(b.x + b.w - w, b.y, w, b.h, c),
-                2 => p.fill(b.x, b.y + b.h - w, b.w, w, c),
-                else => p.fill(b.x, b.y, w, b.h, c),
+                0 => p.fillColor(b.x, b.y, b.w, w, c),
+                1 => p.fillColor(b.x + b.w - w, b.y, w, b.h, c),
+                2 => p.fillColor(b.x, b.y + b.h - w, b.w, w, c),
+                else => p.fillColor(b.x, b.y, w, b.h, c),
             }
             if (st.border_style[side] == .double and w >= 3) {
                 // A double border is two lines with a gap: paint the
@@ -1009,12 +1009,12 @@ const Painter = struct {
 
     /// Inset, outset, groove and ridge borders shade their sides; dotted
     /// and dashed paint solid (the pattern is stage 9's).
-    fn borderShade(c: color.Color, bs: style.BorderStyle, side: usize) u32 {
+    fn borderShade(c: color.Color, bs: style.BorderStyle, side: usize) color.Color {
         const top_left = side == 0 or side == 3;
         const dark = switch (bs) {
             .inset, .groove => top_left,
             .outset, .ridge => !top_left,
-            else => return c.word(),
+            else => return c,
         };
         const f: f64 = if (dark) 0.5 else 1.0;
         const lighten = !dark and bs != .inset and bs != .outset;
@@ -1022,20 +1022,30 @@ const Painter = struct {
         out.r = if (lighten) @min(255, c.r + (255 - c.r) * 0.5) else c.r * f;
         out.g = if (lighten) @min(255, c.g + (255 - c.g) * 0.5) else c.g * f;
         out.b = if (lighten) @min(255, c.b + (255 - c.b) * 0.5) else c.b * f;
-        return out.word();
+        return out;
+    }
+
+    /// A rect in a colour that may be translucent: an opaque one filled,
+    /// another blended over what is there. A 10% white rule (Reddit's
+    /// dividers, `#FFFFFF19`) was filled as solid white (2026-12-17).
+    fn fillColor(p: *const Painter, x: f64, y: f64, w: f64, h: f64, c: color.Color) void {
+        if (c.a <= 0) return;
+        if (c.a >= 1) return p.fill(x, y, w, h, c.word());
+        // On the pixels `fill` would cover, not antialiased across two.
+        p.roundRect(@floor(x + 0.5), @floor(y + 0.5), @round(w), @round(h), .{ 0, 0, 0, 0 }, null, c);
     }
 
     /// An inline box's background and borders across one line.
     fn inlineSpan(p: *const Painter, f: layout.Fragment) void {
         const b = p.l.get(f.box);
         const st = b.style;
-        if (st.background_color.a > 0) p.fill(f.x, f.y, f.w, f.h, st.background_color.word());
+        p.fillColor(f.x, f.y, f.w, f.h, st.background_color);
         const opens = std.mem.indexOfScalar(u8, f.text, 'o') != null;
         const closes = std.mem.indexOfScalar(u8, f.text, 'c') != null;
-        if (b.border[0] > 0) p.fill(f.x, f.y, f.w, b.border[0], st.borderColor(0).word());
-        if (b.border[2] > 0) p.fill(f.x, f.y + f.h - b.border[2], f.w, b.border[2], st.borderColor(2).word());
-        if (opens and b.border[3] > 0) p.fill(f.x, f.y, b.border[3], f.h, st.borderColor(3).word());
-        if (closes and b.border[1] > 0) p.fill(f.x + f.w - b.border[1], f.y, b.border[1], f.h, st.borderColor(1).word());
+        if (b.border[0] > 0) p.fillColor(f.x, f.y, f.w, b.border[0], st.borderColor(0));
+        if (b.border[2] > 0) p.fillColor(f.x, f.y + f.h - b.border[2], f.w, b.border[2], st.borderColor(2));
+        if (opens and b.border[3] > 0) p.fillColor(f.x, f.y, b.border[3], f.h, st.borderColor(3));
+        if (closes and b.border[1] > 0) p.fillColor(f.x + f.w - b.border[1], f.y, b.border[1], f.h, st.borderColor(1));
     }
 
     fn bullet(p: *const Painter, f: layout.Fragment, st: *const style.Computed) bool {
