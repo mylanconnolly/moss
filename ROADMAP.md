@@ -2502,8 +2502,8 @@ not fix, each verified by reading:
   2026-12-17 (the page records whether a change paints where no box
   says, `script.Page.taken_unseen`), and ~~still restyles and lays out
   the whole document~~ restyles only what it can reach since 2026-12-18
-  (laying out the whole document still when it moves a box: the
-  incremental layout entry below). A page's fetches are one
+  (and, since the incremental layout of 2026-12-18, lays out only what
+  a change moves, copying the rest). A page's fetches are one
   connection at a time through one serving thread: a page with several
   scripts waits for each in turn (the portal's two came after its
   579 ms document on the board). A first touch of an origin's storage
@@ -2519,9 +2519,9 @@ not fix, each verified by reading:
   heavy page's scroll and its forced layouts").** A forced layout no
   longer re-reads its sheets (27.5 ms of 62 on the host), ~~but its
   cascade (~22 ms) and layout (~24 ms) are still the whole document's~~
-  (2026-12-18: the cascade is what the changes reach, and the layout is
-  kept when nothing moves; the layout of a change that moves a box is
-  still the whole document's — the next entry). Not seen on the host, for the board's next
+  (2026-12-18: the cascade is what the changes reach, the layout is
+  kept when nothing moves, and when a box moves the subtrees that did
+  not are copied from the layout before — the next entry). Not seen on the host, for the board's next
   log to say: what the "3 relayouts between steps" were (`webpage: that
   scroll's first relayout: …` — pictures arriving and the `:hover`
   restyle are the candidates; both now paint by damage but still lay
@@ -2532,15 +2532,37 @@ not fix, each verified by reading:
   bindings' hot spots wait for a profile.
 - **Style and layout that cost what changed: what is left (2026-12-18;
   DESIGN of that name).** Ranked by what the board pays.
-  1. *The incremental layout* (the brief's step 4, designed, not built):
-     a change that moves one box lays out the whole document (the heavy
-     fixture's leaf padding, 9.7 ms on the host of a 25 ms forced layout
-     before; Reddit's layouts, 241 ms of its load's 432). The design is a
-     copying walk: a subtree whose element, styles, available size and
-     floats are unchanged is copied from the old layout, translated. It
-     needs the old layout kept while the new one is built (the arena
-     holds one), dirty bits from `style.restyle`'s `changed`, the
-     intrinsic-size caches carried over, and relayout boundaries.
+  1. ~~*The incremental layout*~~ (built 2026-12-18: DESIGN, "Layout
+     that costs what moved"; the heavy fixture's leaf padding lays out 22
+     of 4,991 boxes, Reddit's load 14,845 of 22,712 and 84 ms of layout
+     where it was 243). What remains, ranked by what the two workloads
+     pay:
+     a. *Building the box tree and copying are O(n)*: about 1 ms each for
+        5,000 boxes on the host (the fixture's cases are 4-5 ms where
+        they were 18-26), the build the larger on Reddit. Next: a
+        subtree whose elements, styles and content are as before
+        reuses its boxes wholesale (a contiguous run of the list, ids
+        shifted) instead of being built and matched, and a copy whose
+        origin did not move costs nothing past the boxes.
+     b. *A whole restyle lays out whole* in the page domain (its old
+        styles are gone with the stack; 2 of Reddit's 13): keeping the
+        old base styles until the layout is made would let it match by
+        value, as webshot's sweep shows it can.
+     c. *Inputs that differ between a container's passes* (Reddit: 623
+        subtrees as before laid out again because their width, height or
+        stretch differed — mostly a flex item's children laid out at a
+        width measured and then at the one it got): a row item's stretch
+        re-layout and grid items' passes could be answered as a column's
+        measuring pass is (`layoutFlexItemFor`).
+     d. *Never copied*: the inside of a multicol container (moved line by
+        line after), a block beside an outside float (its children are
+        copied), table cells and inline-blocks themselves (the blocks in
+        them are). Counted and named per layout (WEBSHOT_WHY, and the
+        page's `the widest laid out again: …`).
+     e. *For the board*: the page's `its forced layouts: … N of M boxes
+        laid out (K subtrees copied…)`, and how often a page with little
+        room lays out whole for want of a second layout's room
+        (`-Dweb-check`'s `restyle check` line counts it).
   2. *Broad restyles on Reddit*: a shadow sheet that joins a tree whose
      host is near the root restyles that whole tree; a `:has()` anchor
      near the root restyles its subtree; a batch of more than 512

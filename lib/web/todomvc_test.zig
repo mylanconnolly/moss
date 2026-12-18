@@ -21,6 +21,7 @@ const js = @import("../js.zig");
 const heapalloc = @import("../heapalloc.zig");
 const stylelib = @import("style.zig");
 const url = @import("url.zig");
+const layout = @import("layout.zig");
 
 /// The viewport the apps are laid out for.
 const env_view: stylelib.Env = .{ .width = 1024, .height = 768 };
@@ -302,6 +303,10 @@ fn env(name: []const u8) ?[]const u8 {
 }
 
 var fake_now: f64 = 0;
+/// The incremental layouts the apps' steps checked, and the subtrees
+/// they copied (`Load.checkLayout`).
+var layout_checks: usize = 0;
+var layout_copied: usize = 0;
 fn now() f64 {
     return fake_now;
 }
@@ -327,6 +332,12 @@ const Load = struct {
     /// The last cascade (`styles`), kept until the page changes.
     style_arena: std.heap.ArenaAllocator = undefined,
     styled: ?stylelib.Styles = null,
+    /// The incremental layout's check (`checkLayout`): the layouts made
+    /// from the one before as the app is driven, each compared box for
+    /// box with one from scratch; in an arena of their own.
+    lay_arena: ?std.heap.ArenaAllocator = null,
+    last_layout: ?*layout.Layout = null,
+    lay_fonts: layout.FixedFonts = .{},
 
     fn open(l: *Load, a: std.mem.Allocator, app: App, store: *Store, stress: bool) !void {
         var pbuf: [256]u8 = undefined;
@@ -341,6 +352,8 @@ const Load = struct {
         l.host = .{ .a = a, .app = app, .store = store };
         l.markup = markup;
         l.styled = null;
+        l.lay_arena = null;
+        l.last_layout = null;
         l.doc_buf = try a.alignedAlloc(u8, .@"16", 16 << 20);
         l.doc_heap = heapalloc.Allocator.init(l.doc_buf);
         l.meta_buf = try a.alignedAlloc(u8, .@"16", 32 << 20);
@@ -371,6 +384,9 @@ const Load = struct {
     }
 
     fn close(l: *Load) void {
+        if (l.lay_arena) |*la| la.deinit();
+        l.lay_arena = null;
+        l.last_layout = null;
         if (l.styled != null) l.style_arena.deinit();
         l.styled = null;
         l.page.deinit();
@@ -414,6 +430,29 @@ const Load = struct {
             l.between();
         }
         fake_now += 16;
+        l.checkLayout() catch |e| std.debug.panic("todomvc: the incremental layout check failed: {s}", .{@errorName(e)});
+    }
+
+    /// The page as it is now laid out from the layout before
+    /// (`layout.layoutDocumentFrom`) and from scratch, compared box for
+    /// box: every user step of every app is a change the incremental
+    /// layout must follow.
+    fn checkLayout(l: *Load) !void {
+        if (l.stress) return;
+        if (l.lay_arena == null) l.lay_arena = std.heap.ArenaAllocator.init(l.a);
+        const a = l.lay_arena.?.allocator();
+        const st = try a.create(stylelib.Styles);
+        st.* = try l.host.cascade(a);
+        const inc = try layout.layoutDocumentFrom(a, l.doc, st, l.lay_fonts.fonts(), null, 1024, 768, l.last_layout);
+        const fresh = try layout.layoutDocumentWith(a, l.doc, st, l.lay_fonts.fonts(), null, 1024, 768);
+        var buf: [600]u8 = undefined;
+        if (layout.firstDifference(inc, fresh, &buf)) |d| {
+            std.debug.print("todomvc {s}: the incremental layout differs from scratch: {s}\n", .{ l.host.app.dir, d });
+            return error.TestUnexpectedResult;
+        }
+        layout_checks += 1;
+        layout_copied += inc.inc.reused;
+        l.last_layout = inc;
     }
 
     // ------------------------------------------------- what a user does
@@ -742,6 +781,9 @@ fn hasClass(d: *const dom.Document, id: NodeId, cls: []const u8) bool {
 /// clear completed, reload.
 fn runApp(app: App, stress: bool) !void {
     if (env("TODOMVC_ONLY")) |only| if (!std.mem.eql(u8, only, app.dir)) return;
+    const checks0 = layout_checks;
+    const copied0 = layout_copied;
+    defer if (!stress) std.debug.print("todomvc {s}: {d} incremental layouts compared with layouts from scratch, 0 differ ({d} subtrees copied)\n", .{ app.dir, layout_checks - checks0, layout_copied - copied0 });
     const a = std.testing.allocator;
     var store: Store = .{ .a = a };
     defer store.deinit();

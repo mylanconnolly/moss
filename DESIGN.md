@@ -24127,6 +24127,33 @@ and compares box for box with a layout from scratch, naming the page,
 round and change on a difference (`INC_ONLY=page`, `INC_DUMP=1` dump both
 layouts' fragments and boxes).
 
+**Measured** (host, ReleaseSafe, 1920x902; the machine was loaded by
+other work, load average 3-10, so the times wander by a third — the
+counts do not; before is `WEBSHOT_NOLAYINC=1`, everything else equal):
+
+| the heavy fixture (`zig build perf`) | before | after |
+|---|---|---|
+| a class on a leaf (its padding) | 26.5 ms, 4,991 of 4,991 boxes laid out | 5.2 ms, 22 of 4,991 (133 subtrees copied) |
+| one item appended to a list of 500 | 24.2 ms, 4,997 | 10.5 ms (styles 5.1), 22 of 4,997 (625 copied) |
+| a text edit in one paragraph | 18.3 ms, 4,997 | 4.6 ms, 41 of 4,997 |
+| `display: none` toggled on a card | 18.7 ms, 4,962 | 5.2 ms, 17 of 4,962 |
+| a flex item growing | 18.4 ms, 4,962 | 5.0 ms, 22 of 4,962 |
+| a picture's size arriving mid-page | 18.1 ms, 4,962 | 4.6 ms, 21 of 4,962 |
+| the load's 20 forced layouts (layout part) | 287 ms, 99,820 boxes | 102 ms, 5,352 of 99,820 (2,356 copied) |
+| a leaf's colour, `<html>`'s class, a script into head, the hover | layout kept | layout kept |
+
+Of an incremental layout of the fixture (5,000 boxes), building the box
+tree is about 1 ms, matching 0.1-0.2, the flow 1-1.7 of which copying is
+0.8-1.3, the rest under 0.1: the cost is now the two O(n) passes, not
+the layout's arithmetic (ROADMAP's Open list has the next step).
+
+| Reddit's front page (the host loop, from the cache) | before | after |
+|---|---|---|
+| the load's 13 forced layouts | 420 ms (sheets 54, styles 122, layout 243) | 294 ms (sheets 58, styles 150, layout 84) |
+| boxes laid out | 22,712 of 22,712 | 14,845 of 22,712 (4,967 of them in the two whole restyles) |
+| subtrees copied | 0 | 1,143 (623 as before but given other inputs) |
+| compared with layouts from scratch (`WEBSHOT_CHECKINC`) | | 13, 0 mismatched |
+
 *Found by the check, in the engine as it was:*
 - A float that was also absolutely positioned was laid out as a float in
   its line and again as an absolute, its lines twice over (CSS 2.1 §9.7:
