@@ -2535,6 +2535,11 @@ not fix, each verified by reading:
   And `noticefab` on x86_64 failed in two whole gates ("the follow list
   did not say node 2 shares nothing") and passed four times alone: a
   race in the drill or in the hub's first exchange, not yet found.
+  And `guishellro` on aarch64 failed once in a whole gate
+  (2026-12-18: "no Use button was logged", after the zone list was
+  filtered to one row and that row clicked once) and passed three
+  times alone: the drill's second click or the list's activation under
+  load, not yet found.
 - **The browser's address bar and its tools (asked for 2026-12-17;
   after page correctness).**
   - *The address shows its start.* A long URL is shown from its end
