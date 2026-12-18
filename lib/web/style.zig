@@ -3896,7 +3896,9 @@ fn computePseudo(a: std.mem.Allocator, sheets: []const Sheet, index: *const Rule
         tmp.mask_base = c.base;
     };
     if (tmp.font_family.len > 0) tmp.font_family = try internFamily(a, families, tmp.font_family);
-    tmp.content = .{ .items = try internContent(a, contents, tmp.content.items) };
+    // A `::placeholder` has no content of its own (its text is the
+    // field's): only a generated box's list is interned.
+    if (tmp.content == .items) tmp.content = .{ .items = try internContent(a, contents, tmp.content.items) };
     return try intern(a, interned, &tmp);
 }
 
