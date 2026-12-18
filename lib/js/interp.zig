@@ -183,7 +183,9 @@ inline fn afterNative(vm: *Vm, rbase: u32, r: Error!Value) Error!Value {
 fn placeArgs(vm: *Vm, args: []const Value) Error!u32 {
     const base = vm.sp();
     if (base + args.len + 1 > vm.stack.len) return vm.throwRangeError("Maximum call stack size exceeded");
-    if (args.len > 0 and args.ptr != vm.stack.ptr + base) @memcpy(vm.stack[base .. base + args.len], args);
+    // The two may overlap: `f.call(t, ...list)` hands on all but the
+    // first of the arguments a spread call staged at this very top.
+    if (args.len > 0 and args.ptr != vm.stack.ptr + base) @memmove(vm.stack[base .. base + args.len], args);
     return @intCast(base);
 }
 
@@ -2710,6 +2712,11 @@ const interp_cases = [_]struct { src: []const u8, want: f64 }{
     .{ .src = "var t = 0; for (var k in {a: 1, b: 2}) t += k.length; t", .want = 2 },
     .{ .src = "var t = 0; for (const v of [3, 4]) t += v; t", .want = 7 },
     .{ .src = "var f = (a, ...r) => a + r.length; f(1, 2, 3)", .want = 3 },
+    // The arguments of a spread call sit at the stack top; `call`
+    // passes on all but the first, to the same place.
+    .{ .src = "function g(a, b, c) { return a * 100 + b * 10 + c; } g.call(null, ...[1, 2, 3])", .want = 123 },
+    .{ .src = "function g2(a, b) { return this.k + a + b; } g2.call(...[{ k: 5 }, 1, 2])", .want = 8 },
+    .{ .src = "function g3() { return arguments.length; } g3.bind(null, 1).call(null, ...[2, 3])", .want = 3 },
     .{ .src = "'abc'.length + `x${1 + 1}y`.length", .want = 6 },
     .{ .src = "switch (3) { case 1: 10; break; case 3: 30; default: 40 }", .want = 40 },
     .{ .src = "var n = 0; label: for (;;) { for (;;) { n++; if (n > 3) break label; } } n", .want = 4 },
