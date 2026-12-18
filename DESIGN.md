@@ -23235,6 +23235,78 @@ the pause, and a container's own `scroll` that does not bubble.
   next missing piece is found by following the reply all the way into
   the document.
 
+### A picture store that keeps what is near the view (as built, 2026-12-17)
+
+Twenty seconds into Reddit's feed on the board: `picture not kept: an
+inline svg 64x64 wants 16 KB, the store has 6141 KB of 6144 KB used`,
+and `picture reduced 1:6: … is 768x2211, kept as 128x369`. The page
+kept every picture's pixels at its file's size, in a bump arena, until
+the next navigation: a few 640 by 640 photographs (1.6 MB each) filled
+the 6 MB store, and every picture after them was dropped or reduced to
+mush, wherever the feed had been scrolled to.
+
+*As built.* `web.picstore` decides what is kept; the page host fetches,
+decodes and draws. Its store is a free-list heap (`lib/heapalloc`) of
+the same 6 MB. A picture is decoded to the size its box is drawn at:
+`image.decodeCover` takes the largest whole reduction that still covers
+the box's content in device pixels (a 640 by 640 photograph drawn 140
+by 78 is kept 160 by 160, a sixteenth); a picture's first decode, before
+its box knows its size, keeps the file's size within the budget, and
+the next pass, laid out, reduces it in place (`fitToDrawn`). Each pass
+over the pictures (a screen above the view and two below: at a page's
+load, then whenever the page is idle — after a scroll, say) first marks which are near and which are in view, then
+loads: a picture that is wanted and whose pixels the store let go is
+decoded again — from its file, which the store keeps beside the pixels
+while there is room (a JPEG is a tenth of its pixels), or fetched again
+(there is no HTTP cache). Room is made by letting go, in turn, of the
+pixels of the pictures not near the view, least recently near first and
+largest first, then their files; for a picture in view, then of the
+pixels and files of pictures near it but not in it. A picture in view
+is never let go for another, and one in view is kept reduced only when
+the store holds nothing but pictures in view (`picture reduced 1:k in
+view` says so); one near the view that does not fit waits until the
+view moves or the page is laid out again, so a full store is not
+decoded into over and over. Every letting go is a line: `picture let
+go: <url>: its pixels (1600 KB; out of view, last near 5 passes ago)
+for <url>'s 1600 KB (the store has … of 6144 KB used)`, and a picture
+that comes back says whether its file was kept. Whatever is kept, the
+layout gets a picture's size: `layout.Bitmap.size` is its size in CSS
+pixels, so a picture kept smaller than its file, or let go and standing
+in as one transparent pixel, lays out exactly as the file would and
+nothing on the page moves (a reduced picture had been 3 px off, its
+size recovered through a rounded density). A page knows 512 pictures
+and 64 backgrounds (64 and 48 before): a feed scrolled far has
+hundreds, and each keeps its size for the layout.
+
+*Sized.* The store stays 6 MB, and that is a decision, not a default.
+A page's budget is 118 MB: 110.5 MB of arenas (40 document and layout,
+24 script cells, 32 script bookkeeping, 6 picture store, 6 picture
+scratch, 2 glyphs, 0.5 the user-agent sheet), the 1 MB stack and ~4 MB
+of image. The browser's 256 MB hosts two pages and its window; the
+session's 360 MB hosts the browser and the session's other apps, inside
+init's 448. A bigger store is another page's or another app's share.
+What 6 MB holds now is pixels at the size they are drawn: Reddit's feed
+at the board's 1920 by 902 has two 740 by 540 pictures in view (3.2 MB)
+and the rest of the store for the screens above and below. A view
+covered edge to edge with pictures (6.9 MB at 1920 by 902) does not fit,
+and is the one case a picture in view is reduced.
+
+The host test scrolls a page of 120 generated 640 by 640 PNGs, each
+drawn 600 by 400, 450 px apart, down and back under a 900 px view with
+a 6 MB store: every pass, every picture in view is kept, at least its
+drawn size and less than twice it, the store within its size; pictures
+are let go and come back; and one let go still gives the layout its
+size. A second test has a picture in view take the room of one near it
+and never of another in view.
+
+*Lessons.*
+- A store is sized by what the view needs, not by what the page has
+  ever shown: the same 6 MB that filled in twenty seconds holds the
+  view, once what it holds is what is drawn and what is near.
+- What the layout needs (a picture's size) and what the paint needs
+  (its pixels) live apart: then the pixels can go without anything
+  moving.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

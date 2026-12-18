@@ -40,6 +40,7 @@ pub const families = @import("web/families.zig");
 pub const store = @import("web/store.zig");
 pub const script = @import("web/script.zig");
 pub const observers = @import("web/observers.zig");
+pub const picstore = @import("web/picstore.zig");
 pub const boxes = @import("web/boxes.zig");
 pub const agent = @import("web/agent.zig");
 pub const animate = @import("web/animate.zig");
@@ -62,6 +63,7 @@ test {
     _ = sheetcache;
     _ = script;
     _ = observers;
+    _ = picstore;
     _ = boxes;
     _ = agent;
     _ = layout;

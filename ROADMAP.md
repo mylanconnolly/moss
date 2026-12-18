@@ -2626,6 +2626,30 @@ not fix, each verified by reading:
   named elements are not window properties. No browser drill loads an
   app (they change no title; the runner has no in-page coordinates to
   type into).
+- **Two lines from Reddit's front page on the board, not yet fixed
+  (2026-12-17).** (1) `webhost: …/svc/shreddit/events: the head does not
+  parse: Bad (5462 bytes, starting "....")` on a reused connection: a
+  POST's answer read where bytes of something else waited. Read and
+  ruled out in `user/webhost.zig`: the chunked decoder consumes the
+  last chunk's CRLF and trailers before it is done; a body not read to
+  its end closes its connection rather than parking it (`finish` parks
+  only a `done` body); 204, 304 and 1xx answers are bodiless and their
+  connection is closed, never parked; a redirect's body closes it.
+  Not ruled out: an answer whose `Content-Length` is shorter than what
+  the server sent (the rest would wait on the parked connection), and
+  the TLS layer's records after a post-handshake message. The line now
+  needs the previous request on that connection beside it (the log does
+  not name a connection) to be decided. Found on the way, separately: a
+  1xx interim answer (`100 Continue`, `103 Early Hints`) is taken as
+  the final one — its status goes to the page and the real answer is
+  dropped with the connection; interim heads should be skipped.
+  (2) `console error: Error loading async bundle undefined`: the
+  site's async-bundle element logs `e?.stack` when its loader rejects,
+  and the engine's errors have no `stack` property, so the line says
+  "undefined" whatever failed; the same log's "SML - Failed to load
+  script" errors (its chunk loader) are the likely cause. A `stack`
+  (V8's `Name: message\n    at …` form, captured at construction) would
+  make it, and Sentry's reports, say what failed.
 - **Web components, what Reddit's front page still lacks (2026-12-17;
   DESIGN, "A site built of web components").** ~~The 32 MB bookkeeping
   heap: the page's scripts leave 22 MB live with the heap's top at its
@@ -2639,7 +2663,16 @@ not fix, each verified by reading:
   and a picture over its budget is reduced by a whole factor since
   2026-12-17 (DESIGN, "A picture larger than its scratch"); a JPEG's
   decoder still holds full-size planes, so a very large JPEG can still
-  miss the scratch (`webpage: image not decoded` says so). A
+  miss the scratch (`webpage: image not decoded` says so). ~~The 6 MB
+  picture store kept every picture at its file's size until the next
+  navigation and was full twenty seconds into Reddit's feed~~ — since
+  2026-12-17 (DESIGN, "A picture store that keeps what is near the
+  view") it keeps the pictures near the view at the size they are drawn
+  and lets the far ones go, to be decoded again from their kept file or
+  a fetch; left: a background is kept at its file's size (its tile size
+  is the paint's to work out), a page knows at most 512 pictures and 64
+  backgrounds, a picture let go and fetched again goes to the network
+  (no HTTP cache), and `webshot`'s page mode does not use the store. A
   closed shadow root's nodes still show in `composedPath()`; focus does
   not delegate into a shadow tree (`delegatesFocus` is recorded only);
   `::part`, `:host-context` across a closed root, manual slot assignment

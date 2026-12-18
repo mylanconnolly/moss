@@ -3436,7 +3436,7 @@ pub const Page = struct {
     /// true when any ran. Microtasks run after each.
     pub fn runDue(p: *Page, now_ms: f64) bool {
         p.resetDoc();
-const task_was = p.task;
+        const task_was = p.task;
         defer p.task = task_was;
         p.task = .script;
         var ran = p.runScrollSteps(now_ms);

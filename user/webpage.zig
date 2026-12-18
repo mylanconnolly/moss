@@ -347,8 +347,10 @@ fn scriptSwept(_: *anyopaque, id: dom.NodeId) void {
     var i: usize = 0;
     while (i < page.n_pictures) {
         if (page.pictures[i].node == id) {
+            const pic = page.pictures[i].pic;
             page.pictures[i] = page.pictures[page.n_pictures - 1];
             page.n_pictures -= 1;
+            dropPic(pic);
         } else i += 1;
     }
 }
@@ -876,13 +878,20 @@ var glyph_heap: [2 << 20]u8 = undefined;
 /// The user-agent stylesheet, parsed once.
 var ua_heap: [512 << 10]u8 = undefined;
 var ua_sheet: ?web.style.Sheet = null;
-/// The pictures: their decoded pixels live in the store until the next
-/// navigation (the cap is `max_picture_bytes`); a picture's file bytes
-/// and its decoder's working memory pass through the scratch, reset per
-/// picture, so a site's images cannot outgrow the document's arena
-/// (Wikipedia's front page did, 2026-09-18).
-var picture_heap: [6 << 20]u8 = undefined;
-var picture_fba: std.heap.FixedBufferAllocator = undefined;
+/// The pictures (`web.picstore`): the decoded pixels of those at or
+/// near the view, at the size they are drawn, and the files they came
+/// from while there is room, in one store of `max_picture_bytes`; the
+/// pictures far from the view let go when it is full, and decoded again
+/// when they come back. A picture's file and its decoder's working
+/// memory pass through the scratch, reset per picture, so a site's
+/// images cannot outgrow the document's arena (Wikipedia's front page
+/// did, 2026-09-18).
+var picture_heap: [max_picture_bytes]u8 align(16) = undefined;
+var picture_pics: [max_pictures + max_backgrounds]web.picstore.Pic = undefined;
+var pstore: web.picstore.Store = undefined;
+/// The background pictures' URLs, for the page.
+var bg_href_heap: [64 << 10]u8 = undefined;
+var bg_href_fba: std.heap.FixedBufferAllocator = undefined;
 var picture_scratch: [6 << 20]u8 = undefined;
 var picture_scratch_fba: std.heap.FixedBufferAllocator = undefined;
 
@@ -1139,29 +1148,40 @@ var page_fonts: web.fonts.FaceFonts = undefined;
 // ------------------------------------------------------------- the page
 
 const max_highlights = 256;
-const max_pictures = 64;
-/// Decoded pixels a page keeps at most (RGBA bytes); past it, pictures
-/// stay placeholders.
+/// Pictures a page knows: a feed scrolled far has hundreds, each keeping
+/// its size (the store keeps the pixels of those near the view).
+const max_pictures = 512;
+/// The picture store: 6 MB, the decoded pixels of a viewport's worth of
+/// pictures at the size they are drawn (Reddit's feed at 1920 by 902
+/// shows two 740 by 540 pictures in view, 3.2 MB) and their files. It
+/// does not grow: the page's 118 MB budget is 110.5 MB of arenas (40
+/// document and layout, 24 script cells, 32 script bookkeeping, 6 + 6
+/// pictures, 2 glyphs, 0.5 sheet), the 1 MB stack and ~4 MB of image,
+/// and the browser's 256 MB hosts two pages and its window under the
+/// session's 360 inside init's 448: a bigger store is another page's
+/// share. Before 2026-12-17 it kept every picture at its file's size
+/// until the next navigation and was full twenty seconds into the feed.
 const max_picture_bytes: usize = 6 << 20;
 /// What a decoder holds beside the pixels it keeps: a PNG's inflate
 /// window (64 KB), its input buffer, two rows of samples and a row of
 /// sums (16 bytes a pixel for an 8,000-pixel-wide 16-bit picture).
 const picture_working: usize = 512 << 10;
 
-const Picture = struct { node: dom.NodeId, state: enum { loaded, failed }, bm: web.layout.Bitmap };
+/// An element's picture: its slot in the store (`pstore`).
+const Picture = struct { node: dom.NodeId, pic: usize };
 
 /// A `background-image` picture, by the URL it resolved to; `url` and
 /// `base` are the slices the style held when it was last looked up (a
 /// relayout keeps them, so the lookup is by identity first).
-const max_backgrounds = 48;
+const max_backgrounds = 64;
 const Background = struct {
-    /// In the picture store (a `data:` URL can be long).
+    /// In `bg_href_heap` (a `data:` URL can be long).
     href: []const u8 = "",
     url_ptr: usize = 0,
     url_len: usize = 0,
     base_ptr: usize = 0,
-    state: enum { loaded, failed } = .failed,
-    bm: web.layout.Bitmap = .{ .w = 0, .h = 0, .rgba = &.{} },
+    /// Its slot in the store, once it was asked for.
+    pic: ?usize = null,
 };
 
 const max_scrolls = 32;
@@ -1226,7 +1246,6 @@ const Page = struct {
     n_pictures: usize = 0,
     backgrounds: [max_backgrounds]Background = undefined,
     n_backgrounds: usize = 0,
-    picture_bytes: usize = 0,
     fonts_loaded: bool = false,
 
     fn url(p: *const Page) []const u8 {
@@ -1520,7 +1539,9 @@ fn fresh() void {
     anim.reset();
     resetDocument();
     resetLayout();
-    picture_fba.reset();
+    pstore.reset();
+    bg_href_fba.reset();
+    store_full_at = null;
     n_sheet_cache = 0;
     page_fonts.forgetWebFaces();
 }
@@ -1719,12 +1740,18 @@ fn pictureOf(node: dom.NodeId) ?*Picture {
     return null;
 }
 
+/// A picture decoded: its pixels (in the scratch) and its size in CSS
+/// pixels at zoom 1, which the layout keeps whatever the store does.
+const Decoded = struct { bm: web.layout.Bitmap, size: [2]f64 };
+
 /// A picture's pixels from its file: SVG rasterized at the zoom (so it
-/// paints pixel for pixel; its density says so), anything else decoded.
+/// paints pixel for pixel; its density says so), anything else decoded
+/// to cover `want`, the device pixels its box is drawn at (0: not known
+/// yet — a picture's first decode, before its box has its size).
 /// A failure says which picture, at what size, and how much of the
 /// picture scratch it had used: Wikipedia's sprite failed on the board
 /// as "svg not drawn: OutOfMemory" and nothing more (2026-12-15).
-fn decodePicture(scratch: std.mem.Allocator, bytes: []const u8, href: []const u8) ?web.layout.Bitmap {
+fn decodePicture(scratch: std.mem.Allocator, bytes: []const u8, href: []const u8, want: [2]u32) ?Decoded {
     var line: [320]u8 = undefined;
     if (mosslib.svg.sniff(bytes)) {
         var size: [2]usize = .{ 0, 0 };
@@ -1732,40 +1759,99 @@ fn decodePicture(scratch: std.mem.Allocator, bytes: []const u8, href: []const u8
             _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: svg not drawn ({s}): {s} at {d}x{d} px (zoom {d}%; {d} KB of the {d} KB picture scratch used, {d} KB of file)", .{ @errorName(e), href[0..@min(href.len, 120)], size[0], size[1], zoom_pct, picture_scratch_fba.end_index / 1024, picture_scratch.len / 1024, bytes.len / 1024 }) catch "webpage: svg not drawn");
             return null;
         };
-        return .{ .w = img.w, .h = img.h, .rgba = img.rgba, .density = zoomScale() };
+        const z = zoomScale();
+        return .{ .bm = .{ .w = img.w, .h = img.h, .rgba = img.rgba, .density = z }, .size = .{ @as(f64, @floatFromInt(img.w)) / z, @as(f64, @floatFromInt(img.h)) / z } };
     }
-    // The pixels kept are at most what the scratch has left beside the
-    // decoder's working set and what the store has left: a bigger
-    // picture is reduced as it is decoded and drawn at its own size
-    // (its density). A 683 KB PNG did not decode in the 6 MB scratch on
-    // the board: the decoder held the whole inflated image beside the
-    // whole frame (2026-12-17).
+    // The pixels kept are the size the picture is drawn at (a 640 by 640
+    // photograph drawn 140 by 78 is kept 160 by 160), and at most what
+    // the scratch has left beside the decoder's working set and what the
+    // whole store holds: a bigger picture is reduced as it is decoded
+    // and drawn at its own size (its density). A 683 KB PNG did not
+    // decode in the 6 MB scratch on the board: the decoder held the
+    // whole inflated image beside the whole frame (2026-12-17).
     const room = picture_scratch.len - picture_scratch_fba.end_index;
-    const store_room = max_picture_bytes -| page.picture_bytes;
-    const budget = @min(room -| picture_working, store_room);
-    const fit = mosslib.image.decodeFit(scratch, bytes, budget) catch |e| {
-        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: image not decoded ({s}): {s} ({d} KB of the {d} KB picture scratch used, {d} KB of file; the store has {d} KB left)", .{ @errorName(e), href[0..@min(href.len, 120)], picture_scratch_fba.end_index / 1024, picture_scratch.len / 1024, bytes.len / 1024, store_room / 1024 }) catch "webpage: image not decoded");
+    const budget = @min(room -| picture_working, pstore.capacity());
+    const fit = mosslib.image.decodeCover(scratch, bytes, budget, want[0], want[1]) catch |e| {
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: image not decoded ({s}): {s} ({d} KB of the {d} KB picture scratch used, {d} KB of file)", .{ @errorName(e), href[0..@min(href.len, 120)], picture_scratch_fba.end_index / 1024, picture_scratch.len / 1024, bytes.len / 1024 }) catch "webpage: image not decoded");
         return null;
     };
     const img = fit.img;
-    if (fit.scale > 1) {
-        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: picture reduced 1:{d}: {s} is {d}x{d}, kept as {d}x{d} ({d} KB of pixels allowed: {d} KB of scratch free, {d} KB of store)", .{ fit.scale, href[0..@min(href.len, 120)], fit.src_w, fit.src_h, img.w, img.h, budget / 1024, room / 1024, store_room / 1024 }) catch "webpage: picture reduced");
+    // Smaller than it is drawn (or, drawn at a size not known yet, than
+    // its file): the budget's doing, and said.
+    const short = if (want[0] > 0 and want[1] > 0) img.w < want[0] or img.h < want[1] else fit.scale > 1;
+    if (short) {
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: picture reduced 1:{d}: {s} is {d}x{d}, drawn {d}x{d}, kept as {d}x{d} ({d} KB of pixels allowed: {d} KB of scratch free)", .{ fit.scale, href[0..@min(href.len, 120)], fit.src_w, fit.src_h, want[0], want[1], img.w, img.h, budget / 1024, room / 1024 }) catch "webpage: picture reduced");
     }
-    return .{ .w = img.w, .h = img.h, .rgba = img.rgba, .density = @as(f64, @floatFromInt(img.w)) / @as(f64, @floatFromInt(fit.src_w)) };
+    return .{ .bm = .{ .w = img.w, .h = img.h, .rgba = img.rgba, .density = @as(f64, @floatFromInt(img.w)) / @as(f64, @floatFromInt(fit.src_w)) }, .size = .{ @floatFromInt(fit.src_w), @floatFromInt(fit.src_h) } };
 }
 
-/// Keep a decoded picture's pixels in the store, within its budget; a
-/// picture the store cannot take says so.
-fn keepPixels(bm: web.layout.Bitmap, href: []const u8) ?web.layout.Bitmap {
-    const len = @as(usize, bm.w) * bm.h * 4;
-    if (page.picture_bytes + len > max_picture_bytes) {
-        var line: [320]u8 = undefined;
-        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: picture not kept: {s} {d}x{d} wants {d} KB, the store has {d} KB of {d} KB used", .{ href[0..@min(href.len, 120)], bm.w, bm.h, len / 1024, page.picture_bytes / 1024, max_picture_bytes / 1024 }) catch "webpage: picture not kept");
-        return null;
+/// The view moved or was laid out again since the store last refused a
+/// picture near it (null: it has not): until then the pictures near the
+/// view that are not in it are not decoded again only to be refused.
+var store_full_at: ?[2]f64 = null;
+
+fn viewKey() [2]f64 {
+    return .{ page.scroll_y, @floatFromInt(costs.relayouts) };
+}
+
+/// Keep a decoded picture's pixels in the store (`web.picstore`), which
+/// lets go of pictures far from the view to make room. A picture in
+/// view the store cannot hold whole (it holds only pictures in view) is
+/// kept reduced, and says so; one near the view that does not fit
+/// waits for the view to move.
+fn keepPixels(i: usize, d: Decoded, href: []const u8) bool {
+    if (pstore.keepPixels(i, d.bm, d.size) != null) return true;
+    var line: [320]u8 = undefined;
+    const p = &pstore.pics[i];
+    if (!p.in_view) {
+        store_full_at = viewKey();
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: picture not kept yet: {s} {d}x{d} wants {d} KB; the store's {d} KB of {d} KB are pictures in view or near it", .{ href[0..@min(href.len, 120)], d.bm.w, d.bm.h, @as(usize, d.bm.w) * d.bm.h * 4 / 1024, pstore.used() / 1024, pstore.capacity() / 1024 }) catch "webpage: picture not kept yet");
+        return false;
     }
-    const kept = picture_fba.allocator().dupe(u8, bm.rgba[0..len]) catch return null;
-    page.picture_bytes += kept.len;
-    return .{ .w = bm.w, .h = bm.h, .rgba = kept, .density = bm.density };
+    // Halved in the scratch (in place) until it fits.
+    var bm = d.bm;
+    var k: u32 = 1;
+    while (bm.w > 1 and bm.h > 1 and k < 64) {
+        const img = mosslib.image.reduce(.{ .w = bm.w, .h = bm.h, .rgba = @constCast(bm.rgba) }, 2);
+        bm = .{ .w = img.w, .h = img.h, .rgba = img.rgba, .density = bm.density / 2 };
+        k *= 2;
+        if (pstore.keepPixels(i, bm, d.size) != null) {
+            _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: picture reduced 1:{d} in view: {s} kept as {d}x{d}; the store's {d} KB of {d} KB are all pictures in view", .{ k, href[0..@min(href.len, 120)], bm.w, bm.h, pstore.used() / 1024, pstore.capacity() / 1024 }) catch "webpage: picture reduced in view");
+            return true;
+        }
+    }
+    return false;
+}
+
+/// What the store's lines call picture `i`: its URL, or what it is.
+fn storeName(_: ?*anyopaque, i: usize, buf: []u8) []const u8 {
+    for (page.backgrounds[0..page.n_backgrounds]) |*bg| if (bg.pic) |b| if (b == i) {
+        return std.fmt.bufPrint(buf, "{s}", .{bg.href[0..@min(bg.href.len, buf.len)]}) catch "a background";
+    };
+    const doc = page.doc orelse return "a picture";
+    for (page.pictures[0..page.n_pictures]) |*p| if (p.pic == i) {
+        const src = doc.getAttr(p.node, "src") orelse doc.getAttr(p.node, "data") orelse return "an inline svg";
+        return std.fmt.bufPrint(buf, "{s}", .{src[0..@min(src.len, buf.len)]}) catch "a picture";
+    };
+    return "a picture";
+}
+
+fn storeLog(_: ?*anyopaque, text: []const u8) void {
+    var line: [400]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: {s}", .{text}) catch "webpage: picture let go");
+}
+
+/// A picture's slot in the store goes (its node went): the last slot
+/// takes its place, and whoever named that one names this.
+fn dropPic(i: usize) void {
+    const last = pstore.n - 1;
+    pstore.remove(i);
+    for (page.pictures[0..page.n_pictures]) |*p| if (p.pic == last) {
+        p.pic = i;
+    };
+    for (page.backgrounds[0..page.n_backgrounds]) |*bg| if (bg.pic) |b| if (b == last) {
+        bg.pic = i;
+    };
 }
 
 /// A background url resolved against its sheet (or the page).
@@ -1781,11 +1867,22 @@ fn backgroundHref(a: std.mem.Allocator, url_text: []const u8, base_text: ?[]cons
 /// while more remain.
 const idle_picture_budget: usize = 4;
 
+/// A box's content size in device pixels: what a picture in it is
+/// drawn at.
+fn contentSize(b: *const web.layout.Box) [2]u32 {
+    const cw = b.w - b.border[1] - b.border[3] - b.padding[1] - b.padding[3];
+    const ch = b.h - b.border[0] - b.border[2] - b.padding[0] - b.padding[2];
+    if (cw < 1 or ch < 1) return .{ 0, 0 };
+    return .{ @intFromFloat(@ceil(cw)), @intFromFloat(@ceil(ch)) };
+}
+
 /// The pictures near the viewport (a screen above and two below) —
-/// `img` boxes' and `background-image`s' — fetched and decoded lazily,
-/// at most `budget` of them; a relayout follows when any arrived, since
-/// their sizes are now known, and a `want_idle` event when the budget
-/// ran out with more to fetch.
+/// `img` boxes', inline `svg`s' and `background-image`s' — fetched and
+/// decoded lazily, at most `budget` of them, at the size they are drawn;
+/// those the store let go decoded again when they come back near, from
+/// the file it kept or a fetch. A relayout follows when a picture's
+/// size became known, a repaint when only pixels came back, and a
+/// `want_idle` event when the budget ran out with more to fetch.
 fn loadPictures(budget: usize) void {
     var fetched: usize = 0;
     var more = false;
@@ -1795,10 +1892,24 @@ fn loadPictures(budget: usize) void {
         const l = page.layout orelse return;
         const doc = page.doc orelse return;
         const base = &(page.base orelse return);
-        const top = page.scroll_y - @as(f64, @floatFromInt(vh));
-        const bottom = page.scroll_y + 3 * @as(f64, @floatFromInt(vh));
-        var got: usize = 0;
-        var got_bg: usize = 0;
+        const vhf: f64 = @floatFromInt(vh);
+        const top = page.scroll_y - vhf;
+        const bottom = page.scroll_y + 3 * vhf;
+        // First what is near the view and what is in it, before any
+        // load: no load lets go of a picture this pass will want.
+        pstore.begin();
+        for (0..l.boxes.len) |bi| {
+            const b = l.boxes.get(bi);
+            if (b.kind == .text or b.y + b.h < top or b.y > bottom) continue;
+            const in_view = b.y + b.h > page.scroll_y and b.y < page.scroll_y + vhf;
+            if (b.style.background_image == .url) if (findBackground(b.style.background_image.url, b.style.background_base)) |bg| if (bg.pic) |i| pstore.see(i, .{ 0, 0 }, in_view);
+            if (b.style.mask_image == .url) if (findBackground(b.style.mask_image.url, b.style.mask_base)) |bg| if (bg.pic) |i| pstore.see(i, .{ 0, 0 }, in_view);
+            const node = b.node orelse continue;
+            if (pictureOf(node)) |p| pstore.see(p.pic, contentSize(b), in_view);
+        }
+        const full = if (store_full_at) |k| k[0] == viewKey()[0] and k[1] == viewKey()[1] else false;
+        var sized: usize = 0;
+        var returned: usize = 0;
         for (0..l.boxes.len) |bi| {
             const b = l.boxes.get(bi);
             if (b.y + b.h < top or b.y > bottom) continue;
@@ -1806,23 +1917,29 @@ fn loadPictures(budget: usize) void {
                 more = true;
                 break;
             }
-            if (b.kind != .text and b.style.background_image == .url and page.n_backgrounds < max_backgrounds) {
-                if (loadBackground(b.style.background_image.url, b.style.background_base)) {
-                    got_bg += 1;
+            if (b.kind != .text and b.style.background_image == .url) {
+                if (loadBackground(b.style.background_image.url, b.style.background_base, full)) {
+                    returned += 1;
                     fetched += 1;
                 }
             }
-            if (b.kind != .text and b.style.mask_image == .url and page.n_backgrounds < max_backgrounds) {
-                if (loadBackground(b.style.mask_image.url, b.style.mask_base)) {
-                    got_bg += 1;
+            if (b.kind != .text and b.style.mask_image == .url) {
+                if (loadBackground(b.style.mask_image.url, b.style.mask_base, full)) {
+                    returned += 1;
                     fetched += 1;
                 }
             }
             const node = b.node orelse continue;
             if (b.kind != .text and doc.get(node).namespace == .svg and std.mem.eql(u8, doc.get(node).name, "svg")) {
-                if (pictureOf(node) == null and page.n_pictures < max_pictures) {
-                    if (inlineSvg(doc, node, b)) {
-                        got += 1;
+                if (pictureOf(node)) |p| {
+                    if (pstore.wanted(p.pic) and !(full and !pstore.pics[p.pic].in_view) and renderSvg(p.pic, doc, node, b)) returned += 1;
+                } else if (page.n_pictures < max_pictures) {
+                    const i = pstore.add(.svg) orelse continue;
+                    page.pictures[page.n_pictures] = .{ .node = node, .pic = i };
+                    page.n_pictures += 1;
+                    pstore.see(i, contentSize(b), b.y + b.h > page.scroll_y and b.y < page.scroll_y + vhf);
+                    if (renderSvg(i, doc, node, b)) {
+                        sized += 1;
                         pictureArrived(node);
                     }
                 }
@@ -1832,31 +1949,31 @@ fn loadPictures(budget: usize) void {
             // data is not (or does not load) shows its fallback content.
             const is_object = doc.isHtml(node, "object");
             if (!doc.isHtml(node, "img") and !is_object) continue;
-            if (pictureOf(node) != null) continue;
+            if (pictureOf(node)) |p| {
+                if (!pstore.wanted(p.pic)) {
+                    pstore.fitToDrawn(p.pic);
+                    continue;
+                }
+                if (full and !pstore.pics[p.pic].in_view) continue;
+                fetched += 1;
+                if (decodeImage(p.pic, doc, node, base, is_object)) returned += 1;
+                continue;
+            }
             if (page.n_pictures == max_pictures) continue;
-            const slot = &page.pictures[page.n_pictures];
-            slot.* = .{ .node = node, .state = .failed, .bm = .{ .w = 0, .h = 0, .rgba = &.{} } };
+            const i = pstore.add(.img) orelse continue;
+            page.pictures[page.n_pictures] = .{ .node = node, .pic = i };
             page.n_pictures += 1;
-            const src = doc.getAttr(node, if (is_object) "data" else "src") orelse continue;
+            pstore.see(i, .{ 0, 0 }, b.y + b.h > page.scroll_y and b.y < page.scroll_y + vhf);
             fetched += 1;
-            // The file and the decoder's working memory in the scratch,
-            // reset per picture; only the pixels are kept, in the store.
-            picture_scratch_fba.reset();
-            const scratch = picture_scratch_fba.allocator();
-            const u = web.url.resolve(scratch, src, base) catch continue;
-            const href = u.href(scratch) catch continue;
-            const bytes = fetchPicture(scratch, href, 2 << 20) orelse continue;
-            const bm = decodePicture(scratch, bytes, href) orelse continue;
-            slot.bm = keepPixels(bm, href) orelse continue;
-            slot.state = .loaded;
-            var line: [200]u8 = undefined;
-            _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: image {s} {d}x{d}", .{ src[0..@min(src.len, 120)], bm.w, bm.h }) catch "webpage: image");
-            got += 1;
-            pictureArrived(node);
+            if (decodeImage(i, doc, node, base, is_object)) {
+                sized += 1;
+                pictureArrived(node);
+            }
         }
-        // A background changes no size: a repaint shows it.
-        if (got == 0) {
-            if (got_bg > 0) paintAll();
+        // Pixels back for a picture whose size was known change no box:
+        // a repaint shows them.
+        if (sized == 0) {
+            if (returned > 0) paintAll();
             return;
         }
         // Laid out again (their sizes are known now) and painted where
@@ -1865,7 +1982,7 @@ fn loadPictures(budget: usize) void {
         // and a whole paint between steps (2026-12-17).
         noteCause("pictures arrived");
         noteScrollCause("pictures arrived");
-        restyle(false, if (got_bg > 0) .whole else .damage);
+        restyle(false, if (returned > 0) .whole else .damage);
     }
 }
 
@@ -1880,6 +1997,43 @@ fn pictureArrived(node: dom.NodeId) void {
     n_damage_nodes += 1;
 }
 
+/// Fetch (or take the store's kept file) and decode picture `i`, an
+/// `img` or a picture `object`, at the size it is drawn; true when its
+/// pixels are kept. A first failure marks it failed (it keeps its
+/// placeholder); a picture decoded before keeps its size whatever
+/// happens.
+fn decodeImage(i: usize, doc: *const dom.Document, node: dom.NodeId, base: *const web.url.Url, is_object: bool) bool {
+    const p = &pstore.pics[i];
+    const first = p.size == null;
+    const src = doc.getAttr(node, if (is_object) "data" else "src") orelse return failed(i, first);
+    // The file and the decoder's working memory in the scratch, reset
+    // per picture; the pixels (and the file, while there is room) are
+    // kept in the store.
+    picture_scratch_fba.reset();
+    const scratch = picture_scratch_fba.allocator();
+    const u = web.url.resolve(scratch, src, base) catch return failed(i, first);
+    const href = u.href(scratch) catch return failed(i, first);
+    const kept_file = p.file;
+    const bytes = kept_file orelse (fetchPicture(scratch, href, 2 << 20) orelse return failed(i, first));
+    const d = decodePicture(scratch, bytes, href, if (first) .{ 0, 0 } else p.drawn) orelse return failed(i, first);
+    if (!keepPixels(i, d, href)) return false;
+    if (kept_file == null) pstore.keepFile(i, bytes);
+    var line: [240]u8 = undefined;
+    if (first) {
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: image {s} {d}x{d}", .{ src[0..@min(src.len, 120)], d.bm.w, d.bm.h }) catch "webpage: image");
+    } else {
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: picture back: {s} as {d}x{d} for {d}x{d} drawn ({s})", .{ src[0..@min(src.len, 120)], d.bm.w, d.bm.h, p.drawn[0], p.drawn[1], if (kept_file != null) "from its kept file" else "fetched again" }) catch "webpage: picture back");
+    }
+    return true;
+}
+
+/// A picture that never decoded and cannot: it keeps its placeholder.
+/// (One that did keeps its size, and is tried again when next near.)
+fn failed(i: usize, first: bool) bool {
+    if (first) pstore.pics[i].state = .failed;
+    return false;
+}
+
 /// The fill page CSS gives an inline `<svg>`, as the renderer takes it.
 fn svgFill(st: *const web.style.Computed) ?[4]f64 {
     const f = st.fill orelse return null;
@@ -1890,38 +2044,40 @@ fn svgFill(st: *const web.style.Computed) ?[4]f64 {
     };
 }
 
-/// An inline `<svg>`: its own markup drawn at its box's content size
-/// in its element's colour (for `currentColor`). True when drawn.
-fn inlineSvg(doc: *const dom.Document, node: dom.NodeId, b: *const web.layout.Box) bool {
-    const slot = &page.pictures[page.n_pictures];
-    slot.* = .{ .node = node, .state = .failed, .bm = .{ .w = 0, .h = 0, .rgba = &.{} } };
-    page.n_pictures += 1;
+/// An inline `<svg>`, picture `i`: its own markup drawn at its box's
+/// content size in its element's colour (for `currentColor`). True when
+/// drawn and kept; drawn again from the document when the store let it
+/// go and it comes back near the view.
+fn renderSvg(i: usize, doc: *const dom.Document, node: dom.NodeId, b: *const web.layout.Box) bool {
+    const first = pstore.pics[i].size == null;
     const cw = b.w - b.border[1] - b.border[3] - b.padding[1] - b.padding[3];
     const ch = b.h - b.border[0] - b.border[2] - b.padding[0] - b.padding[2];
-    if (cw < 1 or ch < 1) return false;
+    if (cw < 1 or ch < 1) return failed(i, first);
     picture_scratch_fba.reset();
     const scratch = picture_scratch_fba.allocator();
     var markup: std.ArrayList(u8) = .empty;
-    web.html.serializeOuter(scratch, doc, node, &markup) catch return false;
+    web.html.serializeOuter(scratch, doc, node, &markup) catch return failed(i, first);
     const c = b.style.color;
     const w: usize = @intFromFloat(@round(cw));
     const h: usize = @intFromFloat(@round(ch));
     const img = mosslib.svg.renderSize(scratch, markup.items, w, h, .{ c.r, c.g, c.b, c.a }, svgFill(b.style)) catch |e| {
         logLine("webpage: inline svg not drawn: ", @errorName(e));
-        return false;
+        return failed(i, first);
     };
     // Its density makes its size in CSS pixels the box's: a relayout
     // keeps the box as it was.
-    const bm: web.layout.Bitmap = .{ .w = img.w, .h = img.h, .rgba = img.rgba, .density = @as(f64, @floatFromInt(img.w)) / cw * zoomScale() };
-    slot.bm = keepPixels(bm, "an inline svg") orelse return false;
-    slot.state = .loaded;
-    return true;
+    const z = zoomScale();
+    const density = @as(f64, @floatFromInt(img.w)) / cw * z;
+    const d: Decoded = .{ .bm = .{ .w = img.w, .h = img.h, .rgba = img.rgba, .density = density }, .size = .{ @as(f64, @floatFromInt(img.w)) / density, @as(f64, @floatFromInt(img.h)) / density } };
+    return keepPixels(i, d, "an inline svg");
 }
 
-/// Fetch and decode one background picture unless it is known; true
-/// when a new one arrived.
-fn loadBackground(url_text: []const u8, base_text: ?[]const u8) bool {
-    if (findBackground(url_text, base_text) != null) return false;
+/// Fetch and decode one background picture unless it is known and kept;
+/// true when its pixels arrived (new, or back after the store let them
+/// go). `full`: the store refused a picture since the view last moved,
+/// so one not in view waits.
+fn loadBackground(url_text: []const u8, base_text: ?[]const u8, full: bool) bool {
+    if (findBackground(url_text, base_text)) |bg| return reloadBackground(bg, full);
     picture_scratch_fba.reset();
     const scratch = picture_scratch_fba.allocator();
     const href = backgroundHref(scratch, url_text, base_text) orelse return false;
@@ -1930,20 +2086,46 @@ fn loadBackground(url_text: []const u8, base_text: ?[]const u8) bool {
         bg.url_ptr = @intFromPtr(url_text.ptr);
         bg.url_len = url_text.len;
         bg.base_ptr = if (base_text) |bt| @intFromPtr(bt.ptr) else 0;
-        return false;
+        return reloadBackground(bg, full);
     };
+    if (page.n_backgrounds == max_backgrounds) return false;
     const slot = &page.backgrounds[page.n_backgrounds];
     slot.* = .{};
-    slot.href = picture_fba.allocator().dupe(u8, href) catch return false;
+    slot.href = bg_href_fba.allocator().dupe(u8, href) catch return false;
     slot.url_ptr = @intFromPtr(url_text.ptr);
     slot.url_len = url_text.len;
     slot.base_ptr = if (base_text) |bt| @intFromPtr(bt.ptr) else 0;
     page.n_backgrounds += 1;
-    const bytes = fetchPicture(scratch, href, 2 << 20) orelse return false;
-    const bm = decodePicture(scratch, bytes, href) orelse return false;
-    slot.bm = keepPixels(bm, href) orelse return false;
-    slot.state = .loaded;
+    const i = pstore.add(.background) orelse return false;
+    slot.pic = i;
+    pstore.see(i, .{ 0, 0 }, false);
+    const bytes = fetchPicture(scratch, href, 2 << 20) orelse {
+        pstore.pics[i].state = .failed;
+        return false;
+    };
+    const d = decodePicture(scratch, bytes, href, .{ 0, 0 }) orelse {
+        pstore.pics[i].state = .failed;
+        return false;
+    };
+    if (!keepPixels(i, d, href)) return false;
+    pstore.keepFile(i, bytes);
     logLine("webpage: background ", href[0..@min(href.len, 100)]);
+    return true;
+}
+
+/// A known background the store let go, near the view again: decoded
+/// again from its kept file, or fetched.
+fn reloadBackground(bg: *Background, full: bool) bool {
+    const i = bg.pic orelse return false;
+    if (!pstore.wanted(i)) return false;
+    if (full and !pstore.pics[i].in_view) return false;
+    picture_scratch_fba.reset();
+    const scratch = picture_scratch_fba.allocator();
+    const kept_file = pstore.pics[i].file;
+    const bytes = kept_file orelse (fetchPicture(scratch, bg.href, 2 << 20) orelse return false);
+    const d = decodePicture(scratch, bytes, bg.href, .{ 0, 0 }) orelse return false;
+    if (!keepPixels(i, d, bg.href)) return false;
+    if (kept_file == null) pstore.keepFile(i, bytes);
     return true;
 }
 
@@ -1971,12 +2153,15 @@ fn imagesBackground(_: *anyopaque, url_text: []const u8, base_text: ?[]const u8)
         };
         return null;
     };
-    return if (bg.state == .loaded) bg.bm else null;
+    // A background changes no box: one the store let go paints nothing
+    // until it is back.
+    const i = bg.pic orelse return null;
+    return pstore.pics[i].pixels;
 }
 
 fn imagesGet(_: *anyopaque, node: dom.NodeId) ?web.layout.Bitmap {
     const p = pictureOf(node) orelse return null;
-    return if (p.state == .loaded) p.bm else null;
+    return pstore.bitmap(p.pic);
 }
 
 const images_vtable: web.layout.Images.VTable = .{ .get = imagesGet, .background = imagesBackground };
@@ -3885,7 +4070,10 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
         _ = usys.warn(glog, "webpage: spawned without a host to serve");
         usys.exit(2);
     }
-    picture_fba = std.heap.FixedBufferAllocator.init(&picture_heap);
+    pstore = web.picstore.Store.init(&picture_heap, &picture_pics);
+    pstore.log = storeLog;
+    pstore.name = storeName;
+    bg_href_fba = std.heap.FixedBufferAllocator.init(&bg_href_heap);
     picture_scratch_fba = std.heap.FixedBufferAllocator.init(&picture_scratch);
     page_fonts.initIn(&glyph_heap);
     page_fonts.on_web_face_used = webFaceUsed;

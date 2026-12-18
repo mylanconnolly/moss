@@ -79,6 +79,40 @@ pub fn decodeFit(a: std.mem.Allocator, bytes: []const u8, max_bytes: usize) Erro
     return .{ .img = img, .scale = k, .src_w = w, .src_h = h };
 }
 
+/// Decode to the size a picture is drawn at: the largest whole
+/// reduction whose result still covers `want_w` by `want_h` pixels (a
+/// 640 by 640 photograph drawn 140 by 78 is kept 160 by 160, a
+/// sixteenth of its pixels), and never more than `max_bytes` — the
+/// budget wins, and then the picture is smaller than it is drawn. A
+/// want of zero either way asks for no reduction but the budget's.
+pub fn decodeCover(a: std.mem.Allocator, bytes: []const u8, max_bytes: usize, want_w: u32, want_h: u32) Error!Fitted {
+    const kind = sniff(bytes) orelse return Error.Unsupported;
+    if (kind == .png) {
+        const wh = try png.size(bytes);
+        const k = @max(coverScale(wh[0], wh[1], want_w, want_h), fitScale(wh[0], wh[1], max_bytes) orelse return Error.OutOfMemory);
+        return .{ .img = try png.decodeScaled(a, bytes, k), .scale = k, .src_w = wh[0], .src_h = wh[1] };
+    }
+    var img = try decode(a, bytes);
+    const w = img.w;
+    const h = img.h;
+    const k = @max(coverScale(w, h, want_w, want_h), fitScale(w, h, max_bytes) orelse return Error.OutOfMemory);
+    if (k > 1) img = reduceInPlace(img, k);
+    return .{ .img = img, .scale = k, .src_w = w, .src_h = h };
+}
+
+/// The largest whole factor by which a w×h picture still covers
+/// want_w×want_h (1 when it does not even at full size, or no want).
+pub fn coverScale(w: u32, h: u32, want_w: u32, want_h: u32) u32 {
+    if (want_w == 0 or want_h == 0) return 1;
+    return @max(1, @min(w / want_w, h / want_h));
+}
+
+/// Pixels already decoded reduced by `k` in their own buffer, each k by
+/// k box averaged (alpha-weighted): the result is the buffer's start.
+pub fn reduce(img: Image, k: u32) Image {
+    return if (k > 1) reduceInPlace(img, k) else img;
+}
+
 /// The smallest whole factor that brings a w×h picture's pixels within
 /// `max_bytes` (null: not even one pixel fits).
 pub fn fitScale(w: u32, h: u32, max_bytes: usize) ?u32 {
@@ -1342,7 +1376,7 @@ test "images: a truncated or foreign file is refused, never a partial picture" {
 /// five filters in turn, the data in stored (uncompressed) deflate
 /// blocks — the decoder's memory does not depend on how well the file
 /// compressed, and no encoder is needed.
-fn testPng(a: std.mem.Allocator, w: u32, h: u32, pixel: *const fn (x: u32, y: u32) [4]u8) ![]u8 {
+pub fn testPng(a: std.mem.Allocator, w: u32, h: u32, pixel: *const fn (x: u32, y: u32) [4]u8) ![]u8 {
     const stride: usize = @as(usize, w) * 4;
     const raw = try a.alloc(u8, h * (1 + stride));
     defer a.free(raw);

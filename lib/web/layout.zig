@@ -67,7 +67,10 @@ pub const Font = struct {
 /// A picture the page has for an element: its pixels, RGBA rows of `w`.
 /// `density` is its pixels per CSS pixel: 1 for a PNG or JPEG, the zoom
 /// for an SVG the page rasterized at it (so it paints pixel for pixel).
-pub const Bitmap = struct { w: u32, h: u32, rgba: []const u8, density: f64 = 1 };
+/// `size`, when given, is its size in CSS pixels at zoom 1 whatever its
+/// pixels are: a picture kept at the size it is drawn, or let go and
+/// standing in as one transparent pixel, lays out as the file would.
+pub const Bitmap = struct { w: u32, h: u32, rgba: []const u8, density: f64 = 1, size: ?[2]f64 = null };
 
 /// What layout (and paint) ask of images: the picture for a node, if
 /// the host has decoded one. An `img` without one is sized by its
@@ -4183,7 +4186,9 @@ fn replacedSize(l: *const Layout, id: BoxId, cb_w: f64) [2]f64 {
         if (l.images) |imgs| if (imgs.get(node)) |bm| {
             // A picture's size is in CSS pixels (its pixels over its
             // density): zoomed like the rest.
-            if (bm.w > 0 and bm.h > 0) natural = .{ @as(f64, @floatFromInt(bm.w)) / bm.density * style.px_scale, @as(f64, @floatFromInt(bm.h)) / bm.density * style.px_scale };
+            if (bm.size) |sz| {
+                natural = .{ sz[0] * style.px_scale, sz[1] * style.px_scale };
+            } else if (bm.w > 0 and bm.h > 0) natural = .{ @as(f64, @floatFromInt(bm.w)) / bm.density * style.px_scale, @as(f64, @floatFromInt(bm.h)) / bm.density * style.px_scale };
         };
         // An inline `<svg>` is sized by its `width` and `height`
         // attributes (CSS pixels) or its viewBox's ratio.
