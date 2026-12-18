@@ -4628,11 +4628,27 @@ fn lengthPx(v: css.Value, font_size: f64, env: Env) ?f64 {
             if (eq(d.unit, "em")) return x * font_size;
             if (eq(d.unit, "rem")) return x * root_font_size;
             if (eq(d.unit, "ex") or eq(d.unit, "ch")) return x * font_size * 0.5;
-            const css_px: f64 = if (eq(d.unit, "px")) x else if (eq(d.unit, "vw")) x * env.width / 100 else if (eq(d.unit, "vh")) x * env.height / 100 else if (eq(d.unit, "vmin")) x * @min(env.width, env.height) / 100 else if (eq(d.unit, "vmax")) x * @max(env.width, env.height) / 100 else if (eq(d.unit, "in")) x * 96 else if (eq(d.unit, "cm")) x * 96 / 2.54 else if (eq(d.unit, "mm")) x * 96 / 25.4 else if (eq(d.unit, "q")) x * 96 / 101.6 else if (eq(d.unit, "pt")) x * 96 / 72 else if (eq(d.unit, "pc")) x * 16 else return null;
+            const unit = viewportUnit(d.unit);
+            const css_px: f64 = if (eq(unit, "px")) x else if (eq(unit, "vw")) x * env.width / 100 else if (eq(unit, "vh")) x * env.height / 100 else if (eq(unit, "vmin")) x * @min(env.width, env.height) / 100 else if (eq(unit, "vmax")) x * @max(env.width, env.height) / 100 else if (eq(d.unit, "in")) x * 96 else if (eq(d.unit, "cm")) x * 96 / 2.54 else if (eq(d.unit, "mm")) x * 96 / 25.4 else if (eq(d.unit, "q")) x * 96 / 101.6 else if (eq(d.unit, "pt")) x * 96 / 72 else if (eq(d.unit, "pc")) x * 16 else return null;
             return css_px * px_scale;
         },
         else => return null,
     }
+}
+
+/// The small, large and dynamic viewport units (`svh`, `lvh`, `dvh`, and
+/// the `w`, `min`, `max`, `i`, `b` of each) as the plain ones: a page
+/// here has no toolbar that comes and goes, so all three viewports are
+/// the one (CSS Values 4 §6.1.2); `vi` and `vb` are `vw` and `vh` in a
+/// horizontal writing mode. Reddit measures `100dvh` to size its
+/// sticky rail; unknown, it measured 60 px and the rail was 3 px tall.
+fn viewportUnit(unit: []const u8) []const u8 {
+    const eq = std.ascii.eqlIgnoreCase;
+    var u = unit;
+    if (u.len >= 3 and (u[0] == 's' or u[0] == 'l' or u[0] == 'd' or u[0] == 'S' or u[0] == 'L' or u[0] == 'D') and (u[1] == 'v' or u[1] == 'V')) u = u[1..];
+    if (eq(u, "vi")) return "vw";
+    if (eq(u, "vb")) return "vh";
+    return u;
 }
 
 /// The root element's computed font size, which `rem` is of: set by
@@ -5919,6 +5935,26 @@ test "style: an element's custom properties see each other whatever rule set the
     const l = styles.get(ps[1]);
     try std.testing.expectEqual(@as(f64, 5), l.padding[3].px);
     try std.testing.expectEqual(@as(f64, 3), l.margin[3].px);
+}
+
+test "style: the small, large and dynamic viewport units are the viewport's" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: Env = .{ .width = 1000, .height = 800, .dark = false };
+    const doc = try html.parse(a, "<!DOCTYPE html><p style='height:100dvh;width:10svw;margin-left:calc(50lvh - 1px);padding-left:2vi;padding-top:3vb;min-height:5dvmin'>x</p>", .{});
+    const sheets = try collectDocumentSheets(a, doc, env);
+    const styles = try compute(a, doc, sheets, env);
+    var w = doc.walk(dom.document_id);
+    while (w.next()) |id| if (doc.isHtml(id, "p")) {
+        const p = styles.get(id);
+        try std.testing.expectEqual(@as(f64, 800), p.height.px);
+        try std.testing.expectEqual(@as(f64, 100), p.width.px);
+        try std.testing.expectEqual(@as(f64, 399), p.margin[3].px);
+        try std.testing.expectEqual(@as(f64, 20), p.padding[3].px);
+        try std.testing.expectEqual(@as(f64, 24), p.padding[0].px);
+        try std.testing.expectEqual(@as(f64, 40), p.min_height.px);
+    };
 }
 
 test "style: rem is of the root's size, and zoom scales every absolute length" {
