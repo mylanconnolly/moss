@@ -161,9 +161,15 @@ pub const Store = struct {
         const mem: []u8 = @constCast(bm.rgba);
         const img = @import("../image.zig").reduce(.{ .w = bm.w, .h = bm.h, .rgba = mem }, k);
         const len = @as(usize, img.w) * img.h * 4;
+        // The reduced pixels are the buffer's start: it shrinks in place,
+        // or they move to a block of their size (or, with no room for
+        // one, stay where they are, the buffer whole).
         const a = s.heap.allocator();
         const kept: []u8 = if (a.resize(mem, len)) mem[0..len] else blk: {
-            const fresh = a.alloc(u8, len) catch break :blk mem[0..len];
+            const fresh = a.alloc(u8, len) catch {
+                p.pixels = .{ .w = img.w, .h = img.h, .rgba = mem, .density = bm.density / @as(f64, @floatFromInt(k)), .size = bm.size };
+                return;
+            };
             @memcpy(fresh, mem[0..len]);
             a.free(mem);
             break :blk fresh;

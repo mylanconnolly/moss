@@ -20,8 +20,13 @@ const Vm = js.vm.Vm;
 const Value = js.value.Value;
 const Error = js.vm.Error;
 
+/// The runner's native stack: 512 KB (a `fetch https://` from inside a
+/// script function faulted in ECDSA's DER parse under 256 KB). The
+/// engine's recursive passes are held to it (`heap.stack_lo`).
+const stack_pages = 128;
+
 comptime {
-    asm (usys.imageHeaderStack("jsrun", 128));
+    asm (usys.imageHeaderStack("jsrun", stack_pages));
 }
 
 pub const panic = std.debug.FullPanic(uPanic);
@@ -417,6 +422,7 @@ fn exceptionText(a: std.mem.Allocator) []const u8 {
 }
 
 export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) noreturn {
+    const top = @frameAddress();
     glog = log_h;
     host = chan_h;
     if (arg != wire.run_arg) {
@@ -435,6 +441,10 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
         usys.exit(5);
     };
     installHostObjects() catch usys.exit(5);
+    // A source nested past the stack is a SyntaxError, not a fault: the
+    // floor is the stack's end (the page above the entry frame, less
+    // `stack_pages`) and 64 KB for what runs between two checks.
+    vm.heap.stack_lo = std.mem.alignForward(usize, top, 4096) - stack_pages * 4096 + (64 << 10);
     vm.host_now = hostNow;
     vm.host_wall = hostWall;
     _ = usys.log(glog, "jsrun: up");
