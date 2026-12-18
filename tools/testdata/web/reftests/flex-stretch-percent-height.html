@@ -1,0 +1,11 @@
+<!DOCTYPE html><html><head><title>flex-stretch-percent-height</title>
+<!-- A flex item stretched in a row is definite at its stretched height:
+     a percentage height inside it resolves against it (css-flexbox-1 §9.4
+     step 11, §9.8), through an inline (no containing block of its own),
+     in a container of definite height or not. -->
+<style>body{margin:0} .fx{display:flex;margin-bottom:10px;background:#ccc} .fx>div{width:60px} .full{height:100%;background:#f80}</style></head><body>
+<div class=fx style='height:40px'><div><div class=full></div></div></div>
+<div class=fx style='height:40px'><div><span><div class=full style='display:flex'></div></span></div></div>
+<div class=fx><div><div class=full style='height:50%'></div></div><div style='height:30px'></div></div>
+<div class=fx style='height:50px'><div style='padding:5px;border:2px solid #00f'><div class=full style='height:50%'></div></div></div>
+</body></html>

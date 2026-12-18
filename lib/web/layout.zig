@@ -321,6 +321,10 @@ pub const Box = struct {
     /// A flex or grid item: it lays its contents out in a context of its
     /// own, so no margin collapses through it (`isBfcRoot`).
     item: bool = false,
+    /// A flex item stretched to its line's cross size in a row: that
+    /// content height, definite for its contents' percentages
+    /// (css-flexbox-1 §9.4 step 11, `definiteContentH`).
+    stretched_h: ?f64 = null,
 
     pub fn contentX(b: *const Box) f64 {
         return b.x + b.border[3] + b.padding[3];
@@ -1226,8 +1230,7 @@ fn heightIsAuto(l: *const Layout, b: *const Box) bool {
         .px => return false,
         .percent, .calc => {
             const p = b.parent orelse return true;
-            const pb = l.get(p);
-            return pb.kind != .root and pb.style.height == .auto;
+            return definiteContentH(l, p) == null;
         },
     }
 }
@@ -1768,10 +1771,14 @@ fn floatsContained(l: *const Layout, id: BoxId, bfc: *const Bfc, content_h: f64)
 /// Read from the styles, not the laid-out box: a block has its height
 /// only after its children, so `html, body { height: 100% }` gave the
 /// body 0 (2026-12-15). An anonymous block passes its parent's through.
+/// A flex item stretched in a row is definite at its stretched height.
+/// An inline box is no containing block: a block inside one (split out
+/// of it) resolves against the nearest block container (CSS 2.1 §10.1).
 fn definiteContentH(l: *const Layout, id: BoxId) ?f64 {
     const b = l.get(id);
     if (b.kind == .root) return l.viewport_h;
-    if (b.kind == .anon_block) return definiteContentH(l, b.parent orelse return null);
+    if (b.kind == .anon_block or b.kind == .inline_box) return definiteContentH(l, b.parent orelse return null);
+    if (b.stretched_h) |h| return h;
     const st = b.style;
     const v: f64 = switch (st.height) {
         .px => |x| x,
@@ -2839,6 +2846,7 @@ fn layoutGridContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
     var definite_h: ?f64 = null;
     if (st.height == .px) definite_h = st.height.px - (if (st.box_sizing == .border_box) verticalExtras(g) else 0);
     if ((st.height == .percent or st.height == .calc) and parent_h != null) definite_h = resolveLA(st.height, parent_h.?).? - (if (st.box_sizing == .border_box) verticalExtras(g) else 0);
+    if (g.stretched_h) |h| definite_h = h;
     const cols = try expandAxis(l, st.grid_template_columns, content_w, col_gap);
     const rows = try expandAxis(l, st.grid_template_rows, definite_h, row_gap);
     const placed = try placeGridItems(l, id, &cols, &rows);
@@ -5137,6 +5145,7 @@ fn layoutFlexContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
     var definite_h: ?f64 = null;
     if (st.height == .px) definite_h = st.height.px - (if (st.box_sizing == .border_box) verticalExtras(container) else 0);
     if ((st.height == .percent or st.height == .calc) and parent_h != null) definite_h = resolveLA(st.height, parent_h.?).? - (if (st.box_sizing == .border_box) verticalExtras(container) else 0);
+    if (container.stretched_h) |h| definite_h = h;
     const main_avail: ?f64 = if (row) content_w else definite_h;
     const cross_avail: ?f64 = if (row) definite_h else content_w;
     const main_gap = resolveLP(if (row) st.column_gap else st.row_gap, content_w);
@@ -5152,6 +5161,8 @@ fn layoutFlexContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
             try addAbsoluteAt(l, c, flexStatic(id, st, cb.style, row, reverse_main));
             continue;
         }
+        // Measured afresh: a stretch from an earlier pass is not this one's.
+        cb.stretched_h = null;
         const margins = resolveEdges(cb, cb_w);
         cb.margin = .{ margins[0] orelse 0, margins[1] orelse 0, margins[2] orelse 0, margins[3] orelse 0 };
         const extras = if (row) horizontalExtras(cb) else verticalExtras(cb);
@@ -5375,6 +5386,16 @@ fn layoutFlexContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
                 cross_size = line.cross;
                 if (row) {
                     cb.h = @max(0, line.cross - cb.margin[0] - cb.margin[2]);
+                    // The stretched height is definite for the item's
+                    // contents: one whose percentage heights would see it
+                    // is laid out again at it (css-flexbox-1 §9.4 step 11).
+                    // Only those: every stretched item laid out twice
+                    // would double the work at each level of nesting.
+                    if (percentHeightInside(l, it.box)) {
+                        const h = @max(0, cb.h - verticalExtras(cb));
+                        cb.stretched_h = h;
+                        try layoutFlexItem(l, it.box, cb.x - cb.margin[3], cb.y - cb.margin[0], cb.contentW(), h);
+                    }
                 } else {
                     // A column item stretches in width: laid out again at it.
                     const w = @max(0, line.cross - cb.margin[1] - cb.margin[3] - horizontalExtras(cb));
@@ -5412,6 +5433,27 @@ fn layoutFlexContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
     var main_extent: f64 = 0;
     for (lines.items) |ln| main_extent = @max(main_extent, ln.main_used);
     return main_extent;
+}
+
+/// Whether some box inside `id` takes a percentage of its height: a child
+/// whose `height`, `min-height` or `max-height` is a percentage (or a
+/// calc() with one), looking through inline boxes and anonymous blocks,
+/// which are no containing block of their own. Out-of-flow children are
+/// laid out at the end against the finished box.
+fn percentHeightInside(l: *const Layout, id: BoxId) bool {
+    for (l.get(id).children.items) |c| {
+        const cb = l.get(c);
+        if (cb.kind == .text or cb.kind == .br or cb.isPositioned()) continue;
+        if (cb.kind == .inline_box or cb.kind == .anon_block) {
+            if (percentHeightInside(l, c)) return true;
+            continue;
+        }
+        const st = cb.style;
+        if (st.height == .percent or (st.height == .calc and st.height.calc.pct != 0)) return true;
+        if (st.min_height == .percent or (st.min_height == .calc and st.min_height.calc.pct != 0)) return true;
+        if (st.max_height == .percent or (st.max_height == .calc and st.max_height.calc.pct != 0)) return true;
+    }
+    return false;
 }
 
 /// A column item's width before its cross size is known: its `width`,
