@@ -11837,6 +11837,50 @@ test "script: errors are reported and do not stop the next script, timers run wh
     try std.testing.expect(std.mem.endsWith(u8, tp.host.lines.items, "log:qm raf:true t1 micro iv1 t2:xy iv2\n"));
 }
 
+/// 2026-12-17T21:28:02.402Z: the wall clock for the relative-time test.
+fn testWall() f64 {
+    return 1797542882402;
+}
+
+test "script: a date's age in words, from the wall clock and Intl.RelativeTimeFormat's English" {
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  // A site's time-ago element: an API stamp ("+0000", six fraction
+        \\  // digits), its age in the largest unit under the next, in the
+        \\  // short style (2026-12-17: "58 years" for "5 hr. ago").
+        \\  function ago(ts, style) {
+        \\    var d = new Date(ts.replace('+0000', '+00:00')), n = d.getTime() - Date.now(), m = 6e4;
+        \\    var u = Math.abs(n) < 60 * m ? ['minute', Math.round(n / m)] : Math.abs(n) < 24 * 60 * m ? ['hour', Math.round(n / (60 * m))] : ['day', Math.round(n / (24 * 60 * m))];
+        \\    return new Intl.RelativeTimeFormat('en-US-u-nu-latn', { localeMatcher: 'lookup', numeric: 'always', style: style }).format(u[1], u[0]);
+        \\  }
+        \\  console.log(ago('2026-12-17T16:28:02.402000+0000', 'short'), '|', ago('2026-12-17T21:25:02.402000+0000', 'long'), '|', ago('2026-12-15T21:28:02.402000+0000', 'narrow'));
+        \\  console.log(Date.now() === Date.parse('2026-12-17T21:28:02.402Z'), new Date().getFullYear(), Date.parse('2026-12-17T16:28:02.402000+0000') === Date.UTC(2026, 11, 17, 16, 28, 2, 402));
+        \\  var f = function (o) { return new Intl.RelativeTimeFormat('en', o); };
+        \\  var s = f({ style: 'short' }), l = f(), nw = f({ style: 'narrow' }), a = f({ numeric: 'auto' }), as = f({ numeric: 'auto', style: 'short' });
+        \\  console.log(l.format(-5, 'hours'), '|', l.format(1, 'day'), '|', l.format(-1, 'year'), '|', l.format(1234, 'second'), '|', l.format(-2, 'quarter'));
+        \\  console.log(s.format(-5, 'hour'), '|', s.format(-1, 'day'), '|', s.format(3, 'minute'), '|', s.format(-2, 'month'), '|', s.format(-1, 'year'), '|', s.format(2, 'week'), '|', s.format(-3, 'quarter'));
+        \\  console.log(nw.format(-5, 'hour'), '|', nw.format(-3, 'day'), '|', nw.format(10, 'second'), '|', nw.format(-1, 'month'));
+        \\  console.log(a.format(-1, 'day'), '|', a.format(0, 'day'), '|', a.format(1, 'day'), '|', a.format(-1, 'year'), '|', a.format(0, 'second'), '|', a.format(-2, 'day'), '|', as.format(1, 'month'));
+        \\  console.log(JSON.stringify(s.formatToParts(-5, 'hour')), s.resolvedOptions().style);
+        \\  try { s.format(1, 'fortnight'); } catch (e) { console.log(e instanceof RangeError); }
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.vm.host_wall = testWall;
+    tp.page.runScripts();
+    try std.testing.expectEqualStrings(
+        \\log:5 hr. ago | 3 minutes ago | 2d ago
+        \\log:true 2026 true
+        \\log:5 hours ago | in 1 day | 1 year ago | in 1,234 seconds | 2 quarters ago
+        \\log:5 hr. ago | 1 day ago | in 3 min. | 2 mo. ago | 1 yr. ago | in 2 wk. | 3 qtrs. ago
+        \\log:5h ago | 3d ago | in 10s | 1mo ago
+        \\log:yesterday | today | tomorrow | last year | now | 2 days ago | next mo.
+        \\log:[{"type":"integer","value":"5","unit":"hour"},{"type":"literal","value":" hr. ago"}] short
+        \\log:true
+        \\
+    , tp.host.lines.items);
+}
+
 test "script: the style object reads and writes the attribute, computed style and geometry come from the host" {
     const tp = try TestPage.open(
         \\<body><div id="d" style="color: blue; Background-Color : rgb(1, 2, 3)">x</div><p id="q">y</p>

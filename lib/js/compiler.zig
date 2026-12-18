@@ -2121,10 +2121,14 @@ pub const Compiler = struct {
         };
     }
 
+    /// A numeric key's name, for the compile only (sites and names take
+    /// atoms of it): in the scratch, which goes with the compile. It was
+    /// in the code's allocator and never freed — a few bytes of the
+    /// bookkeeping heap per `{0: …}` compiled (2026-12-17).
     fn numberKey(c: *Compiler, d: f64) Error![]const u8 {
         var buf: [64]u8 = undefined;
         const s = numberToString(&buf, d);
-        return c.a.dupe(u8, s) catch return error.OutOfMemory;
+        return c.scratch.dupe(u8, s) catch return error.OutOfMemory;
     }
 
     /// An array index as a register value (an int, or a number constant

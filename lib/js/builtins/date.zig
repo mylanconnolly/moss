@@ -3,7 +3,8 @@
 //! the Date Time String Format parser and the toString formats, every
 //! getter and setter, and the conversions. Local time is UTC: the
 //! engine has no time zone until a host offers one (`Vm.host_tz`), and
-//! `Date.now` reads the clock the host installs (`Vm.host_now`).
+//! `Date.now` reads the clock the host installs (`Vm.host_wall`, else
+//! `Vm.host_now`).
 const std = @import("std");
 const b = @import("../builtins.zig");
 const vmod = @import("../vm.zig");
@@ -196,6 +197,7 @@ fn newDate(vm: *Vm, new_target: Value, t: f64) Error!Value {
 }
 
 fn currentTime(vm: *Vm) f64 {
+    if (vm.host_wall) |f| return f();
     if (vm.host_now) |f| return f();
     return 0;
 }
@@ -264,8 +266,88 @@ fn parseString(vm: *Vm, s: *String) Error!f64 {
     const text = try vm.utf8(s, vm.meta);
     defer vm.meta.free(text);
     if (parseIso(vm, text)) |t| return t;
+    if (parseNumeric(vm, text)) |t| return t;
     if (parseLegacy(text)) |t| return t;
     return nan;
+}
+
+/// The numeric forms the big engines' fallback parsers take beyond the
+/// Date Time String Format (§21.4.3.2 leaves them to the
+/// implementation, and pages send them): a space for the `T`
+/// ("2026-12-17 20:00:00"), slashes ("2026/12/17", "12/17/2026"),
+/// unpadded fields, more than three fraction digits, and an offset
+/// without its colon or minutes ("+0000", "+05") or spelled "UTC" or
+/// "GMT". A site's API stamps "2026-12-17T16:28:02.402000+0000"
+/// (2026-12-17). Without a zone the time is local, date-only too, as
+/// V8 has it for these forms.
+fn parseNumeric(vm: *Vm, text_in: []const u8) ?f64 {
+    var c = Cursor{ .s = std.mem.trim(u8, text_in, " \t") };
+    const first = c.number(1, 6) orelse return null;
+    var year: u32 = undefined;
+    var month: u32 = undefined;
+    var date: u32 = undefined;
+    if (first.len == 4 or first.len == 6) {
+        // Year first: Y-M-D or Y/M/D, the one separator throughout.
+        const sep: u8 = if (c.eat('-')) '-' else if (c.eat('/')) '/' else return null;
+        year = first.v;
+        month = (c.number(1, 2) orelse return null).v;
+        if (!c.eat(sep)) return null;
+        date = (c.number(1, 2) orelse return null).v;
+    } else if (first.len <= 2) {
+        // M/D/Y.
+        month = first.v;
+        if (!c.eat('/')) return null;
+        date = (c.number(1, 2) orelse return null).v;
+        if (!c.eat('/')) return null;
+        const y = c.number(4, 6) orelse return null;
+        year = y.v;
+    } else return null;
+    var hour: u32 = 0;
+    var min: u32 = 0;
+    var sec: u32 = 0;
+    var ms: f64 = 0;
+    var offset: ?i64 = null;
+    if (!c.done()) {
+        if (!c.eat('T') and !c.eat('t') and !c.spaces()) return null;
+        hour = (c.number(1, 2) orelse return null).v;
+        if (!c.eat(':')) return null;
+        min = (c.number(2, 2) orelse return null).v;
+        if (c.eat(':')) {
+            sec = (c.number(2, 2) orelse return null).v;
+            if (c.eat('.') or c.eat(',')) ms = c.fraction() orelse return null;
+        }
+        _ = c.spaces();
+        if (c.eat('Z') or c.eat('z')) {
+            offset = 0;
+        } else {
+            if (c.word("UTC") or c.word("GMT")) offset = 0;
+            if (c.i < c.s.len and (c.s[c.i] == '+' or c.s[c.i] == '-')) {
+                const neg = c.s[c.i] == '-';
+                c.i += 1;
+                const hh = c.number(2, 4) orelse return null;
+                var minutes: i64 = undefined;
+                if (hh.len == 2) {
+                    // +hh, or +hh:mm.
+                    minutes = @as(i64, hh.v) * 60;
+                    if (c.eat(':')) minutes += (c.number(2, 2) orelse return null).v;
+                } else if (hh.len == 4) {
+                    minutes = @as(i64, hh.v / 100) * 60 + hh.v % 100;
+                } else return null;
+                offset = if (neg) -minutes else minutes;
+            }
+        }
+        _ = c.spaces();
+    }
+    if (!c.done()) return null;
+    if (month < 1 or month > 12 or date < 1 or hour > 24 or min > 59 or sec > 59) return null;
+    if (hour == 24 and (min != 0 or sec != 0 or ms != 0)) return null;
+    const dim = [_]u32{ 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (date > dim[month - 1]) return null;
+    var t = makeDate(makeDay(@floatFromInt(year), @floatFromInt(month - 1), @floatFromInt(date)), makeTime(@floatFromInt(hour), @floatFromInt(min), @floatFromInt(sec), ms));
+    if (offset) |off| {
+        t -= @as(f64, @floatFromInt(off)) * 60000;
+    } else t = utcFromLocal(vm, t);
+    return timeClip(t);
 }
 
 const Cursor = struct {
@@ -290,6 +372,40 @@ const Cursor = struct {
     }
     fn done(c: *Cursor) bool {
         return c.i == c.s.len;
+    }
+    /// From `lo` to `hi` digits: their value and how many.
+    fn number(c: *Cursor, lo: usize, hi: usize) ?struct { v: u32, len: usize } {
+        var v: u32 = 0;
+        var n: usize = 0;
+        while (n < hi and c.i + n < c.s.len and c.s[c.i + n] >= '0' and c.s[c.i + n] <= '9') : (n += 1) v = v * 10 + (c.s[c.i + n] - '0');
+        if (n < lo) return null;
+        // More digits than allowed: not this field.
+        if (c.i + n < c.s.len and c.s[c.i + n] >= '0' and c.s[c.i + n] <= '9') return null;
+        c.i += n;
+        return .{ .v = v, .len = n };
+    }
+    /// A fraction of a second after its point: any number of digits,
+    /// milliseconds from the first three.
+    fn fraction(c: *Cursor) ?f64 {
+        var n: usize = 0;
+        var v: f64 = 0;
+        var scale: f64 = 100;
+        while (c.i < c.s.len and c.s[c.i] >= '0' and c.s[c.i] <= '9') : (c.i += 1) {
+            if (n < 3) v += @as(f64, @floatFromInt(c.s[c.i] - '0')) * scale;
+            scale /= 10;
+            n += 1;
+        }
+        return if (n == 0) null else v;
+    }
+    fn spaces(c: *Cursor) bool {
+        const start = c.i;
+        while (c.i < c.s.len and c.s[c.i] == ' ') c.i += 1;
+        return c.i > start;
+    }
+    fn word(c: *Cursor, w: []const u8) bool {
+        if (c.i + w.len > c.s.len or !std.ascii.eqlIgnoreCase(c.s[c.i .. c.i + w.len], w)) return false;
+        c.i += w.len;
+        return true;
     }
 };
 

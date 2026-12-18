@@ -2648,9 +2648,14 @@ not fix, each verified by reading:
   detached custom element's wrapper lives for the page (its node too).
   `::placeholder` matches nothing, so a component that hides a text
   field's placeholder to draw its own shows both (the site's search
-  bar). A page's `Date.now` is not the wall clock (the page domain's counts
+  bar). ~~A page's `Date.now` is not the wall clock (the page domain's counts
   from boot, webshot's fake one from the epoch), so Reddit's "time ago"
-  reads "58 years".
+  reads "58 years"~~ — `Date` reads the wall clock and
+  `Intl.RelativeTimeFormat` is real for English since 2026-12-17 (DESIGN,
+  "A page's dates"); the rest of `Intl` (`DateTimeFormat`,
+  `NumberFormat`, `PluralRules`, `Collator`, `ListFormat`) is still
+  the prelude's plain stand-in, and relative time is English whatever
+  the locale asks for.
 - **What the observers leave (2026-12-17; DESIGN, "The page reads its
   own layout").** Intersection and resize observers read the real
   layout now; not taken into account: transforms beyond a box's

@@ -373,6 +373,23 @@ fn scriptNow() f64 {
     return @floatFromInt(usys.nowMs());
 }
 
+var wall_unknown_said = false;
+
+/// The time of day for the page's `Date`: the system's wall clock
+/// (`clock_get`, no authority). The timers above run on milliseconds
+/// since boot, which as a date is January 1970: every post on a site's
+/// front page was "58 yr." old (2026-12-17). Before anyone has set the
+/// clock there is no time of day to give; the page then counts from
+/// 1970 as before, and says so once.
+fn scriptWall() f64 {
+    if (usys.wallMs()) |ms| return @floatFromInt(ms);
+    if (!wall_unknown_said) {
+        wall_unknown_said = true;
+        _ = usys.warn(glog, "webpage: the wall clock is not set; the page's dates count from 1970");
+    }
+    return @floatFromInt(usys.nowMs());
+}
+
 fn scriptClock() u64 {
     return usys.nowMs();
 }
@@ -638,6 +655,7 @@ fn runScripts(doc: *dom.Document) void {
     vm.heap.stack_hi = stack_top;
     vm.heap.stack_lo = scriptStackFloor();
     vm.host_now = scriptNow;
+    vm.host_wall = scriptWall;
     scripts_up = true;
     // The bindings cascade a frame's document themselves (the page lays
     // out only its own): they need the user-agent sheet, parsed once.

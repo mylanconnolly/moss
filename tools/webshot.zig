@@ -36,6 +36,9 @@
 //! starts each scroll-bench mode with no glyph rasterized, and
 //! WEBSHOT_GLYPH_KB sizes the glyph heap (the page's is 2048).
 //!
+//! The page's `Date` is the wall clock at the start (WEBSHOT_NOW=MS
+//! sets it) plus the fake clock's page time.
+//!
 //! WEBSHOT_EVAL=EXPR (with scripts) prints an expression's value once
 //! the timers settle; WEBSHOT_ALLOW_HOSTS and WEBSHOT_OFFLINE_HOSTS
 //! (comma-separated) keep fetches to the cache for every host but the
@@ -1292,6 +1295,14 @@ fn scriptNow() f64 {
     return fake_now;
 }
 
+/// The page's time of day (`Date`): the wall clock when the run began
+/// (or WEBSHOT_NOW, Unix milliseconds, for a run that must be the same
+/// tomorrow) plus the fake clock's page time.
+var wall_start: f64 = 0;
+fn scriptWall() f64 {
+    return wall_start + fake_now;
+}
+
 /// Run the document's scripts and settle their timers, as the page
 /// domain does after parsing, then report.
 fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style.Env, faces: *web.fonts.FaceFonts, vw: usize, vh: usize) !void {
@@ -1315,6 +1326,8 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
         return;
     };
     vm.host_now = scriptNow;
+    vm.host_wall = scriptWall;
+    wall_start = if (std.c.getenv("WEBSHOT_NOW")) |v| try std.fmt.parseFloat(f64, std.mem.span(v)) else @floatFromInt(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
     // WEBSHOT_NOSCAN=1: the collector without the native-stack scan (to
     // see what the scan keeps alive; unsafe under natives).
     if (std.c.getenv("WEBSHOT_NOSCAN") != null) vm.heap.stack_hi = 0;

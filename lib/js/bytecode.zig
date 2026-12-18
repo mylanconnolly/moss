@@ -549,6 +549,9 @@ pub const CodeData = struct {
         a.free(d.insns);
         a.free(d.consts);
         a.free(d.functions);
+        // A site that saw a second shape holds an entry of its own
+        // (`getPropSlow`): it went with nothing (2026-12-17).
+        for (d.props) |p| if (p.ic.more) |m| a.destroy(m);
         a.free(d.props);
         a.free(d.globals);
         for (d.scopes) |s| {

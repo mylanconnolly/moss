@@ -405,6 +405,12 @@ fn hostNow() f64 {
     return @floatFromInt(usys.nowMs());
 }
 
+/// `Date`'s time of day: the wall clock when it is set (`hostNow` is
+/// milliseconds since boot, January 1970 as a date).
+fn hostWall() f64 {
+    return @floatFromInt(usys.wallMs() orelse usys.nowMs());
+}
+
 fn exceptionText(a: std.mem.Allocator) []const u8 {
     const s = vm.toString(vm.exception) catch return "uncaught exception";
     return vm.utf8(s, a) catch "uncaught exception";
@@ -430,6 +436,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
     };
     installHostObjects() catch usys.exit(5);
     vm.host_now = hostNow;
+    vm.host_wall = hostWall;
     _ = usys.log(glog, "jsrun: up");
     if (flags & wire.flag_module != 0) {
         // A module: its evaluation is a promise (top-level await); an

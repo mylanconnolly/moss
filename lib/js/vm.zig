@@ -320,6 +320,11 @@ pub const Vm = struct {
     /// The host's clock for `Date.now` (milliseconds since the epoch);
     /// without one every date is the epoch.
     host_now: ?*const fn () f64 = null,
+    /// The time of day for `Date` (Unix milliseconds), when the host's
+    /// `host_now` is another clock: the page domain's timers run on
+    /// milliseconds since boot, which as a date is January 1970 (every
+    /// post on a site's front page read "58 yr.", 2026-12-17).
+    host_wall: ?*const fn () f64 = null,
     /// The embedder's scratch for compiles (`compiler.Options.scratch`):
     /// the transient half of a compile — the AST, the analysis, the
     /// tables while they grow — off the bookkeeping heap.

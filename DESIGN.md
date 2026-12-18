@@ -23132,6 +23132,51 @@ is not confirmed; its `?:` and `else if` chains are the likely ones.
 - A loop in the parser is half a fix: every later pass that walks the
   tree recurses on the same spine, and the overflow moves one stage on.
 
+### A page's dates: the wall clock, and relative time in English (as built, 2026-12-17)
+
+On the board every post on a site's front page read "58 years" where
+Chrome says "5 hr. ago". The site's `faceplate-timeago` parses its `ts`
+attribute (`2026-12-17T16:28:02.402000+0000`; it turns `+0000` into
+`+00:00` itself), subtracts `new Date()`, and formats the difference with
+`Intl.RelativeTimeFormat(locale, {numeric: 'always', style: 'short'})`.
+Two faults made the words. The page domain gave the engine one clock,
+`Vm.host_now`, for its timers and for `Date` alike: milliseconds since
+boot, which as a date is the first days of January 1970, so every post
+was 57 years in the future — 58 of the component's 360-day years. And
+the prelude's `Intl.RelativeTimeFormat` stand-in formatted `(58,
+"years")` as "58 years".
+
+*As built.* `Vm.host_wall` is `Date`'s clock when the host's `host_now`
+is another: the page domain's is `usys.wallMs()` (`clock_get`, which
+needs no authority: the time of boot as the clock service set it, plus
+the cycle counter), while timers, `performance.now` and animation frames
+stay on the monotonic clock, which a clock being set cannot move. Before
+anyone has set the clock there is no time of day; the page counts from
+1970 as before and says so once in its log. `jsrun` likewise;
+`webshot` starts its fake clock at the wall time (or `WEBSHOT_NOW`).
+`Intl.RelativeTimeFormat` in the prelude is real for English, whatever
+the locale asked for: long, short and narrow, numeric `always` and
+`auto` ("yesterday", "last yr."), plural forms, grouped digits,
+`formatToParts`, `resolvedOptions`, a RangeError for a bad unit — the
+forms of CLDR's en locale. And `Date.parse` takes the numeric forms the
+big engines' fallback parsers do and pages send: an offset without its
+colon or minutes (`+0000`, `+05`), a space for the `T`, slashes
+(`2026/12/17`, `12/17/2026`), unpadded fields, any number of fraction
+digits, `UTC`/`GMT` after the time; without a zone the time is local
+(which is UTC here). On the host, the site's front page now says "5 hr.
+ago" where it said "58 years".
+
+*Lessons.*
+- A clock for intervals and a clock for the time of day are two
+  clocks. One that serves both is wrong for one of them on every
+  machine whose boot is not the epoch.
+- A stand-in that returns something plausible-shaped ("58 years") hides
+  the fault twice over: the number was wrong and so were the words.
+- Two leaks the relative-time test found on the way (its object
+  literals have numeric keys): a numeric key's name was copied into the
+  code's allocator and never freed, and a property site that saw a
+  second shape held an entry no code's teardown freed.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

@@ -385,7 +385,46 @@ pub const source =
     \\  if (miss('reportError')) def(g, 'reportError', function (e) { console.error(String(e)); });
     \\  if (miss('queueMicrotask')) def(g, 'queueMicrotask', function (f) { Promise.resolve().then(f); });
     \\  if (miss('SharedArrayBuffer')) def(g, 'SharedArrayBuffer', ArrayBuffer);
-    \\  if (miss('Intl')) def(g, 'Intl', { DateTimeFormat: function () { return { format: function (d) { return String(d); }, resolvedOptions: function () { return { timeZone: 'UTC', locale: 'en' }; }, formatToParts: function () { return []; } }; }, NumberFormat: function () { return { format: function (n) { return String(n); }, resolvedOptions: function () { return { locale: 'en' }; }, formatToParts: function () { return []; } }; }, Collator: function () { return { compare: function (a, b) { return a < b ? -1 : a > b ? 1 : 0; } }; }, PluralRules: function () { return { select: function () { return 'other'; } }; }, RelativeTimeFormat: function () { return { format: function (v, u) { return v + ' ' + u; } }; }, ListFormat: function () { return { format: function (l) { return l.join(', '); } }; }, Segmenter: function () { return { segment: function (s) { return [{ segment: s, index: 0 }]; } }; }, getCanonicalLocales: function (l) { return [].concat(l || []); }, supportedValuesOf: function () { return []; } });
+    \\  // Intl.RelativeTimeFormat (ECMA-402 §17) in English, whatever the
+    \\  // locale asked for: the forms CLDR's en locale has (its release in
+    \\  // third_party/cldr/README.md), long, short and narrow, and numeric
+    \\  // 'auto''s words. A site's "5 hr. ago" read "58 years" (2026-12-17:
+    \\  // this stand-in said "<n> <unit>", and the page's clock said 1970).
+    \\  var RTF = (function () {
+    \\    var long = { second: ['second', 'seconds'], minute: ['minute', 'minutes'], hour: ['hour', 'hours'], day: ['day', 'days'], week: ['week', 'weeks'], month: ['month', 'months'], quarter: ['quarter', 'quarters'], year: ['year', 'years'] };
+    \\    var short = { second: ['sec.', 'sec.'], minute: ['min.', 'min.'], hour: ['hr.', 'hr.'], day: ['day', 'days'], week: ['wk.', 'wk.'], month: ['mo.', 'mo.'], quarter: ['qtr.', 'qtrs.'], year: ['yr.', 'yr.'] };
+    \\    var narrow = { second: ['s', 's'], minute: ['m', 'm'], hour: ['h', 'h'], day: ['d', 'd'], week: ['w', 'w'], month: ['mo', 'mo'], quarter: ['q', 'q'], year: ['y', 'y'] };
+    \\    var autoLong = { second: { 0: 'now' }, minute: { 0: 'this minute' }, hour: { 0: 'this hour' }, day: { '-1': 'yesterday', 0: 'today', 1: 'tomorrow' }, week: { '-1': 'last week', 0: 'this week', 1: 'next week' }, month: { '-1': 'last month', 0: 'this month', 1: 'next month' }, quarter: { '-1': 'last quarter', 0: 'this quarter', 1: 'next quarter' }, year: { '-1': 'last year', 0: 'this year', 1: 'next year' } };
+    \\    var autoShort = { second: { 0: 'now' }, minute: { 0: 'this minute' }, hour: { 0: 'this hour' }, day: { '-1': 'yesterday', 0: 'today', 1: 'tomorrow' }, week: { '-1': 'last wk.', 0: 'this wk.', 1: 'next wk.' }, month: { '-1': 'last mo.', 0: 'this mo.', 1: 'next mo.' }, quarter: { '-1': 'last qtr.', 0: 'this qtr.', 1: 'next qtr.' }, year: { '-1': 'last yr.', 0: 'this yr.', 1: 'next yr.' } };
+    \\    var unitOf = function (u) { u = String(u); if (u.charAt(u.length - 1) === 's') u = u.slice(0, -1); if (!long[u]) throw new RangeError('Invalid unit argument for format() \'' + u + '\''); return u; };
+    \\    var digits = function (n) { var p = String(Math.abs(n)).split('.'); p[0] = p[0].replace(/\B(?=(\d{3})+(?!\d))/g, ','); return p.join('.'); };
+    \\    var parts = function (self, value, unit) {
+    \\      var v = Number(value);
+    \\      if (!isFinite(v)) throw new RangeError('Invalid value: ' + value);
+    \\      var u = unitOf(unit), o = self.__o;
+    \\      if (o.numeric === 'auto') {
+    \\        var w = (o.style === 'long' ? autoLong : autoShort)[u][Object.is(v, -0) ? 0 : v];
+    \\        if (w !== undefined) return [{ type: 'literal', value: w }];
+    \\      }
+    \\      var names = o.style === 'long' ? long : o.style === 'short' ? short : narrow;
+    \\      var name = names[u][Math.abs(v) === 1 ? 0 : 1], num = { type: 'integer', value: digits(v), unit: u };
+    \\      if (o.style !== 'narrow') name = ' ' + name;
+    \\      return v < 0 || Object.is(v, -0) ? [num, { type: 'literal', value: name + ' ago' }] : [{ type: 'literal', value: 'in ' }, num, { type: 'literal', value: name }];
+    \\    };
+    \\    var F = function RelativeTimeFormat(locales, options) {
+    \\      if (!(this instanceof F)) throw new TypeError("Constructor Intl.RelativeTimeFormat requires 'new'");
+    \\      var o = options || {}, style = o.style === undefined ? 'long' : String(o.style), numeric = o.numeric === undefined ? 'always' : String(o.numeric);
+    \\      if (style !== 'long' && style !== 'short' && style !== 'narrow') throw new RangeError('Value ' + style + ' out of range for Intl.RelativeTimeFormat options property style');
+    \\      if (numeric !== 'always' && numeric !== 'auto') throw new RangeError('Value ' + numeric + ' out of range for Intl.RelativeTimeFormat options property numeric');
+    \\      def(this, '__o', { style: style, numeric: numeric });
+    \\    };
+    \\    def(F.prototype, 'format', function (value, unit) { return parts(this, value, unit).map(function (p) { return p.value; }).join(''); });
+    \\    def(F.prototype, 'formatToParts', function (value, unit) { return parts(this, value, unit); });
+    \\    def(F.prototype, 'resolvedOptions', function () { return { locale: 'en', style: this.__o.style, numeric: this.__o.numeric, numberingSystem: 'latn' }; });
+    \\    def(F, 'supportedLocalesOf', function () { return ['en']; });
+    \\    return F;
+    \\  })();
+    \\  if (miss('Intl')) def(g, 'Intl', { DateTimeFormat: function () { return { format: function (d) { return String(d); }, resolvedOptions: function () { return { timeZone: 'UTC', locale: 'en' }; }, formatToParts: function () { return []; } }; }, NumberFormat: function () { return { format: function (n) { return String(n); }, resolvedOptions: function () { return { locale: 'en' }; }, formatToParts: function () { return []; } }; }, Collator: function () { return { compare: function (a, b) { return a < b ? -1 : a > b ? 1 : 0; } }; }, PluralRules: function () { return { select: function () { return 'other'; } }; }, RelativeTimeFormat: RTF, ListFormat: function () { return { format: function (l) { return l.join(', '); } }; }, Segmenter: function () { return { segment: function (s) { return [{ segment: s, index: 0 }]; } }; }, getCanonicalLocales: function (l) { return [].concat(l || []); }, supportedValuesOf: function () { return []; } });
     \\})();
 ;
 

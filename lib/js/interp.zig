@@ -2958,3 +2958,36 @@ test "interp: chains of any length, nesting as deep as the stack, a clean error 
     t.join();
     if (err) |e| return e;
 }
+
+test "interp: the date forms pages send parse as the big engines read them" {
+    const gpa = std.testing.allocator;
+    const region = try gpa.alloc(u8, 8 << 20);
+    defer gpa.free(region);
+    const vm = try gpa.create(Vm);
+    defer gpa.destroy(vm);
+    try vm.init(region, gpa);
+    defer vm.deinit();
+    // Each form against the instant it names; a miss throws, naming it.
+    // Local time is UTC here.
+    const v = try evalIn(vm,
+        \\var u = Date.UTC(2026, 11, 17, 16, 28, 2, 402), s = Date.UTC(2026, 11, 17, 16, 28, 2), day = Date.UTC(2026, 11, 17);
+        \\var cases = [
+        \\  ['2026-12-17T16:28:02.402Z', u], ['2026-12-17T16:28:02.4Z', u - 2], ['2026-12-17T16:28:02.40Z', u - 2],
+        \\  ['2026-12-17T16:28:02.402000+00:00', u], ['2026-12-17T16:28:02.402000+0000', u], ['2026-12-17T16:28:02.402999999Z', u],
+        \\  ['2026-12-17T16:28:02Z', s], ['2026-12-17T17:28:02+01:00', s], ['2026-12-17T17:28:02+0100', s], ['2026-12-17T17:28:02+01', s],
+        \\  ['2026-12-17T08:28:02.402000-0800', u], ['2026-12-17T16:28:02', s], ['2026-12-17', day], ['2026-12', Date.UTC(2026, 11, 1)],
+        \\  ['2026', Date.UTC(2026, 0, 1)], ['+002026-12-17T16:28:02Z', s], ['2026-12-17 16:28:02', s], ['2026-12-17 16:28:02Z', s],
+        \\  ['2026-12-17 16:28:02 UTC', s], ['2026-12-17 17:28:02 GMT+0100', s], ['2026/12/17', day], ['2026/12/17 16:28:02', s],
+        \\  ['12/17/2026', day], ['12/17/2026 16:28:02', s], ['Dec 17, 2026 16:28:02 GMT', s], ['Thu, 17 Dec 2026 16:28:02 GMT', s],
+        \\  ['Thu, 17 Dec 2026 17:28:02 +0100', s], ['17 Dec 2026', day], ['December 17, 2026', day],
+        \\  ['Thu Dec 17 2026 16:28:02 GMT+0000 (Coordinated Universal Time)', s],
+        \\];
+        \\var bad = ['2026-13-01', '2026-02-30', '2026-12-17T25:00:00Z', '2026-12-17T16:28:02+0', 'not a date', '2026-12-17T16:28:02.Z', '2026/12-17'];
+        \\var miss = [];
+        \\for (var c of cases) if (Date.parse(c[0]) !== c[1]) miss.push(c[0] + ' -> ' + Date.parse(c[0]));
+        \\for (var b of bad) if (!isNaN(Date.parse(b))) miss.push(b + ' parsed');
+        \\if (miss.length) throw new Error(miss.join('; '));
+        \\miss.length
+    );
+    try std.testing.expectEqual(@as(f64, 0), v.asNumber());
+}
