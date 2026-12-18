@@ -2711,6 +2711,10 @@ not fix, each verified by reading:
   (2026-12-18: "a key of the calculator's did nothing", then the 240 s
   hang) and passed twice alone: a click the drill sends before the
   calculator's window takes it, most likely; not yet found.
+  And `gfx` on x86_64 failed once in a whole gate (2026-12-18: "a
+  notice's banner cost more than it should … 3323120 px composed (at
+  most 3000000)") and passed three times alone: a bound 10% from what a
+  loaded machine composes.
 - **A person's processor share: the default is the whole machine; a
   lower limit has no front door yet (the user, 2026-12-18).** A record's
   `budget: { cpu }` (permille of one core, for the whole session) is
