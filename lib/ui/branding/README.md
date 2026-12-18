@@ -42,3 +42,11 @@ of notices): an alarm clock, a face with two hands and a bell at each
 shoulder, drawn for this project the same way (a 256-unit view box, rounded
 16-unit strokes, `currentColor`), since the subset moss carries has no clock.
 Named `clock`, or `alarm`. The project's license.
+
+## The warning
+
+[`warning.svg`](warning.svg) is the browser's "not secure" cue (2026-12-17):
+a triangle standing on its base with an exclamation mark inside, drawn for
+this project the same way (a 256-unit view box, rounded 16-unit strokes,
+`currentColor`), since the subset moss carries has no warning sign and
+nothing is fetched to add one. Named `warning`. The project's license.

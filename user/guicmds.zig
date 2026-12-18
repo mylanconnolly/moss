@@ -277,7 +277,7 @@ var content_h: usize = 0;
 // A focusable widget: its id, whether it is a text field (which eats
 // typing) or a button (which fires on Enter), and its clickable box on
 // the surface (so a pointer press can hit-test which widget it landed on).
-const Focus = struct { crumb: ?*Crumb = null, sy: isize = 0, cy0: usize = 0, cy1: usize = 0, cx0: usize = 0, cx1: usize = 0, owner: usize = 0, id: []const u8, is_field: bool, submit: []const u8 = "", is_list: bool = false, is_page: bool = false, is_button: bool = false, is_toggle: bool = false, page_slot: usize = 0, bx: usize = 0, by: usize = 0, bw: usize = 0, bh: usize = 0, holds: bool = false, live: bool = false, cancel: []const u8 = "", header: bool = false };
+const Focus = struct { crumb: ?*Crumb = null, sy: isize = 0, cy0: usize = 0, cy1: usize = 0, cx0: usize = 0, cx1: usize = 0, owner: usize = 0, id: []const u8, is_field: bool, submit: []const u8 = "", is_list: bool = false, is_page: bool = false, is_button: bool = false, is_toggle: bool = false, page_slot: usize = 0, bx: usize = 0, by: usize = 0, bw: usize = 0, bh: usize = 0, holds: bool = false, live: bool = false, cancel: []const u8 = "", header: bool = false, drives: []const u8 = "", leave: []const u8 = "" };
 var focusables: [64]Focus = undefined;
 
 // Every window has an implicit viewport; explicit `scroll` nodes can nest.
@@ -528,6 +528,12 @@ const ListState = struct {
     nrows: usize = 0, // rows the last render laid out (for clamping)
     vis: usize = 0, // rows that fit the viewport (for paging)
     click: ui.pointer.DoubleClick = .{},
+    /// `pick: true`: a click on a row opens it (a list of choices: an
+    /// address's suggestions), not only a second click.
+    pick: bool = false,
+    /// `active` as last drawn: a list shown with no selection is
+    /// stepped into from its first row (Down) or its last (Up).
+    active: bool = true,
 };
 var list_states: [max_lists]ListState = @splat(.{});
 
@@ -615,6 +621,20 @@ const FieldBuf = struct {
     /// a field nobody has typed into since.
     taken: u64 = 0,
     seen: u64 = 0,
+    /// `focus_select: true`: gaining the focus (a click, Tab) selects
+    /// the whole text, as an address field does.
+    focus_select: bool = false,
+    /// `rev: N`: the last revision seen; a change seeds the field from
+    /// `value` even under the person's hands (an address put back by
+    /// Escape).
+    rev: i64 = 0,
+    /// The last edit took text away (Backspace, Delete, a cut): an
+    /// inline completion (`complete`) is not offered again until the
+    /// next edit adds some, or it would put back what was deleted.
+    deleted: bool = false,
+    /// What the field last said it shows at rest (a hash), so the line
+    /// is written when that changes, not every render.
+    rest_said: u64 = 0,
 };
 // All zeroes, and cleared by `clearField`'s memset, never by assigning
 // a FieldBuf: the sixteen are 330 KB since a field holds a URL
@@ -2140,7 +2160,9 @@ fn layoutLabel(rec: mshl.Record, x: usize, y: usize, avail_w: usize, paint: bool
         const h = lineOf(role);
         if (paint) {
             drawStrTrunc(x, y + (slot -| h), role, text, avail_w, ink, content_bg);
-            noteSqueeze("label", text, strW(role, text), avail_w);
+            // `trunc: true`: a line meant to be cut when it is long (a
+            // page's title, a link's address), not a squeeze.
+            if (!boolField(rec, "trunc", false)) noteSqueeze("label", text, strW(role, text), avail_w);
         }
         return .{ .w = @min(avail_w, strW(role, text)), .h = @max(h, slot) };
     }
@@ -2410,10 +2432,27 @@ fn drawField(rec: mshl.Record, x: usize, y: usize, avail_w: usize) Size {
     const bh = lineOf(R_UI) + 2 * fpy;
     fb.secret = boolField(rec, "secret", false);
     fb.end = std.mem.eql(u8, strField(rec, "align"), "end");
+    fb.focus_select = boolField(rec, "focus_select", false);
+    const rev = intField(rec, "rev", 0);
     if (!fb.placed) {
         fb.placed = true;
+        fb.rev = rev;
         seedCaret(&fb.edit, rec);
         if (boolField(rec, "autofocus", false) and !focus_suppressed) autofocus_id = id;
+    } else if (rev != fb.rev) {
+        // `rev: N` changed: the view's `value` is the text again, typing
+        // or not (Escape in an address puts the page's URL back).
+        const value = strField(rec, "value");
+        fb.rev = rev;
+        fb.edit.seed(value);
+        if (fb.focus_select) fb.edit.selectLine();
+        fb.taken = std.hash.Wyhash.hash(0, value);
+        fb.seen = std.hash.Wyhash.hash(0, fb.edit.buf[0..fb.edit.len]);
+        fb.deleted = false;
+        if (!wf.measuring) {
+            var l: [96]u8 = undefined;
+            _ = usys.log(log_h, std.fmt.bufPrint(&l, "gui: field {s} put back", .{id}) catch "gui: field put back");
+        }
     } else if (boolField(rec, "follow", false)) {
         // `follow: true`: the view's `value` is the field's text whenever
         // it changes (the page's URL in the browser's address field),
@@ -2443,13 +2482,72 @@ fn drawField(rec: mshl.Record, x: usize, y: usize, avail_w: usize) Size {
     // focus, so nothing types into it (a form while what it sent is
     // checked).
     const disabled = boolField(rec, "disabled", false);
-    ui.paint.field(wf.brush(), .{ .x = x, .y = yy, .w = avail_w, .h = bh }, &fb.edit, .{ .focused = focused, .secret = fb.secret, .end = fb.end, .disabled = disabled });
+    // `complete: TEXT`: while the person types at the end of the field
+    // and TEXT starts with what is there (letters in either case), the
+    // rest of TEXT follows the caret, selected, so the next letter
+    // replaces it, Enter takes it, and Backspace drops it (and no
+    // completion is offered again until something is typed).
+    const complete = strField(rec, "complete");
+    if (focused and !disabled and !fb.secret and complete.len > 0 and !fb.deleted) {
+        const ed = &fb.edit;
+        const typed = ed.buf[0..ed.len];
+        if (ed.cursor == ed.len and ed.anchor == ed.len and typed.len > 0 and complete.len > typed.len and complete.len <= ui.text.LineEditor.capacity and std.ascii.eqlIgnoreCase(complete[0..typed.len], typed)) {
+            const was = ed.len;
+            @memcpy(ed.buf[was..complete.len], complete[was..]);
+            ed.len = complete.len;
+            ed.anchor = was;
+            ed.cursor = complete.len;
+            if (!wf.measuring) {
+                var l: [128]u8 = undefined;
+                _ = usys.log(log_h, std.fmt.bufPrint(&l, "gui: field {s} completes {d}+{d}", .{ id, was, complete.len - was }) catch "gui: field completes");
+            }
+        }
+    }
+    // `rest`: at rest (not focused) the field shows its start, and with
+    // `rest: { text, strong: [from, to] }` shows that text instead while
+    // the field holds what the view gave it (an address as a person
+    // reads it: the registrable domain in the text's ink, the rest
+    // muted), its own text once it has been edited.
+    var style: ui.paint.FieldStyle = .{ .focused = focused, .secret = fb.secret, .end = fb.end, .disabled = disabled };
+    if (rec.get("rest")) |rv| {
+        style.rest_start = true;
+        if (rv == .record) {
+            const untouched = std.hash.Wyhash.hash(0, fb.edit.buf[0..fb.edit.len]) == std.hash.Wyhash.hash(0, strField(rec, "value"));
+            const shown = strField(rv.record, "text");
+            if (untouched and shown.len > 0) {
+                style.rest_text = shown;
+                if (rv.record.get("strong")) |sv| if (sv == .list and sv.list.len == 2 and sv.list[0] == .int and sv.list[1] == .int and sv.list[0].int >= 0 and sv.list[1].int >= sv.list[0].int) {
+                    style.strong_from = @intCast(sv.list[0].int);
+                    style.strong_to = @intCast(sv.list[1].int);
+                };
+            }
+        }
+    }
+    // What it shows at rest, said when it changes: a drill reads who an
+    // address names from the line.
+    if (style.rest_text) |shown| if (!focused and !wf.measuring) {
+        var h = std.hash.Wyhash.init(0);
+        h.update(shown);
+        h.update(std.mem.asBytes(&style.strong_from));
+        h.update(std.mem.asBytes(&style.strong_to));
+        const said = h.final();
+        if (said != fb.rest_said) {
+            fb.rest_said = said;
+            var l: [320]u8 = undefined;
+            _ = usys.log(log_h, std.fmt.bufPrint(&l, "gui: field {s} at rest: {s} (strong {d}..{d})", .{ id, shown[0..@min(shown.len, 200)], style.strong_from, style.strong_to }) catch "gui: field at rest");
+        }
+    };
+    ui.paint.field(wf.brush(), .{ .x = x, .y = yy, .w = avail_w, .h = bh }, &fb.edit, style);
     if (!disabled and nfoc < focusables.len) {
         // `submit: "go"`: Enter in the field presses that button;
         // `cancel: "clear"`: Escape fires that id. `focus: true`: the
         // keyboard lives here (see `holder`). `live: true`: every edit
         // fires the field's own id.
-        recordFocus(.{ .id = id, .is_field = true, .submit = strField(rec, "submit"), .cancel = strField(rec, "cancel"), .holds = boolField(rec, "focus", false), .live = boolField(rec, "live", false), .bx = x, .by = yy, .bw = avail_w, .bh = bh });
+        // `drives: LIST`: Up and Down (and Tab and Shift Tab while the
+        // list has rows) step that list's selection from here, the
+        // keyboard staying in the field (an address's suggestions).
+        // `leave: ID` fires when the focus leaves the field.
+        recordFocus(.{ .id = id, .is_field = true, .submit = strField(rec, "submit"), .cancel = strField(rec, "cancel"), .holds = boolField(rec, "focus", false), .live = boolField(rec, "live", false), .drives = strField(rec, "drives"), .leave = strField(rec, "leave"), .bx = x, .by = yy, .bw = avail_w, .bh = bh });
     }
     return .{ .w = avail_w, .h = (yy - y) + bh };
 }
@@ -2610,6 +2708,8 @@ fn drawList(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usize
     if (vis == 0) vis = 1;
 
     const st = listFor(id, key);
+    st.pick = boolField(rec, "pick", false);
+    st.active = active;
     const rows_before = st.nrows;
     st.nrows = nrows;
     st.vis = vis;
@@ -2770,7 +2870,7 @@ fn listClick(id: []const u8, x: usize, screen_y: usize) ListClick {
         const now_ms = usys.nowMs();
         const prev_row = st.click.row();
         const prev_at = st.click.atMs();
-        const activated = st.click.press(row, now_ms);
+        const activated = st.click.press(row, now_ms) or st.pick;
         // One line per click, so a drill can see why a double-click did or
         // did not activate (the two clocks, the two rows).
         var cl: [96]u8 = undefined;
@@ -3631,6 +3731,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         // until the download is over.
         const once_more = remote_node == 0 and wantsAgain(state);
         if (once_more) fired = "again";
+        const focus_before = focus;
         input: while (!once_more) {
             // Keys that type nothing (a release, a modifier alone, a dead
             // key pending) are read here too, for a focused page: its
@@ -3814,6 +3915,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                             // holds the keyboard fires without taking it:
                             // a keypad's key leaves the caret in its field.
                             const keeps = holderIndex(nfocus) != null and (focusables[wi].is_button or focusables[wi].is_toggle);
+                            const gained = focus != wi;
                             if (!keeps) focus = wi;
                             if (focusables[wi].crumb) |c| {
                                 if (crumbHit(focusables[wi], cev.x, cev.y)) |index| {
@@ -3855,6 +3957,17 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                             // a repeated click widens the selection.
                             fieldClick(focusables[wi], cev.x, false);
                             const clicks = field_clicks.press(wi, usys.nowMs());
+                            // `focus_select`: the click that gives the
+                            // field the focus selects all of it.
+                            if (gained and clicks == 1) {
+                                const gf = fieldFor(focusables[wi].id, "");
+                                if (gf.focus_select) {
+                                    gf.edit.selectLine();
+                                    var lb: [96]u8 = undefined;
+                                    _ = usys.log(log_h, std.fmt.bufPrint(&lb, "gui: field {s} selected on focus", .{focusables[wi].id}) catch "gui: field selected on focus");
+                                    break :input;
+                                }
+                            }
                             if (clicks >= 2) {
                                 const ed = &fieldFor(focusables[wi].id, "").edit;
                                 if (clicks == 2) ed.selectWordAt(ed.cursor) else ed.selectLine();
@@ -4033,14 +4146,42 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                     fired = c.cancel;
                     break :input;
                 }
+                // `drives: LIST`: the arrows (and Tab, while the list has
+                // rows) step that list from here; the list's event says
+                // which row, not activated. Up from the first row (or a
+                // list shown with none selected) leaves it with none:
+                // `row` is empty.
+                if (c.drives.len > 0 and (ch == key_up or ch == key_down or ch == '\t' or ch == shared.keyboard.back_tab)) if (listStateById(c.drives)) |st| if (st.nrows > 0 and st.last_seen == render_serial) {
+                    const down = ch == key_down or ch == '\t';
+                    var none = false;
+                    if (!st.active) {
+                        st.sel = if (down) 0 else st.nrows - 1;
+                    } else if (down) {
+                        if (st.sel + 1 < st.nrows) st.sel += 1;
+                    } else if (st.sel == 0) {
+                        none = true;
+                    } else st.sel -= 1;
+                    keepSelVisible(st);
+                    st.click = .{};
+                    fired = c.drives;
+                    fired_list = true;
+                    fired_row = if (none) "" else listRowId(tree, c.drives, st.sel);
+                    fired_activated = false;
+                    break :input;
+                };
                 const f = fieldFor(c.id, "");
                 const was = f.edit.buf;
                 const was_len = f.edit.len;
                 if (widgets.fieldKeyOpts(&f.edit, ch, cp, .{ .secret = f.secret })) {
                     reveal_focus = true;
+                    const changed = was_len != f.edit.len or !std.mem.eql(u8, was[0..was_len], f.edit.buf[0..f.edit.len]);
+                    // An edit that typed nothing (Backspace, Delete, a
+                    // cut, a completion's selection deleted): no
+                    // completion until something is typed again.
+                    if (changed) f.deleted = !((ch >= 0x20 and ch != 0x7f) or cp >= 0x80 or textkeys.isPasteKey(ch));
                     // `live: true`: an edit that changed the text fires
                     // the field's own id, with the fields and carets.
-                    if (c.live and (was_len != f.edit.len or !std.mem.eql(u8, was[0..was_len], f.edit.buf[0..f.edit.len]))) fired = c.id;
+                    if (c.live and changed) fired = c.id;
                     break :input;
                 }
             };
@@ -4088,6 +4229,12 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                         fieldFor(c.id, "").edit.typing = false;
                     };
                     if (nfocus > 0) focus = (focus + (if (ch == '\t') @as(usize, 1) else nfocus - 1)) % nfocus;
+                    // A field that selects on focus takes Tab's arrival
+                    // as a click's: its whole text selected.
+                    if (nfocus > 0 and focusables[focus].is_field) {
+                        const nf = fieldFor(focusables[focus].id, "");
+                        if (nf.focus_select) nf.edit.selectLine();
+                    }
                     break :input;
                 },
                 '\n' => {
@@ -4153,6 +4300,10 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                 else => {},
             }
         }
+        // `leave: ID`: the focus went from the field to another widget
+        // and nothing else fired: the field's leave fires (an address
+        // closes its suggestions and shows the page's URL again).
+        if (fired == null and !closed and focus != focus_before and focus_before < nfocus and focusables[focus_before].is_field and focusables[focus_before].leave.len > 0) fired = focusables[focus_before].leave;
         if (focus < nfocus) {
             focus_len = @min(focusables[focus].id.len, focus_id.len);
             @memcpy(focus_id[0..focus_len], focusables[focus].id[0..focus_len]);

@@ -131,6 +131,21 @@ pub const FieldStyle = struct {
     /// a caret or a focus ring, as a disabled button keeps its shape and
     /// mutes its ink.
     disabled: bool = false,
+    /// At rest (not focused) the text is shown from its start, whatever
+    /// the caret's scroll left, and cut at the room's end with "…": an
+    /// address shows its scheme and host, not its tail (where the caret
+    /// a following field is seeded with leaves it). Focused, it scrolls
+    /// as any field does.
+    rest_start: bool = false,
+    /// At rest, with `rest_start`: the bytes `strong_from..strong_to`
+    /// are drawn in the text's ink and the rest muted (an address's
+    /// registrable domain). Equal: everything in the text's ink.
+    strong_from: usize = 0,
+    strong_to: usize = 0,
+    /// At rest, with `rest_start`: this text is shown in place of the
+    /// editor's (an address as a person reads it, while the field holds
+    /// the URL itself). The strong range is in it.
+    rest_text: ?[]const u8 = null,
 };
 /// How far right a field's text is moved: by the room left over when
 /// `end` and everything shown fits. The click that places the caret
@@ -151,7 +166,50 @@ pub fn fieldRoom(w: usize) usize {
 /// a caret bar when focused.
 pub fn field(b: Brush, r: Rect, ed: anytype, style: FieldStyle) void {
     if (style.secret) return secretField(b, r, ed, style);
+    if (style.rest_start and !style.focused and !style.disabled) {
+        if (restField(b, r, style.rest_text orelse ed.buf[0..ed.len], style)) return;
+    }
     fieldText(b, r, ed, style);
+}
+
+/// A field at rest shown from its start (`rest_start`), the strong
+/// range in the text's ink and the rest muted, cut with "…" when it
+/// does not fit. The editor's scroll is left as it is. False for text
+/// with right-to-left letters, which keeps the usual paint.
+fn restField(b: Brush, r: Rect, shown: []const u8, style: FieldStyle) bool {
+    const p = b.pal;
+    {
+        var cells: [field_window + 1]textrun.Cell = undefined;
+        if (fieldBidi(b, fieldRoom(r.w), shown, .{ .offset = 0, .bias = .next }, &cells) != null) return false;
+    }
+    b.canvas.panel(r.x, r.y, r.w, r.h, control.radius, p.field_bg, p.border, p.border_w);
+    const room = fieldRoom(r.w);
+    var st: [field_window + 1]textrun.Stop = undefined;
+    const stops = fieldStops(b, shown, 0, &st);
+    const window_end = windowEnd(shown, 0);
+    var last = stops.fit(@floatFromInt(room));
+    const cut = last < shown.len;
+    const ell = "\u{2026}";
+    if (cut) {
+        last = stops.fit(@floatFromInt(room -| b.width(ell)));
+        if (last == window_end and last < shown.len) last = stops.prev(last);
+    }
+    const x = r.x + field_inset;
+    const y = r.y + (r.h -| b.line()) / 2;
+    const strong = style.strong_to > style.strong_from;
+    const ink_rest = if (strong) p.text_muted else p.text;
+    const xAt = struct {
+        fn f(s: textrun.Stops, at: usize) usize {
+            return @intFromFloat(@round(s.x(at)));
+        }
+    }.f;
+    const a0 = stops.floor(@min(style.strong_from, last));
+    const a1 = stops.floor(@min(style.strong_to, last));
+    b.face.draw(b.canvas, x, y, .ui, shown[0..a0], ink_rest, p.field_bg);
+    if (a1 > a0) b.face.draw(b.canvas, x + xAt(stops, a0), y, .ui, shown[a0..a1], p.text, p.field_bg);
+    if (last > a1) b.face.draw(b.canvas, x + xAt(stops, a1), y, .ui, shown[a1..last], ink_rest, p.field_bg);
+    if (cut) b.face.draw(b.canvas, x + xAt(stops, last), y, .ui, ell, p.text_muted, p.field_bg);
+    return true;
 }
 
 fn fieldText(b: Brush, r: Rect, ed: anytype, style: FieldStyle) void {
@@ -1263,6 +1321,33 @@ test "a field paints its text, its selection inverted, and a caret only when foc
     ed.first = 0;
     field(b, r, &ed, .{});
     try std.testing.expectEqual(eight, countColor(&bench.canvas, r, b.pal.text));
+}
+
+test "a field at rest shows its start, its strong range in the text's ink and the rest muted" {
+    var bench: Bench = .{};
+    const b = bench.brush();
+    var ed: text.Editor = .{};
+    // Longer than the room: focused, the caret at the end scrolls it.
+    ed.seed("https://www.example.com/a/very/long/path/that/goes/on");
+    const r: Rect = .{ .x = 0, .y = 0, .w = 160, .h = 24 };
+    field(b, r, &ed, .{ .focused = true, .rest_start = true });
+    try std.testing.expect(ed.first > 0);
+    const scrolled = ed.first;
+    // At rest: the start, whatever the scroll (which is kept for later).
+    bench.canvas.fillAll(0x010101);
+    field(b, r, &ed, .{ .rest_start = true, .strong_from = 12, .strong_to = 23 });
+    try std.testing.expectEqual(scrolled, ed.first);
+    // Fixed cells are 8 px: "https://www." (12) is muted, "example.com"
+    // (11) is the text's ink, and no caret or focus is drawn.
+    const x0 = field_inset;
+    try std.testing.expect(countColor(&bench.canvas, .{ .x = x0, .y = 4, .w = 12 * 8, .h = 16 }, b.pal.text_muted) > 0);
+    try std.testing.expectEqual(@as(usize, 0), countColor(&bench.canvas, .{ .x = x0, .y = 4, .w = 12 * 8, .h = 16 }, b.pal.text));
+    try std.testing.expect(countColor(&bench.canvas, .{ .x = x0 + 12 * 8, .y = 4, .w = 11 * 8, .h = 16 }, b.pal.text) > 0);
+    try std.testing.expectEqual(@as(usize, 0), countColor(&bench.canvas, r, b.pal.focus));
+    // Without a range, all of it in the text's ink from the first cell.
+    bench.canvas.fillAll(0x010101);
+    field(b, r, &ed, .{ .rest_start = true });
+    try std.testing.expect(countColor(&bench.canvas, .{ .x = x0, .y = 4, .w = 8, .h = 16 }, b.pal.text) > 0);
 }
 
 test "a disabled field keeps its text, muted, on the plain surface, and never shows focus" {
