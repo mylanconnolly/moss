@@ -23306,6 +23306,111 @@ and never of another in view.
 - What the layout needs (a picture's size) and what the paint needs
   (its pixels) live apart: then the pixels can go without anything
   moving.
+### Reddit's logged-out page against Chrome (as built, 2026-12-17)
+
+The owner's saved logged-out front page is the fixture (private,
+git-ignored, never copied into the tree): rendered by `tools/webref
+--same-fonts --dark` from disk (`file://`), its CDN scripts and sheets
+from the webshot cache, every Reddit host refused outright in Chrome
+(`--block`) and both engines in a namespace without a network. Scripts
+off first (the server's markup, custom elements undefined in both),
+then on. Chrome needed three script bundles moss's run had not asked
+for (the loader picks chunks by what the browser supports); each was
+fetched once from the static CDN into a scratch copy of the cache.
+Every fault below was reduced to a synthetic page, compared with
+Chrome by webref, and kept as a reftest or unit test.
+
+*Cascade.*
+- An element's custom properties are computed together (css-variables-1
+  §2.3): `ownCustoms` puts every own value in its overlay before
+  resolving any, so `--a: var(--b)` from one rule sees `--b` from a
+  later rule; a resolved value replaces its entry; a reference back to
+  itself runs out of depth and is guaranteed-invalid (empty), and a
+  `var()` of a guaranteed-invalid property takes its fallback. (Not
+  modelled: every member of a cycle invalid even where a fallback ends
+  it.)
+- `::slotted()` is tried against each slot an element reaches after
+  flattening (its slot, then the slot that slot is assigned to); a slot
+  that is itself assigned to a slot is never slotted.
+- `::placeholder` (and `::-webkit-input-placeholder`) is a matched
+  pseudo-element like `::before`; its cascade runs over the element's
+  style and leaves `placeholder_color` (colour times opacity) on the
+  element for the painter. No other placeholder property is kept.
+- An in-flow child of a flex or grid container computes to the
+  block-level equivalent of its display (CSS Display 3 §2.7), found
+  through `display: contents` ancestors; so do the container's
+  `::before` and `::after`. Layout already made their boxes blocks;
+  the computed value is what the width code and `getComputedStyle`
+  read.
+- `object-fit` is a computed value; `svh`/`lvh`/`dvh` and their kin are
+  the viewport units (one viewport here); `vi`/`vb` are `vw`/`vh`.
+
+*Layout.*
+- `Box.stretched_h`: a content height the box's own `height` does not
+  give but its formatting context does — a row flex item stretched to
+  its line (§9.4 step 11), a grid item stretched to its area, an
+  absolute box between `top` and `bottom` or with a percentage height.
+  `definiteContentH`, the flex and grid containers read it, so
+  percentages inside resolve and a column inside flexes. The stretched
+  item is laid out a second time only when something needs it
+  (`percentHeightInside`, or it is a flex or grid container): every
+  stretched item twice would double the work per level of nesting.
+- `definiteContentH` passes through inline boxes (no containing block,
+  CSS 2.1 §10.1); `heightIsAuto` asks it rather than reading the
+  parent's `height`; `collapsesThrough` reads borders and padding from
+  the style (it is asked before the box is laid out).
+- A single-line flex row of indefinite height clamps its line by its
+  min/max height (§9.4 step 8); a single-line column of indefinite
+  height flexes its items into its content height clamped by its
+  min/max height (§9.2 step 4). A grid stretch is clamped by the item's
+  max-height.
+- Inline content with nothing visible (no text, no preserved white
+  space, no inline box with padding or borders) is zero-height (CSS 2.1
+  §9.4.2) in any box, not only in one that collapses through.
+- A replaced element's percentage height and max-height are of its
+  containing block's height when definite (its parent's chain, or an
+  absolute one's containing block's padding box).
+
+*Paint.* Translucent borders blend (`fillColor`); a picture with
+`object-fit` is drawn as the source rectangle that shows, scaled and
+centred; a placeholder starts where the field's `text-align` puts it
+and takes its `::placeholder` colour, a transparent one not drawn.
+
+*Script.* The root element's `clientWidth`/`clientHeight` are the
+viewport's (the body's in quirks mode), CSSOM View §6.1.
+
+**Against Chrome**, elements differing by more than 2 px, structural
+causes, and viewport pixels differing (`webref --same-fonts --dark`),
+before -> after:
+
+| run | elements | causes | pixels |
+|---|---|---|---|
+| scripts off, 1920×902 | 52 -> 45 | 7 -> 6 | 1.77% -> 0.84% |
+| scripts off, 1280×800 | 55 -> 49 | 7 -> 6 | 2.81% -> 2.08% |
+| scripts on, 1920×902 | 208 -> 163 | 26 -> 17 | 3.46% -> 2.52% |
+| scripts on, 1280×800 | 212 -> 165 | 26 -> 18 | 5.06% -> 3.66% |
+
+What is left, ranked, is ROADMAP's Open entry of the same name.
+
+*Lessons.*
+- A photo of the board is a list of symptoms; the geometry diff is the
+  list of faults. Three of the photo's items (the doubled placeholder,
+  the stacked gallery, the right rail) were one cascade fault each, two
+  of them in shadow-tree features a hand reading would not have
+  suspected.
+- Fixing one fault can uncover the next: clamping the grid stretch by
+  max-height made the rail 3 px tall, because its max-height came from a
+  script's polyfill reading a wrong `clientHeight` that the unclamped
+  stretch had hidden. Re-measure after every fix.
+- A reduction that does not reproduce is a finding: the Join cluster's
+  synthetic copy laid out right, which said the fault was in what the
+  layout read from the style (`display`), not in the flex algorithm.
+- Chrome's own run needs the same inputs: its loader asked for script
+  chunks moss's never did, and until they were cached Chrome rendered
+  half the page. Check `requests.txt` before trusting a diff.
+- `Fetch.requestPaused` does not see every request (a beacon reached
+  the socket pool); a host that must not be tried is blocked in the
+  renderer as well as by the namespace.
 
 ## Distribution: the fabric
 

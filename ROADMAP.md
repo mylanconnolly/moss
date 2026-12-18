@@ -2684,7 +2684,7 @@ not fix, each verified by reading:
   (`assign()`), `slotchange` from a slot's own fallback change, and
   `adoptedStyleSheets` changed in place (`push`) are not built; a
   detached custom element's wrapper lives for the page (its node too).
-  `::placeholder` matches nothing, so a component that hides a text
+  ~~`::placeholder` matches nothing, so a component that hides a text
   field's placeholder to draw its own shows both (the site's search
   bar). ~~A page's `Date.now` is not the wall clock (the page domain's counts
   from boot, webshot's fake one from the epoch), so Reddit's "time ago"
@@ -2694,6 +2694,39 @@ not fix, each verified by reading:
   `NumberFormat`, `PluralRules`, `Collator`, `ListFormat`) is still
   the prelude's plain stand-in, and relative time is English whatever
   the locale asks for.
+  bar)~~ — its colour is cascaded since 2026-12-17 (Landed, "Reddit's
+  logged-out page against Chrome"). A page's `Date.now` is not the wall clock (the page domain's counts
+  from boot, webshot's fake one from the epoch), so Reddit's "time ago"
+  reads "58 years".
+- **Reddit's logged-out page against Chrome, what is left (2026-12-17;
+  DESIGN, "Reddit's logged-out page against Chrome").** Measured with
+  `tools/webref --same-fonts --dark` on the owner's saved page (scripts
+  off and on, 1920×902 and 1280×800), ranked by how much of the screen
+  each moves. Scripts on: (1) an ad post's body has no boxes (its
+  light-DOM children unrendered; 550 px of the feed missing; why its
+  component leaves them unslotted is not yet known); (2) a text post's
+  body is taller than Chrome's: `-webkit-line-clamp` is not built (60 px
+  at 1280); (3) the carousel's pagination dots sit at the left, not
+  centred (an absolutely placed flex row); (4) the blurred backdrop
+  behind a gallery photo is not drawn (`filter: blur()` with a
+  `scale()` transform and opacity); (5) the sign-in card's 1 px outline
+  is missing; (6) the Join and menu cluster is 7 px wide of Chrome's, and
+  buttons 1–3 px (padding from `calc()` of variables, or the text);
+  (7) a text field's value ignores `text-align` (only the placeholder
+  honours it: the page domain's caret and click-to-caret measure from
+  the start); (8) `min-height: auto` on a column flex item is read as
+  its laid-out height, not its content's, so a column shrinking into its
+  max-height keeps such an item whole; (9) `CSS.supports()` is a stub
+  that answers false (the page then polyfills `dvh` from the root's
+  clientHeight, now right, but any feature test fails); (10)
+  `querySelector(':scope > a')` finds nothing; (11) an input's UA
+  border is 1 px where Chrome's is 2 (2 px narrower). Scripts off, the
+  served markup agrees but for (5), the header buttons' 1–3 px and the
+  right rail's
+  `scrollbar-gutter: stable` (Chrome reserves the gutter; moss neither
+  reserves it nor honours `scrollbar-color: transparent`, so it draws
+  its grey bar there). The sign-in panel in the left column is the
+  saved page's own, in Chrome too at these widths.
 - **What the observers leave (2026-12-17; DESIGN, "The page reads its
   own layout").** Intersection and resize observers read the real
   layout now; not taken into account: transforms beyond a box's
@@ -7061,6 +7094,38 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **Reddit's logged-out page against Chrome, the first list worked
+  down (2026-12-17).** `tools/webref` takes a saved page from disk
+  (`file://`), compares with scripts off in both (`--no-scripts`),
+  refuses hosts outright (`--block`) and writes where it is told
+  (`--out`, a private page's renderings kept out of the tree). Fixed,
+  each as the general fault and each with a reftest or unit test:
+  custom properties of one element that name each other across rules
+  (the header buttons had no fill); a stretched flex item definite for
+  its contents' percentages (the search bar 28 px of 40), an inline box
+  no containing block, `heightIsAuto` asking whether the parent is
+  definite; translucent borders blended (the feed's dividers were
+  solid white); an empty bordered block collapsing through before it
+  was laid out (pages opening with an `hr` in a padded block sat 8 px
+  low); a field's placeholder placed by `text-align` and coloured by
+  `::placeholder` (the doubled "Search Reddit"); `::slotted()` after
+  flattening and a slot passed into a slot not slotted itself (every
+  gallery slide stacked); absolute boxes between `top` and `bottom`
+  (whole-card links 0 px tall); a single flex line clamped by the
+  container's max-height (the gallery 933 px of 540); a picture's
+  percentage height and max-height, positioned or not; `object-fit`;
+  flex and grid items' computed display blockified (the Join cluster
+  75 px off); empty lines zero-height in a flex item (21 px under every
+  post title); a grid stretch clamped by max-height and definite; the
+  `dvh` family of units; the root's `clientHeight` as the viewport's;
+  a flex column of auto height flexing into its min-height (the right
+  rail's footer at its bottom). Elements differing by more than 2 px
+  from Chrome, scripts on: 208 -> 163 at 1920×902, 212 -> 165 at
+  1280×800; structural causes 26 -> 17 and 26 -> 18; viewport pixels
+  differing 3.46% -> 2.52% and 5.06% -> 3.66%. Scripts off: 52 -> 45
+  and 55 -> 49 elements, 1.77% -> 0.84% and 2.81% -> 2.08% of pixels.
+  What is left is the Open entry of the same name.
 
 - ✅ **The page reads its own layout: real intersection and resize
   observers (2026-12-17).** The prelude's stand-ins told every target

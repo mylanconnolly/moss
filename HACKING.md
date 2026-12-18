@@ -1024,7 +1024,17 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   for ur/pnb/skr/ks), which halves the font noise. A fixture page under
   `boot/web/` is compared by seeding the webshot cache with it under its
   `http://www.moss.test:8080/` URL (FNV-1a of the URL names the `.body`
-  and `.meta`, as `webshot`'s `fetch` writes them). `--compare-only` redoes the report
+  and `.meta`, as `webshot`'s `fetch` writes them), or simply as a
+  `file://` URL: both engines read a file page from disk (a reftest
+  under `tools/testdata/web/reftests/` compares this way, and so does a
+  page saved from a browser). `--no-scripts` compares the served markup
+  (Chrome with script execution disabled, moss without
+  `WEBSHOT_SCRIPTS`); `--block PATTERN` (repeatable, `*` wildcards) has
+  Chrome refuse a host before anything else sees it — a page's beacons
+  can bypass the Fetch interception, so a host that must not be tried
+  at all is named here, and the NetLog summary proves it was not;
+  `--out DIR` writes somewhere other than `zig-out/webref` (keep a
+  private page's renderings out of the tree). `--compare-only` redoes the report
   from the last run. It cannot see paint (colour, `filter`, glyph
   coverage), hover, scrolling, or an animation mid-flight; a missing
   subresource is refused on both sides, never fetched — render the page
