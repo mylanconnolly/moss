@@ -9348,9 +9348,21 @@ fn rectOf(p: *Page, id: NodeId) ?[4]f64 {
     return f(p.host.ctx, id);
 }
 
+/// Whether `clientWidth`/`clientHeight` of `id` are the viewport's
+/// (CSSOM View §6.1): the root element's in a document not in quirks
+/// mode, the body's in one that is. Reddit sizes its sticky rail from
+/// the root's clientHeight / 100; it read the document's height, 1378
+/// px, or 60 px before the first layout.
+fn clientIsViewport(p: *const Page, id: NodeId) bool {
+    const parent = p.doc.get(id).parent orelse return false;
+    if (p.doc.quirks == .quirks) return p.doc.isHtml(id, "body") and p.doc.get(parent).parent == dom.document_id;
+    return parent == dom.document_id;
+}
+
 fn getClientWidth(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
+    if (clientIsViewport(p, id)) return Value.fromInt(@intCast(p.viewport_w));
     const r = rectOf(p, id) orelse return Value.fromInt(0);
     return Value.fromF64(@round(r[2]));
 }
@@ -9415,6 +9427,7 @@ fn elementScrollBy(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Va
 fn getClientHeight(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
+    if (clientIsViewport(p, id)) return Value.fromInt(@intCast(p.viewport_h));
     const r = rectOf(p, id) orelse return Value.fromInt(0);
     return Value.fromF64(@round(r[3]));
 }
@@ -12004,6 +12017,18 @@ test "script: the style object reads and writes the attribute, computed style an
     , tp.host.lines.items);
     // The last scroll asked was scrollIntoView's: the element's top.
     try std.testing.expectEqual(@as(f64, 188), tp.host.scrolled_to[1]);
+}
+
+test "script: the root's clientWidth and clientHeight are the viewport's, the body's in quirks mode" {
+    for ([_][]const u8{ "<!DOCTYPE html>", "" }, [_][]const u8{ "documentElement", "body" }) |doctype, who| {
+        var src: std.ArrayList(u8) = .empty;
+        defer src.deinit(std.testing.allocator);
+        try src.print(std.testing.allocator, "{s}<body><p>y</p><script>var e = document.{s}; console.log(e.clientWidth === innerWidth, e.clientHeight === innerHeight, innerHeight > 0);</script></body>", .{ doctype, who });
+        const tp = try TestPage.open(src.items);
+        defer tp.close();
+        tp.page.runScripts();
+        try std.testing.expectEqualStrings("log:true true true\n", tp.host.lines.items);
+    }
 }
 
 test "script: getComputedStyle reads a ::before and an ::after box" {
