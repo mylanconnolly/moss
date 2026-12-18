@@ -31,7 +31,10 @@ read it from disk, and what it asks for comes from the cache as above.
 WEBSHOT_SCRIPTS, Chrome with script execution disabled (custom
 elements stay undefined in both). --out puts the output somewhere
 other than zig-out/webref (a private page's renderings kept out of
-the tree).
+the tree). --block PATTERN (repeatable) has Chrome refuse matching URLs
+before anything else sees them: a host that must not be contacted even
+from inside the namespace (a page's beacons can bypass the Fetch
+interception; the NetLog summary below shows what still tried).
 
 --same-fonts runs Chrome with a fontconfig that knows only moss's own
 faces (IBM Plex Sans, IBM Plex Mono, Droid Sans Fallback, and the
@@ -311,6 +314,9 @@ def run_chrome(a, out, cache):
             # A frame or worker of its own: the same interception there.
             sid = p["sessionId"]
             c.send("Fetch.enable", {"patterns": [{"urlPattern": "*"}]}, sid)
+            if a.block:
+                c.send("Network.enable", {}, sid)
+                c.send("Network.setBlockedURLs", {"urls": a.block}, sid)
             c.send("Runtime.runIfWaitingForDebugger", {}, sid)
         elif m == "Page.loadEventFired":
             state["loaded"] = True
@@ -322,6 +328,13 @@ def run_chrome(a, out, cache):
         c.call("Fetch.enable", {"patterns": [{"urlPattern": "*"}]}, sid)
         c.call("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True}, sid)
         c.call("Page.enable", {}, sid)
+        if a.block:
+            # Refused in the renderer, before any interception: a beacon
+            # (`sendBeacon`, a keepalive fetch) is not always paused by
+            # the Fetch domain, and reached the socket pool (where the
+            # namespace stopped it) until these were blocked here.
+            c.call("Network.enable", {}, sid)
+            c.call("Network.setBlockedURLs", {"urls": a.block}, sid)
         c.call("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": False}, sid)
         c.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "dark" if a.dark else "light"}]}, sid)
         c.call("Network.setUserAgentOverride", {"userAgent": user_agent()}, sid)
@@ -861,6 +874,8 @@ def main():
     ap.add_argument("--same-fonts", action="store_true", help="Chrome sees only moss's faces")
     ap.add_argument("--no-scripts", action="store_true", help="scripts off in both: the served markup's layout")
     ap.add_argument("--out", help="output directory (default zig-out/webref/NAME)")
+    ap.add_argument("--block", action="append", default=[], metavar="PATTERN",
+                    help="URL pattern Chrome refuses outright, before the cache is asked (repeatable; * wildcards)")
     ap.add_argument("--settle", type=int, default=3000, help="ms to let timers run, after load and after the click")
     ap.add_argument("--tol", type=float, default=2.0, help="px a rect may differ by (2)")
     ap.add_argument("--top", type=int, default=25, help="causes listed (25)")
