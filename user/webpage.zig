@@ -411,12 +411,16 @@ fn scriptSwept(_: *anyopaque, id: dom.NodeId) void {
 /// what stayed live. A page that re-renders on a timer (the BBC's
 /// CSS-in-JS, React trees) holds only what it shows.
 var reclaim_at: usize = 8 << 20;
+/// The same for the bookkeeping heap, where a frame's documents and the
+/// ones a script makes live (they are swept too since 2026-12-18).
+var reclaim_meta_at: usize = 8 << 20;
 fn maybeReclaim() void {
-    if (!scripts_up or doc_heap.live < reclaim_at) return;
+    if (!scripts_up or (doc_heap.live < reclaim_at and js_meta.live < reclaim_meta_at)) return;
     const before = doc_heap.live;
     const nodes_before = if (page.doc) |d| d.nodes.len else 0;
     const freed = scripts.reclaim();
     reclaim_at = @max(8 << 20, doc_heap.live * 2);
+    reclaim_meta_at = @max(8 << 20, js_meta.live * 2);
     var line: [512]u8 = undefined;
     var rep: [256]u8 = undefined;
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: reclaimed {d} of {d} nodes: document {d} KB to {d} KB; script heap {d} KB, bookkeeping {s}", .{ freed, nodes_before, before / 1024, doc_heap.live / 1024, vm.heap.live_bytes / 1024, js_meta.report(&rep) }) catch "webpage: reclaimed");

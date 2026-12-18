@@ -1014,6 +1014,10 @@ const DocEntry = struct {
     /// `document.open()`'s state: what `write` gathers until `close`.
     open: bool = false,
     write_buf: std.ArrayList(u8) = .empty,
+    /// A document a script made and dropped: its arena went back
+    /// (`Page.releaseDocuments`); `doc` is the page's empty stand-in and
+    /// nothing names this entry any more.
+    released: bool = false,
 };
 
 const ImportEntry = struct { key: []const u8, value: []const u8 };
@@ -1072,6 +1076,11 @@ pub const Page = struct {
     reclaimed: usize = 0,
     /// The bitmap of a reclaim in progress (`markRoot` sets bits in it).
     reclaim_bits: ?[]u8 = null,
+    /// The document the reclaim in progress sweeps (`markRoot`'s).
+    reclaim_doc: ?*dom.Document = null,
+    /// Made documents given back whole (`releaseDocuments`).
+    released_docs: usize = 0,
+    made_since: u32 = 0,
     /// The page's own document's interface prototypes and constructors
     /// (`protosOf` picks the current document's table).
     protos: [interfaces.len]*Object = undefined,
@@ -1217,6 +1226,7 @@ pub const Page = struct {
         p.* = .{ .vm = vm, .doc = doc, .main_doc = doc, .a = a, .host = host };
         try p.docs.append(a, .{ .doc = doc, .arena = null, .is_html = true, .owner = null, .view = Value.undefined_, .url = "" });
         vm.host_data = p;
+        vm.host_ephemerons = madeEphemerons;
         vm.track_rejections = true;
         vm.embedder_roots = .{ .ctx = p, .trace = trace };
         vm.on_budget = budgetHook;
@@ -1284,6 +1294,7 @@ pub const Page = struct {
         p.vm.embedder_roots = null;
         p.vm.host_reactions = null;
         p.vm.host_data = null;
+        p.vm.host_ephemerons = null;
         p.vm.compile_scratch = null;
     }
 
@@ -1292,13 +1303,27 @@ pub const Page = struct {
         // A wrapper is a root while its node is in the page's tree (its
         // listeners and expandos live with the node); a detached node's
         // wrapper lives only as long as a script holds it, and its node
-        // with it (`reclaim`). Other documents' wrappers all stay.
+        // with it (`reclaim`). So in a frame's document, which lives with
+        // the element that holds it. In a document a script made, the
+        // wrappers of its tree live while any wrapper of it does
+        // (`madeEphemerons`): the document lives as long as the script
+        // can reach it. Until 2026-12-18 every wrapper of every other
+        // document was a root, so no made document ever went: WPT's
+        // Range-deleteContents kept 1,364 of them, 64 MB.
         var it = p.wrappers.iterator();
         while (it.next()) |e| {
             const k = e.key_ptr.*;
+            const di: u32 = @truncate(k >> 32);
+            const id: NodeId = @truncate(k);
             // A custom element's wrapper is its JavaScript object (its
             // fields, its shadow root's state): it lives with the node.
-            if ((k >> 32) != 0 or p.inMainTree(@truncate(k)) or p.isCustomNode(@truncate(k))) m.markCell(e.value_ptr.*.cell());
+            const rooted = if (di == 0)
+                p.inMainTree(id) or p.isCustomNode(id)
+            else if (di < p.docs.items.len and p.docs.items[di].owner != null)
+                p.inDocTree(di, id)
+            else
+                false;
+            if (rooted) m.markCell(e.value_ptr.*.cell());
         }
         for (p.protos) |o| m.markCell(o.cell());
         for (p.ctors) |o| m.markCell(o.cell());
@@ -1429,6 +1454,19 @@ pub const Page = struct {
     }
 
     fn newDocument(p: *Page, markup: ?[]const u8, is_html: bool, owner: ?struct { doc: u32, id: NodeId }, url_text: []const u8) Error!u32 {
+        // A script that makes documents in a loop (a test's fixture made
+        // afresh for each case) drops them as fast: every 32, a collection
+        // and the dropped ones given back, inside the task that made them
+        // (a reclaim between tasks came too late for a page that made
+        // 1,364 in one).
+        if (owner == null) {
+            p.made_since += 1;
+            if (p.made_since >= 32) {
+                p.made_since = 0;
+                p.vm.heap.collect();
+                p.releaseDocuments();
+            }
+        }
         const ar = try p.a.create(std.heap.ArenaAllocator);
         ar.* = std.heap.ArenaAllocator.init(p.a);
         errdefer {
@@ -2091,6 +2129,48 @@ pub const Page = struct {
     // ------------------------------------------------------ wrappers
 
     /// Whether the main document's node `id` is under its document node.
+    fn inDocTree(p: *const Page, di: u32, id: NodeId) bool {
+        const d = p.docs.items[di].doc;
+        if (id >= d.nodes.len or d.get(id).flags.freed) return false;
+        return d.isConnected(id);
+    }
+
+    /// A made document's tree lives while any wrapper of it is marked:
+    /// then every wrapper of a node in its tree is marked too (their
+    /// listeners and expandos are the document's).
+    fn madeEphemerons(vm: *Vm, m: *js.heap.Marker) bool {
+        const p: *Page = @ptrCast(@alignCast(vm.host_data orelse return false));
+        const n = p.docs.items.len;
+        if (n <= 1) return false;
+        var live = p.a.alloc(u8, n / 8 + 1) catch return false;
+        defer p.a.free(live);
+        @memset(live, 0);
+        var any = false;
+        var it = p.wrappers.iterator();
+        while (it.next()) |e| {
+            const di: usize = @intCast(e.key_ptr.* >> 32);
+            if (di == 0 or di >= n or p.docs.items[di].owner != null) continue;
+            if (e.value_ptr.*.header.marked) {
+                live[di / 8] |= @as(u8, 1) << @intCast(di % 8);
+                any = true;
+            }
+        }
+        if (!any) return false;
+        var changed = false;
+        it = p.wrappers.iterator();
+        while (it.next()) |e| {
+            const di: u32 = @truncate(e.key_ptr.* >> 32);
+            if (di == 0 or di >= n or p.docs.items[di].owner != null) continue;
+            if (live[di / 8] & (@as(u8, 1) << @intCast(di % 8)) == 0) continue;
+            const o = e.value_ptr.*;
+            if (o.header.marked) continue;
+            if (!p.inDocTree(di, @truncate(e.key_ptr.*))) continue;
+            m.markCell(o.cell());
+            changed = true;
+        }
+        return changed;
+    }
+
     fn inMainTree(p: *const Page, id: NodeId) bool {
         const d = p.main_doc;
         if (id >= d.nodes.len) return false;
@@ -2123,7 +2203,7 @@ pub const Page = struct {
     /// the reclaim in progress.
     pub fn markRoot(p: *Page, id: NodeId) void {
         const bits = p.reclaim_bits orelse return;
-        const d = p.main_doc;
+        const d = p.reclaim_doc orelse p.main_doc;
         if (id >= d.nodes.len or d.get(id).flags.freed) return;
         var top: NodeId = id;
         while (d.get(top).parent) |par| top = par;
@@ -2132,14 +2212,18 @@ pub const Page = struct {
         d.markTree(top, bits);
     }
 
-    /// Reclaim the main document's detached nodes: everything under the
+    /// Reclaim the detached nodes of every document of the page — its
+    /// own, its frames', the ones its scripts made: everything under a
     /// document node stays, everything a live DOM-backed object names
     /// (a wrapper, a style, a class list, a sheet, a traversal — with
     /// the whole detached tree it is in), the page's own references
-    /// (the current script, a pending form), an observer's target, and
-    /// whatever the host holds; the rest goes back (`dom.sweep`). A
-    /// collection runs first so a wrapper nothing holds is gone. Called
-    /// between tasks, never from a native.
+    /// (the current script, a pending form), an observer's target, a
+    /// frame's element, and whatever the host holds; the rest goes back
+    /// (`dom.sweep`). A collection runs first so a wrapper nothing holds
+    /// is gone. Called between tasks, never from a native. Until
+    /// 2026-12-18 only the page's own document was swept: a frame whose
+    /// script rebuilt its tree for every one of two hundred ranges (WPT's
+    /// Range-deleteContents) kept every copy, 64 MB of a 64 MB heap.
     pub fn reclaim(p: *Page) usize {
         if (p.cur != 0) return 0;
         p.vm.heap.collect();
@@ -2148,13 +2232,72 @@ pub const Page = struct {
         if (p.focused) |f| if (!p.inMainTree(f)) {
             p.focused = null;
         };
-        const d = p.main_doc;
+        var freed: usize = 0;
+        for (p.docs.items, 0..) |e, di| {
+            if (!e.released) freed += p.reclaimDoc(@intCast(di));
+        }
+        p.releaseDocuments();
+        return freed;
+    }
+
+    /// The documents a script made and no longer names go back whole:
+    /// a made document (`createHTMLDocument`, `DOMParser`, …: no frame
+    /// holds it, it has no realm) none of whose nodes, ranges or
+    /// traversals any live object stands for, with nothing of it waiting
+    /// to run. Its arena is freed; its index stays, released. WPT's
+    /// Range-deleteContents makes six for each of its ranges in two
+    /// frames, 1,364 in all, and kept every one: 64,029 KB of a 64 MB
+    /// heap (2026-12-18). A node adopted from one was copied, strings and
+    /// all (`adopt`), so nothing elsewhere points into it.
+    fn releaseDocuments(p: *Page) void {
+        const n = p.docs.items.len;
+        if (n <= 1) return;
+        const live = p.a.alloc(u8, n / 8 + 1) catch return;
+        defer p.a.free(live);
+        @memset(live, 0);
+        const mark = struct {
+            fn f(bits: []u8, di: usize) void {
+                if (di / 8 < bits.len) bits[di / 8] |= @as(u8, 1) << @intCast(di % 8);
+            }
+        }.f;
+        var w = p.vm.heap.walk();
+        while (w.next()) |c| {
+            if (c.kind != .object) continue;
+            const o = c.as(Object);
+            if (o.class != .dom) continue;
+            mark(live, o.internal(Slot).doc);
+        }
+        mark(live, p.cur);
+        if (p.current_script != null) mark(live, p.current_script_doc);
+        for (p.pending_scripts.items) |ps| mark(live, ps.doc);
+        for (p.pending_loads.items) |pl| mark(live, pl.doc);
+        for (p.observers.items) |ob| mark(live, ob.doc);
+        for (p.docs.items, 0..) |*e, di| {
+            if (di == 0 or e.released or e.owner != null or e.realm != null or e.open or e.view.isObject()) continue;
+            if (live[di / 8] & (@as(u8, 1) << @intCast(di % 8)) != 0) continue;
+            const ar = e.arena orelse continue;
+            ar.deinit();
+            p.a.destroy(ar);
+            e.write_buf.deinit(p.a);
+            e.write_buf = .empty;
+            e.arena = null;
+            e.doc = p.main_doc;
+            e.url = "";
+            e.released = true;
+            p.released_docs += 1;
+        }
+    }
+
+    fn reclaimDoc(p: *Page, di: u32) usize {
+        const d = p.docs.items[di].doc;
         const n = d.nodes.len;
         const bits = p.a.alloc(u8, n / 8 + 1) catch return 0;
         defer p.a.free(bits);
         @memset(bits, 0);
         p.reclaim_bits = bits;
+        p.reclaim_doc = d;
         defer p.reclaim_bits = null;
+        defer p.reclaim_doc = null;
         d.markTree(dom.document_id, bits);
         var w = p.vm.heap.walk();
         while (w.next()) |c| {
@@ -2162,26 +2305,31 @@ pub const Page = struct {
             const o = c.as(Object);
             if (o.class != .dom) continue;
             const s = o.internal(Slot);
-            if (s.doc != 0) continue;
+            if (s.doc != di) continue;
             switch (s.kind) {
                 slot_node, slot_tokens, slot_style, slot_sheet, slot_traversal => p.markRoot(s.id),
                 else => {},
             }
         }
-        if (p.current_script) |id| if (p.current_script_doc == 0) p.markRoot(id);
+        if (p.current_script) |id| if (p.current_script_doc == di) p.markRoot(id);
         // A script prepared and waiting for its turn runs even when it
         // was removed and nothing else holds it (HTML §4.12.1.1), and a
         // frame or picture waiting for its load hears it: their nodes
         // stay. Swept, the id went to the next node made, and the queue
         // skipped the script or ran another element (WPT
         // execution-timing/077, found under GC stress).
-        for (p.pending_scripts.items) |ps| if (ps.doc == 0) p.markRoot(ps.id);
-        for (p.pending_loads.items) |pl| if (pl.doc == 0) p.markRoot(pl.id);
-        for (p.observers.items) |ob| if (ob.doc == 0) p.markRoot(ob.target);
-        if (p.host.roots) |f| f(p.host.ctx, p);
-        const freed = d.sweep(bits, p.host.ctx, p.host.swept);
-        p.reclaimed = freed;
-        if (freed > 0) p.touchAt(.reclaim, dom.document_id, "");
+        for (p.pending_scripts.items) |ps| if (ps.doc == di) p.markRoot(ps.id);
+        for (p.pending_loads.items) |pl| if (pl.doc == di) p.markRoot(pl.id);
+        for (p.observers.items) |ob| if (ob.doc == di) p.markRoot(ob.target);
+        // The element that holds a frame's document.
+        for (p.docs.items) |e| if (e.owner) |ow| if (ow.doc == di) p.markRoot(ow.id);
+        // The host's references are to the page's own document.
+        if (di == 0) if (p.host.roots) |f| f(p.host.ctx, p);
+        const freed = d.sweep(bits, p.host.ctx, if (di == 0) p.host.swept else null);
+        if (di == 0) {
+            p.reclaimed = freed;
+            if (freed > 0) p.touchAt(.reclaim, dom.document_id, "");
+        }
         return freed;
     }
 

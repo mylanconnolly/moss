@@ -281,6 +281,11 @@ pub const Vm = struct {
     /// Test262's `$262` host object needs `createRealm`, `evalScript`:
     /// provided by the runner through this hook.
     host_data: ?*anyopaque = null,
+    /// The embedder's ephemerons, asked with the VM's own until nothing
+    /// more is marked: what a marked thing of the host's keeps alive (a
+    /// page's made document: its nodes' wrappers live while any one of
+    /// them does).
+    host_ephemerons: ?*const fn (vm: *Vm, m: *heap.Marker) bool = null,
     /// Called once when the execution budget runs out, before the
     /// RangeError, with the frames still standing: the embedder says
     /// where the script was.
@@ -640,6 +645,9 @@ pub const Vm = struct {
                 if (builtins.map.ephemerons(o, m)) changed = true;
             }
         }
+        if (vm.host_ephemerons) |f| if (f(vm, m)) {
+            changed = true;
+        };
         return changed;
     }
 

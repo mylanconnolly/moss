@@ -310,8 +310,19 @@ fn runOne(gpa: std.mem.Allocator, path_q: []const u8, stack_top: usize) !u8 {
     // The loop: tasks while any are due, the clock moved to the next
     // timer when none is; at most ten minutes of page time.
     var turns: usize = 0;
+    // Detached nodes go back as the page domain gives them back: when the
+    // document's heap or the bookkeeping heap (frames' and made documents
+    // live there) passes its mark, the next mark twice what stayed.
+    var doc_mark: usize = 8 << 20;
+    var meta_mark: usize = 8 << 20;
     while (!c.done and turns < 1_000_000) : (turns += 1) {
-        if (stress) _ = c.page.reclaim();
+        if (stress) {
+            _ = c.page.reclaim();
+        } else if (c.doc_heap.live >= doc_mark or c.meta_heap.live >= meta_mark) {
+            _ = c.page.reclaim();
+            doc_mark = @max(8 << 20, c.doc_heap.live * 2);
+            meta_mark = @max(8 << 20, c.meta_heap.live * 2);
+        }
         const due = c.page.nextDue() orelse break;
         if (due > c.now) c.now = due;
         if (c.now > 600_000) break;

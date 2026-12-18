@@ -24303,7 +24303,51 @@ back, the store says eight let-go lines where it had said 368.
 Inline `svg`s and backgrounds still bypass the store in `webshot`, as
 backgrounds do in the page (their tile size is the paint's to work out).
 
-## Distribution: the fabric
+### A document a script drops goes (as built, 2026-12-18)
+
+WPT's `dom/ranges/Range-deleteContents.html` held 64,029 KB of the host
+runner's 64 MB bookkeeping heap on the unchanged engine, and with either
+compile cut of "A compile's memory" it ran out. What held it: 1,364
+documents. The test copies a reference tree into two frames for each of
+its ranges and calls `setupRangeTests`, which makes six documents
+(`createHTMLDocument`, `createDocument`, a `DOMParser`'s) for its fixture
+— in one task, the frame's `onload`. Each made document lives in an
+arena of its own in the bookkeeping heap, and none ever went: the page's
+tracer made every wrapper of every document but its own a root, so a
+dropped document's nodes kept their wrappers and the wrappers kept the
+document; and `Page.reclaim` swept only the page's own document.
+
+*As built.* A wrapper of a frame's document is a root while its node is
+in that document's tree (as the page's own: a frame lives with the
+element that holds it). A made document's wrappers are roots of nothing:
+through the VM's new `host_ephemerons` hook, at the collector's fixpoint,
+once any wrapper of a made document is marked, every wrapper of a node
+in its tree is marked too (`madeEphemerons`) — the document lives exactly
+as long as a script can reach any part of it. `releaseDocuments` gives
+back the arena of every made document no live object stands for (no
+frame holds it, no realm, nothing of it pending, no `defaultView`
+object); its index stays, `released`. It runs after the collection every
+32 documents a script makes (inside the task: a reclaim between tasks
+came too late for a page that made 1,364 in one) and in `reclaim`, which
+now sweeps the detached nodes of every document, not only the page's
+own. A node adopted from a made document was already copied, strings and
+all, so nothing points into a released arena. The page domain reclaims
+when the bookkeeping heap passes its mark as well as the document heap,
+and the WPT runner now reclaims as the page does (it reclaimed only
+under GC stress).
+
+On the page: 1,418 of 1,504 documents released, the heap 64,029 KB ->
+22,082 KB at the end. `dom/ranges` passes 33,519 subtests where it
+passed 30,171 (the floor is raised): its other files had been running
+out of the same heap.
+
+*Lessons.*
+- A heap at 97.7% on one test is a leak until shown otherwise; the
+  change that tipped it was a messenger.
+- "Every other document's wrappers stay" was safe when the only other
+  documents were frames. A document a script makes needs the same
+  lifetime as any object the script makes.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on
