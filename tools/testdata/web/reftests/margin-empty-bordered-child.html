@@ -1,0 +1,8 @@
+<!DOCTYPE html><html><head><title>margin-empty-bordered-child</title>
+<!-- An empty block with a border does not collapse through (CSS 2.1
+     §8.3.1), and its parent's padding keeps its margin inside: nothing
+     moves the parent or the body down. -->
+<style>body{margin:0}</style></head><body>
+<div style='padding:4px;background:#0f0'><hr style='margin:8px 0;border:1px solid #00f'></div>
+<div style='padding:4px;background:#0f0'><div style='margin:8px 0;border-top:2px solid #00f'></div></div>
+</body></html>

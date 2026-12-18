@@ -1241,7 +1241,18 @@ fn collapsesThrough(l: *const Layout, id: BoxId) bool {
     // A picture or a control has a height of its own (a picture that has
     // not arrived and has no size yet is 0 tall, and still not empty).
     if (isReplacedBox(l, b)) return false;
-    if (b.border[0] != 0 or b.padding[0] != 0 or b.border[2] != 0 or b.padding[2] != 0) return false;
+    // From the style: a box asked before it is laid out (a parent's
+    // `collapsedTop` looking through its first child) has no used
+    // borders or padding yet. An empty bordered `hr` in a padded block
+    // read as empty, and its margin pushed the whole page down
+    // (2026-12-17).
+    for ([2]usize{ 0, 2 }) |i| {
+        if (b.style.borderWidth(i) != 0) return false;
+        switch (b.style.padding[i]) {
+            .px, .percent => |v| if (v != 0) return false,
+            .calc => |m| if (m.px != 0 or m.pct != 0) return false,
+        }
+    }
     if (!heightIsAuto(l, b) or resolveLP(b.style.min_height, 0) > 0) return false;
     if (isBfcRoot(b)) return false;
     if (hasInlineContent(l, id)) return !hasVisibleInline(l, id);
