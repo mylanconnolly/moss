@@ -2569,10 +2569,49 @@ not fix, each verified by reading:
   scroll's first relayout: …` — pictures arriving and the `:hover`
   restyle are the candidates; both now paint by damage but still lay
   out whole), and the scroll steps' cost with Reddit's pictures drawn
-  (the host may not fetch them). The load's script time outside forced
-  layouts (1.9 s and 0.9 s on the board) was not profiled: `perf` is
-  not open to this host's user (`perf_event_paranoid` 2), and the
-  bindings' hot spots wait for a profile.
+  (the host may not fetch them). ~~The load's script time outside forced
+  layouts (1.9 s and 0.9 s on the board) was not profiled~~ (2026-12-18:
+  the engine profiles itself — the next entry, and DESIGN, "The
+  engine's profiler, its benchmarks, and the round they paid for").
+- **Script speed after the profiler (2026-12-18; DESIGN, "The engine's
+  profiler, its benchmarks, and the round they paid for").** The heavy
+  load's script time on the host, by the profiler's exact categories
+  after this round, ranked by what it pays (shares of the sampled time):
+  1. *Parsing* — the script compiles (10%) and the lazy
+     compiles' second parse (18%, its parse 9%): about 25 MB/s on the host for
+     a parse that builds a tree it mostly drops. Next: a native-code
+     profile of the parser (a SIGPROF sampler in the host tools; there is
+     no `perf`), then the lexer's per-token costs; a preparse cache of
+     the inner functions' summaries, so a body compiled on call does not
+     parse its own inner functions again (each nesting level is parsed
+     once more today).
+  2. *Interpreting* (25%), spread over the bundles' functions;
+     no single function is over 3%. Superinstructions for the commonest
+     pairs, and a call sequence that copies fewer words, are the
+     interpreter's levers.
+  3. *The collector's mark* (6%, 14 collections of ~6 ms with 17 MB
+     live). The generational nursery the heap was designed for is the
+     lever; the trigger is right now (cells, not bookkeeping churn).
+  4. *Property reads that still miss*: reads of dictionary receivers
+     (132,000: big objects, the window) and of absent properties
+     (69,000). A dictionary receiver can be cached on `dict_epoch` as the
+     global is; an absent read needs a negative entry valid on
+     `proto_epoch`.
+  5. *Forced layouts from getters* (`getBoundingClientRect`, computed
+     style reads): style and layout's, not the engine's.
+  The board's log now says this per script (`profile: …` lines); read
+  them before choosing. Residual risk noted: the read caches hold
+  untraced shape and holder pointers; shared shapes are immortal
+  (`root_shapes` keeps every transition tree) so a receiver shape never
+  dies under a cache, but that immortality is itself a leak the nursery
+  round should revisit (with weak transition trees, caches must be
+  cleared when a shape dies, as the megamorphic cache already is).
+  *A baseline JIT*, recorded as an option only: the decision row
+  "JavaScript" says no machine code in a page domain, ever, and a JIT
+  tier only as a kernel capability off by default and never granted to
+  a page. Nothing measured here asks for one: the largest share is
+  parsing, which a JIT does not touch, and the interpreter's own time is
+  a quarter of the load.
 - **Style and layout that cost what changed: what is left (2026-12-18;
   DESIGN of that name).** Ranked by what the board pays.
   1. ~~*The incremental layout*~~ (built 2026-12-18: DESIGN, "Layout

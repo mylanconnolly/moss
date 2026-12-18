@@ -25595,6 +25595,238 @@ heavy page: flat).
 - Caches that are rebuilt every frame and a document that lives for the
   page do not share a free-list heap: the caches' holes are where the
   document's next block could not go.
+### The engine's profiler, its benchmarks, and the round they paid for (as built, 2026-12-18)
+
+On the board a heavy site's scripts were most of a load (a 345 KB
+bundle 1.2 s, a 1.35 MB one 2.3 s of pure script), and nobody knew
+where the time went: there is no `perf` on the host's account
+(`perf_event_paranoid` 2) and none in a page domain. This round built
+the instrument first, then benchmarks to hold changes to, then fixed
+what the instrument showed, biggest first.
+
+**The profiler (`lib/js/profile.zig`).** Two instruments under one
+report. *What the engine does natively is timed exactly*: a category —
+one of the engine's own (`property get (cache miss)`, `string concat`,
+`string from UTF-8`, `number to string`, `shape created`, `array
+growth`, `getter call`, `closure creation`, `arguments object`, `throw`,
+`proxy get`, `name lookup (with, eval)`, `compile`, `lazy compile` and
+its phases, `microtasks`, `await`, `regexp exec`, the collector's `gc
+mark: roots / native stack / trace / weak` and `gc sweep`) or a native
+function by its own `name` (`querySelector`, `get innerHTML`, `map`;
+the native call path enters it, so every DOM binding and built-in is a
+category with no per-binding code) — is entered and left by an
+RAII-style guard (`const g = profile.enter(vm.heap.prof, "…", long);
+defer g.leave();`) that reads the embedder's clock at both edges and
+credits the category its time less its callees' (nested categories, and
+JavaScript a native called back into, which pushes a marker). A guard
+records the depth it entered at, so an error that skips an inner leave
+cannot unbalance the stack. *JavaScript functions are sampled*: a page
+domain has no timer to interrupt it and gets no new kernel feature for
+one, so the interpreter polls at its backward jumps and calls, a
+countdown that reads the clock about sixteen times a period (it doubles
+when a read came under a sixteenth of a period after the last and halves
+over an eighth). Once a period has passed, a sample weighted by the
+time since the last records the JavaScript stack — every function once
+for its total, the innermost eight as a stack row — and splits its
+weight: the categories' self time that ended since the last sample is
+the top function's *native* time, the rest its *self* (interpreting)
+time. Functions are keyed by script and span and named with copies, so a
+profile holds nothing of the engine's memory.
+
+*How to read it.* `JS_PROFILE=1 zig build js -- FILES` (period
+`JS_PROFILE_US`, 100), `WEBSHOT_PROFILE=1` (each script whose compile
+and run took `WEBSHOT_PROFILE_MS` or more, 20, as a window, then the
+whole load), `JSBENCH_PROFILE=1`. The first line is the time sampled
+and how much of it was interpreting. "Top functions by self time":
+`self` is interpreting the function, `native` the natives and engine
+work it called directly, `total` the time it was anywhere on the stack;
+each row names `function @ script+offset` (the script's last path
+segment; the offset of the function's source). "Native categories by
+self time": `incl` adds what the category called that was not
+JavaScript, `x` the entries; then the same by count (a cheap category
+entered a million times is a cost the self column hides). "Hottest
+stacks", innermost first. "Inline caches": misses by kind, and with
+`*_PROFILE_ICS=1` the hit rate of the runs (that mode sends every
+instruction through the dispatch loop's top, as the trace does, and
+costs the interpreter a third of its speed while on). "Property reads
+that missed, by why": `filled` (cold, or a fifth shape), `dictionary`
+(a receiver of its own layout), `accessor`, `primitive`, `absent`,
+`exotic`, `megamorphic` (answered by the VM's megamorphic cache). "Collector":
+collections, pauses and phases, the longest, bytes allocated between and
+live after, and what asked for each (`cells`, `bookkeeping`, `room`,
+`other`). The page domain profiles every load at a sample a millisecond
+and, after each script that took 50 ms or more, logs two short lines —
+`profile: MS ms; js NAME@SCRIPT+OFF PCT%, …` (the five functions with
+the most self time; names clipped to 14 characters, scripts to 10) and
+`profile: native CATEGORY PCT%, …; gc Nx MS ms` (the five categories) —
+which is what the board's serial log will show (greppable as
+`profile:`, about 150 bytes each, whole percents of the script's window).
+
+*Cost.* Off, every poll and guard is one load of `Heap.prof` and a
+predictable branch. Two first drafts cost more and were changed: a
+second instance of the dispatch loop for counting the caches (6% on a
+polymorphic site through code layout alone; the slow dispatch counts
+instead) and guards inside the cache-miss path and the native call
+(now two instances of each, the profiled one chosen once). A/B against
+main over the micro-benchmarks: within the host's noise (1-4% on the
+most interpreter-bound, alternating runs). On: two clock reads a
+category and a hash probe a native call — about 6% on a native-heavy
+script, ~10% on the heavy load at a 100 us period.
+
+*What the first version got wrong.* It sampled at category edges too,
+and edges are not chosen by the clock: a category entered and left
+often caught samples by its count, not its time. "String from UTF-8"
+(381,000 conversions on the heavy load) read 256 ms one run and 32 the
+next, interning 310 ms (it was 21), RegExp exec's wrapper 117 ms of
+nothing; a forced clock read at a long category's entry credited the
+wait before it to the native around it. Timing the edges costs a counter
+read each (no system call on either port) and has no such bias; only
+JavaScript, whose polls are dense and state-blind, is sampled.
+
+**The benchmarks.** `bench/js/` holds twenty-one micro-benchmarks of
+the engine's basics, each a self-contained file that times its loop with
+`performance.now()` after a warm-up, throws when its result is wrong
+(each checked against another engine) and prints one line,
+`bench: script NAME MS ms`, sized to 100-300 ms on the host (0.5-2 s on
+a Pi), and each fits the script runner domain's heaps (8 MB of cells,
+12 of bookkeeping). `bench/js/manifest.txt` lists them (name, file,
+needs a page); the three that need a page live in `bench/js/page/`,
+which the boot archive does not carry. The machine's `bench script
+[NAME…]` runs every `bench/js/*.js` the archive carries, each in a
+script domain of its own, and says the line the program printed (its
+own measurement after the warm-up, not the spawn and the compile); the
+`gfx` drill runs `bench script prop-mono`, one program, since the
+whole suite is a minute under TCG. `zig build jsbench [-- NAME…]` runs each in a fresh engine over the
+page's heap sizes, ReleaseSafe as the page domain is built, the best of
+`JSBENCH_RUNS`; `JSBENCH_SAVE`/`JSBENCH_BASE` write and compare.
+`zig build todomvc-bench` is the TodoMVC corpus's timing mode: each
+app's whole scripted session (two loads, typing, toggles, the filters,
+an edit, deletes) run `TODOMVC_TIMES` times without the layout check,
+`bench: web todomvc-APP MS ms`. The script runner domain (`jsrun`)
+gained `performance.now()` from the cycle counter for the board.
+
+*Measuring on a shared host.* This machine runs other agents' builds:
+the load average went from 5 to 25 within an hour, and a run's wall time
+moved ±10-30% with it. Every number below is an A/B: main's tree and
+this one alternated, the best of several runs each (`ab.sh`-style); the
+heavy load's is also read as the process's user CPU, which is steadier.
+
+**What the profile showed, and what was done (in order of the
+commits).** The heavy load is Reddit's cached front page through
+`webshot`, every fetch blocked, at the page's heap sizes (48 MB of
+cells, 96 of bookkeeping).
+
+- *Hash tables had no fingerprints.* The string hash is 32-bit FNV and
+  three tables (atoms, the shapes' property tables, Map/Set string keys)
+  handed it zero-extended to maps that take each entry's fingerprint from
+  the top seven of 64 bits: every probe compared keys. `string.widen`
+  multiplies by an odd constant. Map-set -9%.
+- *A packed script's lines and blocks.* An Error's `stack` asked
+  `lineCol`, which streamed every block of a packed (LZ4) source from the
+  start: 25 reads of `stack` took 63-71 ms on the 1.6 MB bundle. The
+  packer records each block's line feeds and line start; `lineCol`
+  unpacks one block. A lazy compile unpacked one to three blocks each
+  time (3,192 compiles, 62 ms); a packed source keeps the last four
+  (`viewCached`, 64 KB per source that compiles lazily): 33 ms.
+- *ASCII crosses as a copy.* `fromUtf8` decoded twice per byte, `toUtf8`
+  encoded per unit: 381,000 conversions 90 ms -> 27; string-build -19%,
+  string-ops -13%, json -10%.
+- *customElements.define costs its candidates.* 219 defines walked the
+  whole document each, asking of every element which definition it had
+  (a linear search). Definitions are indexed by name, and a define
+  looks at the candidates — unclaimed elements with a hyphen or an `is`
+  — gathered once per tree epoch: 60 ms -> 10.
+- *The rooting bug (TodoMVC Svelte under stress).* Below.
+- *The collector counts bookkeeping kept, not churned.* 24 of 29
+  collections were asked for by the bookkeeping stride, which counted
+  every byte allocated and none given back — compiles' scratch chunks
+  churned it. The count is net now: 14 collections, all asked for by
+  the cells; paused 202 -> 100 ms (13.4% -> 7.3% of the load).
+- *Read caches.* A prototype-chain entry was stale after a prototype
+  between the receiver and the holder gained the key (a correctness bug:
+  `B.prototype.f = …` did not shadow a cached `A.prototype.f`); holder
+  entries carry `proto_epoch` now. A site holds four shapes, then a
+  1,024-entry megamorphic cache by (shape, name) answers in the slow
+  path (emptied at every collection: it names cells it does not keep).
+  A dictionary may be a holder (Array.prototype, String's and the DOM's
+  interfaces are dictionaries: every `a.push` missed); strings' methods
+  are cached; `a.length` is read in the instruction; global reads and
+  writes are cached on the dictionary global (valid while the new
+  `Objects.dict_epoch`, bumped by deletions and attribute changes, holds)
+  and on the lexical record's entries. prop-poly -38%, prop-mega -25%,
+  globals -28%, array-basics -19%.
+- *apply's dense path.* `CreateListFromArrayLike` read a hole-free array
+  element by element through [[Get]]; it copies the elements now.
+
+**The rooting bug.** On main, TodoMVC's Svelte app, only with the
+collector at every safe point, left a todo out of the `editing` class
+after a double-click. Svelte 5 delegates events: it keeps each element's
+handlers in an object under a symbol on the element, set while the
+element is in a clone of a template's content, and one listener on the
+root walks `composedPath()` and the parents reading it. The cause was
+the wrappers' lifetime, not a value held by Zig: a wrapper was a root
+while its node was in the page's tree, and otherwise lived only while a
+script held that very wrapper. Svelte holds the clone (a fragment) and
+lets go of the elements inside once their handlers are set; a
+collection between freed the elements' wrappers, the map entries went
+with them, and the inserted nodes got fresh wrappers without the
+handler object. Any expando, listener or identity (a Map keyed by an
+element) on a node a script builds detached and reaches again through
+its tree was at risk on a real page under memory pressure. A detached
+tree now lives as a unit: `trace` lists the wrappers it did not root,
+and an ephemeron pass marks every wrapper of a tree (to its root,
+through shadow roots to their hosts) once any wrapper of it is marked,
+to the fixpoint. `reclaim` already kept the whole detached tree of a
+node a live object names; nodes and wrappers now agree.
+
+*Tried and not taken.* The instruction fetch without its bounds check
+(`insns.ptr[pc]` under `@setRuntimeSafety(false)`): within noise, as
+the bench row found in September — ReleaseSafe is not bounds-check bound
+here. The dispatch is threaded on x86_64 (180 indirect jumps in the
+loop), as on aarch64.
+
+**Where it stands** (host, A/B against main at 918c1cd, alternating
+runs, the best of each). *The heavy load*: script time outside forced
+layouts ~1,021 ms -> ~776 ms (-24%; three rounds each, 1,017-1,026
+against 752-797), the process's user CPU 1.50 s -> 1.26 s. Its profile
+now (1,178 ms sampled with the profiler on): compiles 118 ms (10%), lazy
+compiles 211 ms (18%, of which the second parse 108), interpreting 292
+ms (25%), the collector 72 ms (6%, 14 collections), forced layouts read
+through getters ~175 ms (15%: style and layout's). *TodoMVC*
+(`todomvc-bench`): all eleven 1,618 -> 1,466 ms (-9%; Angular 299 ->
+252, jQuery 240 -> 218, React 191 -> 173, Vue 159 -> 141, Backbone 189
+-> 171, Svelte 106 -> 95, Lit 94 -> 86, ES5 83 -> 74, ES6 78 -> 74,
+web-components 89 -> 83, Preact 89 -> 84). *The micro-benchmarks*
+(ms, main -> now): prop-mono 217 -> 245, prop-poly 192 -> 114, prop-mega
+221 -> 148, method-calls 151 -> 163, closures 108 -> 112, globals 222
+-> 161, array-basics 76 -> 66, for-of 66 -> 69, array-hof 234 -> 241,
+string-build 115 -> 97, string-ops 181 -> 169, object-spread 194 ->
+193, destructuring 235 -> 238, class-private 172 -> 181, try-catch 148
+-> 141, map-set 148 -> 142, json 183 -> 167, regexp 193 -> 181,
+dom-build 182 -> 176, dom-query 218 -> 216, dom-events 276 -> 131;
+geometric mean 0.90. prop-mono and method-calls, monomorphic and
+call-bound, read 5-13% slower in most rounds and the same in some; no
+change of this round's touches their paths but the dispatch loop's
+size (a smaller read case, out-of-line polymorphic entries, a branch
+hint and the megamorphic table out of the VM were each tried and none
+moved it), so it is recorded as the loop's layout, for the next
+interpreter round. *Memory*: the cell heap's live bytes after the load
+are unchanged (13.7 MB); the bookkeeping heap holds 1 MB more (20.5 ->
+21.5 MB live: the read caches' extra entries and the packed sources'
+block caches); a compile's peaks (`JS_MEM` over the three largest
+bundles) are unchanged to the KB. *The page image*: x86_64 5,531,568
+bytes against the stage's 5,767,168, aarch64 4,847,424.
+
+*Lessons.* (1) An in-band sampler must not sample at the edges it
+counts: edges are chosen by the program, not the clock, and the profile
+then measures counts as time — time the edges exactly instead. (2) A
+`u32` hash handed to a `u64` map loses the map's fingerprint; widen it.
+(3) A wrapper's lifetime is its node's reachability — the tree's, not
+the single wrapper's — or a framework's detached build loses its
+expandos. (4) An inline cache keyed on the receiver's shape alone is
+stale the moment a prototype between gains the key; carry an epoch.
+(5) On a host shared with builds, only interleaved A/B runs (and CPU
+time) say anything below 15%.
 
 ## Distribution: the fabric
 
