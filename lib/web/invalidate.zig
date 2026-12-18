@@ -1199,3 +1199,267 @@ test "invalidate: the reftests changed a dozen ways restyle and lay out as from 
     std.debug.print("invalidate: {d} restyles over the reftests compared with cascades from scratch ({d} layouts kept, each compared box for box)\n", .{ compared, kept });
     try std.testing.expect(compared > 100);
 }
+
+/// Pictures a test hands the layout, their sizes set as it goes (a
+/// picture "arriving").
+const SweepImages = struct {
+    sizes: std.AutoHashMapUnmanaged(NodeId, [2]u32) = .empty,
+    const pixel = [4]u8{ 0, 0, 0, 255 };
+    fn get(ctx: *anyopaque, node: NodeId) ?@import("layout.zig").Bitmap {
+        const self: *SweepImages = @ptrCast(@alignCast(ctx));
+        const s = self.sizes.get(node) orelse return null;
+        return .{ .w = s[0], .h = s[1], .rgba = &pixel, .size = .{ @floatFromInt(s[0]), @floatFromInt(s[1]) } };
+    }
+    const vtable: @import("layout.zig").Images.VTable = .{ .get = get };
+    fn images(self: *SweepImages) @import("layout.zig").Images {
+        return .{ .ctx = @ptrCast(self), .vtable = &vtable };
+    }
+};
+
+/// The declarations the sweep's `style` changes set: what moves boxes.
+const sweep_styles = [_][]const u8{
+    "padding: 7px",                                  "padding-left: 20%",               "margin-top: 13px",                   "margin: 0 auto; width: 60%",
+    "width: 120px",                                  "height: 40px",                    "height: 50%",                        "min-height: 30px",
+    "display: none",                                 "display: inline-block",           "display: block",                     "display: inline",
+    "display: flex",                                 "display: flex; flex-direction: column", "display: grid; grid-template-columns: 1fr 2fr", "display: table",
+    "float: left; width: 50px; height: 20px",        "float: right; width: 30%",        "clear: both",                        "position: absolute; top: 5px; left: 7px",
+    "position: absolute; right: 0; bottom: 0; width: 40px", "position: relative; top: 3px; left: -2px", "position: fixed; top: 0; left: 0; right: 0", "position: sticky; top: 0",
+    "font-size: 22px",                               "line-height: 30px",               "white-space: nowrap",                "text-align: center",
+    "flex-grow: 1",                                  "flex: 0 0 80px",                  "overflow: hidden",                   "border: 3px solid",
+    "box-sizing: border-box; width: 100px; padding: 10px", "columns: 2",                "text-transform: uppercase",          "direction: rtl",
+    "transform: translate(4px, 6px)",                "color: red",                      "visibility: hidden",                 "list-style-position: inside",
+};
+
+/// What the sweep inserts: blocks, inlines, floats, absolutes, flex and
+/// grid items, table rows and cells, list items, pictures.
+const sweep_inserts = [_][]const u8{
+    "div",  "span",  "p", "float", "abs", "flexitem", "tr", "td", "li", "img", "inlineblock", "text",
+};
+
+// Every reftest page changed forty ways — a class toggled, a `style`
+// that moves boxes set on a leaf, a node mid-tree or one near the root,
+// text edited, blocks, inlines, floats, absolutes, flex and grid items,
+// table rows and cells inserted or removed, a picture's size arriving,
+// the viewport resized, the root's font size — each restyled from the
+// last styles (sometimes a cascade from scratch, every pointer new) and
+// laid out from the layout before (`layout.layoutDocumentFrom`), then
+// compared box for box with a layout from scratch. Seeded by the file's
+// name: a failure names the page, the round and the change, and
+// reproduces.
+test "invalidate: incremental layout over the reftests changed forty ways matches layout from scratch" {
+    const layout = @import("layout.zig");
+    const io = std.testing.io;
+    var dir = std.Io.Dir.cwd().openDir(io, "tools/testdata/web/reftests", .{ .iterate = true }) catch return error.SkipZigTest;
+    defer dir.close(io);
+    var names_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer names_arena.deinit();
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".html")) continue;
+        try names.append(names_arena.allocator(), try names_arena.allocator().dupe(u8, entry.name));
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn f(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.f);
+    var fixed: layout.FixedFonts = .{};
+    var totals: struct { compared: usize = 0, reused: usize = 0, reused_boxes: usize = 0, boxes: usize = 0, widths: usize = 0 } = .{};
+    const only = std.testing.environ.getPosix("INC_ONLY");
+    for (names.items) |name| {
+        if (only) |o| if (std.mem.indexOf(u8, name, o) == null) continue;
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try dir.readFileAlloc(io, name, a, .limited(1 << 20));
+        var f = try Fixture.init(a, src);
+        var imgs: SweepImages = .{};
+        var vw: f64 = 320;
+        var l = try layout.layoutDocumentWith(a, f.doc, &f.old, fixed.fonts(), imgs.images(), vw, 240);
+        var prng = std.Random.DefaultPrng.init(std.hash.Wyhash.hash(7, name));
+        const rnd = prng.random();
+        var els: std.ArrayList(NodeId) = .empty;
+        var texts: std.ArrayList(NodeId) = .empty;
+        var classes: std.ArrayList([]const u8) = .empty;
+        var kit = f.deps.keys.keyIterator();
+        while (kit.next()) |k| if (k.*[0] == '.') try classes.append(a, k.*[1..]);
+        var round: usize = 0;
+        while (round < 40) : (round += 1) {
+            els.clearRetainingCapacity();
+            texts.clearRetainingCapacity();
+            var w = f.doc.walk(dom.document_id);
+            while (w.next()) |id| {
+                const nd = f.doc.get(id);
+                if (nd.kind == .text and nd.parent != null and !f.doc.isHtml(nd.parent.?, "style")) try texts.append(a, id);
+                if (nd.kind == .element and !f.doc.isHtml(id, "html") and !f.doc.isHtml(id, "head") and !f.doc.isHtml(id, "style") and !f.doc.isHtml(id, "body") and !f.doc.isHtml(id, "title") and !f.doc.isHtml(id, "meta")) try els.append(a, id);
+            }
+            if (els.items.len == 0) break;
+            // Leaves, mid-tree and near the root alike: an element by the
+            // depth band the round asks for.
+            const e = blk: {
+                const band = round % 3;
+                var tries: usize = 0;
+                while (tries < 8) : (tries += 1) {
+                    const cand = els.items[rnd.uintLessThan(usize, els.items.len)];
+                    var depth: usize = 0;
+                    var p = f.doc.get(cand).parent;
+                    while (p) |pid| : (p = f.doc.get(pid).parent) depth += 1;
+                    const leaf = f.doc.get(cand).first_child == null or f.doc.childCount(cand) == 1;
+                    if ((band == 0 and leaf) or (band == 1 and depth >= 4 and !leaf) or (band == 2 and depth <= 3)) break :blk cand;
+                }
+                break :blk els.items[rnd.uintLessThan(usize, els.items.len)];
+            };
+            var desc: [160]u8 = undefined;
+            var what: []const u8 = "";
+            var changes: [2]Change = undefined;
+            var nchanges: usize = 1;
+            var whole = false;
+            const kind = rnd.uintLessThan(usize, 12);
+            switch (kind) {
+                0 => {
+                    const cls = if (classes.items.len > 0) classes.items[rnd.uintLessThan(usize, classes.items.len)] else "x";
+                    const cur = f.doc.getAttr(e, "class") orelse "";
+                    const next = if (hasToken(cur, cls)) "" else try std.fmt.allocPrint(a, "{s} {s}", .{ cur, cls });
+                    changes[0] = try attrChange(f.doc, e, "class", next);
+                    what = std.fmt.bufPrint(&desc, "class \"{s}\" on node {d} ({s})", .{ next, e, f.doc.get(e).name }) catch "class";
+                },
+                1, 2, 3 => {
+                    const decl = sweep_styles[rnd.uintLessThan(usize, sweep_styles.len)];
+                    changes[0] = try attrChange(f.doc, e, "style", decl);
+                    what = std.fmt.bufPrint(&desc, "style \"{s}\" on node {d} ({s})", .{ decl, e, f.doc.get(e).name }) catch "style";
+                },
+                4 => {
+                    if (texts.items.len == 0) continue;
+                    const t = texts.items[rnd.uintLessThan(usize, texts.items.len)];
+                    const words = [_][]const u8{ "x", "a longer run of words that wraps at a narrow width", "", "  spaced  out  ", "UPPER lower" };
+                    const nt = f.doc.node(t);
+                    nt.text.clearRetainingCapacity();
+                    try nt.text.appendSlice(f.doc.a, words[rnd.uintLessThan(usize, words.len)]);
+                    changes[0] = .{ .kind = .text, .node = t };
+                    changes[0].name_len = 0;
+                    what = std.fmt.bufPrint(&desc, "text of node {d} set to \"{s}\"", .{ t, nt.text.items }) catch "text";
+                },
+                5 => {
+                    const parent = f.doc.get(e).parent orelse continue;
+                    const next = f.doc.get(e).next;
+                    f.doc.detach(e);
+                    changes[0] = .{ .kind = .removed, .node = parent, .child = e, .next = next orelse 0, .next_known = true };
+                    what = std.fmt.bufPrint(&desc, "node {d} ({s}) removed", .{ e, f.doc.get(e).name }) catch "removed";
+                },
+                6, 7 => {
+                    const ins = sweep_inserts[rnd.uintLessThan(usize, sweep_inserts.len)];
+                    const tag: []const u8 = if (std.mem.eql(u8, ins, "float") or std.mem.eql(u8, ins, "abs") or std.mem.eql(u8, ins, "flexitem") or std.mem.eql(u8, ins, "inlineblock")) "div" else if (std.mem.eql(u8, ins, "text")) "span" else ins;
+                    const d = try f.doc.createElement(.html, tag);
+                    if (std.mem.eql(u8, ins, "float")) try f.doc.setAttr(d, "style", "float: left; width: 40px; height: 15px");
+                    if (std.mem.eql(u8, ins, "abs")) try f.doc.setAttr(d, "style", "position: absolute; top: 2px; left: 3px; width: 20px");
+                    if (std.mem.eql(u8, ins, "flexitem")) try f.doc.setAttr(d, "style", "flex: 1 1 30px");
+                    if (std.mem.eql(u8, ins, "inlineblock")) try f.doc.setAttr(d, "style", "display: inline-block; width: 25px");
+                    if (std.mem.eql(u8, ins, "img")) {
+                        try f.doc.setAttr(d, "width", "30");
+                        try f.doc.setAttr(d, "height", "20");
+                    }
+                    if (classes.items.len > 0 and rnd.boolean()) try f.doc.setAttr(d, "class", classes.items[rnd.uintLessThan(usize, classes.items.len)]);
+                    if (!std.mem.eql(u8, ins, "img")) {
+                        const t = try f.doc.createText("inserted text that is long enough to wrap");
+                        f.doc.appendChild(d, t);
+                    }
+                    const parent = if (rnd.boolean()) e else f.doc.get(e).parent.?;
+                    if (parent == e) f.doc.appendChild(e, d) else f.doc.insertBefore(parent, d, e);
+                    changes[0] = .{ .kind = .inserted, .node = parent, .child = d };
+                    what = std.fmt.bufPrint(&desc, "a {s} inserted into node {d} ({s})", .{ ins, parent, f.doc.get(parent).name }) catch "inserted";
+                },
+                8 => {
+                    const was = f.doc.hovered;
+                    f.doc.hovered = e;
+                    changes[0] = .{ .kind = .hover, .node = e, .child = was orelse 0 };
+                    what = "the hover moved";
+                },
+                9 => {
+                    // A picture's size arrives (or changes) for an img.
+                    var w2 = f.doc.walk(dom.document_id);
+                    var img: ?NodeId = null;
+                    while (w2.next()) |id| if (f.doc.isHtml(id, "img") and rnd.uintLessThan(usize, 3) == 0) {
+                        img = id;
+                    };
+                    nchanges = 0;
+                    if (img) |im| {
+                        try imgs.sizes.put(a, im, .{ 16 + rnd.uintLessThan(u32, 200), 10 + rnd.uintLessThan(u32, 120) });
+                        what = std.fmt.bufPrint(&desc, "a picture's size arrived for node {d}", .{im}) catch "picture";
+                    } else {
+                        // None: a whole cascade instead (every style new).
+                        whole = true;
+                        what = "a whole cascade";
+                    }
+                },
+                10 => {
+                    const widths = [_]f64{ 320, 200, 480, 321 };
+                    vw = widths[rnd.uintLessThan(usize, widths.len)];
+                    nchanges = 0;
+                    what = std.fmt.bufPrint(&desc, "the viewport resized to {d}", .{vw}) catch "resize";
+                },
+                else => {
+                    const root = f.byTag("html");
+                    const sizes = [_][]const u8{ "font-size: 20px", "font-size: 12px", "" };
+                    changes[0] = try attrChange(f.doc, root, "style", sizes[rnd.uintLessThan(usize, sizes.len)]);
+                    what = "the root's font size";
+                },
+            }
+            if (whole) {
+                f.old = try style.computeWith(a, f.doc, &f.cascade, test_env);
+            } else if (nchanges > 0) {
+                _ = f.restyle(changes[0..nchanges]) catch |err| {
+                    std.debug.print("{s}: round {d} ({s}): the restyle failed\n", .{ name, round, what });
+                    return err;
+                };
+            }
+            const inc = try layout.layoutDocumentFrom(a, f.doc, &f.old, fixed.fonts(), imgs.images(), vw, 240, l);
+            const fresh = try layout.layoutDocumentWith(a, f.doc, &f.old, fixed.fonts(), imgs.images(), vw, 240);
+            var buf: [600]u8 = undefined;
+            if (layout.firstDifference(inc, fresh, &buf)) |diff| {
+                std.debug.print("{s}: round {d} ({s}): the incremental layout differs from scratch: {s}\n", .{ name, round, what, diff });
+                if (std.testing.environ.getPosix("INC_DUMP") != null) {
+                    for ([2]*layout.Layout{ inc, fresh }, 0..) |lx, which| {
+                        for (0..lx.boxes.len) |bi| for (lx.get(@intCast(bi)).lines.items, 0..) |ln, li| {
+                            if (ln.frag_count > 0 and ln.first_frag < 12) std.debug.print("  {s}: box {d} line {d} holds {d}..{d}\n", .{ if (which == 0) "inc" else "fresh", bi, li, ln.first_frag, ln.first_frag + ln.frag_count });
+                        };
+                    }
+                    for (0..@max(inc.fragments.len, fresh.fragments.len)) |fi| {
+                        const fa = if (fi < inc.fragments.len) inc.fragments.get(fi) else null;
+                        const fb = if (fi < fresh.fragments.len) fresh.fragments.get(fi) else null;
+                        std.debug.print("  frag {d}: box {?d} {s} \"{s}\" | box {?d} {s} \"{s}\"\n", .{ fi, if (fa) |x| x.box else null, if (fa) |x| @tagName(x.kind) else "", if (fa) |x| x.text[0..@min(x.text.len, 12)] else "", if (fb) |x| x.box else null, if (fb) |x| @tagName(x.kind) else "", if (fb) |x| x.text[0..@min(x.text.len, 12)] else "" });
+                    }
+                    for (0..inc.boxes.len) |bi| {
+                        const bx = inc.get(@intCast(bi));
+                        const fx = fresh.get(@intCast(bi));
+                        std.debug.print("  box {d}: {s} node {?d} parent {?d} entry {d} same {} match {d} laid {}/{} pos {s} float {s} display {s} at {d},{d} {d}x{d} / {d},{d} {d}x{d}\n", .{ bi, @tagName(bx.kind), bx.node, bx.parent, bx.entry, inc.same[bi].subtree, inc.match[bi], bx.laid_out, fx.laid_out, @tagName(bx.style.position), @tagName(bx.style.float), @tagName(bx.style.display), bx.x, bx.y, bx.w, bx.h, fx.x, fx.y, fx.w, fx.h });
+                    }
+                    for (0..inc.boxes.len) |bi| {
+                        const bx = inc.get(@intCast(bi));
+                        const m = inc.match[bi];
+                        if (m < l.boxes.len) {
+                            const ob = l.get(m);
+                            std.debug.print("  box {d}: style {*} padding {any} / old box {d} style {*} padding {any} used {any} attr {s}\n", .{ bi, bx.style, bx.style.padding, m, ob.style, ob.style.padding, ob.padding, if (bx.node) |nd| f.doc.getAttr(nd, "style") orelse "-" else "-" });
+                        }
+                    }
+                    std.debug.print("  absolutes inc:", .{});
+                    for (inc.absolutes.items) |ab| std.debug.print(" {d}", .{ab.box});
+                    std.debug.print("\n  absolutes fresh:", .{});
+                    for (fresh.absolutes.items) |ab| std.debug.print(" {d}", .{ab.box});
+                    std.debug.print("\n  absolutes before:", .{});
+                    for (l.absolutes.items) |ab| std.debug.print(" {d}", .{ab.box});
+                    std.debug.print("\n", .{});
+                }
+                return error.TestUnexpectedResult;
+            }
+            totals.compared += 1;
+            totals.reused += inc.inc.reused;
+            totals.reused_boxes += inc.inc.reused_boxes;
+            totals.widths += inc.inc.widths_reused;
+            totals.boxes += inc.boxes.len;
+            l = inc;
+        }
+    }
+    std.debug.print("invalidate: {d} incremental layouts over the reftests compared with layouts from scratch: {d} subtrees copied, {d} of {d} boxes; {d} intrinsic widths kept\n", .{ totals.compared, totals.reused, totals.reused_boxes, totals.boxes, totals.widths });
+    if (only == null) try std.testing.expect(totals.compared > 2000);
+}

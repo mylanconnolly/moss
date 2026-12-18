@@ -29,6 +29,7 @@ const std = @import("std");
 const store = @import("store.zig");
 const dom = @import("dom.zig");
 const style = @import("style.zig");
+const invalidate = @import("invalidate.zig");
 const ui = @import("../ui.zig");
 const bidi = @import("../bidi.zig");
 const textrun = @import("../textrun.zig");
@@ -325,6 +326,14 @@ pub const Box = struct {
     /// content height, definite for its contents' percentages
     /// (css-flexbox-1 §9.4 step 11, `definiteContentH`).
     stretched_h: ?f64 = null,
+    /// What this box's content brings to its layout besides its style and
+    /// its children, hashed when it is built: a text run's text, a list
+    /// item's marker, a replaced element's attributes and picture size, a
+    /// cell's spans. The incremental layout compares it (`matchPrev`).
+    key: u64 = 0,
+    /// Its record in `Layout.entries` (`no_entry`: none): what the last
+    /// keyed call that laid it out was given and left (`Entry`).
+    entry: u32 = no_entry,
 
     pub fn contentX(b: *const Box) f64 {
         return b.x + b.border[3] + b.padding[3];
@@ -344,8 +353,12 @@ pub const Box = struct {
             else => false,
         };
     }
+    /// Floated, unless absolutely positioned: then `float` is `none` in
+    /// use (CSS 2.1 §9.7). A box both was laid out as a float in its
+    /// line and again as an absolute, its lines twice over (found by the
+    /// incremental layout's comparison, 2026-12-18).
     pub fn isFloat(b: *const Box) bool {
-        return b.style.float != .none and b.kind != .text;
+        return b.style.float != .none and b.kind != .text and b.style.position != .absolute and b.style.position != .fixed;
     }
     /// Positioned out of the flow: a text box never is, whatever
     /// position its parent's style (which it shares) says.
@@ -370,6 +383,128 @@ pub const Absolute = struct { box: BoxId, cb: BoxId, static: StaticPos = .{} };
 /// box leaves in that content box, which is how a flex container
 /// aligns it (Flexbox §4.1: as its sole item).
 pub const StaticPos = struct { anchor: ?BoxId = null, dx: f64 = 0, dy: f64 = 0, fx: f64 = 0, fy: f64 = 0 };
+
+pub const no_entry = std.math.maxInt(u32);
+
+/// What a keyed layout call (`layoutBlockAt`, `layoutAbsolute`,
+/// `layoutFlexItem`) was given and what it left of the box it laid out,
+/// for the next layout to copy that subtree from (DESIGN, "Layout that
+/// costs what moved"). The origin is where the call laid the box out from
+/// (its containing block's left and the top it was placed at, or the
+/// containing block's corner); every position below moves with the box
+/// (`moveBox`), so the subtree as it stands is always the call's result
+/// translated by its origin's move. The root's own fields are kept as
+/// the call left them: its caller may change them after (a flex line
+/// stretches an item, a split inline's offset is added to a hoisted
+/// block), and a copy is the call's result, not the caller's.
+pub const Entry = struct {
+    ox: f64,
+    oy: f64,
+    /// A hash of everything else the call read from outside the subtree.
+    ctx: u64,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    margin: [4]f64,
+    rel_dx: f64,
+    rel_dy: f64,
+    stretched_h: ?f64,
+    /// How far the box was moved since the call (by its callers): a box
+    /// the call did not place (an inline box, a run of text: their own
+    /// x and y are only what moves carried them) is that much off what
+    /// the call left.
+    mx: f64 = 0,
+    my: f64 = 0,
+    /// The fields above say a call's result (false: the record holds only
+    /// a measurement, below).
+    main_ok: bool = true,
+    /// The last measuring call's inputs and the height it gave (a column
+    /// flex item laid out for its height, then laid out again sized: the
+    /// first's result is all its caller reads, `layoutFlexItem`).
+    m_ok: bool = false,
+    m_ctx: u64 = 0,
+    m_h: f64 = 0,
+};
+
+/// How an incremental layout went (`layoutDocumentFrom`): the subtrees
+/// copied from the layout before and the boxes in them, the boxes whose
+/// intrinsic widths were taken from it, and the subtrees that were the
+/// same as before and were laid out anyway, counted by why
+/// (`Fallback`), with the widest of them.
+pub const IncStats = struct {
+    reused: u32 = 0,
+    reused_boxes: u32 = 0,
+    /// Measuring calls answered by the layout before's height.
+    measures_reused: u32 = 0,
+    widths_reused: u32 = 0,
+    /// Boxes whose subtree was the same as before (style, content,
+    /// children), counted at the top of each such subtree.
+    same_boxes: u32 = 0,
+    fallbacks: [std.enums.values(Fallback).len]u32 = @splat(0),
+    widest: u32 = 0,
+    widest_why: Fallback = .none,
+    /// Why the layout before was not used at all (null: it was, or there
+    /// was none).
+    whole_why: ?[]const u8 = null,
+    /// Microseconds of its parts, when the host gave a clock (`clock`):
+    /// building the boxes, matching them with the layout before, the
+    /// flow, the absolutes, settling the lists.
+    us: [5]u64 = @splat(0),
+
+    pub fn note(s: *IncStats, why: Fallback, boxes: u32) void {
+        s.fallbacks[@intFromEnum(why)] += 1;
+        if (why != .inputs and boxes > s.widest) {
+            s.widest = boxes;
+            s.widest_why = why;
+        }
+    }
+};
+
+/// Why a subtree the same as before was laid out instead of copied.
+pub const Fallback = enum {
+    none,
+    /// Its inputs differ: the width it is given, the floats beside a
+    /// formatting context, a definite height above it. Not a fallback:
+    /// its layout may well differ.
+    inputs,
+    /// The layout before did not lay it out by the same kind of call (or
+    /// floats intruded on it there, or it was in a multicol container).
+    unkept,
+    /// Floats of the enclosing formatting context reach into it.
+    floats,
+    /// It holds, or is in, a multi-column container.
+    multicol,
+    /// Laid out already in this layout and not purged first.
+    again,
+
+    pub fn describe(f: Fallback) []const u8 {
+        return switch (f) {
+            .none => "none",
+            .inputs => "its inputs changed",
+            .unkept => "not kept before",
+            .floats => "floats beside it",
+            .multicol => "multi-column",
+            .again => "laid out twice",
+        };
+    }
+};
+
+/// What the comparison with the layout before found for a box.
+pub const Same = packed struct(u8) {
+    /// Its subtree is the same as its counterpart's: kinds, elements,
+    /// styles (or only what paints differs), content keys, children.
+    subtree: bool = false,
+    /// And its intrinsic widths are its subtree's alone (no percentage
+    /// edge of an inline box, no replaced box sized by a height above it).
+    widths: bool = false,
+    /// Its subtree holds a multicol container.
+    multicol: bool = false,
+    /// Its place in this layout was copied from the layout before (and
+    /// not laid out again since).
+    copied: bool = false,
+    _: u4 = 0,
+};
 
 pub const Layout = struct {
     /// Preferred and content-only widths by box, measured once a layout.
@@ -427,6 +562,27 @@ pub const Layout = struct {
     /// The viewport's `overflow` (x, y), propagated from the root
     /// element or the body (`propagatedOverflow`).
     viewport_overflow: [2]style.Overflow = .{ .visible, .visible },
+    /// The incremental layout (`layoutDocumentFrom`): the layout before,
+    /// read while this one is built (null once it is done), each box's
+    /// counterpart in it (`no_entry`: none), what the comparison found
+    /// (`Same`) and each subtree's size, the keyed calls' records, and
+    /// how it went.
+    prev: ?*const Layout = null,
+    match: []BoxId = &.{},
+    same: []Same = &.{},
+    sizes: []u32 = &.{},
+    entries: store.Chunked(Entry, 8) = .{},
+    inc: IncStats = .{},
+    /// Nonzero while a multicol container lays its strip out: what is in
+    /// it is moved line by line after, so no keyed call there is kept.
+    multicol_depth: u32 = 0,
+    /// The zoom the layout was made at (`style.px_scale`).
+    px_scale: f64 = 1,
+    /// The layout before's boxes as this one's (valid for the subtree
+    /// being copied), and its floats and absolutes by box (lazily made).
+    old_to_new: []BoxId = &.{},
+    old_float: []u32 = &.{},
+    old_abs: []u32 = &.{},
 
     pub fn box(l: *Layout, id: BoxId) *Box {
         return l.boxes.at(id);
@@ -454,8 +610,32 @@ pub var in_progress: ?*const Layout = null;
 
 /// The same, with the host's pictures for `img` sizes.
 pub fn layoutDocumentWith(a: std.mem.Allocator, doc: *const Document, styles: *const style.Styles, fonts: Fonts, images: ?Images, viewport_w: f64, viewport_h: f64) Error!*Layout {
+    return layoutDocumentFrom(a, doc, styles, fonts, images, viewport_w, viewport_h, null);
+}
+
+/// A clock for the layout's own account of its parts (nanoseconds, any
+/// epoch): the host sets it; null, nothing is timed.
+pub var clock: ?*const fn () u64 = null;
+
+fn now() u64 {
+    return if (clock) |c| c() else 0;
+}
+
+/// The same, made from `prev` — the layout of this document before its
+/// latest changes, with the same fonts, still alive — where it can be
+/// (DESIGN, "Layout that costs what moved"): the box tree is built
+/// again, each box is matched with its counterpart in `prev`, and a
+/// subtree whose styles, content and children are as they were and
+/// whose inputs (the width and origin it is laid out from, the floats
+/// beside it, the heights above it) are too is copied from `prev`,
+/// translated, instead of laid out; its intrinsic widths likewise. The
+/// result is the layout from scratch, box for box (`firstDifference`
+/// says where it is not; the tests and `WEBSHOT_CHECKINC` hold it to
+/// that). `prev` may be freed once this returns.
+pub fn layoutDocumentFrom(a: std.mem.Allocator, doc: *const Document, styles: *const style.Styles, fonts: Fonts, images: ?Images, viewport_w: f64, viewport_h: f64, prev: ?*const Layout) Error!*Layout {
+    var t = now();
     const l = try a.create(Layout);
-    l.* = .{ .a = a, .doc = doc, .styles = styles, .fonts = fonts, .images = images, .viewport_w = viewport_w, .viewport_h = viewport_h };
+    l.* = .{ .a = a, .doc = doc, .styles = styles, .fonts = fonts, .images = images, .viewport_w = viewport_w, .viewport_h = viewport_h, .px_scale = style.px_scale };
     l.scratch_buf = try a.alloc(u8, scratch_size);
     l.scratch_fba = std.heap.FixedBufferAllocator.init(l.scratch_buf);
     in_progress = l;
@@ -468,6 +648,19 @@ pub fn layoutDocumentWith(a: std.mem.Allocator, doc: *const Document, styles: *c
         if (doc.get(cid).kind == .element) try buildBoxes(l, l.root, cid);
     }
     try wrapInlines(l, l.root);
+    lap(l, 0, &t);
+    if (prev) |p| {
+        if (p.px_scale != l.px_scale) {
+            l.inc.whole_why = "the zoom changed";
+        } else if (p.doc != doc) {
+            l.inc.whole_why = "another document";
+        } else try matchPrev(l, p);
+    }
+    lap(l, 1, &t);
+    defer {
+        l.prev = null;
+        l.old_to_new = &.{};
+    }
     // The initial containing block is the viewport.
     const root = l.box(l.root);
     root.x = 0;
@@ -484,20 +677,81 @@ pub fn layoutDocumentWith(a: std.mem.Allocator, doc: *const Document, styles: *c
     for (l.floats.items) |f| height = @max(height, f.y + f.h);
     height = @max(height, try flowOverflow(l));
     root.h = @max(viewport_h, height);
-    // Absolutely positioned boxes, against their containing blocks.
-    // By index: laying one out can add those inside it to the list.
+    lap(l, 2, &t);
+    // Absolutely positioned boxes, against their containing blocks, in
+    // the tree's order (box order): the list's order is when each was
+    // first met, which a measurement whose widths were kept, or a copied
+    // subtree, meets differently — and the fragments they make are in
+    // the order they are laid out. Laying one out can add those inside it
+    // to the list: they come after it in the tree, and the rest of the
+    // list is sorted again.
+    const ByBox = struct {
+        fn lt(_: void, x: Absolute, y: Absolute) bool {
+            return x.box < y.box;
+        }
+    };
+    std.mem.sort(Absolute, l.absolutes.items, {}, ByBox.lt);
     var ai: usize = 0;
     while (ai < l.absolutes.items.len) : (ai += 1) {
         const ab = l.absolutes.items[ai];
+        const before = l.absolutes.items.len;
         try layoutAbsolute(l, ab.box, ab.cb);
+        if (l.absolutes.items.len != before) std.mem.sort(Absolute, l.absolutes.items[ai + 1 ..], {}, ByBox.lt);
     }
     for (l.absolutes.items) |ab| {
         const b = l.get(ab.box);
         root.h = @max(root.h, b.y + b.h);
     }
     l.height = root.h;
+    lap(l, 3, &t);
+    try settle(l);
+    lap(l, 4, &t);
     in_progress = null;
     return l;
+}
+
+fn lap(l: *Layout, part: usize, t: *u64) void {
+    if (clock == null) return;
+    const n = now();
+    l.inc.us[part] = (n -| t.*) / 1000;
+    t.* = n;
+}
+
+/// A layout's lists in the order a layout from scratch and one made from
+/// the layout before both give: the dead fragments packed out (a subtree
+/// laid out twice — a flex item measured, then sized — leaves some; a
+/// copied one none), the absolutes and floats in box order, which is the
+/// tree's (an absolute's place in the list was when it was first met,
+/// and a measurement whose widths were kept met it later; painting
+/// absolutes of the same `z-index` in tree order is CSS 2.1 Appendix E's
+/// rule besides). And whether a sticky box exists, from the boxes laid
+/// out (a copied one says so as one laid out does).
+fn settle(l: *Layout) Error!void {
+    // The boxes whose places came from the layout before.
+    for (l.same) |s| l.inc.reused_boxes += @intFromBool(s.copied);
+    // (By a scan: `dead_fragments` loses count when `resetLines` cuts
+    // the store back over dead ones counted with live ones between.)
+    for (0..l.fragments.len) |fi| if (l.fragments.get(fi).dead) {
+        compactFragments(l);
+        break;
+    };
+    for (0..l.boxes.len) |i| {
+        const b = l.get(@intCast(i));
+        if (b.laid_out and b.style.position == .sticky) {
+            l.has_sticky = true;
+            break;
+        }
+    }
+    const ByBox = struct {
+        fn abs(_: void, x: Absolute, y: Absolute) bool {
+            return x.box < y.box;
+        }
+        fn flt(_: void, x: FloatRec, y: FloatRec) bool {
+            return x.box < y.box;
+        }
+    };
+    std.mem.sort(Absolute, l.absolutes.items, {}, ByBox.abs);
+    std.mem.sort(FloatRec, l.floats.items, {}, ByBox.flt);
 }
 
 // --------------------------------------------------------- box building
@@ -552,7 +806,7 @@ fn buildBoxes(l: *Layout, parent: BoxId, id: NodeId) Error!void {
     switch (n.kind) {
         .text => {
             if (n.text.items.len == 0) return;
-            _ = try addBox(l, parent, .{ .kind = .text, .node = id, .style = l.get(parent).style, .text = n.text.items });
+            _ = try addBox(l, parent, .{ .kind = .text, .node = id, .style = l.get(parent).style, .text = n.text.items, .key = std.hash.Wyhash.hash(1, n.text.items) });
             return;
         },
         .element => {},
@@ -583,8 +837,13 @@ fn buildBoxes(l: *Layout, parent: BoxId, id: NodeId) Error!void {
     }
     if (doc.isHtml(id, "br")) kind = .br;
     const bid = try addBox(l, parent, .{ .kind = kind, .node = id, .style = st });
+    if (replaced) l.box(bid).key = replacedKey(l, id);
+    if (st.display == .table_cell) l.box(bid).key = std.hash.Wyhash.hash(3, std.mem.asBytes(&[2]u32{ spanAttr(l, id, "colspan"), spanAttr(l, id, "rowspan") }));
     if (kind == .br or replaced) return;
-    if (st.display == .list_item) l.box(bid).marker_text = try markerText(l, id, st);
+    if (st.display == .list_item) {
+        l.box(bid).marker_text = try markerText(l, id, st);
+        l.box(bid).key ^= std.hash.Wyhash.hash(4, l.box(bid).marker_text);
+    }
     try buildGenerated(l, bid, id, .before);
     var c = doc.flatFirst(id);
     while (c) |cid| : (c = doc.flatNext(cid)) try buildBoxes(l, bid, cid);
@@ -644,7 +903,7 @@ fn buildGenerated(l: *Layout, parent: BoxId, id: NodeId, pe: style.PseudoElement
     }
     const bid = try addBox(l, parent, .{ .kind = kind, .node = null, .style = st, .generated = true });
     const text = try generatedText(l, id, items);
-    if (text.len > 0) _ = try addBox(l, bid, .{ .kind = .text, .node = null, .style = st, .text = text, .generated = true });
+    if (text.len > 0) _ = try addBox(l, bid, .{ .kind = .text, .node = null, .style = st, .text = text, .generated = true, .key = std.hash.Wyhash.hash(1, text) });
     if (kind != .inline_box) try finishContainer(l, bid);
 }
 
@@ -1148,8 +1407,14 @@ fn placeFloat(l: *Layout, id: BoxId, bfc: *const Bfc, cb_x: f64, cb_w: f64, y_st
 fn moveBox(l: *Layout, id: BoxId, dx: f64, dy: f64) Error!void {
     if (dx == 0 and dy == 0) return;
     const b = l.box(id);
-    b.x += dx;
-    b.y += dy;
+    // A box the layout never placed (an inline box, a run of text: their
+    // places are their fragments) has no position to move: what moves
+    // would leave there is only the sum of the moves above it, which a
+    // copied subtree (`copySubtree`) could not say.
+    if (b.laid_out) {
+        b.x += dx;
+        b.y += dy;
+    }
     for (b.lines.items) |*ln| {
         ln.x += dx;
         ln.y += dy;
@@ -1163,6 +1428,15 @@ fn moveBox(l: *Layout, id: BoxId, dx: f64, dy: f64) Error!void {
     }
     if (b.first_baseline) |*fb| fb.* += dy;
     if (b.last_baseline) |*lb| lb.* += dy;
+    if (b.entry != no_entry) {
+        const e = l.entries.at(b.entry);
+        e.ox += dx;
+        e.oy += dy;
+        e.x += dx;
+        e.y += dy;
+        e.mx += dx;
+        e.my += dy;
+    }
     for (l.floats.items) |*f| if (f.box == id) {
         f.x += dx;
         f.y += dy;
@@ -1537,8 +1811,16 @@ fn cbRtl(l: *const Layout, b: *const Box) bool {
 }
 
 /// Lay out a block-level box with its border box's top at `y`, inside
-/// a containing block of content width `cb_w` at `cb_x`.
+/// a containing block of content width `cb_w` at `cb_x` — or copy it
+/// from the layout before, when it and its inputs are as they were.
 fn layoutBlockAt(l: *Layout, id: BoxId, bfc: *Bfc, cb_x: f64, y: f64, cb_w: f64) Error!void {
+    const ctx = blockCtx(l, id, bfc, cb_x, y, cb_w);
+    if (try reuse(l, id, ctx, cb_x, y, bfc.root)) return;
+    try layoutBlockFresh(l, id, bfc, cb_x, y, cb_w);
+    if (ctx) |c| try recordEntry(l, id, c, cb_x, y);
+}
+
+fn layoutBlockFresh(l: *Layout, id: BoxId, bfc: *Bfc, cb_x: f64, y: f64, cb_w: f64) Error!void {
     const b = l.box(id);
     const margins = resolveEdges(b, cb_w);
     const st = b.style;
@@ -1626,6 +1908,7 @@ fn layoutBlockContents(l: *Layout, id: BoxId, bfc: *Bfc, cb_w: f64) Error!void {
     const b = l.box(id);
     const st = b.style;
     var content_h: f64 = 0;
+    if (id < l.same.len) l.same[id].copied = false;
     if (isReplacedBox(l, b)) {
         // Its height from its width and ratio, whatever laid it out.
         const size = replacedSizeAtWidth(l, id, cb_w, b.contentW());
@@ -1815,6 +2098,31 @@ fn layoutAbsolute(l: *Layout, id: BoxId, cb: BoxId) Error!void {
     const cb_y = if (cbb.kind == .root) cbb.y else cbb.y + cbb.border[0];
     const cb_w = if (cbb.kind == .root) cbb.w else cbb.w - cbb.border[1] - cbb.border[3];
     const cb_h = if (cbb.kind == .root) l.viewport_h else cbb.h - cbb.border[0] - cbb.border[2];
+    // Its inputs: the containing block's size, where its static position
+    // stands in it, the definite height above it (for a percentage one).
+    const ctx = blk: {
+        var h = std.hash.Wyhash.init(11);
+        hashF(&h, cb_w);
+        hashF(&h, cb_h);
+        hashOptF(&h, if (l.get(id).parent) |p| definiteContentH(l, p) else null);
+        h.update(&.{@intFromBool(measuring > 0)});
+        for (l.absolutes.items) |ab| if (ab.box == id) {
+            const sp = ab.static;
+            h.update(std.mem.asBytes(&[4]f64{ sp.dx, sp.dy, sp.fx, sp.fy }));
+            if (sp.anchor) |an| {
+                const anb = l.get(an);
+                h.update(std.mem.asBytes(&[4]f64{ anb.contentX() - cb_x, anb.contentY() - cb_y, anb.contentW(), anb.contentH() }));
+            } else h.update("-");
+            break;
+        };
+        break :blk h.final();
+    };
+    if (try reuse(l, id, ctx, cb_x, cb_y, id)) return;
+    try layoutAbsoluteFresh(l, id, cb_x, cb_y, cb_w, cb_h);
+    try recordEntry(l, id, ctx, cb_x, cb_y);
+}
+
+fn layoutAbsoluteFresh(l: *Layout, id: BoxId, cb_x: f64, cb_y: f64, cb_w: f64, cb_h: f64) Error!void {
     const b = l.box(id);
     const margins = resolveEdges(b, cb_w);
     b.margin = .{ margins[0] orelse 0, margins[1] orelse 0, margins[2] orelse 0, margins[3] orelse 0 };
@@ -2382,11 +2690,15 @@ fn layoutMulticol(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
     // The strip: the content at the column width.
     const saved_w = b.w;
     b.w = used.w + horizontalExtras(b);
+    // What the strip lays out is moved a line at a time after: nothing
+    // in it is kept for the next layout to copy (`recordEntry`).
+    l.multicol_depth += 1;
     if (inline_content) {
         _ = try layoutInlineContent(l, id, bfc);
     } else {
         _ = try layoutBlockChildren(l, id, bfc);
     }
+    l.multicol_depth -= 1;
     b.w = saved_w;
     b.multicol = true;
     const mark = l.scratch_fba.end_index;
@@ -3474,6 +3786,16 @@ fn preferredWidthsOf(l: *Layout, id: BoxId, contents_only: bool) Error!Widths {
     const cache = if (contents_only) &l.content_widths else &l.preferred_widths;
     while (cache.len < l.boxes.len) try cache.append(l.a, null);
     if (cache.get(id).*) |w| return w;
+    // The layout before measured the same subtree: its widths stand.
+    if (id < l.match.len and l.match[id] != no_entry and l.same[id].widths) {
+        const p = l.prev.?;
+        const old = if (contents_only) &p.content_widths else &p.preferred_widths;
+        if (l.match[id] < old.len) if (old.get(l.match[id]).*) |w| {
+            cache.at(id).* = w;
+            l.inc.widths_reused += 1;
+            return w;
+        };
+    }
     const w = try measureWidths(l, id, contents_only);
     // (The list may have grown while measuring; an entry never moves.)
     if (id < cache.len) cache.at(id).* = w;
@@ -3485,6 +3807,17 @@ fn measureWidths(l: *Layout, id: BoxId, contents_only: bool) Error!Widths {
     defer measuring -= 1;
     const b = l.box(id);
     const st = b.style;
+    // The edges as measured (a percentage of nothing) for the
+    // measurement alone: a box measured after it was laid out — an
+    // ancestor shrinking to fit in the absolutes' pass — kept them, its
+    // `padding: 20%` laid out as 0 (found by the incremental layout's
+    // comparison, which skips the measurement, 2026-12-18).
+    const saved = .{ b.padding, b.border };
+    defer {
+        const nb = l.box(id);
+        nb.padding = saved[0];
+        nb.border = saved[1];
+    }
     for (0..4) |i| {
         b.padding[i] = resolveLP(st.padding[i], 0);
         b.border[i] = st.borderWidth(i);
@@ -4397,6 +4730,26 @@ fn replacedSizeAtWidth(l: *const Layout, id: BoxId, cb_w: f64, content_w: f64) f
     return content_w * size[1] / size[0];
 }
 
+/// What a replaced element's size reads besides its style
+/// (`replacedSize`): its size attributes, an SVG's viewBox, a control's
+/// type, label and size, and the picture the host has for it.
+fn replacedKey(l: *const Layout, node: NodeId) u64 {
+    var h = std.hash.Wyhash.init(2);
+    for ([_][]const u8{ "width", "height", "viewBox", "type", "value", "size" }) |name| {
+        if (l.doc.getAttr(node, name)) |v| {
+            h.update(name);
+            h.update(v);
+        }
+        h.update("\x00");
+    }
+    if (l.images) |imgs| if (imgs.get(node)) |bm| {
+        h.update(std.mem.asBytes(&[2]u32{ bm.w, bm.h }));
+        h.update(std.mem.asBytes(&bm.density));
+        if (bm.size) |sz| h.update(std.mem.asBytes(&sz));
+    };
+    return h.final();
+}
+
 fn attrNumber(doc: *const Document, node: NodeId, name: []const u8) ?f64 {
     const v = std.mem.trim(u8, doc.getAttr(node, name) orelse return null, " \t\r\n");
     var end: usize = 0;
@@ -5274,7 +5627,7 @@ fn layoutFlexContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
             if (row) {
                 base = @max(0, pref.max - horizontalExtras(cb));
             } else {
-                try layoutFlexItem(l, c, 0, 0, cross_w_for_measure, null);
+                try layoutFlexItemFor(l, c, 0, 0, cross_w_for_measure, null, true);
                 base = cb.h - verticalExtras(cb);
             }
         }
@@ -5300,7 +5653,7 @@ fn layoutFlexContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
             // no taller than a specified height (GitHub's content, basis
             // 0 in an indefinite column, stayed 0 tall without it).
             if (cb.style.min_height == .px and cb.style.min_height.px == 0 and cb.style.overflow_y == .visible) {
-                try layoutFlexItem(l, c, 0, 0, cross_w_for_measure, null);
+                try layoutFlexItemFor(l, c, 0, 0, cross_w_for_measure, null, true);
                 var content_min = @max(0, l.get(c).h - verticalExtras(cb));
                 if (cb.style.height == .px) content_min = @min(content_min, cb.style.height.px - (if (cb.style.box_sizing == .border_box) extras else 0));
                 min = @max(min, content_min);
@@ -5665,14 +6018,54 @@ fn resolveFlexibleLengths(l: *Layout, items: []FlexItem, avail: f64) Error!void 
 /// (a column item measured, then sized) first drops what its previous
 /// layout recorded.
 fn layoutFlexItem(l: *Layout, id: BoxId, x: f64, y: f64, content_w: f64, content_h: ?f64) Error!void {
+    return layoutFlexItemFor(l, id, x, y, content_w, content_h, false);
+}
+
+/// `measure`: the caller reads only the item's height and lays it out
+/// again before anything else is read of it (a column's base size, an
+/// item's automatic minimum height). Measured so before, with the same
+/// inputs and the same subtree, the height stands and nothing in the item
+/// is laid out: the layout after it purges what is there.
+fn layoutFlexItemFor(l: *Layout, id: BoxId, x: f64, y: f64, content_w: f64, content_h: ?f64, measure: bool) Error!void {
     const b = l.box(id);
     if (b.laid_out) try purgeSubtree(l, id);
-    b.x = x + b.margin[3];
-    b.y = y + b.margin[0];
-    b.w = content_w + horizontalExtras(b);
-    var inner: Bfc = .{ .root = id };
-    try layoutBlockContents(l, id, &inner, content_w);
-    if (content_h) |h| b.h = h + verticalExtras(b);
+    // Its inputs: its sizes, the margins its line gave it, its stretch,
+    // the definite height above it, what a relative offset reads.
+    const ctx = blk: {
+        var h = std.hash.Wyhash.init(12);
+        hashF(&h, content_w);
+        hashOptF(&h, content_h);
+        hashOptF(&h, b.stretched_h);
+        h.update(std.mem.asBytes(&b.margin));
+        h.update(std.mem.asBytes(&b.padding));
+        h.update(std.mem.asBytes(&b.border));
+        h.update(&.{@intFromBool(measuring > 0)});
+        hashOptF(&h, if (b.parent) |p| definiteContentH(l, p) else null);
+        hashRelative(&h, l, id);
+        break :blk h.final();
+    };
+    const ox = x + b.margin[3];
+    const oy = y + b.margin[0];
+    if (measure) if (measuredBefore(l, id, ctx)) |mh| {
+        b.x = ox;
+        b.y = oy;
+        b.w = content_w + horizontalExtras(b);
+        b.h = mh;
+        b.laid_out = true;
+        l.inc.measures_reused += 1;
+        try recordMeasure(l, id, ctx, mh);
+        return;
+    };
+    if (!try reuse(l, id, ctx, ox, oy, id)) {
+        b.x = ox;
+        b.y = oy;
+        b.w = content_w + horizontalExtras(b);
+        var inner: Bfc = .{ .root = id };
+        try layoutBlockContents(l, id, &inner, content_w);
+        if (content_h) |h| b.h = h + verticalExtras(b);
+        try recordEntry(l, id, ctx, ox, oy);
+    }
+    if (measure) try recordMeasure(l, id, ctx, l.get(id).h);
 }
 
 /// An out-of-flow box for the end of layout, once however often its
@@ -5759,7 +6152,7 @@ fn compactFragments(l: *Layout) void {
     const mark = l.scratch_fba.end_index;
     defer l.scratch_fba.end_index = mark;
     const n = l.fragments.len;
-    const dead_before = sa(l).alloc(u32, n) catch return;
+    const dead_before = sa(l).alloc(u32, n) catch (l.a.alloc(u32, n) catch return);
     var dead: u32 = 0;
     for (0..n) |i| {
         dead_before[i] = dead;
@@ -5781,6 +6174,7 @@ fn compactFragments(l: *Layout) void {
 
 fn resetLinesFrom(l: *Layout, id: BoxId, low: *usize) Error!void {
     const b = l.box(id);
+    if (id < l.same.len) l.same[id].copied = false;
     for (b.lines.items) |ln| {
         if (ln.frag_count > 0) low.* = @min(low.*, ln.first_frag);
         for (ln.first_frag..ln.first_frag + ln.frag_count) |fi| l.fragments.at(fi).dead = true;
@@ -5798,6 +6192,503 @@ fn isDescendant(l: *const Layout, id: BoxId, root_id: BoxId) bool {
     var p: ?BoxId = id;
     while (p) |pid| : (p = l.get(pid).parent) if (pid == root_id) return true;
     return false;
+}
+
+// --------------------------------------------------- incremental layout
+//
+// DESIGN, "Layout that costs what moved". A layout made from the one
+// before (`layoutDocumentFrom`) builds its box tree again, then matches
+// each box with its counterpart before (`matchPrev`): the same kind,
+// element, content key and style (or one that differs only in what
+// paints), and children that match in turn. The layout then runs as from
+// scratch, except that at a keyed call — a block in a flow
+// (`layoutBlockAt`), an absolutely positioned box (`layoutAbsolute`), a
+// flex or grid item (`layoutFlexItem`) — a box whose subtree matched and
+// whose inputs hash as they did before (`Entry.ctx`) is copied from the
+// layout before, translated by its origin's move, with its lines,
+// fragments, floats and the absolutes it registers (`copySubtree`).
+
+/// How a layout was made, in a phrase for a log: "laid out 12 of 4,990
+/// boxes (3 subtrees copied, 40 intrinsic widths kept; the widest laid
+/// out again: floats beside it, 120 boxes)".
+pub fn describeInc(l: *const Layout, buf: []u8) []const u8 {
+    const s = l.inc;
+    if (l.match.len == 0) return std.fmt.bufPrint(buf, "laid out {d} boxes from scratch ({s})", .{ l.boxes.len, s.whole_why orelse "no layout before" }) catch buf[0..0];
+    var wb: [80]u8 = undefined;
+    const widest: []const u8 = if (s.widest > 0) std.fmt.bufPrint(&wb, "; the widest laid out again: {s}, {d} boxes", .{ s.widest_why.describe(), s.widest }) catch "" else "";
+    return std.fmt.bufPrint(buf, "laid out {d} of {d} boxes ({d} subtrees copied, {d} intrinsic widths and {d} measured heights kept{s}; build {d} us, match {d}, flow {d}, absolutes {d}, settle {d})", .{ l.boxes.len - s.reused_boxes, l.boxes.len, s.reused, s.widths_reused, s.measures_reused, widest, s.us[0], s.us[1], s.us[2], s.us[3], s.us[4] }) catch buf[0..0];
+}
+
+/// Hash a float's bits (an optional one with its presence).
+fn hashF(h: *std.hash.Wyhash, v: f64) void {
+    h.update(std.mem.asBytes(&v));
+}
+fn hashOptF(h: *std.hash.Wyhash, v: ?f64) void {
+    if (v) |x| {
+        h.update("+");
+        hashF(h, x);
+    } else h.update("-");
+}
+
+/// What a relatively positioned box reads above it (`relativeCbHeight`)
+/// — or, for an anonymous block, what its children read through it.
+fn hashRelative(h: *std.hash.Wyhash, l: *const Layout, id: BoxId) void {
+    const b = l.get(id);
+    if (b.style.position != .relative and b.kind != .anon_block) return;
+    hashF(h, relativeCbHeight(l, id));
+    h.update(&.{@intFromBool(relativeCbDefinite(l, id))});
+}
+
+/// The inputs of `layoutBlockAt` from outside the box's subtree, hashed:
+/// the containing block's width, whether the box is measured, its
+/// parent's centring and direction, the definite height above it, its
+/// stretch, what a relative offset reads, and the floats beside it — for
+/// a formatting context root, where they leave it room at its top; for
+/// any other block, none may reach below its top (null: they do, and
+/// its layout is not keyed).
+fn blockCtx(l: *Layout, id: BoxId, bfc: *const Bfc, cb_x: f64, y: f64, cb_w: f64) ?u64 {
+    const b = l.get(id);
+    var h = std.hash.Wyhash.init(10);
+    hashF(&h, cb_w);
+    h.update(&.{ @intFromBool(measuring > 0), @intFromBool(centresBlocks(l, b)), @intFromBool(cbRtl(l, b)) });
+    hashOptF(&h, if (b.parent) |p| definiteContentH(l, p) else null);
+    hashOptF(&h, b.stretched_h);
+    hashRelative(&h, l, id);
+    if (isBfcRoot(b) and !b.isFloat()) {
+        const bounds = floatBounds(l, bfc, y, y + 1, cb_x, cb_x + cb_w);
+        hashF(&h, bounds.left - cb_x);
+        hashF(&h, bounds.right - cb_x);
+    } else {
+        for (l.floats.items) |f| if (f.bfc == bfc.root and f.y + f.h > y) return null;
+    }
+    return h.final();
+}
+
+/// Record what a keyed call was given and left (`Entry`).
+fn recordEntry(l: *Layout, id: BoxId, ctx: u64, ox: f64, oy: f64) Error!void {
+    if (l.multicol_depth > 0) return;
+    const b = l.box(id);
+    var e: Entry = .{ .ox = ox, .oy = oy, .ctx = ctx, .x = b.x, .y = b.y, .w = b.w, .h = b.h, .margin = b.margin, .rel_dx = b.rel_dx, .rel_dy = b.rel_dy, .stretched_h = b.stretched_h };
+    if (b.entry != no_entry and b.entry < l.entries.len) {
+        const old = l.entries.at(b.entry);
+        e.m_ok = old.m_ok;
+        e.m_ctx = old.m_ctx;
+        e.m_h = old.m_h;
+        old.* = e;
+        return;
+    }
+    try l.entries.append(l.a, e);
+    b.entry = @intCast(l.entries.len - 1);
+}
+
+/// Record a measuring call's inputs and the height it gave.
+fn recordMeasure(l: *Layout, id: BoxId, ctx: u64, h: f64) Error!void {
+    if (l.multicol_depth > 0) return;
+    const b = l.box(id);
+    if (b.entry == no_entry or b.entry >= l.entries.len) {
+        try l.entries.append(l.a, .{ .ox = 0, .oy = 0, .ctx = 0, .x = 0, .y = 0, .w = 0, .h = 0, .margin = @splat(0), .rel_dx = 0, .rel_dy = 0, .stretched_h = null, .main_ok = false });
+        b.entry = @intCast(l.entries.len - 1);
+    }
+    const e = l.entries.at(b.entry);
+    e.m_ok = true;
+    e.m_ctx = ctx;
+    e.m_h = h;
+}
+
+/// The height a measuring call with these inputs gave in the layout
+/// before, when the box's subtree is as it was.
+fn measuredBefore(l: *Layout, id: BoxId, ctx: u64) ?f64 {
+    if (id >= l.match.len) return null;
+    const o = l.match[id];
+    if (o == no_entry or !l.same[id].subtree or l.same[id].multicol or l.multicol_depth > 0) return null;
+    const ob = l.prev.?.get(o);
+    if (ob.entry == no_entry) return null;
+    const e = l.prev.?.entries.get(ob.entry);
+    if (!e.m_ok or e.m_ctx != ctx) return null;
+    return e.m_h;
+}
+
+/// At a keyed call: copy the box's subtree from the layout before when it
+/// matched and its inputs hash as they did (`ctx`; null: unkeyed), from
+/// origin (`ox`, `oy`). `outer_bfc` is the formatting context floats
+/// that leave the subtree join. True when copied.
+fn reuse(l: *Layout, id: BoxId, ctx_in: ?u64, ox: f64, oy: f64, outer_bfc: BoxId) Error!bool {
+    if (l.match.len == 0 or id >= l.match.len) return false;
+    const o = l.match[id];
+    if (o == no_entry or !l.same[id].subtree) return false;
+    const size = l.sizes[id];
+    const ctx = ctx_in orelse {
+        l.inc.note(.floats, size);
+        return false;
+    };
+    if (l.same[id].multicol or l.multicol_depth > 0) {
+        l.inc.note(.multicol, size);
+        return false;
+    }
+    const p = l.prev.?;
+    const ob = p.get(o);
+    if (ob.entry == no_entry) {
+        l.inc.note(.unkept, size);
+        return false;
+    }
+    const e = p.entries.get(ob.entry);
+    if (!e.main_ok) {
+        l.inc.note(.unkept, size);
+        return false;
+    }
+    if (e.ctx != ctx) {
+        l.inc.note(.inputs, size);
+        return false;
+    }
+    const nb = l.get(id);
+    if (nb.laid_out or nb.lines.items.len > 0) {
+        l.inc.note(.again, size);
+        return false;
+    }
+    try copySubtree(l, id, o, ox - e.ox, oy - e.oy, outer_bfc, e);
+    l.inc.reused += 1;
+    return true;
+}
+
+/// A fragment's text in the new layout: a slice of its box's text or
+/// marker at the same place, else a copy (a transformed case, a bidi
+/// run: the layout before's arena may go).
+fn copiedText(l: *Layout, nb: *const Box, ob: *const Box, t: []const u8) Error![]const u8 {
+    if (t.len == 0) return t;
+    const tp = @intFromPtr(t.ptr);
+    inline for (.{ "text", "marker_text" }) |f| {
+        const src = @field(ob, f);
+        const sp = @intFromPtr(src.ptr);
+        const dst = @field(nb, f);
+        if (src.len > 0 and tp >= sp and tp + t.len <= sp + src.len and dst.len == src.len) return dst[tp - sp ..][0..t.len];
+    }
+    return l.a.dupe(u8, t);
+}
+
+const FragRun = struct { old_first: u32, count: u32, box: BoxId, line: u32 };
+
+/// Copy the subtree at `o` in the layout before onto `n` here (the same
+/// tree: `matchPrev` said so), every position moved by (`dx`, `dy`); its
+/// root as the keyed call left it (`e`). Absolutely positioned boxes in
+/// it are registered as its flow did and laid out at the end as any
+/// (their own call may copy them); floats placed in it come with it.
+fn copySubtree(l: *Layout, n_root: BoxId, o_root: BoxId, dx: f64, dy: f64, outer_bfc: BoxId, e: *const Entry) Error!void {
+    const p = l.prev.?;
+    if (l.old_to_new.len == 0) l.old_to_new = try l.a.alloc(BoxId, p.boxes.len);
+    const mark = l.scratch_fba.end_index;
+    defer l.scratch_fba.end_index = mark;
+    const Pair = struct { n: BoxId, o: BoxId };
+    var stack: std.ArrayList(Pair) = .empty;
+    var pairs: std.ArrayList(Pair) = .empty;
+    var positioned: std.ArrayList(Pair) = .empty;
+    try stack.append(sa(l), .{ .n = n_root, .o = o_root });
+    while (stack.pop()) |pr| {
+        l.old_to_new[pr.o] = pr.n;
+        if (pr.n != n_root and p.get(pr.o).isPositioned()) {
+            try positioned.append(sa(l), pr);
+            continue;
+        }
+        try pairs.append(sa(l), pr);
+        l.same[pr.n].copied = true;
+        const nc = l.get(pr.n).children.items;
+        const oc = p.get(pr.o).children.items;
+        std.debug.assert(nc.len == oc.len);
+        var i = nc.len;
+        while (i > 0) {
+            i -= 1;
+            try stack.append(sa(l), .{ .n = nc[i], .o = oc[i] });
+        }
+    }
+    var runs: std.ArrayList(FragRun) = .empty;
+    for (pairs.items) |pr| {
+        const ob = p.get(pr.o);
+        const nb = l.box(pr.n);
+        if (pr.n == n_root) {
+            nb.x = e.x + dx;
+            nb.y = e.y + dy;
+            nb.w = e.w;
+            nb.h = e.h;
+            nb.margin = e.margin;
+            nb.rel_dx = e.rel_dx;
+            nb.rel_dy = e.rel_dy;
+            nb.stretched_h = e.stretched_h;
+        } else {
+            // A box the layout placed moves with the origin; one it did
+            // not (an inline box, text) is where the moves inside the
+            // call left it.
+            nb.x = if (ob.laid_out) ob.x + dx else ob.x;
+            nb.y = if (ob.laid_out) ob.y + dy else ob.y;
+            nb.w = ob.w;
+            nb.h = ob.h;
+            nb.margin = ob.margin;
+            nb.rel_dx = ob.rel_dx;
+            nb.rel_dy = ob.rel_dy;
+            nb.stretched_h = ob.stretched_h;
+        }
+        nb.padding = ob.padding;
+        nb.border = ob.border;
+        nb.first_baseline = if (ob.first_baseline) |v| v + dy else null;
+        nb.last_baseline = if (ob.last_baseline) |v| v + dy else null;
+        nb.laid_out = ob.laid_out;
+        nb.col_split = ob.col_split;
+        nb.multicol = ob.multicol;
+        // Its record, for the layout after this one.
+        if (ob.entry != no_entry) {
+            var ne = p.entries.get(ob.entry).*;
+            ne.ox += dx;
+            ne.oy += dy;
+            ne.x += dx;
+            ne.y += dy;
+            if (pr.n == n_root) {
+                ne.mx = 0;
+                ne.my = 0;
+            } else {
+                ne.mx -= e.mx;
+                ne.my -= e.my;
+            }
+            if (nb.entry != no_entry and nb.entry < l.entries.len) {
+                l.entries.at(nb.entry).* = ne;
+            } else {
+                try l.entries.append(l.a, ne);
+                nb.entry = @intCast(l.entries.len - 1);
+            }
+        } else nb.entry = no_entry;
+        // Lines: their fragments are copied below, in the order the
+        // layout before made them.
+        nb.lines.clearRetainingCapacity();
+        try nb.lines.ensureTotalCapacityPrecise(l.a, ob.lines.items.len);
+        for (ob.lines.items, 0..) |ln, li| {
+            var nl = ln;
+            nl.x += dx;
+            nl.y += dy;
+            nl.baseline += dy;
+            nb.lines.appendAssumeCapacity(nl);
+            if (ln.frag_count > 0) try runs.append(sa(l), .{ .old_first = ln.first_frag, .count = ln.frag_count, .box = pr.n, .line = @intCast(li) });
+        }
+        // Its intrinsic widths, when they are its subtree's alone.
+        if (l.same[pr.n].widths) try carryWidths(l, p, pr.n, pr.o);
+    }
+    std.mem.sort(FragRun, runs.items, {}, struct {
+        fn lt(_: void, x: FragRun, y: FragRun) bool {
+            return x.old_first < y.old_first;
+        }
+    }.lt);
+    for (runs.items) |r| {
+        const first: u32 = @intCast(l.fragments.len);
+        for (r.old_first..r.old_first + r.count) |fi| {
+            var f = p.fragments.get(fi).*;
+            const ofb = p.get(f.box);
+            f.box = l.old_to_new[f.box];
+            f.x += dx;
+            f.y += dy;
+            f.baseline += dy;
+            f.text = try copiedText(l, l.get(f.box), ofb, f.text);
+            try l.fragments.append(l.a, f);
+        }
+        l.box(r.box).lines.items[r.line].first_frag = first;
+    }
+    // Floats placed in its flow: those of a context inside it stay there;
+    // those of the context around it join the one around it here.
+    if (p.floats.items.len > 0) {
+        if (l.old_float.len == 0) {
+            l.old_float = try l.a.alloc(u32, p.boxes.len);
+            @memset(l.old_float, no_entry);
+            for (p.floats.items, 0..) |f, i| l.old_float[f.box] = @intCast(i);
+        }
+        for (pairs.items) |pr| {
+            if (pr.n == n_root) continue;
+            const fi = l.old_float[pr.o];
+            if (fi == no_entry) continue;
+            var f = p.floats.items[fi];
+            f.box = pr.n;
+            f.x += dx;
+            f.y += dy;
+            f.bfc = if (isDescendant(p, f.bfc, o_root)) l.old_to_new[f.bfc] else outer_bfc;
+            try l.floats.append(l.a, f);
+        }
+    }
+    // Absolutely positioned boxes its flow registered, where it put them.
+    if (positioned.items.len > 0) {
+        if (l.old_abs.len == 0) {
+            l.old_abs = try l.a.alloc(u32, p.boxes.len);
+            @memset(l.old_abs, no_entry);
+            for (p.absolutes.items, 0..) |ab, i| l.old_abs[ab.box] = @intCast(i);
+        }
+        for (positioned.items) |pr| {
+            const ai = l.old_abs[pr.o];
+            if (ai == no_entry) continue;
+            var sp = p.absolutes.items[ai].static;
+            if (sp.anchor) |an| {
+                if (!isDescendant(p, an, o_root)) continue;
+                sp.anchor = l.old_to_new[an];
+            }
+            try addAbsoluteAt(l, pr.n, sp);
+        }
+    }
+}
+
+/// A box's intrinsic widths from the layout before, where it measured
+/// them and this one has not.
+fn carryWidths(l: *Layout, p: *const Layout, n: BoxId, o: BoxId) Error!void {
+    inline for (.{ "preferred_widths", "content_widths" }) |f| {
+        const old = &@field(p, f);
+        const cache = &@field(l, f);
+        if (o < old.len) if (old.get(o).*) |w| {
+            while (cache.len < l.boxes.len) try cache.append(l.a, null);
+            if (cache.get(n).* == null) {
+                cache.at(n).* = w;
+                l.inc.widths_reused += 1;
+            }
+        };
+    }
+}
+
+/// A direct-mapped memo of style comparisons (old pointer, new pointer):
+/// the cascade interns equal styles, so a page has far fewer distinct
+/// pairs than boxes.
+const StyleMemo = struct {
+    const n = 2048;
+    keys: [n][2]usize = @splat(.{ 0, 0 }),
+    vals: [n]bool = @splat(false),
+
+    fn same(m: *StyleMemo, o: *const Computed, nw: *const Computed) bool {
+        if (o == nw) return true;
+        const k: [2]usize = .{ @intFromPtr(o), @intFromPtr(nw) };
+        const i = (k[0] *% 0x9E3779B97F4A7C15 ^ k[1] *% 0xC2B2AE3D27D4EB4F) >> 53 & (n - 1);
+        if (m.keys[i][0] == k[0] and m.keys[i][1] == k[1]) return m.vals[i];
+        const v = invalidate.paintOnly(o, nw);
+        m.keys[i] = k;
+        m.vals[i] = v;
+        return v;
+    }
+};
+
+/// Whether box `n` here and `o` before are alike in themselves (not yet
+/// their children): kind, element, flags, content key and style.
+fn shallowSame(l: *const Layout, p: *const Layout, memo: *StyleMemo, n: BoxId, o: BoxId) bool {
+    const a = l.get(n);
+    const b = p.get(o);
+    if (a.kind != b.kind or a.node != b.node or a.generated != b.generated or a.split != b.split or a.item != b.item or a.key != b.key) return false;
+    if (a.kind == .root) return true;
+    if (a.node == null and !a.generated and a.kind != .text) {
+        // Anonymous: its style is its parent's inherited values (and a
+        // display of its own).
+        if (a.style.display != b.style.display) return false;
+        const ap = a.parent orelse return false;
+        const bp = b.parent orelse return false;
+        return memo.same(p.get(bp).style, l.get(ap).style);
+    }
+    return memo.same(b.style, a.style);
+}
+
+/// Whether a box's intrinsic widths read nothing outside its subtree: an
+/// inline box's percentage margins and padding resolve against the
+/// container's width at the time, a replaced box's percentage height
+/// against the heights above it.
+fn ownWidthsPortable(b: *const Box) bool {
+    const st = b.style;
+    if (b.kind == .inline_box) {
+        for ([2]usize{ 1, 3 }) |i| {
+            switch (st.padding[i]) {
+                .px => {},
+                else => return false,
+            }
+            switch (st.margin[i]) {
+                .px, .auto => {},
+                else => return false,
+            }
+        }
+    }
+    if (b.node != null and b.kind != .text) {
+        const pct = struct {
+            fn la(v: style.LengthAuto) bool {
+                return v == .percent or (v == .calc and v.calc.pct != 0);
+            }
+        };
+        if (pct.la(st.height)) return false;
+        switch (st.max_height) {
+            .percent => return false,
+            .calc => |m| if (m.pct != 0) return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
+/// A box's identity among its siblings, for pairing children when their
+/// count changed: its element, or a generated box's place, or an
+/// anonymous box's first child's.
+fn identOf(l: *const Layout, id: BoxId, first: bool) u64 {
+    const b = l.get(id);
+    if (b.generated) return (1 << 40) | @as(u64, @intFromBool(first));
+    if (b.node) |nd| return @as(u64, nd) << 1;
+    if (b.children.items.len > 0) return identOf(l, b.children.items[0], true);
+    return 1 << 41;
+}
+
+/// Match this layout's boxes with the layout before's (`Same`).
+fn matchPrev(l: *Layout, p: *const Layout) Error!void {
+    const n = l.boxes.len;
+    l.prev = p;
+    l.match = try l.a.alloc(BoxId, n);
+    @memset(l.match, no_entry);
+    l.same = try l.a.alloc(Same, n);
+    @memset(l.same, .{});
+    l.sizes = try l.a.alloc(u32, n);
+    const mark = l.scratch_fba.end_index;
+    defer l.scratch_fba.end_index = mark;
+    const memo = try sa(l).create(StyleMemo);
+    memo.* = .{};
+    pairBoxes(l, p, memo, l.root, p.root);
+    if (l.same[l.root].subtree) l.inc.same_boxes = l.sizes[l.root];
+}
+
+fn pairBoxes(l: *Layout, p: *const Layout, memo: *StyleMemo, n: BoxId, o_in: ?BoxId) void {
+    const nb = l.get(n);
+    const nc = nb.children.items;
+    var size: u32 = 1;
+    var multi = hasColumns(nb);
+    var same = false;
+    var widths = false;
+    if (o_in) |o| {
+        l.match[n] = o;
+        const ob = p.get(o);
+        const oc = ob.children.items;
+        const shallow = shallowSame(l, p, memo, n, o);
+        var kids_same = nc.len == oc.len;
+        var kids_widths = true;
+        if (nc.len == oc.len) {
+            for (nc, oc) |c, d| pairBoxes(l, p, memo, c, d);
+        } else {
+            // Children came or went: pair them by identity, in order.
+            var j: usize = 0;
+            for (nc, 0..) |c, ci| {
+                const ident = identOf(l, c, ci == 0);
+                var k = j;
+                const end = @min(oc.len, j + 64);
+                const found: ?usize = while (k < end) : (k += 1) {
+                    if (identOf(p, oc[k], k == 0) == ident) break k;
+                } else null;
+                if (found) |f| {
+                    pairBoxes(l, p, memo, c, oc[f]);
+                    j = f + 1;
+                } else pairBoxes(l, p, memo, c, null);
+            }
+        }
+        for (nc) |c| {
+            kids_same = kids_same and l.same[c].subtree;
+            kids_widths = kids_widths and l.same[c].widths;
+        }
+        same = shallow and kids_same;
+        widths = same and kids_widths and ownWidthsPortable(nb);
+    } else for (nc) |c| pairBoxes(l, p, memo, c, null);
+    for (nc) |c| {
+        size += l.sizes[c];
+        multi = multi or l.same[c].multicol;
+        if (!same and l.same[c].subtree) l.inc.same_boxes += l.sizes[c];
+    }
+    l.sizes[n] = size;
+    l.same[n] = .{ .subtree = same, .widths = widths, .multicol = multi };
 }
 
 // ------------------------------------------------- restyle without layout
@@ -5911,14 +6802,57 @@ fn newStyleOf(l: *Layout, id: BoxId, old: *const style.Styles, new: *const style
     return st;
 }
 
+/// How far apart two positions may be and still be the same: a subtree
+/// copied from the layout before is translated, and `(y + a) + d` is not
+/// always `(y + d) + a` in floating point — the two differ in the last
+/// bits (2e-14 px on the reftests). A millionth of a pixel is far below
+/// anything that paints and far above any such difference.
+pub const position_tolerance: f64 = 1e-6;
+
+/// The largest difference `firstDifference` let pass as the same.
+pub var stat_max_drift: f64 = 0;
+
+fn nearF(a: f64, b: f64) bool {
+    if (a == b) return true;
+    const d = @abs(a - b);
+    if (!(d <= position_tolerance)) return false;
+    stat_max_drift = @max(stat_max_drift, d);
+    return true;
+}
+
+/// Field by field, floats within `position_tolerance`.
+fn near(comptime T: type, a: T, b: T) bool {
+    switch (@typeInfo(T)) {
+        .float => return nearF(a, b),
+        .optional => |o| {
+            if (a == null) return b == null;
+            if (b == null) return false;
+            return near(o.child, a.?, b.?);
+        },
+        .array => |arr| {
+            for (0..arr.len) |i| if (!near(arr.child, a[i], b[i])) return false;
+            return true;
+        },
+        .@"struct" => |s| {
+            inline for (s.fields) |f| if (!near(f.type, @field(a, f.name), @field(b, f.name))) return false;
+            return true;
+        },
+        .pointer => |p| {
+            if (p.size == .slice and p.child == u8) return std.mem.eql(u8, a, b);
+            return std.meta.eql(a, b);
+        },
+        else => return std.meta.eql(a, b),
+    }
+}
+
 /// The first way two layouts of one document differ — a box's kind,
 /// node, tree, geometry, lines or style, a fragment, the lists the
 /// painter reads — said in a line, or null when they are the same box
-/// for box. A check that an incremental layout equals one made from
-/// scratch (`WEBSHOT_CHECKINC`).
+/// for box (positions within `position_tolerance`). A check that an
+/// incremental layout equals one made from scratch (`WEBSHOT_CHECKINC`).
 pub fn firstDifference(x: *const Layout, y: *const Layout, buf: []u8) ?[]const u8 {
     if (x.boxes.len != y.boxes.len) return std.fmt.bufPrint(buf, "{d} boxes against {d}", .{ x.boxes.len, y.boxes.len }) catch "box counts differ";
-    if (x.height != y.height) return std.fmt.bufPrint(buf, "height {d} against {d}", .{ x.height, y.height }) catch "heights differ";
+    if (!nearF(x.height, y.height)) return std.fmt.bufPrint(buf, "height {d} against {d}", .{ x.height, y.height }) catch "heights differ";
     for (0..x.boxes.len) |i| {
         const a = x.get(@intCast(i));
         const b = y.get(@intCast(i));
@@ -5929,14 +6863,17 @@ pub fn firstDifference(x: *const Layout, y: *const Layout, buf: []u8) ?[]const u
             if (!std.mem.eql(BoxId, a.children.items, b.children.items)) break :blk "children";
             if (!std.mem.eql(u8, a.text, b.text)) break :blk "text";
             if (!std.mem.eql(u8, a.marker_text, b.marker_text)) break :blk "marker";
-            if (a.x != b.x or a.y != b.y or a.w != b.w or a.h != b.h) break :blk "geometry";
-            if (a.rel_dx != b.rel_dx or a.rel_dy != b.rel_dy) break :blk "relative offset";
-            if (!std.mem.eql(f64, &a.margin, &b.margin) or !std.mem.eql(f64, &a.padding, &b.padding) or !std.mem.eql(f64, &a.border, &b.border)) break :blk "edges";
+            if (!nearF(a.x, b.x) or !nearF(a.y, b.y) or !nearF(a.w, b.w) or !nearF(a.h, b.h)) break :blk "geometry";
+            if (!nearF(a.rel_dx, b.rel_dx) or !nearF(a.rel_dy, b.rel_dy)) break :blk "relative offset";
+            if (!near([4]f64, a.margin, b.margin) or !near([4]f64, a.padding, b.padding) or !near([4]f64, a.border, b.border))
+                return std.fmt.bufPrint(buf, "box {d} ({s}, node {?d}): edges differ: margin {any} padding {any} border {any} against {any} {any} {any}", .{ i, @tagName(a.kind), a.node, a.margin, a.padding, a.border, b.margin, b.padding, b.border }) catch "edges differ";
             if (a.lines.items.len != b.lines.items.len) break :blk "line count";
-            for (a.lines.items, b.lines.items) |la, lb| if (!std.meta.eql(la, lb)) break :blk "a line";
-            if (!std.meta.eql(a.first_baseline, b.first_baseline) or !std.meta.eql(a.last_baseline, b.last_baseline)) break :blk "baselines";
-            if (a.generated != b.generated or a.split != b.split or a.item != b.item or a.multicol != b.multicol or a.col_split != b.col_split) break :blk "flags";
-            if (!std.meta.eql(a.stretched_h, b.stretched_h)) break :blk "stretched height";
+            // (An empty line's first fragment is wherever the list ended.)
+            for (a.lines.items, b.lines.items, 0..) |la, lb, li| if (!near(Line, la, lb) and !(la.frag_count == 0 and lb.frag_count == 0 and near(Line, .{ .x = la.x, .y = la.y, .w = la.w, .h = la.h, .baseline = la.baseline, .first_frag = 0, .frag_count = 0 }, .{ .x = lb.x, .y = lb.y, .w = lb.w, .h = lb.h, .baseline = lb.baseline, .first_frag = 0, .frag_count = 0 })))
+                return std.fmt.bufPrint(buf, "box {d} ({s}, node {?d}): line {d} differs: {any} against {any}", .{ i, @tagName(a.kind), a.node, li, la, lb }) catch "a line differs";
+            if (!near(?f64, a.first_baseline, b.first_baseline) or !near(?f64, a.last_baseline, b.last_baseline)) break :blk "baselines";
+            if (a.generated != b.generated or a.split != b.split or a.item != b.item or a.multicol != b.multicol or a.col_split != b.col_split or a.laid_out != b.laid_out) break :blk "flags";
+            if (!near(?f64, a.stretched_h, b.stretched_h)) break :blk "stretched height";
             if (!style.computedEql(a.style, b.style)) break :blk "style";
             break :blk null;
         };
@@ -5946,12 +6883,19 @@ pub fn firstDifference(x: *const Layout, y: *const Layout, buf: []u8) ?[]const u
     for (0..x.fragments.len) |i| {
         const a = x.fragments.get(i);
         const b = y.fragments.get(i);
-        if (a.box != b.box or a.kind != b.kind or a.dead != b.dead or a.x != b.x or a.y != b.y or a.w != b.w or a.h != b.h or a.baseline != b.baseline or a.level != b.level or !std.mem.eql(u8, a.text, b.text))
-            return std.fmt.bufPrint(buf, "fragment {d} (box {d}, \"{s}\") differs: at {d},{d} {d}x{d} against box {d} at {d},{d} {d}x{d}", .{ i, a.box, a.text[0..@min(a.text.len, 24)], a.x, a.y, a.w, a.h, b.box, b.x, b.y, b.w, b.h }) catch "a fragment differs";
+        if (!near(Fragment, a.*, b.*))
+            return std.fmt.bufPrint(buf, "fragment {d} (box {d}, \"{s}\") differs: at {d},{d} {d}x{d} against box {d} \"{s}\" at {d},{d} {d}x{d}", .{ i, a.box, a.text[0..@min(a.text.len, 24)], a.x, a.y, a.w, a.h, b.box, b.text[0..@min(b.text.len, 24)], b.x, b.y, b.w, b.h }) catch "a fragment differs";
     }
-    if (x.absolutes.items.len != y.absolutes.items.len) return "the absolutes differ";
-    if (x.floats.items.len != y.floats.items.len) return "the floats differ";
-    if (x.has_fixed != y.has_fixed or x.has_sticky != y.has_sticky) return "fixed or sticky differs";
+    if (x.absolutes.items.len != y.absolutes.items.len) return std.fmt.bufPrint(buf, "{d} absolutes against {d}", .{ x.absolutes.items.len, y.absolutes.items.len }) catch "the absolutes differ";
+    for (x.absolutes.items, y.absolutes.items, 0..) |a, b, i| if (!near(Absolute, a, b))
+        return std.fmt.bufPrint(buf, "absolute {d} differs: box {d} in {d}, static {any} against box {d} in {d}, static {any}", .{ i, a.box, a.cb, a.static, b.box, b.cb, b.static }) catch "an absolute differs";
+    if (x.floats.items.len != y.floats.items.len) return std.fmt.bufPrint(buf, "{d} floats against {d}", .{ x.floats.items.len, y.floats.items.len }) catch "the floats differ";
+    for (x.floats.items, y.floats.items, 0..) |a, b, i| if (!near(FloatRec, a, b))
+        return std.fmt.bufPrint(buf, "float {d} differs: box {d} at {d},{d} {d}x{d} in {d} against box {d} at {d},{d} {d}x{d} in {d}", .{ i, a.box, a.x, a.y, a.w, a.h, a.bfc, b.box, b.x, b.y, b.w, b.h, b.bfc }) catch "a float differs";
+    if (x.column_pieces.items.len != y.column_pieces.items.len or x.column_rows.items.len != y.column_rows.items.len) return "the column records differ";
+    for (x.column_pieces.items, y.column_pieces.items) |a, b| if (!near(ColumnPiece, a, b)) return "a column piece differs";
+    for (x.column_rows.items, y.column_rows.items) |a, b| if (!near(ColumnRow, a, b)) return "a column row differs";
+    if (x.has_fixed != y.has_fixed or x.has_sticky != y.has_sticky) return std.fmt.bufPrint(buf, "fixed {} sticky {} against fixed {} sticky {}", .{ x.has_fixed, x.has_sticky, y.has_fixed, y.has_sticky }) catch "fixed or sticky differs";
     if (!std.meta.eql(x.viewport_overflow, y.viewport_overflow)) return "the viewport's overflow differs";
     return null;
 }

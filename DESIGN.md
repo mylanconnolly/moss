@@ -24002,6 +24002,155 @@ root and the cache is what keeps the siblings cheap.
   a box no tree walk reaches still has a style a scan by index reads.
 - "By size" read as a property of the step; it was a heuristic (three
   quarters) that a page's pinned boxes alone could meet.
+
+### Layout that costs what moved (as built, 2026-12-18)
+
+The step 4 the section above designed and did not build. Any change that
+moved a box laid out the whole document: the heavy fixture's padding on
+one leaf, 1 element restyled, 4,990 boxes laid out, 9.3 ms; one item
+appended to a list of 500, 11.7 ms; Reddit's load, 13 forced layouts.
+
+**The choice: a copying walk, not patching in place.** Of the sketch's two
+shapes — (A) a full walk that copies a clean subtree's results from the
+layout before, translated; (B) dirty bits on boxes, relayout boundaries
+and the flat box list patched in place and shifted — this is (A), for
+three reasons. Every index in a layout is into the flat lists (a box's
+children, a line's fragments, an absolute's anchor, a float's context, a
+column piece, the damage snapshot's and the observers' box ids, the
+selection's fragment ranges): (B) shifts them all on every insertion and
+needs each reader to cope, where (A) makes each layout a fresh,
+consistent list in tree order, so every reader, the damage comparison
+and the check against a layout from scratch work unchanged. (A)'s
+correctness is local: a subtree is copied only when everything its layout
+reads is equal, and "equal" is checked by value, so a missed dependency
+is a mismatch the check finds, not a box that stays wrong for ever. And
+(A) is O(dirty) in layout arithmetic — line breaking, measuring text,
+flex and table algorithms — and O(n) in cheap copies; what (B) would save
+beyond that is the copy, which is a fraction of a millisecond for 5,000
+boxes.
+
+*As built* (`layout.layoutDocumentFrom`, the "incremental layout"
+section of layout.zig):
+- The box tree is built again (`buildBoxes`, as from scratch), each box
+  with a *content key*: a text run's text hashed, a list item's marker, a
+  replaced element's size attributes and its picture's size (so a picture
+  arriving is a change of its box, which the layout's caller need not
+  say), a cell's spans.
+- *Matching* (`matchPrev`): each box is paired with its counterpart in the
+  layout before — by position when a parent's children are as many as
+  before, else by identity (the element, a generated box's place, an
+  anonymous box's first child) in order — and a subtree is *the same*
+  when kinds, elements, flags, content keys and styles (the same pointer,
+  or styles that differ only in what paints, `invalidate.paintOnly`,
+  memoized by pointer pair since the cascade interns) agree all the way
+  down. This replaces dirty bits: the restyle's changed set, inserted and
+  removed nodes, text edits and pictures all show as differences, and a
+  whole cascade (every style a new pointer) still matches by value.
+- *Keyed calls*: `layoutBlockAt` (a block in a flow), `layoutAbsolute`
+  and `layoutFlexItem` (flex and grid items) hash every input they read
+  from outside the subtree — the containing block's width, whether it is
+  measured, the parent's centring and direction, the definite height
+  above it, its stretch, what a relative offset reads, the margins,
+  padding and borders a flex line gave it, an absolute's containing block
+  size and static position inside it — and record it with the origin they
+  laid out from and the root as they left it (`Entry`). A same subtree
+  whose call hashes as before is copied (`copySubtree`): every box,
+  line and fragment translated by the origin's move, the root from its
+  record (its caller may change it after: a flex line stretches it, a
+  split inline adds its offset), its lines' fragments in the order the
+  layout before made them, the floats placed in its flow, the absolutes
+  its flow registered with their static positions (they are laid out at
+  the end as any, and their own call may copy them). A box the layout
+  never places (an inline box, text) is not moved by `moveBox` any more:
+  its own x and y were only the sum of moves above it, which a copy
+  cannot say.
+- *Floats*: a formatting context root keys on where the floats beside it
+  leave it room at its top; any other block is keyed only when no float
+  of the context around it reaches below its top (then its internal
+  floats and clearance cannot see an outside one), and is laid out
+  otherwise ("floats beside it": its children may still be copied).
+- *Intrinsic widths* of a same subtree are taken from the layout before
+  (`preferredWidthsOf`) unless they read outside it (an inline box's
+  percentage margins and padding, a replaced box's percentage height:
+  `ownWidthsPortable`); and a column flex item's measuring layout (its
+  caller reads only the height) is answered by the height the same
+  inputs gave before (`layoutFlexItemFor`), so the item is laid out once,
+  at its size, as before it was twice.
+- *Not keyed, and why*: a multicol container's strip is moved line by
+  line after (`moveLine`), so nothing in it is recorded or copied, and a
+  subtree holding one is laid out ("multi-column"); table cells and
+  inline-blocks are laid out by their containers' calls (the blocks inside
+  them are keyed); `position: sticky` is relative at layout.
+- *What a layout from scratch and a copied one both give*: the lists are
+  settled at the end (`settle`) into an order both reach — dead fragments
+  packed out (a counter that lost count had left some), absolutes laid out
+  and listed in box order (the tree's: the list had been in the order each
+  was first met, which a measurement skipped meets later, and the
+  fragments they make follow the order they are laid out in; same-`z`
+  absolutes paint in tree order, CSS 2.1 Appendix E), floats likewise,
+  `has_sticky` from the boxes.
+
+*Memory.* The cache is the layout before itself: no second structure,
+nothing to evict; it is needed only while the next is built. The page
+domain builds an incremental layout in an arena over the document heap
+(which frees) — two take turns, the new one built while the old one is
+read, then the old one given back with the layout stack below
+`style_mark` (where a layout from scratch lives); a whole restyle, a
+navigation or a resize starts over in the stack. With less than the old
+layout's size and a quarter, plus 4 MB, free above the document heap, or
+out of memory partway, it lays out whole in the stack as before (counted:
+`webpage: restyle check: … N layouts made from the one before (K laid out
+whole for want of room, M out of memory partway)` under `-Dweb-check`).
+The page's log's `layout N KB` counts the arenas with the stack, and
+`document N KB` no longer does. What the records cost: a box grew by 12
+bytes (its key and its record's index), a keyed box's record is 160
+bytes, and a layout made from another keeps its match (9 bytes a box)
+until it is replaced.
+
+*The check.* `firstDifference` compares the absolutes (box, containing
+block, static position), the floats and the column records in full, the
+lines with their fragment ranges, and positions within a millionth of a
+pixel (`position_tolerance`): a copied subtree is translated, and
+`(y + a) + d` is not always `(y + d) + a` in floating point — the
+largest such difference the sweeps met was 2e-14 px.
+`invalidate.zig`'s new sweep changes every reftest page forty ways with a
+fixed seed per page — a class toggled; a `style` that moves boxes (40
+declarations: padding, widths, `display` to none, inline-block, flex,
+grid and table, floats, absolute, fixed, relative and sticky positions,
+font size, nowrap, overflow, columns, transforms, direction) on a leaf,
+a node mid-tree or one near the root; text edited; blocks, inlines,
+floats, absolutes, flex items, inline-blocks, table rows and cells, list
+items and pictures inserted; nodes removed; the hover moved; a
+picture's size arriving; the viewport resized; the root's font size; a
+whole cascade — restyles incrementally, lays out from the layout before
+and compares box for box with a layout from scratch, naming the page,
+round and change on a difference (`INC_ONLY=page`, `INC_DUMP=1` dump both
+layouts' fragments and boxes).
+
+*Found by the check, in the engine as it was:*
+- A float that was also absolutely positioned was laid out as a float in
+  its line and again as an absolute, its lines twice over (CSS 2.1 §9.7:
+  `float` is `none` in use then; `Box.isFloat`).
+- A box measured after it was laid out (an ancestor shrinking to fit in
+  the absolutes' pass) kept the measurement's edges — `padding: 20%` of
+  nothing — instead of its own (`measureWidths` restores them).
+- Dead fragments survived a layout when `resetLines` cut the store back
+  over dead ones counted with live ones between (`settle` scans).
+- webshot served a file:// page from its cache, so an edited fixture ran
+  as it was before the edit.
+
+*Lessons.*
+- Equality of inputs beats a list of dependencies: hashing what a call
+  reads at the call, and what a subtree is by value, made every missed
+  dependency a mismatch on the first page that had it.
+- Translation is not exact in floating point; a check by equality of f64
+  must say how equal.
+- A box's position that no layout set (an inline box's) is still a value
+  a comparison reads; what it means has to be decided, not inherited.
+- An order that depends on when something was first met (the absolutes'
+  list) is an order a cache changes; a canonical one (the tree's) costs
+  a sort.
+
 ### A second tab's page keeps the window's height (as built, 2026-12-17)
 
 On the board, maximized: one tab's page was `1920x902` at y 95; after
