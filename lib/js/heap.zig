@@ -144,6 +144,11 @@ pub const Heap = struct {
     /// The native stack's upper bound to scan to: the embedder's frame
     /// at `Vm.init`, above every frame the engine runs in. Zero: no scan.
     stack_hi: usize = 0,
+    /// The native stack's floor for the parser, the scope analysis and
+    /// the compiler (`depth.Floor`): an embedder that knows where its
+    /// stack ends sets it, with a reserve for what runs below a check.
+    /// Zero: each compile allows `depth.default_budget` below its start.
+    stack_lo: usize = 0,
 
     pub fn init(region: []u8, meta: std.mem.Allocator, tracer: *const fn (heap: *Heap, cell: *Cell, m: *Marker) void) Heap {
         var h: Heap = .{ .region = region, .meta = meta, .tracer = tracer };

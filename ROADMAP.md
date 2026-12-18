@@ -3334,10 +3334,19 @@ not fix, each verified by reading:
       the chrome's fields now (2026-10-09, DESIGN "A field in the
       page"): a blinking caret, the caret from a click, the word from
       a double-click, the Emacs kills, copy/cut/paste through the
-      window. Residual: the parser spends
+      window. Residual: ~~the parser spends
       ~3.3 KB of stack per nested call (`parsePrimary` alone 1.1 KB);
       slimmer frames would raise `max_depth` past 160 without more
-      stack; a textarea edits as one line (its caret and selection
+      stack~~ — no count since 2026-12-17: the passes check the stack
+      itself and chains cost nothing (DESIGN, "A script nests as deep as
+      its stack"); a level of parentheses still costs 3.4 KB and a
+      nested function 9 KB (aarch64 ReleaseSafe), so slimmer frames
+      would still buy depth, and `a = b = c = …` and member and call
+      chains still recurse in the compiler (650 B a link, ~1,400 links
+      in a page). reCAPTCHA's 861 KB bundle, refused for its nesting on
+      the board, had run out of the 32 MB bookkeeping heap compiling on
+      the boots before ("out of memory compiling"); whether it now
+      compiles there is for the board to say; a textarea edits as one line (its caret and selection
       follow the editor, its text is painted as one run).
     - ✅ *Polish (asked for and landed 2026-09-18):* the Web app's chrome
       buttons are Phosphor glyphs — carets back and forward, a refresh

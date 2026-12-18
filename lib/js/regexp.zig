@@ -11,6 +11,7 @@
 const std = @import("std");
 const strings = @import("builtins/string.zig");
 const unicode = @import("unicode.zig");
+const depth = @import("depth.zig");
 
 pub const Error = error{ OutOfMemory, SyntaxError };
 
@@ -135,6 +136,8 @@ const Parser = struct {
     /// The alternation path of the term being parsed (`GroupName.path`).
     alt_path: std.ArrayList(AltStep) = .empty,
     next_disjunction: u32 = 0,
+    /// Groups nest by recursion: as deep as the native stack allows.
+    floor: depth.Floor = .{},
 
     fn fail(p: *Parser, msg: []const u8) Error {
         if (p.err.len == 0) p.err = msg;
@@ -202,6 +205,7 @@ const Parser = struct {
     }
 
     fn parseTerm(p: *Parser) Error!*Node {
+        if (p.floor.deep()) return p.fail("too much nesting");
         const c = p.peek().?;
         const caps_before = p.ncaps;
         var atom: *Node = undefined;
@@ -1373,6 +1377,7 @@ const Compiler = struct {
     flags: Flags,
     unicode: bool,
     names: []GroupName,
+    floor: depth.Floor = .{},
 
     fn emit(c: *Compiler, i: Insn) Error!u32 {
         try c.insns.append(c.a, i);
@@ -1385,6 +1390,7 @@ const Compiler = struct {
 
     /// Compile a node; `backward` for lookbehind bodies.
     fn compile(c: *Compiler, n: *Node, backward: bool) Error!void {
+        if (c.floor.deep()) return error.SyntaxError;
         switch (n.*) {
             .empty => {},
             .char => |ch| {
@@ -1522,6 +1528,13 @@ const Compiler = struct {
 
 /// Parse and compile a pattern.
 pub fn compile(gpa: std.mem.Allocator, source: []const u16, flags: Flags, err_out: *[]const u8) Error!*Program {
+    return compileWith(gpa, source, flags, err_out, 0);
+}
+
+/// `compile` with the native stack's floor (`depth.Floor`; 0: a budget
+/// below the compile's start): a pattern whose groups nest deeper is a
+/// SyntaxError, not a stack overflow.
+pub fn compileWith(gpa: std.mem.Allocator, source: []const u16, flags: Flags, err_out: *[]const u8, stack_lo: usize) Error!*Program {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
@@ -1556,7 +1569,7 @@ pub fn compile(gpa: std.mem.Allocator, source: []const u16, flags: Flags, err_ou
             }
         }
     }
-    var p = Parser{ .a = a, .src = source, .flags = flags, .unicode = flags.unicodeMode(), .has_named_groups = has_named, .total_groups = total_groups };
+    var p = Parser{ .a = a, .src = source, .flags = flags, .unicode = flags.unicodeMode(), .has_named_groups = has_named, .total_groups = total_groups, .floor = .{ .lo = stack_lo } };
     const root = p.parseDisjunction() catch |e| {
         err_out.* = if (p.err.len > 0) p.err else "invalid regular expression";
         return e;
@@ -1574,9 +1587,12 @@ pub fn compile(gpa: std.mem.Allocator, source: []const u16, flags: Flags, err_ou
         err_out.* = "invalid named reference";
         return error.SyntaxError;
     }
-    var c = Compiler{ .a = a, .flags = flags, .unicode = flags.unicodeMode(), .names = p.names.items };
+    var c = Compiler{ .a = a, .flags = flags, .unicode = flags.unicodeMode(), .names = p.names.items, .floor = p.floor };
     _ = try c.emit(.{ .op = .save, .a = 0 });
-    try c.compile(root, false);
+    c.compile(root, false) catch |e| {
+        if (e == error.SyntaxError) err_out.* = "too much nesting";
+        return e;
+    };
     _ = try c.emit(.{ .op = .save, .a = 1 });
     _ = try c.emit(.{ .op = .match });
     const prog = try a.create(Program);

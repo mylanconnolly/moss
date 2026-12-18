@@ -110,7 +110,7 @@ fn initialize(vm: *Vm, o: *Object, pattern: Value, flags: Value) Error!Value {
     defer pbuf.deinit(vm.meta);
     const p_units = try units(vm, p_s, &pbuf);
     var err: []const u8 = "";
-    const prog = re.compile(vm.meta, p_units, fl, &err) catch |e| switch (e) {
+    const prog = re.compileWith(vm.meta, p_units, fl, &err, vm.heap.stack_lo) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SyntaxError => {
             var buf: [300]u8 = undefined;

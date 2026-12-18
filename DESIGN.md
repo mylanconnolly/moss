@@ -23064,6 +23064,73 @@ and the final image is identical.
   that cannot match one look.
 - Identity is common: utility CSS writes every transform function at
   rest. Reading `scale(1)` as a transform cost every scroll step.
+### A script nests as deep as its stack (as built, 2026-12-17)
+
+On the board, a site's reCAPTCHA bundle (861 KB of compiled Closure
+output) did not compile: `SyntaxError: too much nesting`, and the page
+then threw "reCAPTCHA SDK load timeout" twice. The parser counted
+levels — every statement and every assignment expression parsed inside
+another, against 160 — because the descent recurses on the native
+stack, and the count was what kept a source from running the page
+domain's 1 MB stack out. But a count is wrong two ways at once. It
+charged *chains* a level per link: `a ? b : c ? d : …` parsed each
+alternate as a fresh assignment expression, an `else if` parsed its
+`if` as a fresh statement, so a minifier's two-hundred-armed switch was
+"200 deep" though nothing nests. And it said nothing about what a level
+costs, which differs by construct, nor about the passes after the
+parse: the scope analysis and the compiler recurse on the tree, where
+`a + b + c + …` (a string concatenation hundreds long) is a left spine
+as deep as it is long — the parser builds it in a loop and never
+counted it, so a long enough one would have run the stack out in the
+compiler. JSON.parse, JSON.stringify and a RegExp's groups recursed with
+no bound at all (200,000 nested arrays overflowed the host's 8 MB).
+
+*As built.* The recursive passes check the stack itself:
+`js.depth.Floor` is an address, and a pass whose frame is below it fails
+with "too much nesting" (a SyntaxError; JSON's RangeError, "Maximum call
+stack size exceeded", as the big engines throw). The parser checks at
+every statement, assignment expression, unary operator, `new` and
+binding pattern; the scope analysis and the compiler at every statement
+and expression; the regular expression parser and its compiler at every
+term; JSON at every value. The embedder knows where its stack ends and
+says so (`heap.Heap.stack_lo`); the page domain's is the page above its
+entry frame less its 256 stack pages (the most an image may ask for),
+plus 64 KB for what runs between two checks. Without one a pass allows
+1 MB below its first check (the host's threads have 8). And the chains
+are loops in every pass: the parser's assignment expression keeps a
+list of conditional and assignment heads and builds the nodes from the
+innermost out, `parseIf` keeps a list of arms; the analysis follows each
+form's last operand in a loop (the left operand of `+`, the alternate,
+the object of `o.a.b`, the callee of `f()()`) after the others; the
+compiler walks a binary spine down to its first link and accumulates
+the rest in one temporary, a logical chain likewise, a conditional or
+`else if` chain as one run of tests with every arm's jump to the end
+patched at the end. `mentions` (does a value name its target?) follows
+the same tails and says yes past 64 nested calls.
+
+Measured (aarch64 ReleaseSafe, under qemu-aarch64, a parse and compile
+of synthetic sources with the stack painted): a level of parentheses,
+an array or an object costs 3.4 KB, a call's argument 2.4 KB, a block
+1.2 KB, a nested function 9 KB, an arrow function 7.3 KB, a link of
+`o.a.b…` or `o.f().g()…` 650 B, a regular expression group 1.2 KB, a
+JSON level 670 B; a chain of `+`, `&&`, `?:`, `else if` or `,` 20,000
+links long takes the same 21 KB as a short one. The browser drill's
+scripts compile some 80 KB below the page domain's entry, so a page's
+script has ~900 KB: ~260 levels of parentheses, ~100 of nested functions.
+The host test runs the chains 20,000 links long under a floor 384 KB
+down, nesting 1,000 deep under a 15 MB one, and 200,000 deep of every
+recursive form (and JSON, and a RegExp's groups) against a 2 MB one,
+which must fail cleanly. reCAPTCHA's own bundle is not in the host
+cache (nothing may be fetched from its host), so which construct it was
+is not confirmed; its `?:` and `else if` chains are the likely ones.
+
+*Lessons.*
+- A recursion bound is a stack bound. Count levels and the count is
+  either too low for one construct or too high for another; compare
+  the frame with the stack's end and every construct gets exactly what
+  the stack holds.
+- A loop in the parser is half a fix: every later pass that walks the
+  tree recurses on the same spine, and the overflow moves one stage on.
 
 ## Distribution: the fabric
 

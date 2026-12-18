@@ -1987,7 +1987,7 @@ pub fn build(b: *std.Build) void {
     // js: run JavaScript files on the host with the engine: `zig build js -- file.js`.
     {
         const jlib = b.createModule(.{ .root_source_file = b.path("lib/lib.zig"), .target = host_target, .optimize = .ReleaseSafe });
-        const jmod = b.createModule(.{ .root_source_file = b.path("tools/js.zig"), .target = host_target, .optimize = .ReleaseSafe });
+        const jmod = b.createModule(.{ .root_source_file = b.path("tools/js.zig"), .target = host_target, .optimize = .ReleaseSafe, .link_libc = true });
         jmod.addImport("mosslib", jlib);
         const jexe = b.addExecutable(.{ .name = "js", .root_module = jmod });
         const jinstall = b.addInstallArtifact(jexe, .{});

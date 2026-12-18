@@ -2842,3 +2842,119 @@ test "interp: the same cases collecting at every safe point" {
     try runCases(vm);
     try std.testing.expect(vm.heap.collections > 10);
 }
+
+/// `head`, then `link` n times (with the link's number for `{d}`, as
+/// often as it says), then `tail`.
+fn depthChain(a: std.mem.Allocator, comptime head: []const u8, comptime link: []const u8, n: usize, comptime tail: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, head);
+    for (0..n) |i| {
+        var buf: [96]u8 = undefined;
+        const args = .{i} ** std.mem.count(u8, link, "{d}");
+        try out.appendSlice(a, try std.fmt.bufPrint(&buf, link, args));
+    }
+    try out.appendSlice(a, tail);
+    return out.toOwnedSlice(a);
+}
+
+/// `open` n times, `mid`, `close` n times, `tail`.
+fn depthNest(a: std.mem.Allocator, open: []const u8, mid: []const u8, close: []const u8, n: usize, tail: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    for (0..n) |_| try out.appendSlice(a, open);
+    try out.appendSlice(a, mid);
+    for (0..n) |_| try out.appendSlice(a, close);
+    try out.appendSlice(a, tail);
+    return out.toOwnedSlice(a);
+}
+
+const DepthCase = struct { src: []u8, want: f64 };
+
+fn depthCases(err: *?anyerror) void {
+    depthCasesInner() catch |e| {
+        err.* = e;
+    };
+}
+
+fn depthCasesInner() !void {
+    const gpa = std.testing.allocator;
+    const region = try gpa.alloc(u8, 64 << 20);
+    defer gpa.free(region);
+    const vm = try gpa.create(Vm);
+    defer gpa.destroy(vm);
+    try vm.init(region, gpa);
+    defer vm.deinit();
+    // A floor 384 KB below here: chains of any length fit in it, for they
+    // cost no stack per link (reCAPTCHA's bundle, 2026-12-17: its `a?b:
+    // c?…` and `else if` chains were refused at 160 links).
+    vm.heap.stack_lo = @frameAddress() - (384 << 10);
+    const n = 20000;
+    const chains = [_]DepthCase{
+        .{ .src = try depthChain(gpa, "var a = 19990; (", "a == {d} ? {d} : ", n, "-1)"), .want = 19990 },
+        .{ .src = try depthChain(gpa, "var a = 19990, r; ", "if (a == {d}) r = {d}; else ", n, "r = -1; r"), .want = 19990 },
+        .{ .src = try depthChain(gpa, "var s = ''", " + 'x{d}'", n, "; s.length"), .want = 108890 },
+        .{ .src = try depthChain(gpa, "var x = 1; x", " + x * {d}", n, ""), .want = 1 + 19999.0 * 20000.0 / 2.0 },
+        .{ .src = try depthChain(gpa, "1", " && {d} + 1", n, ""), .want = 20000 },
+        .{ .src = try depthChain(gpa, "0", " || 0 * {d}", n, " || 7"), .want = 7 },
+        .{ .src = try depthChain(gpa, "(function () { var a = 5; return (", "a == {d} ? {d} : ", n, "-1); })()"), .want = 5 },
+        .{ .src = try depthChain(gpa, "(", "{d}, ", n, "3)"), .want = 3 },
+    };
+    defer for (chains) |c| gpa.free(c.src);
+    for (chains) |c| try std.testing.expectEqual(c.want, (try evalIn(vm, c.src)).asNumber());
+
+    // Real nesting goes as deep as the stack allows: 1,000 parentheses,
+    // arrays, calls and blocks, far past the old count of 160, under a
+    // floor 15 MB down (this thread has 16 MB: a Debug build's frames
+    // are several times the page's ReleaseSafe ones).
+    vm.heap.stack_lo = @frameAddress() - (15 << 20);
+    const nests = [_]DepthCase{
+        .{ .src = try depthNest(gpa, "(", "1", ")", 1000, ""), .want = 1 },
+        .{ .src = try depthNest(gpa, "[", "", "]", 1000, ".length"), .want = 1 },
+        .{ .src = try depthNest(gpa, "Math.abs(", "-2", ")", 1000, ""), .want = 2 },
+        .{ .src = try depthNest(gpa, "{", "var q = 4;", "}", 1000, "q"), .want = 4 },
+        .{ .src = try depthNest(gpa, "(function () { return ", "6", "; })()", 300, ""), .want = 6 },
+    };
+    defer for (nests) |c| gpa.free(c.src);
+    for (nests) |c| try std.testing.expectEqual(c.want, (try evalIn(vm, c.src)).asNumber());
+
+    // Deeper than the stack: a SyntaxError (JSON's and RegExp's own
+    // errors at run time), never a stack overflow.
+    vm.heap.stack_lo = @frameAddress() - (2 << 20);
+    const too = 200000;
+    const fails = [_][]u8{
+        try depthNest(gpa, "(", "1", ")", too, ""),
+        try depthNest(gpa, "[", "", "]", too, ""),
+        try depthNest(gpa, "f(", "1", ")", too, ""),
+        try depthNest(gpa, "{", "", "}", too, ""),
+        try depthNest(gpa, "!", "1", "", too, ""),
+        try depthNest(gpa, "new ", "X", "", too, ""),
+        try depthNest(gpa, "", "o", ".a", too, ""),
+        try depthNest(gpa, "x = ", "1", "", too, ""),
+        try depthNest(gpa, "(", "/a/", ")", too, ""),
+    };
+    defer for (fails) |s| gpa.free(s);
+    for (fails) |src| {
+        try std.testing.expectError(error.SyntaxError, compiler.compile(gpa, &vm.heap, &vm.strings, src, .{}));
+        try std.testing.expectEqualStrings("too much nesting", compiler.last_error);
+    }
+    const groups = try depthNest(gpa, "(", "a", ")", too, "");
+    defer gpa.free(groups);
+    // A regular expression literal's groups, checked as the parse meets it.
+    const literal = try std.mem.concat(gpa, u8, &.{ "/", groups, "/" });
+    defer gpa.free(literal);
+    try std.testing.expectError(error.SyntaxError, compiler.compile(gpa, &vm.heap, &vm.strings, literal, .{}));
+    try std.testing.expectEqualStrings("too much nesting", compiler.last_error);
+    const arr = try depthNest(gpa, "[", "", "]", too, "");
+    defer gpa.free(arr);
+    const runtime = try std.mem.concat(gpa, u8, &.{ "var r = 0; try { JSON.parse('", arr, "'); } catch (e) { r += e instanceof RangeError ? 1 : 0; } try { new RegExp('", groups, "'); } catch (e) { r += e instanceof SyntaxError ? 10 : 0; } var a = []; for (var i = 0; i < 200000; i++) a = [a]; try { JSON.stringify(a); } catch (e) { r += e instanceof RangeError ? 100 : 0; } r" });
+    defer gpa.free(runtime);
+    try std.testing.expectEqual(@as(f64, 111), (try evalIn(vm, runtime)).asNumber());
+}
+
+test "interp: chains of any length, nesting as deep as the stack, a clean error past it" {
+    var err: ?anyerror = null;
+    const t = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, depthCases, .{&err});
+    t.join();
+    if (err) |e| return e;
+}

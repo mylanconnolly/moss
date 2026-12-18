@@ -13,6 +13,7 @@
 const std = @import("std");
 const ast = @import("ast.zig");
 const Node = ast.Node;
+const depth = @import("depth.zig");
 
 pub const BindingKind = enum { @"var", let, @"const", function, param, class, catch_param, implicit, import };
 
@@ -85,7 +86,9 @@ pub const Func = struct {
     simple_params: bool = true,
 };
 
-pub const Error = error{OutOfMemory};
+/// SyntaxError: nesting deeper than the native stack allows
+/// (`depth.Floor`), as the parser reports it.
+pub const Error = error{ OutOfMemory, SyntaxError };
 
 /// What a function body reaches for and does, for the parser to keep in
 /// place of the body (`ast.Function.Lazy`): the analysis run over the
@@ -109,9 +112,10 @@ pub const Summary = struct {
 
     /// Everything allocated comes from `a` (the parser's arena above
     /// its mark) and goes with it.
-    pub fn run(a: std.mem.Allocator, f: *ast.Function, is_decl: bool) Error!Summary {
+    pub fn run(a: std.mem.Allocator, f: *ast.Function, is_decl: bool, floor: depth.Floor) Error!Summary {
         var k: Summary = .{ .a = a };
         var an = Analysis.init(a);
+        an.floor = floor;
         an.free_sink = &k;
         const root_func = try an.newFunc(null, null);
         root_func.strict = f.strict;
@@ -149,6 +153,9 @@ pub const Analysis = struct {
     /// A summary in progress (`Summary`): a name no scope resolves is
     /// one the function reaches out for.
     free_sink: ?*Summary = null,
+    /// How deep the walk may recurse on the native stack; chains (`a+b+…`,
+    /// `a?b:c?…`, `else if`, member and call chains) are loops.
+    floor: depth.Floor = .{},
 
     pub const EvalContext = struct {
         has_this_function: bool = false,
@@ -289,89 +296,117 @@ pub const Analysis = struct {
     /// Declarations `st` contributes to scope `s`: var-scoped ones go to
     /// the var scope; lexical ones to `s` when `direct` (a statement of
     /// the block itself).
-    fn hoistStatement(an: *Analysis, s: *Scope, st: *Node, direct: bool) Error!void {
-        switch (st.data) {
-            .var_decl => |d| {
-                for (d.decls) |dc| try an.declarePattern(s, dc.target, switch (d.kind) {
-                    .@"var" => .@"var",
-                    .let => .let,
-                    .@"const" => .@"const",
-                }, direct);
-            },
-            .function_decl => |f| {
-                if (direct) {
-                    const vs = varScope(s);
-                    // `export default function () {}` binds "*default*".
-                    const fname = f.name orelse "*default*";
-                    if (vs == s) {
-                        _ = try an.declare(s, fname, .function);
-                    } else {
-                        // A block-level function: lexical in the block; in
-                        // sloppy code also var-bound in the function
-                        // (Annex B.3.3) when no lexical name conflicts.
-                        _ = try an.declare(s, fname, .let);
-                        const b = s.bindings.get(fname).?;
-                        b.lexical = false; // block functions are initialized at block entry
-                        if (!s.func.strict and !f.is_async and !f.is_generator) {
-                            if (an.annexBAllowed(s, fname)) {
-                                const vb = try an.declare(vs, fname, .@"var");
-                                vb.annexb = true;
-                                b.annexb = true;
+    fn hoistStatement(an: *Analysis, s: *Scope, st0: *Node, direct0: bool) Error!void {
+        if (an.floor.deep()) return error.SyntaxError;
+        var st = st0;
+        var direct = direct0;
+        // A statement's last part is walked in this loop, not by recursion:
+        // an `else if` chain a thousand arms long.
+        while (true) : (direct = false) {
+            switch (st.data) {
+                .var_decl => |d| {
+                    for (d.decls) |dc| try an.declarePattern(s, dc.target, switch (d.kind) {
+                        .@"var" => .@"var",
+                        .let => .let,
+                        .@"const" => .@"const",
+                    }, direct);
+                },
+                .function_decl => |f| {
+                    if (direct) {
+                        const vs = varScope(s);
+                        // `export default function () {}` binds "*default*".
+                        const fname = f.name orelse "*default*";
+                        if (vs == s) {
+                            _ = try an.declare(s, fname, .function);
+                        } else {
+                            // A block-level function: lexical in the block; in
+                            // sloppy code also var-bound in the function
+                            // (Annex B.3.3) when no lexical name conflicts.
+                            _ = try an.declare(s, fname, .let);
+                            const b = s.bindings.get(fname).?;
+                            b.lexical = false; // block functions are initialized at block entry
+                            if (!s.func.strict and !f.is_async and !f.is_generator) {
+                                if (an.annexBAllowed(s, fname)) {
+                                    const vb = try an.declare(vs, fname, .@"var");
+                                    vb.annexb = true;
+                                    b.annexb = true;
+                                }
                             }
                         }
-                    }
-                    try s.hoisted.append(an.a, st);
-                }
-            },
-            .class_decl => |c| if (direct) {
-                _ = try an.declare(s, c.name orelse "*default*", .class);
-            },
-            .if_stmt => |i| {
-                try an.hoistStatement(s, i.then, false);
-                if (i.otherwise) |o| try an.hoistStatement(s, o, false);
-            },
-            .for_stmt => |f| {
-                if (f.init) |i| try an.hoistStatement(s, i, false);
-                try an.hoistStatement(s, f.body, false);
-            },
-            .for_in => |f| {
-                try an.hoistStatement(s, f.left, false);
-                try an.hoistStatement(s, f.body, false);
-            },
-            .for_of => |f| {
-                try an.hoistStatement(s, f.left, false);
-                try an.hoistStatement(s, f.body, false);
-            },
-            .while_stmt => |w| try an.hoistStatement(s, w.body, false),
-            .do_while => |w| try an.hoistStatement(s, w.body, false),
-            .block => |b| for (b) |x| try an.hoistStatement(s, x, false),
-            .try_stmt => |t| {
-                try an.hoistStatement(s, t.block, false);
-                if (t.handler) |h| try an.hoistStatement(s, h, false);
-                if (t.finalizer) |f| try an.hoistStatement(s, f, false);
-            },
-            .switch_stmt => |sw| for (sw.cases) |c| for (c.body) |x| try an.hoistStatement(s, x, false),
-            .labeled => |l| try an.hoistStatement(s, l.body, direct),
-            .with_stmt => |w| try an.hoistStatement(s, w.body, false),
-            .export_decl => |e| switch (e) {
-                .declaration => |d| try an.hoistStatement(s, d, direct),
-                .default => |d| {
-                    if (d.data == .function_decl or d.data == .class_decl) {
-                        try an.hoistStatement(s, d, direct);
-                    } else {
-                        // `export default <expression>`: a const binding
-                        // initialized when the statement runs.
-                        _ = try an.declare(s, "*default*", .@"const");
+                        try s.hoisted.append(an.a, st);
                     }
                 },
+                .class_decl => |c| if (direct) {
+                    _ = try an.declare(s, c.name orelse "*default*", .class);
+                },
+                .if_stmt => |i| {
+                    try an.hoistStatement(s, i.then, false);
+                    if (i.otherwise) |o| {
+                        st = o;
+                        continue;
+                    }
+                },
+                .for_stmt => |f| {
+                    if (f.init) |i| try an.hoistStatement(s, i, false);
+                    st = f.body;
+                    continue;
+                },
+                .for_in => |f| {
+                    try an.hoistStatement(s, f.left, false);
+                    st = f.body;
+                    continue;
+                },
+                .for_of => |f| {
+                    try an.hoistStatement(s, f.left, false);
+                    st = f.body;
+                    continue;
+                },
+                .while_stmt => |w| {
+                    st = w.body;
+                    continue;
+                },
+                .do_while => |w| {
+                    st = w.body;
+                    continue;
+                },
+                .block => |b| for (b) |x| try an.hoistStatement(s, x, false),
+                .try_stmt => |t| {
+                    try an.hoistStatement(s, t.block, false);
+                    if (t.handler) |h| try an.hoistStatement(s, h, false);
+                    if (t.finalizer) |f| try an.hoistStatement(s, f, false);
+                },
+                .switch_stmt => |sw| for (sw.cases) |c| for (c.body) |x| try an.hoistStatement(s, x, false),
+                .labeled => |l| {
+                    // A label keeps its statement's directness.
+                    if (direct) return an.hoistStatement(s, l.body, true);
+                    st = l.body;
+                    continue;
+                },
+                .with_stmt => |w| {
+                    st = w.body;
+                    continue;
+                },
+                .export_decl => |e| switch (e) {
+                    .declaration => |d| try an.hoistStatement(s, d, direct),
+                    .default => |d| {
+                        if (d.data == .function_decl or d.data == .class_decl) {
+                            try an.hoistStatement(s, d, direct);
+                        } else {
+                            // `export default <expression>`: a const binding
+                            // initialized when the statement runs.
+                            _ = try an.declare(s, "*default*", .@"const");
+                        }
+                    },
+                    else => {},
+                },
+                .import_decl => |im| {
+                    if (im.default) |d| _ = try an.declare(s, d, .import);
+                    if (im.namespace) |n| _ = try an.declare(s, n, .import);
+                    for (im.named) |nm| _ = try an.declare(s, nm.local, .import);
+                },
                 else => {},
-            },
-            .import_decl => |im| {
-                if (im.default) |d| _ = try an.declare(s, d, .import);
-                if (im.namespace) |n| _ = try an.declare(s, n, .import);
-                for (im.named) |nm| _ = try an.declare(s, nm.local, .import);
-            },
-            else => {},
+            }
+            return;
         }
     }
 
@@ -424,98 +459,108 @@ pub const Analysis = struct {
         for (body) |st| try an.stmt(s, st);
     }
 
-    fn stmt(an: *Analysis, s: *Scope, st: *Node) Error!void {
-        switch (st.data) {
-            .var_decl => |d| for (d.decls) |dc| {
-                try an.pattern(s, dc.target);
-                if (dc.init) |i| try an.expr(s, i);
-            },
-            .function_decl => |f| try an.function(s, f),
-            .class_decl => |c| try an.class(s, c),
-            .block => |b| try an.block(s, st, b),
-            .empty, .debugger => {},
-            .expr_stmt => |e| try an.expr(s, e),
-            .if_stmt => |i| {
-                try an.expr(s, i.cond);
-                try an.stmt(s, i.then);
-                if (i.otherwise) |o| try an.stmt(s, o);
-            },
-            .for_stmt => |f| {
-                const fs = try an.newScope(.for_head, s, s.func, st);
-                if (f.init) |i| {
-                    try an.hoistStatement(fs, i, true);
-                    try an.stmt(fs, i);
-                }
-                if (f.cond) |c| try an.expr(fs, c);
-                if (f.update) |u| try an.expr(fs, u);
-                try an.stmt(fs, f.body);
-            },
-            .for_in => |f| {
-                const fs = try an.newScope(.for_head, s, s.func, st);
-                try an.hoistStatement(fs, f.left, true);
-                try an.forLeft(fs, f.left);
-                try an.expr(fs, f.right);
-                try an.stmt(fs, f.body);
-            },
-            .for_of => |f| {
-                const fs = try an.newScope(.for_head, s, s.func, st);
-                try an.hoistStatement(fs, f.left, true);
-                try an.forLeft(fs, f.left);
-                try an.expr(fs, f.right);
-                try an.stmt(fs, f.body);
-            },
-            .while_stmt => |w| {
-                try an.expr(s, w.cond);
-                try an.stmt(s, w.body);
-            },
-            .do_while => |w| {
-                try an.stmt(s, w.body);
-                try an.expr(s, w.cond);
-            },
-            .return_stmt => |r| if (r) |e| try an.expr(s, e),
-            .break_stmt, .continue_stmt => {},
-            .throw_stmt => |e| try an.expr(s, e),
-            .try_stmt => |t| {
-                try an.stmt(s, t.block);
-                if (t.handler) |h| {
-                    const cs = try an.newScope(.catch_clause, s, s.func, st);
-                    if (t.param) |p| {
-                        try an.declarePattern(cs, p, .catch_param, true);
-                        try an.pattern(cs, p);
-                    }
-                    // The catch block's own scope is the handler block.
-                    try an.stmt(cs, h);
-                }
-                if (t.finalizer) |f| try an.stmt(s, f);
-            },
-            .switch_stmt => |sw| {
-                try an.expr(s, sw.discriminant);
-                const ss = try an.newScope(.switch_block, s, s.func, st);
-                for (sw.cases) |c| for (c.body) |x| try an.hoistStatement(ss, x, true);
-                for (sw.cases) |c| {
-                    if (c.cond) |cond| try an.expr(ss, cond);
-                    for (c.body) |x| try an.stmt(ss, x);
-                }
-            },
-            .labeled => |l| try an.stmt(s, l.body),
-            .with_stmt => |w| {
-                try an.expr(s, w.object);
-                s.func.has_with = true;
-                const ws = try an.newScope(.with, s, s.func, st);
-                ws.dynamic = true;
-                try an.stmt(ws, w.body);
-                an.markDynamic(s.func);
-            },
-            .import_decl => {},
-            .export_decl => |e| switch (e) {
-                .declaration => |d| try an.stmt(s, d),
-                .default => |d| {
-                    if (d.data == .function_decl or d.data == .class_decl) try an.stmt(s, d) else try an.expr(s, d);
+    fn stmt(an: *Analysis, s: *Scope, st0: *Node) Error!void {
+        if (an.floor.deep()) return error.SyntaxError;
+        var st = st0;
+        // An `else if` chain is walked in this loop, not by recursion.
+        while (true) {
+            switch (st.data) {
+                .var_decl => |d| for (d.decls) |dc| {
+                    try an.pattern(s, dc.target);
+                    if (dc.init) |i| try an.expr(s, i);
                 },
-                .named => |n| if (n.source == null) for (n.specifiers) |sp| try an.reference(s, sp.local),
-                .all => {},
-            },
-            else => try an.expr(s, st),
+                .function_decl => |f| try an.function(s, f),
+                .class_decl => |c| try an.class(s, c),
+                .block => |b| try an.block(s, st, b),
+                .empty, .debugger => {},
+                .expr_stmt => |e| try an.expr(s, e),
+                .if_stmt => |i| {
+                    try an.expr(s, i.cond);
+                    try an.stmt(s, i.then);
+                    if (i.otherwise) |o| {
+                        st = o;
+                        continue;
+                    }
+                    return;
+                },
+                .for_stmt => |f| {
+                    const fs = try an.newScope(.for_head, s, s.func, st);
+                    if (f.init) |i| {
+                        try an.hoistStatement(fs, i, true);
+                        try an.stmt(fs, i);
+                    }
+                    if (f.cond) |c| try an.expr(fs, c);
+                    if (f.update) |u| try an.expr(fs, u);
+                    try an.stmt(fs, f.body);
+                },
+                .for_in => |f| {
+                    const fs = try an.newScope(.for_head, s, s.func, st);
+                    try an.hoistStatement(fs, f.left, true);
+                    try an.forLeft(fs, f.left);
+                    try an.expr(fs, f.right);
+                    try an.stmt(fs, f.body);
+                },
+                .for_of => |f| {
+                    const fs = try an.newScope(.for_head, s, s.func, st);
+                    try an.hoistStatement(fs, f.left, true);
+                    try an.forLeft(fs, f.left);
+                    try an.expr(fs, f.right);
+                    try an.stmt(fs, f.body);
+                },
+                .while_stmt => |w| {
+                    try an.expr(s, w.cond);
+                    try an.stmt(s, w.body);
+                },
+                .do_while => |w| {
+                    try an.stmt(s, w.body);
+                    try an.expr(s, w.cond);
+                },
+                .return_stmt => |r| if (r) |e| try an.expr(s, e),
+                .break_stmt, .continue_stmt => {},
+                .throw_stmt => |e| try an.expr(s, e),
+                .try_stmt => |t| {
+                    try an.stmt(s, t.block);
+                    if (t.handler) |h| {
+                        const cs = try an.newScope(.catch_clause, s, s.func, st);
+                        if (t.param) |p| {
+                            try an.declarePattern(cs, p, .catch_param, true);
+                            try an.pattern(cs, p);
+                        }
+                        // The catch block's own scope is the handler block.
+                        try an.stmt(cs, h);
+                    }
+                    if (t.finalizer) |f| try an.stmt(s, f);
+                },
+                .switch_stmt => |sw| {
+                    try an.expr(s, sw.discriminant);
+                    const ss = try an.newScope(.switch_block, s, s.func, st);
+                    for (sw.cases) |c| for (c.body) |x| try an.hoistStatement(ss, x, true);
+                    for (sw.cases) |c| {
+                        if (c.cond) |cond| try an.expr(ss, cond);
+                        for (c.body) |x| try an.stmt(ss, x);
+                    }
+                },
+                .labeled => |l| try an.stmt(s, l.body),
+                .with_stmt => |w| {
+                    try an.expr(s, w.object);
+                    s.func.has_with = true;
+                    const ws = try an.newScope(.with, s, s.func, st);
+                    ws.dynamic = true;
+                    try an.stmt(ws, w.body);
+                    an.markDynamic(s.func);
+                },
+                .import_decl => {},
+                .export_decl => |e| switch (e) {
+                    .declaration => |d| try an.stmt(s, d),
+                    .default => |d| {
+                        if (d.data == .function_decl or d.data == .class_decl) try an.stmt(s, d) else try an.expr(s, d);
+                    },
+                    .named => |n| if (n.source == null) for (n.specifiers) |sp| try an.reference(s, sp.local),
+                    .all => {},
+                },
+                else => return an.expr(s, st),
+            }
+            return;
         }
     }
 
@@ -530,6 +575,7 @@ pub const Analysis = struct {
 
     /// A binding or assignment pattern: references (targets) and defaults.
     fn pattern(an: *Analysis, s: *Scope, pat: *Node) Error!void {
+        if (an.floor.deep()) return error.SyntaxError;
         switch (pat.data) {
             .identifier => |name| try an.reference(s, name),
             .object_pattern => |props| for (props) |p| {
@@ -704,136 +750,181 @@ pub const Analysis = struct {
         };
     }
 
-    fn expr(an: *Analysis, s: *Scope, e: *Node) Error!void {
-        switch (e.data) {
-            .identifier => |name| {
-                if (std.mem.eql(u8, name, "arguments")) {
-                    // The nearest non-arrow function's arguments object,
-                    // unless a binding shadows it.
-                    var cur: ?*Scope = s;
-                    var shadowed = false;
-                    while (cur) |c| : (cur = c.parent) {
-                        if (c.bindings.get(name)) |_| {
-                            shadowed = true;
-                            break;
+    /// An expression's references. The last operand of each form is
+    /// walked by this loop rather than by recursion, the others first,
+    /// so the chains real code writes long — `a+b+c…` (left operands),
+    /// `a?b:c?d:…`, `a=b=…`, `o.a.b.c…`, `o.f().g()…`, `!!!x` — cost no
+    /// stack per link (the order references are seen in is immaterial:
+    /// each resolves alone).
+    fn expr(an: *Analysis, s: *Scope, e0: *Node) Error!void {
+        if (an.floor.deep()) return error.SyntaxError;
+        var e = e0;
+        while (true) {
+            switch (e.data) {
+                .identifier => |name| {
+                    if (std.mem.eql(u8, name, "arguments")) {
+                        // The nearest non-arrow function's arguments object,
+                        // unless a binding shadows it.
+                        var cur: ?*Scope = s;
+                        var shadowed = false;
+                        while (cur) |c| : (cur = c.parent) {
+                            if (c.bindings.get(name)) |_| {
+                                shadowed = true;
+                                break;
+                            }
+                            if (c.func != s.func.this_func and c.func.this_func != s.func.this_func) break;
+                            if (c.kind == .function and c.func == s.func.this_func) break;
                         }
-                        if (c.func != s.func.this_func and c.func.this_func != s.func.this_func) break;
-                        if (c.kind == .function and c.func == s.func.this_func) break;
-                    }
-                    const tf = s.func.this_func;
-                    if (!shadowed and tf.node != null and tf.kind != .class_field_init and tf.kind != .static_block) {
-                        tf.uses_arguments = true;
-                        const b = try an.declare(tf.scope, "arguments", .implicit);
-                        if (tf != s.func) {
-                            b.captured = true;
-                            tf.scope.needs_env = true;
+                        const tf = s.func.this_func;
+                        if (!shadowed and tf.node != null and tf.kind != .class_field_init and tf.kind != .static_block) {
+                            tf.uses_arguments = true;
+                            const b = try an.declare(tf.scope, "arguments", .implicit);
+                            if (tf != s.func) {
+                                b.captured = true;
+                                tf.scope.needs_env = true;
+                            }
+                            return;
                         }
-                        return;
                     }
-                }
-                try an.reference(s, name);
-            },
-            .private_name => |name| try an.reference(s, name),
-            .number, .bigint, .string, .null_lit, .bool_lit, .regexp, .new_target, .import_meta, .debugger => {
-                if (e.data == .new_target) {
-                    s.func.this_func.uses_new_target = true;
-                    try an.implicit(s, "new.target");
-                }
-            },
-            .this => {
-                s.func.this_func.uses_this = true;
-                try an.implicit(s, "this");
-            },
-            .super => {
-                s.func.this_func.uses_super = true;
-                try an.implicit(s, ".home");
-            },
-            .template => |t| for (t.exprs) |x| try an.expr(s, x),
-            .tagged_template => |t| {
-                try an.expr(s, t.tag);
-                try an.expr(s, t.quasi);
-            },
-            .array => |els| for (els) |el| if (el) |x| try an.expr(s, x),
-            .object => |props| for (props) |p| {
-                if (p.computed) try an.expr(s, p.key);
-                if (p.kind == .shorthand) {
-                    try an.expr(s, p.value);
-                } else if (p.value.data == .function) {
-                    try an.function(s, p.value.data.function);
-                } else try an.expr(s, p.value);
-            },
-            .function => |f| try an.functionExpr(s, f),
-            .class => |c| try an.class(s, c),
-            .unary => |u| try an.expr(s, u.arg),
-            .update => |u| try an.expr(s, u.arg),
-            .binary => |b| {
-                try an.expr(s, b.left);
-                try an.expr(s, b.right);
-            },
-            .logical => |b| {
-                try an.expr(s, b.left);
-                try an.expr(s, b.right);
-            },
-            .assign => |as| {
-                try an.pattern(s, as.target);
-                try an.expr(s, as.value);
-            },
-            .conditional => |c| {
-                try an.expr(s, c.cond);
-                try an.expr(s, c.then);
-                try an.expr(s, c.otherwise);
-            },
-            .call => |c| {
-                if (c.callee.data == .identifier and std.mem.eql(u8, c.callee.data.identifier, "eval")) {
-                    // A direct eval: the function keeps everything by name,
-                    // and needs this/arguments/new.target reachable.
-                    s.func.has_direct_eval = true;
+                    try an.reference(s, name);
+                },
+                .private_name => |name| try an.reference(s, name),
+                .number, .bigint, .string, .null_lit, .bool_lit, .regexp, .new_target, .import_meta, .debugger => {
+                    if (e.data == .new_target) {
+                        s.func.this_func.uses_new_target = true;
+                        try an.implicit(s, "new.target");
+                    }
+                },
+                .this => {
                     s.func.this_func.uses_this = true;
                     try an.implicit(s, "this");
-                    try an.implicit(s, "new.target");
-                    try an.implicit(s, ".home");
-                    const tf = s.func.this_func;
-                    if (tf.node != null and tf.kind != .class_field_init and tf.kind != .static_block) {
-                        tf.uses_arguments = true;
-                        _ = try an.declare(tf.scope, "arguments", .implicit);
-                    }
-                    s.func.has_eval_refs = true;
-                    an.markDynamic(s.func);
-                    var sc: ?*Scope = s;
-                    while (sc) |scp| : (sc = scp.parent) scp.needs_env = true;
-                }
-                if (c.callee.data == .super) {
-                    s.func.this_func.uses_super_call = true;
-                    try an.implicit(s, "this");
-                    try an.implicit(s, "new.target");
-                    try an.implicit(s, ".func");
-                } else try an.expr(s, c.callee);
-                for (c.args) |x| try an.expr(s, x);
-            },
-            .new => |n| {
-                try an.expr(s, n.callee);
-                for (n.args) |x| try an.expr(s, x);
-            },
-            .member => |m| {
-                if (m.object.data == .super) {
+                },
+                .super => {
                     s.func.this_func.uses_super = true;
                     try an.implicit(s, ".home");
-                    try an.implicit(s, "this");
-                } else try an.expr(s, m.object);
-                if (m.computed) try an.expr(s, m.property);
-                if (m.property.data == .private_name) try an.reference(s, m.property.data.private_name);
-            },
-            .optional_chain => |x| try an.expr(s, x),
-            .sequence => |xs| for (xs) |x| try an.expr(s, x),
-            .spread => |x| try an.expr(s, x),
-            .yield => |y| if (y.arg) |x| try an.expr(s, x),
-            .await => |x| try an.expr(s, x),
-            .import_call => |ic| {
-                try an.expr(s, ic.source);
-                if (ic.options) |o| try an.expr(s, o);
-            },
-            .object_pattern, .array_pattern, .assign_pattern, .rest => try an.pattern(s, e),
-            else => {},
+                },
+                .template => |t| for (t.exprs) |x| try an.expr(s, x),
+                .tagged_template => |t| {
+                    try an.expr(s, t.tag);
+                    try an.expr(s, t.quasi);
+                },
+                .array => |els| for (els) |el| if (el) |x| try an.expr(s, x),
+                .object => |props| for (props) |p| {
+                    if (p.computed) try an.expr(s, p.key);
+                    if (p.kind == .shorthand) {
+                        try an.expr(s, p.value);
+                    } else if (p.value.data == .function) {
+                        try an.function(s, p.value.data.function);
+                    } else try an.expr(s, p.value);
+                },
+                .function => |f| try an.functionExpr(s, f),
+                .class => |c| try an.class(s, c),
+                .unary => |u| {
+                    e = u.arg;
+                    continue;
+                },
+                .update => |u| {
+                    e = u.arg;
+                    continue;
+                },
+                .binary => |b| {
+                    try an.expr(s, b.right);
+                    e = b.left;
+                    continue;
+                },
+                .logical => |b| {
+                    try an.expr(s, b.right);
+                    e = b.left;
+                    continue;
+                },
+                .assign => |as| {
+                    try an.pattern(s, as.target);
+                    e = as.value;
+                    continue;
+                },
+                .conditional => |c| {
+                    try an.expr(s, c.cond);
+                    try an.expr(s, c.then);
+                    e = c.otherwise;
+                    continue;
+                },
+                .call => |c| {
+                    if (c.callee.data == .identifier and std.mem.eql(u8, c.callee.data.identifier, "eval")) {
+                        // A direct eval: the function keeps everything by name,
+                        // and needs this/arguments/new.target reachable.
+                        s.func.has_direct_eval = true;
+                        s.func.this_func.uses_this = true;
+                        try an.implicit(s, "this");
+                        try an.implicit(s, "new.target");
+                        try an.implicit(s, ".home");
+                        const tf = s.func.this_func;
+                        if (tf.node != null and tf.kind != .class_field_init and tf.kind != .static_block) {
+                            tf.uses_arguments = true;
+                            _ = try an.declare(tf.scope, "arguments", .implicit);
+                        }
+                        s.func.has_eval_refs = true;
+                        an.markDynamic(s.func);
+                        var sc: ?*Scope = s;
+                        while (sc) |scp| : (sc = scp.parent) scp.needs_env = true;
+                    }
+                    for (c.args) |x| try an.expr(s, x);
+                    if (c.callee.data == .super) {
+                        s.func.this_func.uses_super_call = true;
+                        try an.implicit(s, "this");
+                        try an.implicit(s, "new.target");
+                        try an.implicit(s, ".func");
+                        return;
+                    }
+                    e = c.callee;
+                    continue;
+                },
+                .new => |n| {
+                    for (n.args) |x| try an.expr(s, x);
+                    e = n.callee;
+                    continue;
+                },
+                .member => |m| {
+                    if (m.computed) try an.expr(s, m.property);
+                    if (m.property.data == .private_name) try an.reference(s, m.property.data.private_name);
+                    if (m.object.data == .super) {
+                        s.func.this_func.uses_super = true;
+                        try an.implicit(s, ".home");
+                        try an.implicit(s, "this");
+                        return;
+                    }
+                    e = m.object;
+                    continue;
+                },
+                .optional_chain => |x| {
+                    e = x;
+                    continue;
+                },
+                .sequence => |xs| {
+                    for (xs[0 .. xs.len - 1]) |x| try an.expr(s, x);
+                    e = xs[xs.len - 1];
+                    continue;
+                },
+                .spread => |x| {
+                    e = x;
+                    continue;
+                },
+                .yield => |y| if (y.arg) |x| {
+                    e = x;
+                    continue;
+                } else return,
+                .await => |x| {
+                    e = x;
+                    continue;
+                },
+                .import_call => |ic| {
+                    try an.expr(s, ic.source);
+                    if (ic.options) |o| try an.expr(s, o);
+                    return;
+                },
+                .object_pattern, .array_pattern, .assign_pattern, .rest => return an.pattern(s, e),
+                else => return,
+            }
+            return;
         }
     }
 };

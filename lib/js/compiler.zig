@@ -77,6 +77,7 @@ pub fn compile(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings, sr
         // they are parsed (eval code keeps everything: it is dynamic).
         .lazy = opts.lazy and opts.eval_env == null and !opts.eval_ctx.eval,
         .scratch_arena = &arena,
+        .stack_lo = h.stack_lo,
     });
     const prog = p.parseProgram() catch |e| {
         last_error = p.err;
@@ -87,7 +88,9 @@ pub fn compile(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings, sr
     defer an.deinit();
     an.eval_mode = opts.eval_env != null or opts.eval_ctx.eval;
     an.eval_ctx = opts.eval_ctx;
-    try an.analyzeProgram(prog);
+    // The parse's floor: the analysis and the emitter recurse as deep.
+    an.floor = p.floor;
+    an.analyzeProgram(prog) catch |e| return analysisFailed(e, prog.pos);
     const source = try bytecode.Source.init(a, src, opts.name);
     var c = Compiler{ .a = a, .scratch = scratch, .heap = h, .strings = strings, .an = &an, .source = source, .text = src, .eval_env = opts.eval_env, .eval_mode = an.eval_mode, .module_record = opts.module_record, .lazy = opts.lazy };
     defer c.env_stack.deinit(scratch);
@@ -132,6 +135,7 @@ pub fn compileLazy(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings
         .lazy = true,
         .keep_outer = true,
         .scratch_arena = &arena,
+        .stack_lo = h.stack_lo,
     });
     const is_decl = d.lazy_form == 1;
     const fnode: *ast.Node = if (d.lazy_form == 2) blk: {
@@ -176,7 +180,8 @@ pub fn compileLazy(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings
     defer an.deinit();
     an.eval_mode = true;
     an.eval_ctx = .{ .has_this_function = true, .allow_new_target = true, .allow_super = true, .strict = d.strict, .global = false, .private_names = private_names };
-    try an.analyzeProgram(prog);
+    an.floor = p.floor;
+    an.analyzeProgram(prog) catch |e| return analysisFailed(e, prog.pos);
     // A declaration's name is the enclosing scope's binding, on the
     // runtime chain: the root's own goes.
     if (is_decl) if (f.name) |n| {
@@ -203,6 +208,15 @@ pub var stats: struct { stubs: usize = 0, eager: usize = 0, lazy_compiles: usize
 /// Parse and compile errors: where and what (the last one).
 pub var last_error: []const u8 = "";
 pub var last_error_at: u32 = 0;
+
+/// The scope analysis fails only for want of memory or of stack.
+fn analysisFailed(e: scope.Error, at: u32) Error {
+    if (e == error.SyntaxError) {
+        last_error = "too much nesting";
+        last_error_at = at;
+    }
+    return e;
+}
 
 const Ref = union(enum) {
     reg: u16,
@@ -828,6 +842,7 @@ pub const Compiler = struct {
             .allow_super_call = true,
             .private_names = privates.items,
             .lazy = false,
+            .stack_lo = c.an.floor.lo,
         });
         const f2: *ast.Function = if (f.kind != .normal) blk: {
             const parse_kind: ast.Function.Kind = switch (f.kind) {
@@ -845,7 +860,7 @@ pub const Compiler = struct {
             break :blk if (decl) n.data.function_decl else n.data.function;
         };
         f2.name = f.name;
-        try c.an.function(outer, f2);
+        c.an.function(outer, f2) catch |e| return analysisFailed(e, f.start);
         // A named expression's own-name scope is `outer` itself: the
         // emitter asks for it by the new node.
         if (f.name != null and !f.is_arrow and !lz.is_decl) try c.an.scopes.put(c.an.a, @ptrCast(&f2.body), outer);
@@ -1213,7 +1228,13 @@ pub const Compiler = struct {
 
     // ----------------------------------------------------- statements
 
+    /// Deeper than the native stack allows (`depth.Floor`, the parse's).
+    fn tooDeep(c: *Compiler, at: u32) Error!void {
+        if (c.an.floor.deep()) return c.fail("too much nesting", at);
+    }
+
     fn stmt(c: *Compiler, st: *Node) Error!void {
+        try c.tooDeep(st.pos);
         try c.pos(st.pos);
         switch (st.data) {
             .var_decl => |d| try c.varDecl(d.kind, d.decls),
@@ -1253,19 +1274,34 @@ pub const Compiler = struct {
                 if (c.completion != null or !try c.updateDiscard(e)) _ = try c.expr(e, c.completion);
                 c.release(top);
             },
-            .if_stmt => |i| {
-                try c.completionUndefined();
-                const top = c.fs.top;
-                const cond = try c.expr(i.cond, null);
-                const jf = try c.jump(.jf, cond);
-                c.release(top);
-                try c.stmt(i.then);
-                if (i.otherwise) |o| {
-                    const jend = try c.jump(.jmp, 0);
+            .if_stmt => {
+                // An `else if` chain is a loop: every arm's jump to the
+                // end is patched once the last arm is out.
+                var ends: std.ArrayList(u32) = .empty;
+                defer ends.deinit(c.scratch);
+                var cur = st;
+                while (true) {
+                    const i = cur.data.if_stmt;
+                    try c.completionUndefined();
+                    const top = c.fs.top;
+                    const cond = try c.expr(i.cond, null);
+                    const jf = try c.jump(.jf, cond);
+                    c.release(top);
+                    try c.stmt(i.then);
+                    const o = i.otherwise orelse {
+                        c.patchHere(jf);
+                        break;
+                    };
+                    try ends.append(c.scratch, try c.jump(.jmp, 0));
                     c.patchHere(jf);
-                    try c.stmt(o);
-                    c.patchHere(jend);
-                } else c.patchHere(jf);
+                    if (o.data != .if_stmt) {
+                        try c.stmt(o);
+                        break;
+                    }
+                    try c.pos(o.pos);
+                    cur = o;
+                }
+                for (ends.items) |j| c.patchHere(j);
             },
             .for_stmt => {
                 try c.completionUndefined();
@@ -2150,6 +2186,7 @@ pub const Compiler = struct {
     /// Compile `n`; the result is in `dst` when given, else in the
     /// returned register (a fresh temporary or a local's own register).
     fn expr(c: *Compiler, n: *Node, dst: ?u16) Error!u16 {
+        try c.tooDeep(n.pos);
         switch (n.data) {
             .identifier => |name| {
                 if (std.mem.eql(u8, name, "undefined")) {
@@ -2270,6 +2307,7 @@ pub const Compiler = struct {
                     c.release(@max(top, d + 1));
                     return d;
                 }
+                if (c.plainBinary(b.left)) return c.binaryChain(n, dst);
                 const d = dst orelse try c.tmp();
                 const top = c.fs.top;
                 const l = try c.operand(b.left, b.right);
@@ -2278,30 +2316,51 @@ pub const Compiler = struct {
                 c.release(@max(top, d + 1));
                 return d;
             },
-            .logical => |l| {
+            .logical => {
+                // `a && b && c …` nests to the left: the chain is walked
+                // down to its first operand, then each link's right one is
+                // emitted on the way back out, as the recursion would.
                 const d = dst orelse try c.tmp();
-                _ = try c.expr(l.left, d);
-                const j = try c.jump(switch (l.op) {
-                    .@"and" => .jf,
-                    .@"or" => .jt,
-                    .nullish => .jnnullish,
-                }, d);
-                _ = try c.expr(l.right, d);
-                c.patchHere(j);
+                var spine: std.ArrayList(*Node) = .empty;
+                defer spine.deinit(c.scratch);
+                var cur = n;
+                while (cur.data == .logical) : (cur = cur.data.logical.left) try spine.append(c.scratch, cur);
+                _ = try c.expr(cur, d);
+                var i = spine.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    const l = spine.items[i].data.logical;
+                    const j = try c.jump(switch (l.op) {
+                        .@"and" => .jf,
+                        .@"or" => .jt,
+                        .nullish => .jnnullish,
+                    }, d);
+                    _ = try c.expr(l.right, d);
+                    c.patchHere(j);
+                }
                 return d;
             },
             .assign => |as| return c.assign(as.op, as.target, as.value, dst),
-            .conditional => |cd| {
+            .conditional => {
+                // `a ? b : c ? d : …`: a loop over the alternates, every
+                // arm's jump to the end patched once the last is out.
                 const d = dst orelse try c.tmp();
-                const top = c.fs.top;
-                const cond = try c.expr(cd.cond, null);
-                const jf = try c.jump(.jf, cond);
-                c.release(@max(top, d + 1));
-                _ = try c.expr(cd.then, d);
-                const jend = try c.jump(.jmp, 0);
-                c.patchHere(jf);
-                _ = try c.expr(cd.otherwise, d);
-                c.patchHere(jend);
+                var ends: std.ArrayList(u32) = .empty;
+                defer ends.deinit(c.scratch);
+                var cur = n;
+                while (cur.data == .conditional) {
+                    const cd = cur.data.conditional;
+                    const top = c.fs.top;
+                    const cond = try c.expr(cd.cond, null);
+                    const jf = try c.jump(.jf, cond);
+                    c.release(@max(top, d + 1));
+                    _ = try c.expr(cd.then, d);
+                    try ends.append(c.scratch, try c.jump(.jmp, 0));
+                    c.patchHere(jf);
+                    cur = cd.otherwise;
+                }
+                _ = try c.expr(cur, d);
+                for (ends.items) |j| c.patchHere(j);
                 return d;
             },
             .call => |cl| return c.call(cl.callee, cl.args, cl.optional, dst, n.pos),
@@ -2377,6 +2436,49 @@ pub const Compiler = struct {
             .object_pattern, .array_pattern, .assign_pattern, .rest => return c.fail("unexpected pattern", n.pos),
             else => return c.fail("unexpected statement in expression position", n.pos),
         }
+    }
+
+    /// A binary operation the general case compiles: not `#x in o`, not
+    /// a comparison with `null` or `undefined`.
+    fn plainBinary(c: *Compiler, n: *Node) bool {
+        if (n.data != .binary) return false;
+        const b = n.data.binary;
+        if (b.op == .in and b.left.data == .private_name) return false;
+        if ((b.op == .eq or b.op == .ne) and (c.isNullishLiteral(b.left) or c.isNullishLiteral(b.right))) return false;
+        return true;
+    }
+
+    /// `a + b + c + …` (a minifier's string concatenation, hundreds of
+    /// links): the left operands nest, so the chain is walked down to
+    /// its first link, which compiles as one operation would, and the
+    /// rest accumulate in one temporary on the way back out — no stack
+    /// per link. Only the last writes `dst`: a right operand may read
+    /// the local `dst` is.
+    fn binaryChain(c: *Compiler, n: *Node, dst: ?u16) Error!u16 {
+        const d = dst orelse try c.tmp();
+        const top = c.fs.top;
+        var spine: std.ArrayList(*Node) = .empty;
+        defer spine.deinit(c.scratch);
+        var cur = n;
+        while (c.plainBinary(cur)) : (cur = cur.data.binary.left) try spine.append(c.scratch, cur);
+        const acc = try c.tmp();
+        const first = spine.items[spine.items.len - 1].data.binary;
+        {
+            const l = try c.operand(first.left, first.right);
+            const r = try c.expr(first.right, null);
+            try c.emit(binaryOp(first.op), acc, l, r);
+            c.release(acc + 1);
+        }
+        var i = spine.items.len - 1;
+        while (i > 0) {
+            i -= 1;
+            const b = spine.items[i].data.binary;
+            const r = try c.expr(b.right, null);
+            try c.emit(binaryOp(b.op), if (i == 0) d else acc, acc, r);
+            c.release(acc + 1);
+        }
+        c.release(@max(top, d + 1));
+        return d;
     }
 
     /// The left operand of a binary operator: kept in a temporary when
@@ -2557,40 +2659,79 @@ pub const Compiler = struct {
     /// class inside cannot reach a register local without capturing it,
     /// and a captured binding is not a register local.
     fn mentions(n: *Node, name: []const u8) bool {
+        return mentionsAt(n, name, 0);
+    }
+
+    /// `mentions`, `level` calls deep: the last operand of each form is
+    /// followed in a loop, and past 64 nested calls the answer is the
+    /// conservative yes rather than more stack.
+    fn mentionsAt(n0: *Node, name: []const u8, level: u32) bool {
+        if (level > 64) return true;
+        const in = level + 1;
+        var n = n0;
+        while (true) {
+            switch (n.data) {
+                .unary => |u| n = u.arg,
+                .update => |u| n = u.arg,
+                .binary => |b| {
+                    if (mentionsAt(b.right, name, in)) return true;
+                    n = b.left;
+                },
+                .logical => |b| {
+                    if (mentionsAt(b.right, name, in)) return true;
+                    n = b.left;
+                },
+                .assign => |a| {
+                    if (mentionsAt(a.target, name, in)) return true;
+                    n = a.value;
+                },
+                .conditional => |t| {
+                    if (mentionsAt(t.cond, name, in) or mentionsAt(t.then, name, in)) return true;
+                    n = t.otherwise;
+                },
+                .call => |k| {
+                    if (mentionsAnyAt(k.args, name, in)) return true;
+                    n = k.callee;
+                },
+                .new => |k| {
+                    if (mentionsAnyAt(k.args, name, in)) return true;
+                    n = k.callee;
+                },
+                .member => |m| {
+                    if (m.computed and mentionsAt(m.property, name, in)) return true;
+                    n = m.object;
+                },
+                .optional_chain => |x| n = x,
+                .spread => |x| n = x,
+                else => return mentionsLeaf(n, name, in),
+            }
+        }
+    }
+
+    fn mentionsLeaf(n: *Node, name: []const u8, in: u32) bool {
         return switch (n.data) {
             .identifier => |id| std.mem.eql(u8, id, name),
             .private_name, .number, .bigint, .string, .regexp, .null_lit, .bool_lit, .this, .super, .new_target, .import_meta, .function, .class => false,
-            .template => |t| mentionsAny(t.exprs, name),
-            .tagged_template => |t| mentions(t.tag, name) or mentions(t.quasi, name),
+            .template => |t| mentionsAnyAt(t.exprs, name, in),
+            .tagged_template => |t| mentionsAt(t.tag, name, in) or mentionsAt(t.quasi, name, in),
             .array => |els| {
-                for (els) |e| if (e) |x| if (mentions(x, name)) return true;
+                for (els) |e| if (e) |x| if (mentionsAt(x, name, in)) return true;
                 return false;
             },
             .object => |props| {
                 for (props) |p| {
-                    if (p.computed and mentions(p.key, name)) return true;
-                    if (mentions(p.value, name)) return true;
+                    if (p.computed and mentionsAt(p.key, name, in)) return true;
+                    if (mentionsAt(p.value, name, in)) return true;
                 }
                 return false;
             },
-            .unary => |u| mentions(u.arg, name),
-            .update => |u| mentions(u.arg, name),
-            .binary => |b| mentions(b.left, name) or mentions(b.right, name),
-            .logical => |b| mentions(b.left, name) or mentions(b.right, name),
-            .assign => |a| mentions(a.target, name) or mentions(a.value, name),
-            .conditional => |t| mentions(t.cond, name) or mentions(t.then, name) or mentions(t.otherwise, name),
-            .call => |k| mentions(k.callee, name) or mentionsAny(k.args, name),
-            .new => |k| mentions(k.callee, name) or mentionsAny(k.args, name),
-            .member => |m| mentions(m.object, name) or (m.computed and mentions(m.property, name)),
-            .optional_chain => |x| mentions(x, name),
-            .sequence => |xs| mentionsAny(xs, name),
-            .spread => |x| mentions(x, name),
+            .sequence => |xs| mentionsAnyAt(xs, name, in),
             else => true,
         };
     }
 
-    fn mentionsAny(xs: []*Node, name: []const u8) bool {
-        for (xs) |x| if (mentions(x, name)) return true;
+    fn mentionsAnyAt(xs: []*Node, name: []const u8, level: u32) bool {
+        for (xs) |x| if (mentionsAt(x, name, level)) return true;
         return false;
     }
 

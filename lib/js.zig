@@ -26,6 +26,7 @@ pub const builtins = @import("js/builtins.zig");
 pub const module = @import("js/module.zig");
 pub const regexp = @import("js/regexp.zig");
 pub const unicode = @import("js/unicode.zig");
+pub const depth = @import("js/depth.zig");
 
 test {
     _ = lexer;

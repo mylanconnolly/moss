@@ -3,6 +3,7 @@
 const std = @import("std");
 const b = @import("../builtins.zig");
 const vmod = @import("../vm.zig");
+const depth = @import("../depth.zig");
 const Vm = b.Vm;
 const Value = b.Value;
 const Error = b.Error;
@@ -28,6 +29,9 @@ const Parser = struct {
     vm: *Vm,
     s: *String,
     pos: usize = 0,
+    /// Arrays and objects nest by recursion: as deep as the native stack
+    /// allows, then the RangeError the big engines throw.
+    floor: depth.Floor,
 
     fn peek(p: *Parser) ?u16 {
         return if (p.pos < p.s.len) p.s.unitAt(p.pos) else null;
@@ -48,6 +52,7 @@ const Parser = struct {
     }
 
     fn value(p: *Parser) Error!Value {
+        if (p.floor.deep()) return p.vm.throwRangeError("Maximum call stack size exceeded");
         p.skipWs();
         const c = p.peek() orelse return p.fail();
         switch (c) {
@@ -232,7 +237,7 @@ const Parser = struct {
 /// The value of a JSON text (a flat string), or a SyntaxError; what
 /// `JSON.parse` and a JSON module share.
 pub fn parseText(vm: *Vm, text: *String) Error!Value {
-    var p = Parser{ .vm = vm, .s = text };
+    var p = Parser{ .vm = vm, .s = text, .floor = .{ .lo = vm.heap.stack_lo } };
     const v = try p.value();
     p.skipWs();
     if (p.pos != text.len) return p.fail();
@@ -246,13 +251,15 @@ fn parse(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     if (vm.isCallable(reviver)) {
         const root = try vm.newObject();
         _ = try vm.createDataProperty(root, .{ .atom = vm.atoms.empty }, v);
-        return internalize(vm, root, .{ .atom = vm.atoms.empty }, reviver);
+        var floor: depth.Floor = .{ .lo = vm.heap.stack_lo };
+        return internalize(vm, root, .{ .atom = vm.atoms.empty }, reviver, &floor);
     }
     return v;
 }
 
 /// InternalizeJSONProperty.
-fn internalize(vm: *Vm, holder: *Object, name: Key, reviver: Value) Error!Value {
+fn internalize(vm: *Vm, holder: *Object, name: Key, reviver: Value, floor: *depth.Floor) Error!Value {
+    if (floor.deep()) return vm.throwRangeError("Maximum call stack size exceeded");
     const val = try vm.get(holder, name, holder.asValue());
     if (val.isObject()) {
         const o = asObject(val);
@@ -261,7 +268,7 @@ fn internalize(vm: *Vm, holder: *Object, name: Key, reviver: Value) Error!Value 
             var i: u32 = 0;
             while (i < len) : (i += 1) {
                 const k: Key = .{ .index = i };
-                const nv = try internalize(vm, o, k, reviver);
+                const nv = try internalize(vm, o, k, reviver, floor);
                 if (nv.isUndefined()) {
                     _ = try vm.deleteProperty(o, k);
                 } else _ = try vm.createDataProperty(o, k, nv);
@@ -271,7 +278,7 @@ fn internalize(vm: *Vm, holder: *Object, name: Key, reviver: Value) Error!Value 
             defer keys.deinit(vm.meta);
             try vm.enumerableOwnKeys(o, &keys);
             for (keys.items) |k| {
-                const nv = try internalize(vm, o, k, reviver);
+                const nv = try internalize(vm, o, k, reviver, floor);
                 if (nv.isUndefined()) {
                     _ = try vm.deleteProperty(o, k);
                 } else _ = try vm.createDataProperty(o, k, nv);
@@ -292,6 +299,7 @@ const Stringifier = struct {
     gap: []const u16 = &.{},
     indent: std.ArrayList(u16) = .empty,
     stack: std.ArrayList(*Object) = .empty,
+    floor: depth.Floor,
 
     fn deinit(s: *Stringifier) void {
         s.out.deinit(s.vm.meta);
@@ -394,6 +402,8 @@ const Stringifier = struct {
     }
 
     fn checkCycle(s: *Stringifier, o: *Object) Error!void {
+        // Every nested object and array passes here: the stack's check.
+        if (s.floor.deep()) return s.vm.throwRangeError("Maximum call stack size exceeded");
         for (s.stack.items) |p| if (p == o) return s.vm.throwTypeError("Converting circular structure to JSON");
         try s.stack.append(s.vm.meta, o);
     }
@@ -462,7 +472,7 @@ const Stringifier = struct {
 };
 
 fn stringify(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
-    var s = Stringifier{ .vm = vm };
+    var s = Stringifier{ .vm = vm, .floor = .{ .lo = vm.heap.stack_lo } };
     defer s.deinit();
     const replacer = arg(args, 1);
     if (vm.isCallable(replacer)) {

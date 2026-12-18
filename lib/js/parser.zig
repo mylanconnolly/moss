@@ -21,15 +21,13 @@ const Node = ast.Node;
 
 pub const Error = error{ SyntaxError, OutOfMemory };
 
-/// How deep expressions and statements may nest before the parse fails
-/// with a SyntaxError rather than the stack: each level of `f(g(h(…)))`
-/// costs the recursive descent ~3.3 KB of native stack (parsePrimary
-/// alone holds 1.1 KB) and a statement inside a function inside a
-/// statement ~5 KB for two levels, so 160 levels are ~530 KB, within
-/// the page domain's 1 MB stack with the lexer's 3 KB and a runtime
-/// stub compile's callers left over. Google's results page nests calls
-/// 60 deep, which overflowed the 512 KB the page had then (2026-10-09).
-pub const max_depth: u32 = 160;
+/// How deep expressions and statements may nest: as deep as the native
+/// stack allows (`depth.Floor`), checked at every statement, assignment
+/// expression, unary operator, `new` and binding pattern. A count of
+/// levels (160, 2026-10-09) refused reCAPTCHA's 861 KB bundle, whose
+/// `a?b:c?d:…` and `else if` chains took a level per link (2026-12-17):
+/// chains are loops now, and only real nesting recurses.
+const depth = @import("depth.zig");
 
 pub const Options = struct {
     module: bool = false,
@@ -55,6 +53,9 @@ pub const Options = struct {
     /// compiled: `compileLazy`).
     keep_outer: bool = false,
     scratch_arena: ?*ChunkArena = null,
+    /// The native stack's floor (`depth.Floor`; 0: a budget below the
+    /// parse's first check).
+    stack_lo: usize = 0,
 };
 
 /// What the preparse did, for the tools' tallies.
@@ -115,9 +116,8 @@ pub const Parser = struct {
     no_arrow: bool = false,
     /// Function nesting, the outermost body at 1 (`Options.keep_outer`).
     fn_depth: u32 = 0,
-    /// Syntactic nesting: every assignment expression and statement
-    /// parsed inside another, against `max_depth`.
-    depth: u32 = 0,
+    /// How deep the recursive descent may reach on the native stack.
+    floor: depth.Floor = .{},
     /// A module's exported names (each once) and the local names its
     /// `export { x }` clauses name, resolved against the top scope at the
     /// end.
@@ -152,7 +152,7 @@ pub const Parser = struct {
     };
 
     pub fn init(a: std.mem.Allocator, src: []const u8, opts: Options) Parser {
-        var p: Parser = .{ .a = a, .lex = lexer.Lexer.init(a, src), .tok = undefined, .module = opts.module, .strict = opts.strict or opts.module, .opts = opts };
+        var p: Parser = .{ .a = a, .lex = lexer.Lexer.init(a, src), .tok = undefined, .module = opts.module, .strict = opts.strict or opts.module, .opts = opts, .floor = .{ .lo = opts.stack_lo } };
         p.lex.module = opts.module;
         return p;
     }
@@ -161,7 +161,7 @@ pub const Parser = struct {
     /// a function parsed again from a source whose text is unpacked
     /// only around that span (`bytecode.Source.view`).
     pub fn initAt(a: std.mem.Allocator, src: []const u8, start: u32, opts: Options) Parser {
-        var p: Parser = .{ .a = a, .lex = .{ .src = src, .a = a, .pos = start }, .tok = undefined, .module = opts.module, .strict = opts.strict or opts.module, .opts = opts };
+        var p: Parser = .{ .a = a, .lex = .{ .src = src, .a = a, .pos = start }, .tok = undefined, .module = opts.module, .strict = opts.strict or opts.module, .opts = opts, .floor = .{ .lo = opts.stack_lo } };
         p.lex.module = opts.module;
         return p;
     }
@@ -184,9 +184,9 @@ pub const Parser = struct {
         for (flags) |c| try fl.append(p.a, c);
         const f = regexp.Flags.parse(fl.items) orelse return p.fail("invalid regular expression flags", pos);
         var err: []const u8 = "";
-        const prog = regexp.compile(p.a, pat.items, f, &err) catch |e| switch (e) {
+        const prog = regexp.compileWith(p.a, pat.items, f, &err, p.floor.lo) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.SyntaxError => return p.fail("invalid regular expression", pos),
+            error.SyntaxError => return p.fail(if (std.mem.eql(u8, err, "too much nesting")) err else "invalid regular expression", pos),
         };
         prog.deinit();
     }
@@ -534,7 +534,6 @@ pub const Parser = struct {
 
     fn parseStatement(p: *Parser) Error!*Node {
         try p.enter();
-        defer p.depth -= 1;
         return p.parseStatementInner();
     }
 
@@ -684,6 +683,7 @@ pub const Parser = struct {
 
     /// `[ ... ]` or `{ ... }` as a binding pattern, parsed directly.
     fn parseBindingPattern(p: *Parser) Error!*Node {
+        try p.enter();
         const pos = p.tok.start;
         if (try p.eat(.lbracket)) {
             var els: std.ArrayList(?*Node) = .empty;
@@ -772,16 +772,33 @@ pub const Parser = struct {
         return target;
     }
 
+    /// IfStatement. An `else if` chain is a loop, built from its last
+    /// link out: a minifier's hundred-armed `else if` costs no stack.
     fn parseIf(p: *Parser) Error!*Node {
-        const pos = p.tok.start;
-        try p.advance();
-        try p.expect(.lparen, "expected '('");
-        const cond = try p.parseExpression(true);
-        try p.expect(.rparen, "expected ')'");
-        const then = try p.parseSubStatement(true);
+        const Link = struct { pos: u32, cond: *Node, then: *Node };
+        var links: std.ArrayList(Link) = .empty;
+        defer links.deinit(p.a);
         var otherwise: ?*Node = null;
-        if (try p.eatWord("else")) otherwise = try p.parseSubStatement(true);
-        return p.node(pos, .{ .if_stmt = .{ .cond = cond, .then = then, .otherwise = otherwise } });
+        while (true) {
+            const pos = p.tok.start;
+            try p.advance();
+            try p.expect(.lparen, "expected '('");
+            const cond = try p.parseExpression(true);
+            try p.expect(.rparen, "expected ')'");
+            const then = try p.parseSubStatement(true);
+            try links.append(p.a, .{ .pos = pos, .cond = cond, .then = then });
+            if (!try p.eatWord("else")) break;
+            if (p.atWord("if") and !p.tok.escaped) continue;
+            otherwise = try p.parseSubStatement(true);
+            break;
+        }
+        var i = links.items.len;
+        while (i > 0) {
+            i -= 1;
+            const l = links.items[i];
+            otherwise = try p.node(l.pos, .{ .if_stmt = .{ .cond = l.cond, .then = l.then, .otherwise = otherwise } });
+        }
+        return otherwise.?;
     }
 
     /// The body of `if`/`while`/`for`/`with`/labels: a Statement — and
@@ -1292,7 +1309,10 @@ pub const Parser = struct {
             stats.kept_called += 1;
             return;
         }
-        const sum = try analysis.Summary.run(p.a, f, is_decl);
+        const sum = analysis.Summary.run(p.a, f, is_decl, p.floor) catch |e| switch (e) {
+            error.SyntaxError => return p.fail("too much nesting", f.start),
+            else => return e,
+        };
         if (sum.dynamic) {
             stats.kept_dynamic += 1;
             return;
@@ -1925,20 +1945,60 @@ pub const Parser = struct {
 
     fn parseAssignment(p: *Parser, allow_in: bool) Error!*Node {
         try p.enter();
-        defer p.depth -= 1;
         return p.parseAssignmentInner(allow_in);
     }
 
-    /// One level deeper, or the nesting error.
+    /// One level deeper, or the nesting error: the native stack is
+    /// checked, not a count (`depth.Floor`).
     fn enter(p: *Parser) Error!void {
-        if (p.depth >= max_depth) return p.fail("too much nesting", p.tok.start);
-        p.depth += 1;
+        if (p.floor.deep()) return p.fail("too much nesting", p.tok.start);
     }
 
+    /// The head of an assignment expression still to be wrapped round
+    /// its right-hand side: a conditional's test and consequent, or an
+    /// assignment's target.
+    const Tail = struct {
+        pos: u32,
+        kind: enum { conditional, assign },
+        a: *Node,
+        b: *Node = undefined,
+        op: ast.AssignOp = .assign,
+        cover_before: ?u32 = null,
+    };
+
+    /// AssignmentExpression. The right-nested chains — `a ? b : c ? d :
+    /// …` (a minifier's switch) and `a = b = c = …` — are a loop: each
+    /// link's head is kept in `tails` and the nodes are built from the
+    /// innermost out, so a chain a thousand links long costs no stack.
     fn parseAssignmentInner(p: *Parser, allow_in: bool) Error!*Node {
+        var tails: std.ArrayList(Tail) = .empty;
+        defer tails.deinit(p.a);
+        var x = try p.assignmentLink(allow_in, &tails);
+        while (x == null) x = try p.assignmentLink(allow_in, &tails);
+        var n = x.?;
+        var i = tails.items.len;
+        while (i > 0) {
+            i -= 1;
+            const t = tails.items[i];
+            switch (t.kind) {
+                .conditional => n = try p.node(t.pos, .{ .conditional = .{ .cond = t.a, .then = t.b, .otherwise = n } }),
+                .assign => {
+                    // A cover-initialized name inside a converted pattern is used up.
+                    if (t.op == .assign) p.cover_init_at = t.cover_before;
+                    n = try p.node(t.pos, .{ .assign = .{ .op = t.op, .target = t.a, .value = n } });
+                },
+            }
+        }
+        return n;
+    }
+
+    /// One link of an assignment expression: the whole of what is left
+    /// (a node), or null with a conditional's or an assignment's head
+    /// pushed on `tails` and its right-hand side still to parse.
+    fn assignmentLink(p: *Parser, allow_in: bool, tails: *std.ArrayList(Tail)) Error!?*Node {
         const pos = p.tok.start;
         // yield
-        if (p.atWord("yield") and p.in_generator) return p.parseYield(allow_in);
+        if (p.atWord("yield") and p.in_generator) return try p.parseYield(allow_in);
         // Arrow with a single identifier parameter: `x => ...`, `async x => ...`.
         if (p.at(.identifier)) {
             const next = try p.peek();
@@ -1947,7 +2007,7 @@ pub const Parser = struct {
                 const id = try p.node(pos, .{ .identifier = name });
                 try p.advance(); // =>
                 const params = try p.a.dupe(*Node, &.{id});
-                return p.parseArrowBody(pos, params, false);
+                return try p.parseArrowBody(pos, params, false);
             }
             if (p.atWord("async") and !p.tok.escaped and next.kind == .identifier and !next.newline_before and !next.isWord("function")) {
                 // `async x =>`
@@ -1967,15 +2027,22 @@ pub const Parser = struct {
                     const id = try p.node(ppos, .{ .identifier = name });
                     try p.advance(); // =>
                     const params = try p.a.dupe(*Node, &.{id});
-                    return p.parseArrowBody(pos, params, true);
+                    return try p.parseArrowBody(pos, params, true);
                 }
                 p.lex.restore(st);
                 p.tok = tok;
             }
         }
         const cover_before = p.cover_init_at;
-        const left = try p.parseConditional(allow_in);
+        const left = try p.parseBinary(0, allow_in);
         if (isBareArrow(left)) return left;
+        if (try p.eat(.question)) {
+            // ConditionalExpression: the alternate is the next link.
+            const then = try p.parseAssignment(true);
+            try p.expect(.colon, "expected ':'");
+            try tails.append(p.a, .{ .pos = pos, .kind = .conditional, .a = left, .b = then });
+            return null;
+        }
         if (isAssignOp(p.tok.kind)) |op| {
             const target = if (op == .assign) try p.toAssignmentTarget(left, true) else blk: {
                 if (!isSimpleTarget(left)) return p.fail("invalid assignment target", left.pos);
@@ -1983,10 +2050,8 @@ pub const Parser = struct {
                 break :blk left;
             };
             try p.advance();
-            const value = try p.parseAssignment(allow_in);
-            // A cover-initialized name inside a converted pattern is used up.
-            if (op == .assign) p.cover_init_at = cover_before;
-            return p.node(pos, .{ .assign = .{ .op = op, .target = target, .value = value } });
+            try tails.append(p.a, .{ .pos = pos, .kind = .assign, .a = target, .op = op, .cover_before = cover_before });
+            return null;
         }
         return left;
     }
@@ -2006,17 +2071,6 @@ pub const Parser = struct {
             }
         }
         return p.node(pos, .{ .yield = .{ .arg = arg, .delegate = delegate } });
-    }
-
-    fn parseConditional(p: *Parser, allow_in: bool) Error!*Node {
-        const pos = p.tok.start;
-        const cond = try p.parseBinary(0, allow_in);
-        if (isBareArrow(cond)) return cond;
-        if (!try p.eat(.question)) return cond;
-        const then = try p.parseAssignment(true);
-        try p.expect(.colon, "expected ':'");
-        const otherwise = try p.parseAssignment(allow_in);
-        return p.node(pos, .{ .conditional = .{ .cond = cond, .then = then, .otherwise = otherwise } });
     }
 
     const BinInfo = struct { prec: u8, right: bool = false };
@@ -2102,6 +2156,7 @@ pub const Parser = struct {
     }
 
     fn parseUnary(p: *Parser) Error!*Node {
+        try p.enter();
         const pos = p.tok.start;
         const op: ?ast.UnaryOp = switch (p.tok.kind) {
             .minus => .neg,
@@ -2226,6 +2281,7 @@ pub const Parser = struct {
     }
 
     fn parseNew(p: *Parser) Error!*Node {
+        try p.enter();
         const pos = p.tok.start;
         try p.advance(); // new
         if (try p.eat(.dot)) {

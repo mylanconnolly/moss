@@ -22,8 +22,13 @@ const dom = web.dom;
 const js = mosslib.js;
 const script = web.script;
 
+/// The domain's native stack: 1 MB, the most an image may ask for
+/// (kernel/domain.zig's `max_user_stack_pages`). The script engine's
+/// recursive passes are held to it (`scriptStackFloor`).
+const stack_pages = 256;
+
 comptime {
-    asm (usys.imageHeaderStack("webpage", 256));
+    asm (usys.imageHeaderStack("webpage", stack_pages));
 }
 
 pub const panic = std.debug.FullPanic(uPanic);
@@ -631,6 +636,7 @@ fn runScripts(doc: *dom.Document) void {
     // last one's load). The top of the domain's own frame is above all
     // of them.
     vm.heap.stack_hi = stack_top;
+    vm.heap.stack_lo = scriptStackFloor();
     vm.host_now = scriptNow;
     scripts_up = true;
     // The bindings cascade a frame's document themselves (the page lays
@@ -3832,6 +3838,24 @@ fn serve() noreturn {
 
 /// The entry frame's address: above every frame the page ever runs in.
 var stack_top: usize = 0;
+
+/// How far down the script engine's parser, scope analysis and compiler
+/// (and JSON's and RegExp's own recursion) may take the stack before a
+/// source nests "too much": the stack's end — the page above the entry
+/// frame, less `stack_pages` — plus a reserve for what runs between two
+/// of their checks (the lexer's 3 KB, the deepest frame between checks,
+/// a function's analysis set up before its first statement's check:
+/// 64 KB kept). A script compiles some 80 KB below the entry (the
+/// browser drill's pages, 2026-12-17), so it has ~900 KB: ~260 levels
+/// of parentheses, arrays or objects (3.4 KB each, aarch64
+/// ReleaseSafe), ~370 of call arguments (2.4 KB), ~100 of nested
+/// functions (9 KB), ~1,400 links of `o.a.b…` (650 B), and any length
+/// of `a+b+…`, `a?b:c?…` or `else if` chain (DESIGN.md "A script
+/// nests as deep as its stack").
+fn scriptStackFloor() usize {
+    const end = std.mem.alignForward(usize, stack_top, 4096) - stack_pages * 4096;
+    return end + (64 << 10);
+}
 
 export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) noreturn {
     stack_top = @frameAddress();
