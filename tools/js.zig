@@ -1,7 +1,13 @@
 //! The host `js` runner: `zig build js -- file.js [more.js...]` runs
 //! each file as a script in one realm, with `print` on the global. An
 //! uncaught exception prints and exits 1. `JS_DUMP=1` prints the
-//! bytecode of each file before running it.
+//! bytecode of each file before running it. `JS_MEM=1` compiles each
+//! file and runs nothing: what the compile took of the bookkeeping
+//! allocator at its peak, what it kept, the cells it made and the time
+//! (`JS_EAGER=1` too: every function compiled with its script;
+//! `JS_MEM_STATS=1` adds the compiler's and parser's counters and the
+//! scratch's peak by phase; `JS_MEM_TRACE=1` prints every allocation,
+//! resize and free of 32 KB or more).
 const std = @import("std");
 const mosslib = @import("mosslib");
 const js = mosslib.js;
@@ -55,8 +61,55 @@ fn hostLoad(vm: *Vm, referrer: ?[]const u8, specifier: []const u8) js.vm.Error!?
     return .{ .name = try gpa.dupe(u8, path.items), .source = src };
 }
 
+/// The bookkeeping allocator, counted: bytes live now and at the peak.
+const Counting = struct {
+    child: std.mem.Allocator,
+    live: usize = 0,
+    peak: usize = 0,
+    biggest: usize = 0,
+    fn allocator(c: *Counting) std.mem.Allocator {
+        return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn grew(c: *Counting, n: usize) void {
+        c.live += n;
+        c.peak = @max(c.peak, c.live);
+    }
+    fn alloc(ctx: *anyopaque, n: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        const r = c.child.rawAlloc(n, al, ra) orelse return null;
+        c.grew(n);
+        if (n > c.biggest) {
+            c.biggest = n;
+        }
+        if (std.c.getenv("JS_MEM_TRACE") != null and n >= 32 << 10) std.debug.print("alloc {d} KB live {d} KB\n", .{ n / 1024, c.live / 1024 });
+        return r;
+    }
+    fn resize(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) bool {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        if (!c.child.rawResize(m, al, n, ra)) return false;
+        if (std.c.getenv("JS_MEM_TRACE") != null and n >= 32 << 10) std.debug.print("resize {d}->{d} KB\n", .{ m.len / 1024, n / 1024 });
+        c.live -= m.len;
+        c.grew(n);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        const r = c.child.rawRemap(m, al, n, ra) orelse return null;
+        c.live -= m.len;
+        c.grew(n);
+        return r;
+    }
+    fn free(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        c.child.rawFree(m, al, ra);
+        if (std.c.getenv("JS_MEM_TRACE") != null and m.len >= 32 << 10) std.debug.print("free {d} KB\n", .{m.len / 1024});
+        c.live -= m.len;
+    }
+};
+
 pub fn main(init: std.process.Init) !u8 {
     io = init.io;
+    if (std.c.getenv("JS_MEM") != null) return memMain(init);
     const gpa = init.gpa;
     var args: std.ArrayList([]const u8) = .empty;
     var ait = std.process.Args.Iterator.init(init.minimal.args);
@@ -138,4 +191,50 @@ pub fn main(init: std.process.Init) !u8 {
 
 fn hostNow() f64 {
     return @floatFromInt(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
+}
+
+/// `JS_MEM=1`: each file compiled in a fresh realm, nothing run.
+fn memMain(init: std.process.Init) !u8 {
+    const gpa = init.gpa;
+    var args: std.ArrayList([]const u8) = .empty;
+    var ait = std.process.Args.Iterator.init(init.minimal.args);
+    while (ait.next()) |a| try args.append(gpa, try gpa.dupe(u8, a));
+    const lazy = std.c.getenv("JS_EAGER") == null;
+    std.debug.print("file bytes | peak KB | kept KB | cells KB | scratch KB | ms | peak/B | kept/B ({s})\n", .{if (lazy) "lazy" else "eager"});
+    for (args.items[1..]) |path| {
+        const src = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20)) catch |e| {
+            std.debug.print("js: cannot read {s}: {s}\n", .{ path, @errorName(e) });
+            return 1;
+        };
+        defer gpa.free(src);
+        var counting: Counting = .{ .child = gpa };
+        const meta = counting.allocator();
+        const region = try gpa.alloc(u8, 256 << 20);
+        defer gpa.free(region);
+        const vm = try gpa.create(Vm);
+        defer gpa.destroy(vm);
+        try vm.init(region, meta);
+        defer vm.deinit();
+        const base_live = counting.live;
+        const base_cells = vm.heap.top;
+        counting.peak = counting.live;
+        counting.biggest = 0;
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        js.compiler.stats = .{};
+        js.parser.stats = .{};
+        const code = js.compiler.compile(meta, &vm.heap, &vm.strings, src, .{ .name = path, .lazy = lazy }) catch
+            js.compiler.compile(meta, &vm.heap, &vm.strings, src, .{ .name = path, .lazy = lazy, .module = true }) catch |e| {
+                std.debug.print("{s}: {s} {s}\n", .{ path, @errorName(e), js.compiler.last_error });
+                continue;
+            };
+        _ = code;
+        const t1 = std.Io.Clock.awake.now(io).nanoseconds;
+        const peak = counting.peak - base_live;
+        const kept = counting.live - base_live;
+        const cells = vm.heap.top - base_cells;
+        const n = @max(src.len, 1);
+        std.debug.print("{d} | {d} | {d} | {d} | {d} | {d} | {d:.1} | {d:.1}  {s}\n", .{ src.len, peak / 1024, kept / 1024, cells / 1024, js.compiler.stats.last_scratch / 1024, @divTrunc(t1 - t0, std.time.ns_per_ms), @as(f64, @floatFromInt(peak)) / @as(f64, @floatFromInt(n)), @as(f64, @floatFromInt(kept)) / @as(f64, @floatFromInt(n)), std.fs.path.basename(path) });
+        if (std.c.getenv("JS_MEM_STATS") != null) std.debug.print("  biggest {d} KB {any} {any}\n", .{ counting.biggest / 1024, js.compiler.stats, js.parser.stats });
+    }
+    return 0;
 }

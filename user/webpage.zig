@@ -239,9 +239,12 @@ fn resetDocument() void {
 /// atoms, compiled code, the wrapper table), both reset per navigation
 /// — a document's scripts die with the document.
 var js_region: [24 << 20]u8 align(16) = undefined;
-/// 16 MB: compiling a 180 KB script (Acid3's) holds its parse tree
-/// here until the code is out, and a real site's script is larger.
-var js_meta_buf: [32 << 20]u8 align(16) = undefined;
+/// 40 MB (DESIGN, "A page's memory, sized"): a compile's scratch comes
+/// from here too (2 to 21 bytes a source byte at its peak since
+/// 2026-12-17, the tree of the largest body compiled with its script),
+/// beside what the page's scripts keep (shapes, atoms, code: 20 MB on a
+/// site's front page). 32 MB ran out compiling on the board.
+var js_meta_buf: [40 << 20]u8 align(16) = undefined;
 var js_meta: mosslib.heapalloc.Allocator = undefined;
 var vm: js.vm.Vm = undefined;
 var scripts: script.Page = undefined;
@@ -256,6 +259,15 @@ fn scriptLog(_: *anyopaque, level: script.Level, text: []const u8) void {
         .warn => "console warn",
         .err => "console error",
     }, text }) catch "webpage: console: (a line too long to log)");
+    // A script that ran out says which heap and what is in it: the
+    // cells' live bytes, and the bookkeeping heap's top, live bytes and
+    // free blocks by size with the largest (a compile needs its scratch
+    // in chunks of up to 64 KB and its source copy in one piece). The
+    // budget's arithmetic is DESIGN's "A page's memory, sized".
+    if (level == .err and std.mem.indexOf(u8, text, "out of memory") != null) {
+        var rep: [400]u8 = undefined;
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: the script heaps: cells {d} KB live of {d} KB; bookkeeping {s}", .{ vm.heap.live_bytes / 1024, vm.heap.region.len / 1024, js_meta.report(&rep) }) catch "webpage: the script heaps (a line too long to log)");
+    }
 }
 
 /// Where the page's time goes, in microseconds, as running totals:
@@ -931,7 +943,7 @@ var pstore: web.picstore.Store = undefined;
 /// The background pictures' URLs, for the page.
 var bg_href_heap: [64 << 10]u8 = undefined;
 var bg_href_fba: std.heap.FixedBufferAllocator = undefined;
-var picture_scratch: [6 << 20]u8 = undefined;
+var picture_scratch: [10 << 20]u8 = undefined;
 var picture_scratch_fba: std.heap.FixedBufferAllocator = undefined;
 
 /// What the page is doing, for the out-of-memory line.
@@ -1190,17 +1202,16 @@ const max_highlights = 256;
 /// Pictures a page knows: a feed scrolled far has hundreds, each keeping
 /// its size (the store keeps the pixels of those near the view).
 const max_pictures = 512;
-/// The picture store: 6 MB, the decoded pixels of a viewport's worth of
-/// pictures at the size they are drawn (Reddit's feed at 1920 by 902
-/// shows two 740 by 540 pictures in view, 3.2 MB) and their files. It
-/// does not grow: the page's 118 MB budget is 110.5 MB of arenas (40
-/// document and layout, 24 script cells, 32 script bookkeeping, 6 + 6
-/// pictures, 2 glyphs, 0.5 sheet), the 1 MB stack and ~4 MB of image,
-/// and the browser's 256 MB hosts two pages and its window under the
-/// session's 360 inside init's 448: a bigger store is another page's
-/// share. Before 2026-12-17 it kept every picture at its file's size
-/// until the next navigation and was full twenty seconds into the feed.
-const max_picture_bytes: usize = 6 << 20;
+/// The picture store: 12 MB, the decoded pixels of the pictures in view
+/// and near it at the size they are drawn, and their files. A view
+/// covered edge to edge with pictures is 1920x1200x4 = 9.0 MB (the
+/// board's 1920x902, 6.6 MB), and the rest is for the pictures near it;
+/// a 4K view (31.6 MB) covered so does not fit, and its pictures in view
+/// are reduced. The page's budget is DESIGN's "A page's memory, sized":
+/// 128.5 MB of arenas (40 document and layout, 24 script cells, 40
+/// script bookkeeping, 12 picture store, 10 picture scratch, 2 glyphs,
+/// 0.5 sheet), the 1 MB stack and ~4 MB of image, under 136 MB.
+const max_picture_bytes: usize = 12 << 20;
 /// What a decoder holds beside the pixels it keeps: a PNG's inflate
 /// window (64 KB), its input buffer, two rows of samples and a row of
 /// sums (16 bytes a pixel for an 8,000-pixel-wide 16-bit picture).

@@ -2991,3 +2991,65 @@ test "interp: the date forms pages send parse as the big engines read them" {
     );
     try std.testing.expectEqual(@as(f64, 0), v.asNumber());
 }
+
+// Functions that wait for their first call (`compileLazy`): each case's
+// functions are declared, not called on the spot, so the parser drops
+// their bodies and the first call compiles them from the source.
+const lazy_cases = [_]struct { src: []const u8, want: f64 }{
+    // A closure over a block scope's binding, made in a loop.
+    .{ .src = "function mk() { var fs = []; for (let i = 0; i < 3; i++) { let j = i * 10; fs.push(function () { return i + j; }); } return fs; } var fs = mk(); fs[0]() + fs[1]() + fs[2]()", .want = 33 },
+    // A default parameter's own scope sees earlier parameters, not the body's vars.
+    .{ .src = "var x = 'outer'; function f(a, b = function () { return a + x.length; }) { var x = 100; return b(); } f(1)", .want = 6 },
+    // `arguments`, mapped in sloppy code, and an arrow's is its function's.
+    .{ .src = "function f(a) { var g = () => arguments[1]; a = 5; return arguments[0] + g(); } f(1, 2)", .want = 7 },
+    // A direct eval reaches the function's own and its outer locals.
+    .{ .src = "function outer() { var o = 4; function inner(k) { var v = 3; return eval('o * v + k'); } return inner(2); } outer()", .want = 14 },
+    // Generators and async functions, compiled on their first call.
+    .{ .src = "function* g(n) { for (let i = 0; i < n; i++) yield i; } var s = 0; for (const v of g(5)) s += v; s", .want = 10 },
+    .{ .src = "var got = 0; async function a(v) { return (await v) + 1; } function run() { a(41).then(function (v) { got = v; }); } run(); got", .want = 0 },
+    // Class fields, private names and methods; `super` and `new.target`.
+    .{ .src = "class A { #p = 2; static s = 5; m() { return this.#p; } } class B extends A { m() { return super.m() * 10; } static k() { return B.s; } } function use() { return new B().m() + B.k(); } use()", .want = 25 },
+    .{ .src = "function F() { return new.target === F ? 1 : 0; } function call() { return new F() instanceof F ? 1 + F() : 0; } call()", .want = 1 },
+    .{ .src = "var o = { base() { return 3; } }; var p = { __proto__: o, f() { var h = () => super.base(); return h() * 2; } }; function go() { return p.f(); } go()", .want = 6 },
+    // A function's text is its source, whether or not it ever ran.
+    .{ .src = "function never(a, b) { return a + /* note */ b; } function once() { return 1; } once(); (never.toString() === 'function never(a, b) { return a + /* note */ b; }' ? 1 : 0) + (once.toString() === 'function once() { return 1; }' ? 1 : 0)", .want = 2 },
+    // Hoisting in a lazily compiled body: a var assigned before its
+    // declaration, a function declared in a block (Annex B).
+    .{ .src = "function h() { if (true) { function later() { return 7; } } r = later(); var r; return r + later(); } h()", .want = 14 },
+    // Nested lazy functions, each compiled when it is first called.
+    .{ .src = "function a() { function b() { function c() { return 3; } return c() + 1; } return b() + 1; } a() + a()", .want = 10 },
+    // A `with` in a lazily compiled body sees the outer binding it does not shadow.
+    .{ .src = "function wf() { var q = 2; function in_() { with ({ z: 5 }) { return z * q; } } return in_(); } wf()", .want = 10 },
+};
+
+test "interp: functions compiled on their first call behave as if compiled with their script" {
+    const region = try std.testing.allocator.alloc(u8, 8 << 20);
+    defer std.testing.allocator.free(region);
+    const vm = try std.testing.allocator.create(Vm);
+    defer std.testing.allocator.destroy(vm);
+    try vm.init(region, std.testing.allocator);
+    defer vm.deinit();
+    for (lazy_cases) |c| {
+        const v = try evalIn(vm, c.src);
+        if (!v.isNumber() or v.asNumber() != c.want) {
+            std.debug.print("case: {s}\n", .{c.src});
+            try std.testing.expectEqual(c.want, if (v.isNumber()) v.asNumber() else -1);
+        }
+    }
+    // An early error inside a body that would compile later is still the
+    // script's SyntaxError at load.
+    const bad = [_][]const u8{
+        "var ran = 1; function later() { let a; let a; }",
+        "var ran = 1; function later() { 'use strict'; with ({}) {} }",
+        "var ran = 1; function later() { return function () { break; }; }",
+        "var ran = 1; function later() { class C { m() { this.#nope; } } }",
+        "var ran = 1; function* later() { function* inner(a = yield) {} }",
+        "var ran = 1; var o = { later() { return 1 +; } };",
+    };
+    for (bad) |src| {
+        if (compiler.compile(std.testing.allocator, &vm.heap, &vm.strings, src, .{})) |_| {
+            std.debug.print("compiled, wanted a SyntaxError: {s}\n", .{src});
+            return error.TestUnexpectedResult;
+        } else |e| try std.testing.expectEqual(error.SyntaxError, e);
+    }
+}

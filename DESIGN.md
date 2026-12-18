@@ -24025,6 +24025,149 @@ out at (they were set before the pixel buffer said its real size).
 - A drill that never maximizes cannot see a fault in shared spare
   height: unmaximized, the leaf's own `h` hid it.
 
+### A compile's memory, and a page's memory, sized (as built, 2026-12-17)
+
+On the board: `script: out of memory compiling` for an 861 KB minified
+script on one site with the bookkeeping heap's top at 20 of its 32 MB
+(12.7 MB never touched above it), and on another `out of memory
+compiling` then `out of memory (the bookkeeping heap is full; cells
+16736 KB live of 24576)`.
+
+*Measured first.* `JS_MEM=1 zig build js -- FILE…` compiles each file
+in a fresh realm and runs nothing: the bookkeeping allocator's peak
+over the compile, what it kept, the cells made, the scratch arena's
+chunks at the end, and the time (`JS_MEM_STATS=1` adds the compiler's
+and the parser's counters, `JS_EAGER=1` compiles every function with
+its script). The workloads are the cached bundles of the sites behind
+the board's logs (thirteen scripts, 0.6 KB to 1.6 MB; sizes only) and
+TodoMVC's. The engine already compiled lazily: a function's body is
+parsed, summarised (its free names, `this`, `super`, `new.target`) and
+dropped, and compiled from the source on its first call; a body called
+on the spot, a class's constructor and fields, and the script's top
+level compile with it. Lazy against eager on the 1.6 MB bundle: 4.5 MB
+of peak against 47.6, 1.2 MB kept against 9.1, 63 ms against 136. What
+remained was where the transient memory went:
+- the syntax tree: a `Node` was 96 bytes (an identifier paid for an
+  import declaration's payload); minified code is a node every three or
+  four bytes;
+- growth in the scratch arena: the compiler's instruction, constant and
+  site lists, and the scope analysis's hash maps, grew by copying, and
+  an arena never takes the old buffer back — every table cost two to
+  three times its final size; the per-function summary's analysis was
+  never freed until its body was;
+- the peak is the tree of the largest body parsed whole: a dropped body
+  until its summary is made (a UMD factory: 3.3 MB of scratch for a
+  354 KB file), or the script's top level or an IIFE compiled with it.
+
+*As built.* The larger forms of a node are boxed (`ast.Call`, `For`,
+`ForOf`, `Try`, `RegExp`, `Template`, `Import`, `Export`): a node is 40
+bytes. The compiler's tables (`Compiler.lists`) and the analysis's
+(`Analysis.initSplit`) come from the scratch's own allocator — the
+bookkeeping heap, which coalesces — so a table that moves gives its old
+buffer back; the analysis frees what it made (`deinit`, a binding a
+lazy compile removes too), names it makes up stay in the arena. The
+summary's analysis is freed as soon as the summary exists. Bytes of
+bookkeeping heap at the compile's peak (and kept) per source byte,
+before -> after, lazily compiled:
+
+| script | size | peak KB | peak B/B | kept KB | ms |
+|---|---|---|---|---|---|
+| bundle A (module) | 1,600,681 | 6,263 -> 4,550 | 3.9 -> 2.9 | 1,164 | 57-66 -> 63-66 |
+| bundle B (UMD factory) | 353,585 | 5,377 -> 4,002 | 15.2 -> 11.6 | 180 | 18 -> 18 |
+| bundle C | 283,390 | 2,112 -> 1,646 | 7.5 -> 5.9 | 186 | 11 -> 11 |
+| TodoMVC Angular | 250,065 | 7,467 -> 5,129 | 30.6 -> 21.0 | 1,103 | 20-22 -> 21 |
+| TodoMVC React | 236,914 | 1,408 -> 1,030 | 6.1 -> 4.5 | 181 | 14-15 -> 14 |
+| bundle D | 111,554 | 704 -> 550 | 6.5 -> 5.1 | 78 | 5 -> 4-5 |
+| TodoMVC Vue | 92,842 | 1,981 -> 1,435 | 21.9 -> 15.8 | 253 | 7 -> 7 |
+| jQuery | 89,795 | 1,088 -> 848 | 12.4 -> 9.7 | 53 | 5-6 -> 5-6 |
+| bundle E | 71,279 | 2,199 -> 1,288 | 31.6 -> 18.5 | 191 | 4 -> 3 |
+
+What is kept did not change (the code, its constants and sites, the
+source once, LZ4-packed above 16 KB and shared by every function of the
+script, the stubs); the transient part fell by a quarter to a half. The
+board's script is not in the cache; at the measured 3 to 21 bytes a
+source byte its compile peaks at 2.5 to 18 MB. Not built: a body is
+still parsed whole before it is dropped, and the script's top level and
+an IIFE are parsed whole before they compile. A pre-parser that builds
+no tree for a dropped body, and a top level compiled a statement at a
+time, would bound the peak by a statement; ROADMAP's Open list has it,
+with these numbers. A test runs thirteen cases of functions compiled on
+their first call — closures over loop bindings, default-parameter
+scopes, `arguments` from an arrow, direct eval reaching outer locals, a
+`with`, generators, async functions, class fields and private names,
+`super` from an arrow in a method, `new.target`, Annex B hoisting,
+`toString` of a body never compiled — and six early errors inside bodies
+that would compile later, each the script's SyntaxError at load.
+
+*A failure says which heap.* A script that runs out (`script: out of
+memory compiling`, or `out of memory (the cell heap is full | the
+bookkeeping heap is full …)`) is followed by `webpage: the script heaps:
+cells N KB live of 24576 KB; bookkeeping top … KB of …, live … KB, free
+… KB in … blocks, largest … KB: <128×…` — the free blocks by size, which
+is what a compile that needs 64 KB chunks and its source in one piece
+asks of the heap. `webshot` with `WEBSHOT_OOMSITES=1` names the
+holders.
+
+*Sized.* A domain's statics (.bss) are **charged whole at spawn**
+against its account and every enclosing one, and **backed by a frame
+only when touched** (`kernel/domain.zig`: `lazy_left` counts the pages
+never touched and is credited back at teardown; `domain webpage:
+touched N of M lazy pages` says how many were). So a bigger arena costs
+a small page nothing in RAM, and costs every page host its budget in the
+accounts. The kernel keeps no "reserve large, charge as touched"; that
+would make a page's budget its peak rather than its sum of arenas, and
+is the user's decision (ROADMAP Open). Within that, the page's arenas
+and every budget around it:
+
+| | before | after |
+|---|---|---|
+| document and layout | 40 | 40 |
+| script cells | 24 | 24 |
+| script bookkeeping (compiles' scratch too) | 32 | 40 |
+| picture store | 6 | 12 |
+| picture scratch | 6 | 10 |
+| glyphs, user-agent sheet | 2.5 | 2.5 |
+| page arenas | 110.5 | 128.5 |
+| page budget (`webhost.page_user_kb`: arenas, 1 MB stack, ~4 MB image) | 118 | 136 |
+| Web app (`sessiongui/browser.msh`: two pages and the window) | 256 | 296 |
+| Help (one page and its window) | 148 | 166 |
+| `webnode`, `webpagecli` (two pages) | 256 | 296 |
+| a GUI session (`usersvc-*.msh`) | 360 | 400 |
+| init (`user/root.zig`) | 448 | 488 |
+| root (`kernel/main.zig`, the GUI boots) | 456 | 496 |
+
+All MB. The arithmetic: the bookkeeping heap holds what a site's
+scripts keep (20 MB live on the front page that failed) plus the
+largest compile's peak (2.5 to 18 MB for an 861 KB script at the
+measured rates): 40. The cells were not the heap that filled. The
+picture store holds a view covered edge to edge at drawn size — 1920 x
+1200 x 4 = 9.0 MB (the board's 1920 x 902: 6.6 MB) — with 3 MB for the
+pictures near it; a 4K view so covered is 31.6 MB and does not fit (its
+pictures in view are halved until they do, and say so). The scratch
+holds a picture's file (fetches stop at 2 MB) and its pixels at the
+store's largest beside the decoder's 512 KB working set. Each level
+above adds the same 18 MB per page it hosts (two for the Web app),
+keeping its own headroom as it was: the window's 24 MB, the session's
+104 MB beside the Web app, init's 88 MB beside the session. The
+machines: the Pi 5 here has 8 GB; QEMU's rows have 512 MB, the browser
+and VM rows 768 MB, the `+6g` rows 6 GB. The limits were already above
+a 512 MB machine's RAM and are limits, not reservations; what a page
+touches is what it takes, and the browser drill's pages touch a few
+tens of MB.
+
+*Lessons.*
+- A tool that counts the allocator's peak per source byte, compile
+  only, turned "out of memory compiling" into a table: the tree's node
+  size and an arena's growth garbage were the two largest terms, and
+  neither needed a new algorithm.
+- An arena is right for what dies together and wrong for what grows:
+  a list that doubles in it costs the sum of its sizes.
+- A static arena's size is a budget at every level above it, because
+  the kernel charges statics at spawn. Sizing one is editing the unit
+  files, the session, init and root together, or the next spawn fails
+  somewhere else.
+
+## Distribution: the fabric
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

@@ -63,6 +63,7 @@ pub fn compile(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings, sr
     var arena = @import("scratch.zig").ChunkArena.init(opts.scratch orelse a, scratch_chunk);
     defer arena.deinit();
     defer stats.last_scratch = arena.held(); // before the deinit above: what the compile took
+    defer stats.peak_scratch = arena.peak;
     const scratch = arena.allocator();
     var p = parser.Parser.init(scratch, src, .{
         .module = opts.module,
@@ -84,15 +85,18 @@ pub fn compile(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings, sr
         last_error_at = p.err_at;
         return e;
     };
-    var an = scope.Analysis.init(scratch);
+    stats.parse_peak = arena.peak;
+    stats.parse_held = arena.held_now;
+    var an = scope.Analysis.initSplit(arena.child, scratch);
     defer an.deinit();
     an.eval_mode = opts.eval_env != null or opts.eval_ctx.eval;
     an.eval_ctx = opts.eval_ctx;
     // The parse's floor: the analysis and the emitter recurse as deep.
     an.floor = p.floor;
     an.analyzeProgram(prog) catch |e| return analysisFailed(e, prog.pos);
+    stats.analysis_held = arena.held_now;
     const source = try bytecode.Source.init(a, src, opts.name);
-    var c = Compiler{ .a = a, .scratch = scratch, .heap = h, .strings = strings, .an = &an, .source = source, .text = src, .eval_env = opts.eval_env, .eval_mode = an.eval_mode, .module_record = opts.module_record, .lazy = opts.lazy };
+    var c = Compiler{ .a = a, .scratch = scratch, .lists = arena.child, .heap = h, .strings = strings, .an = &an, .source = source, .text = src, .eval_env = opts.eval_env, .eval_mode = an.eval_mode, .module_record = opts.module_record, .lazy = opts.lazy };
     defer c.env_stack.deinit(scratch);
     defer c.pending_labels.deinit(scratch);
     const code = c.program(prog) catch |e| {
@@ -176,7 +180,7 @@ pub fn compileLazy(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings
     body[0] = stmt;
     const prog = try scratch.create(ast.Node);
     prog.* = .{ .pos = fnode.pos, .data = .{ .program = .{ .body = body, .module = false, .strict = d.strict } } };
-    var an = scope.Analysis.init(scratch);
+    var an = scope.Analysis.initSplit(arena.child, scratch);
     defer an.deinit();
     an.eval_mode = true;
     an.eval_ctx = .{ .has_this_function = true, .allow_new_target = true, .allow_super = true, .strict = d.strict, .global = false, .private_names = private_names };
@@ -185,13 +189,13 @@ pub fn compileLazy(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings
     // A declaration's name is the enclosing scope's binding, on the
     // runtime chain: the root's own goes.
     if (is_decl) if (f.name) |n| {
-        _ = an.root.bindings.swapRemove(n);
+        if (an.root.bindings.fetchSwapRemove(n)) |kv| an.a.destroy(kv.value);
     };
-    var c = Compiler{ .a = a, .scratch = scratch, .heap = h, .strings = strings, .an = &an, .source = src, .text = view.text, .eval_env = env, .eval_mode = true, .module_record = d.module, .lazy_root = true };
+    var c = Compiler{ .a = a, .scratch = scratch, .lists = arena.child, .heap = h, .strings = strings, .an = &an, .source = src, .text = view.text, .eval_env = env, .eval_mode = true, .module_record = d.module, .lazy_root = true };
     defer c.env_stack.deinit(scratch);
     defer c.pending_labels.deinit(scratch);
     var fs = FuncState{ .func = an.root_func, .parent = null, .strict = an.root_func.strict, .env_base = 0 };
-    defer fs.deinit(scratch);
+    defer fs.deinit(c.lists, scratch);
     c.fs = &fs;
     c.scope = an.root;
     const built = try c.function(f, name_text orelse f.name);
@@ -203,7 +207,7 @@ pub fn compileLazy(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings
 }
 
 /// What the compiles added up to, for a tool's report.
-pub var stats: struct { stubs: usize = 0, eager: usize = 0, lazy_compiles: usize = 0, lazy_source_bytes: usize = 0, not_normal: usize = 0, dynamic: usize = 0, in_params: usize = 0, super_arrow: usize = 0, called_at_once: usize = 0, last_scratch: usize = 0 } = .{};
+pub var stats: struct { stubs: usize = 0, eager: usize = 0, lazy_compiles: usize = 0, lazy_source_bytes: usize = 0, not_normal: usize = 0, dynamic: usize = 0, in_params: usize = 0, super_arrow: usize = 0, called_at_once: usize = 0, last_scratch: usize = 0, parse_peak: usize = 0, parse_held: usize = 0, analysis_held: usize = 0, peak_scratch: usize = 0 } = .{};
 
 /// Parse and compile errors: where and what (the last one).
 pub var last_error: []const u8 = "";
@@ -299,16 +303,19 @@ const FuncState = struct {
     /// compiled inline (class bodies): none.
     last_pos: u32 = 0,
 
-    fn deinit(f: *FuncState, a: std.mem.Allocator) void {
-        f.insns.deinit(a);
-        f.consts.deinit(a);
-        f.const_strings.deinit(a);
-        f.functions.deinit(a);
-        f.props.deinit(a);
-        f.globals.deinit(a);
-        f.scopes.deinit(a);
-        f.templates.deinit(a);
-        f.positions.deinit(a);
+    /// `lists`: the tables' allocator; `a`: the scratch the controls' came from.
+    fn deinit(f: *FuncState, lists: std.mem.Allocator, a: std.mem.Allocator) void {
+        f.insns.deinit(lists);
+        f.consts.deinit(lists);
+        f.const_strings.deinit(lists);
+        f.functions.deinit(lists);
+        f.props.deinit(lists);
+        f.globals.deinit(lists);
+        f.scopes.deinit(lists);
+        f.templates.deinit(lists);
+        f.positions.deinit(lists);
+        f.eval_vars.deinit(lists);
+        f.eval_funcs.deinit(lists);
         for (f.controls.items) |*ctl| switch (ctl.*) {
             .target => |*t| {
                 t.breaks.deinit(a);
@@ -328,6 +335,11 @@ pub const Compiler = struct {
     a: std.mem.Allocator,
     /// The compile's transient memory (see `Options.scratch`).
     scratch: std.mem.Allocator,
+    /// The code tables while they grow (instructions, constants, sites):
+    /// the scratch's own allocator, so a list that moves as it grows
+    /// gives its old buffer back. In the arena every move left the old
+    /// one behind, and a big body's tables cost three times their size.
+    lists: std.mem.Allocator,
     heap: *heap.Heap,
     strings: *string.Strings,
     an: *scope.Analysis,
@@ -367,10 +379,10 @@ pub const Compiler = struct {
     // ------------------------------------------------------ emission
 
     fn emit(c: *Compiler, op: Op, a: u16, b: u16, cc: u16) Error!void {
-        try c.fs.insns.append(c.scratch, .{ .op = op, .a = a, .b = b, .c = cc });
+        try c.fs.insns.append(c.lists, .{ .op = op, .a = a, .b = b, .c = cc });
     }
     fn emitBc(c: *Compiler, op: Op, a: u16, bc: u32) Error!void {
-        try c.fs.insns.append(c.scratch, Insn.withBc(op, a, bc));
+        try c.fs.insns.append(c.lists, Insn.withBc(op, a, bc));
     }
     fn pc(c: *Compiler) u32 {
         return @intCast(c.fs.insns.items.len);
@@ -391,7 +403,7 @@ pub const Compiler = struct {
     fn pos(c: *Compiler, p: u32) Error!void {
         if (p == c.fs.last_pos) return;
         c.fs.last_pos = p;
-        try c.fs.positions.append(c.scratch, .{ .pc = c.pc(), .pos = p });
+        try c.fs.positions.append(c.lists, .{ .pc = c.pc(), .pos = p });
     }
 
     fn tmp(c: *Compiler) Error!u16 {
@@ -416,28 +428,28 @@ pub const Compiler = struct {
         if (c.fs.const_strings.get(s)) |i| return i;
         const atom = try c.strings.atom(s);
         const i: u32 = @intCast(c.fs.consts.items.len);
-        try c.fs.consts.append(c.scratch, Value.fromCell(atom.cell()));
-        try c.fs.const_strings.put(c.scratch, s, i);
+        try c.fs.consts.append(c.lists, Value.fromCell(atom.cell()));
+        try c.fs.const_strings.put(c.lists, s, i);
         return i;
     }
     fn constNumber(c: *Compiler, d: f64) Error!u32 {
         const v = Value.fromF64(d);
         for (c.fs.consts.items, 0..) |x, i| if (x.eqlBits(v)) return @intCast(i);
         const i: u32 = @intCast(c.fs.consts.items.len);
-        try c.fs.consts.append(c.scratch, v);
+        try c.fs.consts.append(c.lists, v);
         return i;
     }
     fn propSite(c: *Compiler, name: []const u8) Error!u16 {
         const atom = try c.strings.atom(name);
         const i = c.fs.props.items.len;
         if (i >= std.math.maxInt(u16)) return c.fail("too many property sites", 0);
-        try c.fs.props.append(c.scratch, .{ .key = atom });
+        try c.fs.props.append(c.lists, .{ .key = atom });
         return @intCast(i);
     }
     fn globalSite(c: *Compiler, name: []const u8) Error!u32 {
         const atom = try c.strings.atom(name);
         const i: u32 = @intCast(c.fs.globals.items.len);
-        try c.fs.globals.append(c.scratch, .{ .name = atom });
+        try c.fs.globals.append(c.lists, .{ .name = atom });
         return i;
     }
 
@@ -446,7 +458,7 @@ pub const Compiler = struct {
     fn program(c: *Compiler, prog: *Node) Error!*Code {
         const p = prog.data.program;
         var fs = FuncState{ .func = c.an.root_func, .parent = null, .strict = c.an.root_func.strict, .env_base = 0 };
-        defer fs.deinit(c.scratch);
+        defer fs.deinit(c.lists, c.scratch);
         c.fs = &fs;
         c.scope = c.an.root;
         // The completion value of the script (eval's result).
@@ -552,8 +564,8 @@ pub const Compiler = struct {
                 // before anything runs, and reads go by name (an eval in a
                 // function read them as globals before, 2026-10-07).
                 if (c.an.eval_ctx.global) b.loc = .global;
-                if (b.kind == .function) try fs.eval_funcs.append(c.scratch, try c.strings.atom(b.name));
-                if (b.kind == .@"var") try fs.eval_vars.append(c.scratch, try c.strings.atom(b.name));
+                if (b.kind == .function) try fs.eval_funcs.append(c.lists, try c.strings.atom(b.name));
+                if (b.kind == .@"var") try fs.eval_vars.append(c.lists, try c.strings.atom(b.name));
                 continue;
             }
             if (b.captured or dyn or s.kind == .module or s.kind == .with) {
@@ -586,7 +598,7 @@ pub const Compiler = struct {
                 .dynamic = s.kind == .function and s.func.has_direct_eval,
             };
             const idx: u32 = @intCast(fs.scopes.items.len);
-            try fs.scopes.append(c.scratch, info);
+            try fs.scopes.append(c.lists, info);
             if (s.kind != .with) try c.emitBc(.pushenv, 0, idx);
             s.has_env = true;
             try c.env_stack.append(c.scratch, s);
@@ -811,7 +823,7 @@ pub const Compiler = struct {
     fn closureDecl(c: *Compiler, f: *ast.Function, dst: u16, name: ?[]const u8, is_decl: bool) Error!void {
         const code = if (c.lazyEligible(f)) try c.lazyStub(f, name, is_decl) else try c.function(f, name);
         const idx: u32 = @intCast(c.fs.functions.items.len);
-        try c.fs.functions.append(c.scratch, code);
+        try c.fs.functions.append(c.lists, code);
         try c.emitBc(.closure, dst, idx);
     }
 
@@ -983,7 +995,7 @@ pub const Compiler = struct {
         c.chain = null;
         c.completion = null;
         var fs = FuncState{ .func = fi, .parent = saved_fs, .strict = fi.strict, .env_base = c.env_stack.items.len };
-        defer fs.deinit(c.scratch);
+        defer fs.deinit(c.lists, c.scratch);
         c.fs = &fs;
         defer {
             c.fs = saved_fs;
@@ -1402,7 +1414,7 @@ pub const Compiler = struct {
                 try c.emit(.popenv, 0, 0, 0);
             },
             .import_decl => {},
-            .export_decl => |e| switch (e) {
+            .export_decl => |e| switch (e.*) {
                 .declaration => |d| try c.stmt(d),
                 .default => |d| {
                     if (d.data == .function_decl or d.data == .class_decl) {
@@ -3283,7 +3295,7 @@ pub const Compiler = struct {
         return d;
     }
 
-    fn template(c: *Compiler, t: ast.Template, dst: ?u16) Error!u16 {
+    fn template(c: *Compiler, t: *const ast.Template, dst: ?u16) Error!u16 {
         const d = dst orelse try c.tmp();
         const top = c.fs.top;
         defer c.release(@max(top, d + 1));
@@ -3341,7 +3353,7 @@ pub const Compiler = struct {
         for (t.cooked, 0..) |cs, i| cooked[i] = if (cs) |s| try c.strings.atom(s) else null;
         for (t.raws, 0..) |r, i| raws[i] = try c.strings.atom(r);
         const site: u32 = @intCast(c.fs.templates.items.len);
-        try c.fs.templates.append(c.scratch, .{ .cooked = cooked, .raw = raws });
+        try c.fs.templates.append(c.lists, .{ .cooked = cooked, .raw = raws });
         const abase = try c.tmps(@intCast(1 + t.exprs.len));
         try c.emitBc(.template, abase, site);
         for (t.exprs, 0..) |e, i| _ = try c.expr(e, abase + 1 + @as(u16, @intCast(i)));
@@ -3463,7 +3475,7 @@ pub const Compiler = struct {
         };
         const ctor_code = if (ctor) |f| try c.function(f, name) else try c.defaultConstructor(cl, name);
         const fidx: u32 = @intCast(c.fs.functions.items.len);
-        try c.fs.functions.append(c.scratch, ctor_code);
+        try c.fs.functions.append(c.lists, ctor_code);
         try c.emit(.class, dst, parent, @intCast(fidx));
         const proto = try c.tmp();
         try c.emit(.getprop, proto, dst, try c.propSite("prototype"));
@@ -3538,7 +3550,7 @@ pub const Compiler = struct {
         if (instance_fields.items.len > 0 or private_methods.items.len > 0) {
             const init_code = try c.fieldInitializer(cl, instance_fields.items, private_methods.items, false, proto);
             const iidx: u32 = @intCast(c.fs.functions.items.len);
-            try c.fs.functions.append(c.scratch, init_code);
+            try c.fs.functions.append(c.lists, init_code);
             const f = try c.tmp();
             try c.emitBc(.closure, f, iidx);
             try c.emit(.sethome, f, proto, 0);
@@ -3554,7 +3566,7 @@ pub const Compiler = struct {
         if (static_inits.items.len > 0) {
             const init_code = try c.fieldInitializer(cl, static_inits.items, &.{}, true, dst);
             const sidx: u32 = @intCast(c.fs.functions.items.len);
-            try c.fs.functions.append(c.scratch, init_code);
+            try c.fs.functions.append(c.lists, init_code);
             const base = try c.tmps(2);
             try c.emitBc(.closure, base, sidx);
             try c.emit(.sethome, base, dst, 0);
@@ -3571,7 +3583,7 @@ pub const Compiler = struct {
     /// `constructor(...args) { super(...args); }` or `constructor() {}`.
     fn defaultConstructor(c: *Compiler, cl: *ast.Class, name: ?[]const u8) Error!*Code {
         var fs = FuncState{ .func = c.an.root_func, .parent = c.fs, .strict = true, .env_base = c.env_stack.items.len };
-        defer fs.deinit(c.scratch);
+        defer fs.deinit(c.lists, c.scratch);
         const saved_fs = c.fs;
         c.fs = &fs;
         defer c.fs = saved_fs;
@@ -3597,7 +3609,7 @@ pub const Compiler = struct {
         _ = home;
         _ = cl;
         var fs = FuncState{ .func = c.an.root_func, .parent = c.fs, .strict = true, .env_base = c.env_stack.items.len };
-        defer fs.deinit(c.scratch);
+        defer fs.deinit(c.lists, c.scratch);
         const saved_fs = c.fs;
         c.fs = &fs;
         defer c.fs = saved_fs;

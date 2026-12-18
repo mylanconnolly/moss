@@ -3,8 +3,8 @@
 # fetches over its own network view, and drives them like a window
 # would — load, hover, click, dump, and a page sent after a resource
 # larger than its arena, which must die alone. Its budget hosts two
-# pages at 28 MB each. The root view (read-only) is for the system
+# pages at 136 MB each. The root view (read-only) is for the system
 # fonts it packs for the pages and the trust roots. Essential and
 # native: its exit ends the boot.
-{ image: webpagecli, grant: [log, spawner, bootfs], budget: { user: 256mb, kobj: 8mb }, profiles: [webpage], essential: true,
+{ image: webpagecli, grant: [log, spawner, bootfs], budget: { user: 296mb, kobj: 8mb }, profiles: [webpage], essential: true,
   give: [{ tag: net, netview: net }, { tag: view, fs: "", ro: true }] }

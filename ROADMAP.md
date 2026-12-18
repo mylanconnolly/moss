@@ -2838,6 +2838,26 @@ not fix, each verified by reading:
   logged-out page against Chrome"). A page's `Date.now` is not the wall clock (the page domain's counts
   from boot, webshot's fake one from the epoch), so Reddit's "time ago"
   reads "58 years".
+- **A compile's peak is the largest body's tree (2026-12-17; DESIGN, "A
+  compile's memory, and a page's memory, sized").** Lazily compiled, a
+  bundle's compile peaks at 3 to 21 bytes of bookkeeping heap a source
+  byte (measured on thirteen cached site bundles and TodoMVC with
+  `JS_MEM=1 zig build js`): a dropped body is parsed whole before its
+  summary is made, and the script's top level and an IIFE whole before
+  they compile. Open: a pre-parser that builds no tree for a body it
+  drops (the summary gathered as the tokens go, the parser's scope
+  tables out of the arena so a statement's nodes can go back after
+  it), and a top level and IIFE compiled a statement at a time after a
+  declarations-only pass; each bounds the peak by a statement.
+- **Statics charged as they are touched (2026-12-17; for the user to
+  decide).** A domain's .bss is charged whole at spawn and backed as it
+  is touched, so every page costs its 136 MB in the Web app's, the
+  session's, init's and root's accounts though it touches tens of MB.
+  Charging a page as it touches (and refusing the touch, not the spawn,
+  when the account is full) would let the page's arenas be reserved
+  large at no account cost; it is a kernel change (the fault path would
+  charge, and a refused touch would need a clean end for the domain)
+  and is not made.
 - **Reddit's logged-out page against Chrome, what is left (2026-12-17;
   DESIGN, "Reddit's logged-out page against Chrome").** Measured with
   `tools/webref --same-fonts --dark` on the owner's saved page (scripts
