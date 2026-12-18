@@ -781,7 +781,10 @@ fn runScripts(doc: *dom.Document) void {
     scripts.setViewport(@intCast(vw), @intCast(vh));
     scripts.setUrl(page.url()) catch {};
     costs_at_script = costs;
-    scripts.runScripts();
+    // The parser-blocking scripts only: the deferred, async and module
+    // ones, DOMContentLoaded and load are tasks of the serve loop's
+    // (`continueLoad`), with input and frames between them.
+    scripts.beginScripts();
     scheduleWake();
 }
 
@@ -806,6 +809,9 @@ fn afterScript() void {
         paintOwed();
     }
     scheduleWake();
+    // A listener added since may cancel a wheel or take a key: the
+    // window hears it (when it changed).
+    sayScrolling();
     runPendingNavigation();
 }
 
@@ -931,6 +937,8 @@ fn scheduleWake() void {
     var due: ?f64 = if (scripts_up) scripts.nextDue() else null;
     // A running transition or animation wants the next frame.
     if (anim.running()) due = @min(due orelse std.math.inf(f64), now + web.animate.frame_ms);
+    // Idle callbacks, once their next period may start.
+    if (scripts_up and scripts.idle_wanted) due = @min(due orelse std.math.inf(f64), @as(f64, @floatFromInt(idle_not_before)));
     // A caret blinks: the field's next turn.
     if (has_pixels and focusedField() != null) due = @min(due orelse std.math.inf(f64), @as(f64, @floatFromInt(caret_turned_ms + blink_ms)));
     const at = due orelse return;
@@ -956,8 +964,10 @@ fn traverse(delta: i64) void {
 /// The host's `tick`: run what is due, then what follows from it.
 fn tick() void {
     relayouts_at_tick = costs.relayouts;
-    if (scripts_up) {
-        _ = scripts.runDue(@floatFromInt(usys.nowMs()));
+    if (scripts_up and !scripts.loadTasksLeft()) {
+        const t0 = usys.nowMs();
+        _ = scripts.runDueUntil(@floatFromInt(t0), @floatFromInt(t0 + web.eventloop.frame_ms));
+        noteTask(scripts.last_task_name, usys.nowMs() - t0);
         maybeReclaim();
         afterScript();
     }
@@ -1071,6 +1081,30 @@ var has_back = false;
 /// Which buffer the window shows: 0 is `px`, 1 is `back`.
 var front: u32 = 0;
 
+/// The rows above and below the viewport in each buffer (the host's
+/// `pixels.over`): `px` and `back` point at the viewport's first row,
+/// `over` rows into the buffer, and every paint of the viewport is as it
+/// was; `tileOf` is the buffer's top. See `web.scroll.Overdraw`.
+var over: usize = 0;
+var overdraw: web.scroll.Overdraw = .{};
+
+fn tileOf(view: [*]u32) [*]u32 {
+    return view - over * vw;
+}
+
+/// Map a pixel buffer the host gave: the viewport's first row, or null.
+fn mapPixels(cap: u64, pp: anytype) ?[*]u32 {
+    const pm = usys.shmMap(cap);
+    _ = usys.capDrop(cap);
+    if (pm.err != .ok) return null;
+    if (pp.w * (pp.h + 2 * pp.over) * 4 > pm.data[1] * 4096) {
+        _ = usys.shmUnmap(pm.data[0]);
+        return null;
+    }
+    const base: [*]u32 = @ptrFromInt(pm.data[0]);
+    return base + pp.over * pp.w;
+}
+
 /// The buffer the window shows now.
 fn shownBuffer() [*]u32 {
     return if (front == 1) back else px;
@@ -1091,13 +1125,11 @@ fn attachBack() void {
     const b = callCap(.attach_back);
     switch (b.rep) {
         .pixels => |bb| if (b.cap != 0) {
-            const bm = usys.shmMap(b.cap);
-            _ = usys.capDrop(b.cap);
-            if (bm.err == .ok and bb.w * bb.h * 4 <= bm.data[1] * 4096 and bb.w == vw and bb.h == vh) {
-                back = @ptrFromInt(bm.data[0]);
+            if (bb.w != vw or bb.h != vh or bb.over != over) {
+                _ = usys.capDrop(b.cap);
+            } else if (mapPixels(b.cap, bb)) |v| {
+                back = v;
                 has_back = true;
-            } else if (bm.err == .ok) {
-                _ = usys.shmUnmap(bm.data[0]);
             }
         },
         else => if (b.cap != 0) {
@@ -1140,7 +1172,7 @@ fn event(kind: wire.Event, a: u64, b: u64) void {
 /// frames — an extent and a wake each — read as app news (2026-12-15).
 fn appNews(kind: wire.Event) bool {
     return switch (kind) {
-        .commit, .want_idle, .wake, .extent => false,
+        .commit, .want_idle, .wake, .extent, .tile, .scrolling => false,
         else => true,
     };
 }
@@ -1189,14 +1221,12 @@ fn attach() void {
     switch (p.rep) {
         .pixels => |pp| {
             if (p.cap == 0) usys.exit(4);
-            const pm = usys.shmMap(p.cap);
-            _ = usys.capDrop(p.cap);
-            if (pm.err != .ok) usys.exit(4);
-            if (pp.w * pp.h * 4 > pm.data[1] * 4096) usys.exit(4);
-            px = @ptrFromInt(pm.data[0]);
+            px = mapPixels(p.cap, pp) orelse usys.exit(4);
             has_pixels = true;
             vw = pp.w;
             vh = pp.h;
+            over = pp.over;
+            overdraw = .{ .m = over };
             attachBack();
             viewportSelfTest();
         },
@@ -1670,6 +1700,12 @@ fn fresh() void {
     // In the document heap, which goes now.
     kept_snap = null;
     stopScripts();
+    ld = .{};
+    picture_shown = false;
+    idle_not_before = 0;
+    scrolling_said = 0;
+    overdraw.above = 0;
+    overdraw.below = 0;
     extent_sent = std.math.maxInt(u64);
     run_stats = .{};
     nav_pending = false;
@@ -1732,6 +1768,9 @@ fn present(markup: []const u8, failure: u64) void {
     };
     eventText(.title, std.mem.trim(u8, title, " \t\r\n"));
     phase = "collecting its style sheets";
+    // The sheets block the first paint (every sheet the parser made, in
+    // the head or the body: see `ld`); web fonts, pictures and the
+    // deferred scripts do not.
     // A script's read may have laid the page out already, sheets and
     // all (the portal's did, and its sheets were read twice): again
     // only when a script changed what they say or need since.
@@ -1739,28 +1778,177 @@ fn present(markup: []const u8, failure: u64) void {
     page.interactive = web.style.sheetsInteractive(page.sheets);
     const reread = !sheets_kept.?.last.reused;
     const t_sheets = usys.nowMs();
-    phase = "loading its web fonts";
-    const faces_before = page_fonts.n_web;
-    loadFontFaces();
-    const t_fonts = usys.nowMs();
     phase = "laying it out";
     // And the layout that read forced is the page as it is, unless
     // something changed after it: then only its paint is owed.
-    if (paint_owed and page.layout != null and !reread and page_fonts.n_web == faces_before and !scriptsDirty()) {
+    if (paint_owed and page.layout != null and !reread and !scriptsDirty()) {
         last_layout_ms = 0;
         paintAll();
     } else relayout(false);
     const t_laid = usys.nowMs();
-    phase = "loading its pictures";
-    loadPictures(std.math.maxInt(usize));
-    const t_pictures = usys.nowMs();
-    phase = "editing it";
+    // The moments the first commit marked are kept (`commitAll`).
+    const first_paint = ld.first_paint_ms;
+    const contentful = ld.contentful_ms;
+    ld = .{
+        .active = true,
+        .failure = failure,
+        .fonts = true,
+        .pictures_in_view = true,
+        .pictures_near = true,
+        .t_parse = t_parsed - t_parse,
+        .t_scripts = t_scripts - t_parsed,
+        .t_sheets = t_sheets - t_scripts,
+        .t_layout = last_layout_ms,
+        .t_paint = last_paint_ms,
+        .nodes = doc.nodes.len,
+        .first_paint_ms = first_paint,
+        .contentful_ms = contentful,
+    };
+    if (ld.first_paint_ms == null and has_pixels) ld.first_paint_ms = t_laid -| load_t0;
+    // What the window shows now: the page as parsed, styled and laid
+    // out, before its pictures, fonts and deferred scripts.
     if (failure == 0) {
         var line: [256]u8 = undefined;
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: loaded in {d} ms: fetch {d}, parse {d}, scripts {d}, sheets {d}, fonts {d}, style+layout {d}, paint {d}, pictures {d} ({d} nodes; document {d} KB, layout {d} KB of {d}; {d} scripts, {d} errors, script heap {d} KB)", .{ t_pictures - load_t0, fetch_ms, t_parsed - t_parse, t_scripts - t_parsed, t_sheets - t_scripts, t_fonts - t_sheets, last_layout_ms, last_paint_ms, t_pictures - t_laid, doc.nodes.len, docKB(), layoutKB(), region.len / 1024, if (scripts_up) scripts.scripts_run else 0, if (scripts_up) scripts.script_errors else 0, if (scripts_up) js_meta.live / 1024 else 0 }) catch "webpage: loaded");
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: first paint at {d} ms: fetch {d}, parse {d}, parser-blocking scripts {d}, sheets {d}, style+layout {d}, paint {d}; {d} load tasks, pictures and fonts follow", .{ t_laid -| load_t0, fetch_ms, ld.t_parse, ld.t_scripts, ld.t_sheets, ld.t_layout, ld.t_paint, if (scripts_up) scripts.load_list.items.len + 2 else 0 }) catch "webpage: first paint");
     }
-    if (failure == 0) sayMissingGlyphs();
-    event(.load, @intFromEnum(if (failure == 0) wire.LoadState.done else wire.LoadState.failed), failure);
+    phase = "loading it";
+    // A page loaded inside a task of the last one's load (a script's
+    // navigation) has its own load now; the serve loop carries it on.
+}
+
+/// The document's load after its first paint, as the serve loop's work
+/// (`web.eventloop`): web fonts, pictures in the view, the deferred
+/// scripts one task each, then the pictures near it. Until 2026-12-18
+/// a navigation was one call: the window saw nothing until the scripts
+/// that HTML defers had run, and took no input until every picture was
+/// in (a site on the board: 3.7 s to a first frame, 16 s to a scroll).
+///
+/// What blocks the first paint (HTML §4.2.4.1 "render-blocking"; "the
+/// end", §13.2.7): the parser-blocking scripts — run on the whole
+/// parsed document here, so one in the body blocks the paint of what is
+/// above it too, where a browser could paint that first — and every
+/// sheet the parser made, `<link rel=stylesheet>` and `<style>`, with
+/// their imports. HTML makes only those in the head render-blocking (a
+/// document allows render-blocking elements until its body is parsed);
+/// a sheet in the body blocks here as it does the content after it in
+/// the big engines. Fonts (`font-display: auto` paints a fallback after
+/// a block period; this paints it at once), pictures, `defer`, `async`
+/// and module scripts do not.
+const Load = struct {
+    active: bool = false,
+    failure: u64 = 0,
+    fonts: bool = false,
+    pictures_in_view: bool = false,
+    pictures_near: bool = false,
+    t_parse: u64 = 0,
+    t_scripts: u64 = 0,
+    t_sheets: u64 = 0,
+    t_layout: u64 = 0,
+    t_paint: u64 = 0,
+    t_fonts: u64 = 0,
+    t_pictures: u64 = 0,
+    t_load_tasks: u64 = 0,
+    nodes: usize = 0,
+    /// Since `load_t0`: the first frame committed, the first with text or
+    /// a picture in it, and the first turn with the load's scripts done
+    /// and no task due — the page takes input at once from then.
+    first_paint_ms: ?u64 = null,
+    contentful_ms: ?u64 = null,
+    interactive_ms: ?u64 = null,
+    /// The load's tasks and slices: how many, the longest and what it
+    /// was — the longest the page did not look at its input.
+    tasks: u64 = 0,
+    longest_ms: u64 = 0,
+    longest_buf: [48]u8 = undefined,
+    longest_len: usize = 0,
+    long_said: u32 = 0,
+};
+var ld: Load = .{};
+
+/// A picture is on the screen (for the first contentful paint).
+var picture_shown = false;
+
+/// One step of the load's work, within the frame's budget.
+fn continueLoad(act: web.eventloop.Action) void {
+    const t0 = usys.nowMs();
+    const deadline = t0 + web.eventloop.frame_ms;
+    switch (act) {
+        .fonts => {
+            phase = "loading its web fonts";
+            ld.fonts = false;
+            const before = page_fonts.n_web;
+            loadFontFaces();
+            // The text was set in a fallback face: set again in the page's.
+            if (page_fonts.n_web != before) {
+                noteCause("web fonts arrived");
+                relayout(false);
+            }
+            ld.t_fonts += usys.nowMs() - t0;
+        },
+        .pictures => {
+            phase = "loading its pictures";
+            if (ld.pictures_in_view) {
+                ld.pictures_in_view = loadPicturesBy(std.math.maxInt(usize), .in_view, deadline);
+            } else {
+                ld.pictures_near = loadPicturesBy(std.math.maxInt(usize), .near, deadline);
+            }
+            ld.t_pictures += usys.nowMs() - t0;
+        },
+        else => {},
+    }
+    noteTask(if (act == .fonts) "web fonts" else "pictures", usys.nowMs() - t0);
+    finishLoadIfDone();
+}
+
+/// A task or a slice ran for `ms`: the longest is the load's worst wait
+/// for input, and one past a quarter of a second is said as it happens.
+fn noteTask(name: []const u8, ms: u64) void {
+    if (!ld.active and ld.interactive_ms != null) {
+        if (ms >= long_task_ms and ld.long_said < 40) sayLongTask(name, ms);
+        return;
+    }
+    ld.tasks += 1;
+    if (ms > ld.longest_ms) {
+        ld.longest_ms = ms;
+        ld.longest_len = @min(name.len, ld.longest_buf.len);
+        @memcpy(ld.longest_buf[0..ld.longest_len], name[0..ld.longest_len]);
+    }
+    if (ms >= long_task_ms and ld.long_said < 40) sayLongTask(name, ms);
+}
+
+/// A task this long kept the page from its input: said, with what it was.
+const long_task_ms: u64 = 250;
+
+fn sayLongTask(name: []const u8, ms: u64) void {
+    ld.long_said += 1;
+    var line: [200]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: a long task: {s}, {d} ms without input", .{ name, ms }) catch "webpage: a long task");
+}
+
+/// The load is over when its fonts, pictures and tasks are: its line,
+/// and `done` to the host.
+fn finishLoadIfDone() void {
+    if (!ld.active) return;
+    if (ld.fonts or ld.pictures_in_view or ld.pictures_near) return;
+    if (scripts_up and scripts.loadTasksLeft()) return;
+    ld.active = false;
+    phase = "editing it";
+    const doc = page.doc orelse return;
+    if (ld.failure == 0) {
+        var line: [320]u8 = undefined;
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: loaded in {d} ms: fetch {d}, parse {d}, scripts {d} (then {d} in tasks), sheets {d}, fonts {d}, style+layout {d}, paint {d}, pictures {d} ({d} nodes; document {d} KB, layout {d} KB of {d}; {d} scripts, {d} errors, script heap {d} KB)", .{ usys.nowMs() - load_t0, fetch_ms, ld.t_parse, ld.t_scripts, ld.t_load_tasks, ld.t_sheets, ld.t_fonts, ld.t_layout, ld.t_paint, ld.t_pictures, doc.nodes.len, docKB(), layoutKB(), region.len / 1024, if (scripts_up) scripts.scripts_run else 0, if (scripts_up) scripts.script_errors else 0, if (scripts_up) js_meta.live / 1024 else 0 }) catch "webpage: loaded");
+        sayMissingGlyphs();
+    }
+    sayLoadTimes();
+    event(.load, @intFromEnum(if (ld.failure == 0) wire.LoadState.done else wire.LoadState.failed), ld.failure);
+}
+
+/// The navigation's moments, in one line: when the window first had a
+/// frame, a frame with content, and a page that answers at once.
+fn sayLoadTimes() void {
+    if (ld.failure != 0) return;
+    var line: [256]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: first paint at {d} ms, first contentful paint at {d} ms, interactive at {d} ms; the load ran {d} tasks, the longest {d} ms ({s})", .{ ld.first_paint_ms orelse 0, ld.contentful_ms orelse 0, ld.interactive_ms orelse 0, ld.tasks, ld.longest_ms, ld.longest_buf[0..ld.longest_len] }) catch "webpage: load times");
 }
 
 /// The sheets' `@font-face` rules: each face fetched through the host,
@@ -2041,14 +2229,26 @@ fn contentSize(b: *const web.layout.Box) [2]u32 {
 /// size became known, a repaint when only pixels came back, and a
 /// `want_idle` event when the budget ran out with more to fetch.
 fn loadPictures(budget: usize) void {
+    if (loadPicturesBy(budget, .all, null)) event(.want_idle, 0, 0);
+}
+
+/// Which of the pictures near the view a pass takes: those in it (a
+/// load's first), those around it, or both (an `idle`'s).
+const PicturePass = enum { all, in_view, near };
+
+/// Fetch and decode up to `budget` pictures of the pass, and none more
+/// once `deadline` (ms) has passed and one was: a load decodes a frame's
+/// worth a turn of the serve loop and looks for input between (it took
+/// every picture in four viewports in one stretch until 2026-12-18:
+/// 1.7 s without input on the board). True when some remain.
+fn loadPicturesBy(budget: usize, pass: PicturePass, deadline: ?u64) bool {
     var fetched: usize = 0;
     var more = false;
-    defer if (more) event(.want_idle, 0, 0);
     var rounds: usize = 0;
     while (rounds < 3) : (rounds += 1) {
-        const l = page.layout orelse return;
-        const doc = page.doc orelse return;
-        const base = &(page.base orelse return);
+        const l = page.layout orelse return false;
+        const doc = page.doc orelse return false;
+        const base = &(page.base orelse return false);
         const vhf: f64 = @floatFromInt(vh);
         const top = page.scroll_y - vhf;
         const bottom = page.scroll_y + 3 * vhf;
@@ -2070,7 +2270,10 @@ fn loadPictures(budget: usize) void {
         for (0..l.boxes.len) |bi| {
             const b = l.boxes.get(bi);
             if (b.y + b.h < top or b.y > bottom) continue;
-            if (fetched >= budget) {
+            const in_view_box = b.y + b.h > page.scroll_y and b.y < page.scroll_y + vhf;
+            if (pass == .in_view and !in_view_box) continue;
+            if (pass == .near and in_view_box) continue;
+            if (fetched >= budget or (fetched > 0 and deadline != null and usys.nowMs() >= deadline.?)) {
                 more = true;
                 break;
             }
@@ -2135,7 +2338,7 @@ fn loadPictures(budget: usize) void {
         // a repaint shows them.
         if (sized == 0) {
             if (returned > 0) paintAll();
-            return;
+            return more;
         }
         // Laid out again (their sizes are known now) and painted where
         // the layout moved and where the pictures are: during a scroll
@@ -2144,11 +2347,14 @@ fn loadPictures(budget: usize) void {
         noteCause("pictures arrived");
         noteScrollCause("pictures arrived");
         restyleFor(false, if (returned > 0) .whole else .damage, .{ .changes = &.{}, .layout = true });
+        if (more) return true;
     }
+    return more;
 }
 
 /// A picture arrived for `node`: the next damage paint paints its box.
 fn pictureArrived(node: dom.NodeId) void {
+    picture_shown = true;
     if (n_damage_nodes == damage_nodes.len) {
         // More than are kept apart: the next paint is whole.
         dirty_unseen = true;
@@ -2804,6 +3010,12 @@ fn showDamage(l: *web.layout.Layout, sn_in: web.damage.Snapshot) bool {
     }
     n_damage_nodes = 0;
     paint_owed = false;
+    // What changed outside the viewport is not in the tile's sides any
+    // more: they stop where the first change is.
+    const above_was = overdraw.above;
+    const below_was = overdraw.below;
+    overdraw.cut(page.scroll_y, vh, rs.items[0..rs.n]);
+    const sides_cut = overdraw.above != above_was or overdraw.below != below_was;
     // The snapshot is this layout's now.
     kept_snap = sn;
     sn = null;
@@ -2815,10 +3027,17 @@ fn showDamage(l: *web.layout.Layout, sn_in: web.damage.Snapshot) bool {
     last_paint_ms = usys.nowMs() - t0;
     shown_stats.pixels += r.pixels;
     if (r.whole) shown_stats.whole += 1;
-    // Nothing on the screen changed: the frame shown is right.
+    // Nothing on the screen changed: the frame shown is right (and the
+    // window hears at once if the tile's sides were cut).
     if (r.pixels == 0 and !r.whole) {
         shown_stats.unseen += 1;
+        if (sides_cut) sendTile(true);
         return true;
+    }
+    if (r.whole) {
+        overdraw.above = 0;
+        overdraw.below = 0;
+        over_fresh = true;
     }
     commitAll();
     return true;
@@ -2860,6 +3079,7 @@ fn showLayout(l: *web.layout.Layout, pins: web.scroll.Pins, snap_in: ?web.damage
         event(.extent, extent_px, 0);
     }
     if (page.find_len > 0) collectMatches();
+    sayScrolling();
     costs.layout_us += usSince(t_layout);
     costs.relayouts += 1;
     if (later) {
@@ -2963,13 +3183,15 @@ var last_paint_ms: u64 = 0;
 /// buffer (none when hidden), and lay out for it.
 fn resize(w: u64, h: u64) void {
     if (has_pixels) {
-        _ = usys.shmUnmap(@intFromPtr(px));
+        _ = usys.shmUnmap(@intFromPtr(tileOf(px)));
         has_pixels = false;
     }
     if (has_back) {
-        _ = usys.shmUnmap(@intFromPtr(back));
+        _ = usys.shmUnmap(@intFromPtr(tileOf(back)));
         has_back = false;
     }
+    over = 0;
+    overdraw = .{};
     front = 0;
     // Hidden (a tab not shown): no pixels, and the page keeps the size it
     // had — its layout, `innerHeight` and its observers' geometry stay
@@ -2990,13 +3212,13 @@ fn resize(w: u64, h: u64) void {
     const p = callCap(.attach_pixels);
     switch (p.rep) {
         .pixels => |pp| if (p.cap != 0) {
-            const pm = usys.shmMap(p.cap);
-            _ = usys.capDrop(p.cap);
-            if (pm.err == .ok and pp.w * pp.h * 4 <= pm.data[1] * 4096) {
-                px = @ptrFromInt(pm.data[0]);
+            if (mapPixels(p.cap, pp)) |v| {
+                px = v;
                 has_pixels = true;
                 vw = @intCast(pp.w);
                 vh = @intCast(pp.h);
+                over = @intCast(pp.over);
+                overdraw = .{ .m = over };
                 attachBack();
             }
         },
@@ -3035,6 +3257,10 @@ fn paintAll() void {
     web.fonts.rasterized = 0;
     web.paint.paintWith(l, &canvas, page.scroll_y, paintOpts()) catch outOfMemory();
     last_glyphs = web.fonts.rasterized;
+    // The document may have changed anywhere: the tile's sides are owed.
+    overdraw.above = 0;
+    overdraw.below = 0;
+    over_fresh = true;
     commitAll();
 }
 
@@ -3078,7 +3304,20 @@ fn stateMatters(doc: *const dom.Document, was: ?dom.NodeId, now: ?dom.NodeId) bo
 
 /// A wheel: the innermost scroll container under the pointer takes it
 /// while it can move that way; else the page scrolls.
-fn scrollWheel(dy: f64) void {
+fn scrollWheel(dy: f64, shown: bool) void {
+    // A page's `wheel` listeners hear it first; one that is not passive
+    // may cancel it, unless the window already showed it (an
+    // asynchronous scroll: UI Events §5.1.2's wheel is cancelable only
+    // while the scroll waits for it).
+    if (scripts_up and scripts.wheel_listeners > 0) {
+        const target = hitNode(page.ptr_x, page.ptr_y);
+        const scroll_on = scripts.wheel(target, page.ptr_x, page.ptr_y, dy / zoomScale(), !shown);
+        afterScript();
+        if (!scroll_on) {
+            _ = usys.log(glog, "webpage: a wheel listener cancelled the scroll");
+            return;
+        }
+    }
     const t_hit = usys.cycles();
     // The hit test walks every fragment (a seventh of a step's time on
     // a long page): only when a container that can scroll is under the
@@ -3286,6 +3525,9 @@ const ScrollStats = struct {
     worst_px: u64 = 0,
     worst_dy: u64 = 0,
     worst_why: web.scroll.Whole = .no,
+    /// Pixels painted into the tile's sides by the steps (the rows the
+    /// viewport left).
+    over_px: u64 = 0,
 };
 var scroll_stats: ScrollStats = .{};
 /// When the command being served arrived (cycles; 0: none timed): its
@@ -3328,6 +3570,13 @@ fn sayScrollStats() void {
     // Two lines: a log line is at most 256 bytes.
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: scrolled {d} px in {d} steps at {d}x{d}: {d} us a step (worst {d}; hit {d}, paint {d}); a step painted {d} px in {d} rects ({d} boxes), moved {d}, kept {d}; {d} whole ({d} a view or more)", .{ st.dy, st.steps, vw, vh, st.total_us / st.steps, st.worst_us, st.hit_us / st.steps, st.paint_us / st.steps, st.pixels / st.steps, st.rects / st.steps, st.visits / st.steps, st.moved / st.steps, st.kept / st.steps, st.whole, st.whole_jump + st.whole_most }) catch "webpage: scrolled");
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll moved {d} px both ways; its worst step painted {d} px for {d} px (whole: {s}); commits {d} us a step (worst {d}); {d} relayouts between steps; {d} events to the app, {d} pointer moves held", .{ st.dist, st.worst_px, st.worst_dy, @tagName(st.worst_why), st.commit_us / st.steps, st.worst_commit_us, costs.relayouts -| st.relayouts, st.events, st.moves_held }) catch "webpage: that scroll");
+    // The tile's sides: what the steps painted into them, and what the
+    // loop filled in since the last scroll's line.
+    if (over > 0) {
+        const os = over_stats;
+        over_stats = .{};
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll's tile: {d} rows each way; the steps painted {d} px a step into its sides; {d} fills painted {d} px in {d} us", .{ over, st.over_px / st.steps, os.fills, os.px, os.us }) catch "webpage: that scroll's tile");
+    }
     // What made the first relayout between its steps, and which box
     // makes every step whole: "whole: layout" and a count of relayouts
     // left the board's Reddit scroll to guesses (2026-12-17).
@@ -3375,6 +3624,16 @@ fn scrollBy(dy: f64) void {
     var opts = paintOptsWith(true);
     opts.visits = &visits;
     const r = web.scroll.scrollTo(l, &page.pins, frame, before, page.scroll_y, opts) catch outOfMemory();
+    // The tile's sides: kept as they move, the rows the viewport left
+    // painted into them (in place with one buffer: the window is told
+    // first that they are not to be shown).
+    if (over > 0) {
+        if (!has_back) sendTile(true);
+        var oopts = paintOptsWith(true);
+        oopts.visits = null;
+        scroll_stats.over_px += overdraw.step(l, tileOf(paintTarget()), tileOf(shownBuffer()), vw, vh, before, page.scroll_y, pageGround(), oopts) catch outOfMemory();
+        over_fresh = true;
+    }
     last_glyphs = web.fonts.rasterized;
     last_paint_ms = usys.nowMs() - t0;
     scroll_stats.pixels += r.pixels;
@@ -3398,6 +3657,81 @@ fn scrollBy(dy: f64) void {
     }
 }
 
+/// The frame being committed made its own tile sides (a scroll step, a
+/// whole paint): nothing to copy from the shown one.
+var over_fresh = false;
+var commits_made: u64 = 0;
+
+/// The last scroll command of the window's the page took (its serial),
+/// said back with every tile: the window shows its own scrolls past it.
+var scroll_serial: u32 = 0;
+
+/// The page's ground, for the window to show past the tile: the root's
+/// background, else the body's, else white.
+fn pageGround() u32 {
+    const l = page.layout orelse return 0xffffff;
+    return (web.paint.rootBackground(l) orelse 0xffffff) & 0xffffff;
+}
+
+/// The tile of the frame about to be committed (`now`: of the frame
+/// shown, at once — its sides changed without a new frame).
+fn sendTile(now: bool) void {
+    // No tile (a page relayed to another node, whose rows ship as the
+    // viewport's): the window never scrolls without it.
+    if (!has_pixels or over == 0) return;
+    const w = wire.packTile(.{ .y = @intFromFloat(@max(0, page.scroll_y)), .serial = scroll_serial, .above = @intCast(overdraw.above), .below = @intCast(overdraw.below), .ground = pageGround(), .now = now });
+    event(.tile, w[0], w[1]);
+}
+
+/// Paint what the tile's sides miss, into the frame shown (the window
+/// shows none of those rows until told), and say so: the loop's
+/// `overdraw`, before a task and before it waits.
+fn fillOverdraw() void {
+    const l = page.layout orelse return;
+    if (!has_pixels or over == 0) return;
+    const t0 = usys.cycles();
+    var opts = paintOptsWith(true);
+    opts.visits = null;
+    const px_n = overdraw.fill(l, tileOf(shownBuffer()), vw, vh, page.scroll_y, page.extent, pageGround(), opts) catch outOfMemory();
+    over_stats.fills += 1;
+    over_stats.px += px_n;
+    over_stats.us += usSince(t0);
+    sendTile(true);
+}
+
+var over_stats: struct { fills: u64 = 0, px: u64 = 0, us: u64 = 0 } = .{};
+
+/// What the window must know to scroll without the page: the scroll
+/// containers a wheel may be for, and whether a listener may cancel a
+/// wheel or take a key. Said when it changes (each layout asks).
+fn sayScrolling() void {
+    if (!has_pixels or over == 0) return;
+    const l = page.layout orelse return;
+    var n: usize = 0;
+    var h: u64 = 0xcbf29ce484222325;
+    for (page.pins.scrollers) |id| {
+        if ((n + 1) * 16 > data_len or n == 16) break;
+        const b = l.get(id);
+        const fixed = web.layout.inFixed(l, id);
+        const top = b.y + web.layout.flowOffset(l, id, page.scroll_y);
+        const w = wire.packScroller(.{ .x = @intFromFloat(@max(0, b.x)), .y = @intFromFloat(@max(0, top)), .w = @intFromFloat(@max(0, @min(65535, b.w))), .h = @intFromFloat(@max(0, @min(4e9, b.h))), .fixed = fixed });
+        std.mem.writeInt(u64, data[n * 16 ..][0..8], w[0], .little);
+        std.mem.writeInt(u64, data[n * 16 + 8 ..][0..8], w[1], .little);
+        h = (h ^ w[0]) *% 0x100000001b3;
+        h = (h ^ w[1]) *% 0x100000001b3;
+        n += 1;
+    }
+    var flags: u64 = 0;
+    if (scripts_up and scripts.wheel_cancelable > 0) flags |= 1;
+    if (scripts_up and scripts.key_listeners > 0) flags |= 2;
+    h = (h ^ flags) *% 0x100000001b3;
+    h = (h ^ n) *% 0x100000001b3;
+    if (h == scrolling_said) return;
+    scrolling_said = h;
+    event(.scrolling, n * 16, flags);
+}
+var scrolling_said: u64 = 0;
+
 /// What the last paint cost in glyph rasterizations and in the commit
 /// round trip to the host, for the log.
 var last_glyphs: usize = 0;
@@ -3405,12 +3739,23 @@ var last_commit_ms: u64 = 0;
 
 fn commitAll() void {
     const t = usys.nowMs();
+    // A frame painted in the other buffer keeps the sides the shown one
+    // has, unless it made its own (a scroll step, a whole paint).
+    if (over > 0 and has_back and !over_fresh) overdraw.copyValid(tileOf(paintTarget()), tileOf(shownBuffer()), vw, vh);
+    over_fresh = false;
+    if (has_pixels) sendTile(false);
     // The frame just painted is the one to show; the next paint goes
     // into the other buffer.
     if (has_back) front ^= 1;
     const work: u32 = if (cmd_began != 0) @intCast(@min(usSince(cmd_began), std.math.maxInt(u32))) else 0;
     event(.commit, shared.packPair(front, work), shared.packPair(@intCast(vw), @intCast(vh)));
+    commits_made += 1;
     last_commit_ms = usys.nowMs() - t;
+    if (ld.first_paint_ms == null) ld.first_paint_ms = t -| load_t0;
+    if (ld.contentful_ms == null) if (page.layout) |l| {
+        // Contentful (Paint Timing §4): text or a picture painted.
+        if (l.fragments.len > 0 or picture_shown) ld.contentful_ms = t -| load_t0;
+    };
 }
 
 fn highlightsNow() []const web.paint.Highlight {
@@ -4540,9 +4885,118 @@ fn dump(what: wire.Dump, selector: []const u8) void {
     event(.dumped, n, if (n < out.items.len) 1 else 0);
 }
 
+/// The serve loop's turn (`web.eventloop`): input first, then a frame
+/// when one is due, then one slice of work — and only with nothing to do
+/// does it wait on the host. A page that is loading, or has tasks due,
+/// asks with `poll`, which answers at once.
+var loop: web.eventloop.Loop = .{};
+
+/// No idle period starts before this (ms): one that ended with a
+/// callback asking for another waits out the period it had, so a page
+/// that asks again from every idle callback does not keep the core busy.
+var idle_not_before: u64 = 0;
+
+fn loopWork() web.eventloop.Work {
+    const now = usys.nowMs();
+    const load_tasks = scripts_up and scripts.loadTasksLeft();
+    var due = false;
+    if (scripts_up and !load_tasks) if (scripts.nextDue()) |d| {
+        due = d <= scripts.now();
+    };
+    return .{
+        .fonts = ld.active and ld.fonts,
+        .pictures_in_view = ld.active and ld.pictures_in_view,
+        .load_tasks = load_tasks,
+        .tasks_due = due,
+        .pictures_near = ld.active and ld.pictures_near,
+        .render_owed = (scripts_up and scripts.dirty) or paint_owed,
+        .idle_wanted = scripts_up and !load_tasks and scripts.idle_wanted and now >= idle_not_before,
+        .overdraw = has_pixels and page.layout != null and overdraw.owed(page.scroll_y, page.extent, vh),
+    };
+}
+
 fn serve() noreturn {
     while (true) {
-        switch (call(.next)) {
+        const w = loopWork();
+        // The page answers input at once from here: its load's scripts
+        // have run, and no task is due.
+        if (ld.interactive_ms == null and page.doc != null and !w.load_tasks and !w.tasks_due) {
+            ld.interactive_ms = usys.nowMs() -| load_t0;
+            if (ld.failure == 0) {
+                var line: [160]u8 = undefined;
+                _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: interactive at {d} ms (first paint at {d} ms; {d} tasks, the longest {d} ms)", .{ ld.interactive_ms.?, ld.first_paint_ms orelse 0, ld.tasks, ld.longest_ms }) catch "webpage: interactive");
+            }
+        }
+        const act = loop.next(w, usys.nowMs());
+        switch (act) {
+            .poll => {
+                const cmd = call(.poll);
+                loop.polledQueue(cmd != .none);
+                if (cmd != .none) serveCommand(cmd);
+            },
+            .wait => {
+                const cmd = call(.next);
+                loop.waited();
+                serveCommand(cmd);
+            },
+            .render => {
+                const t0 = usys.nowMs();
+                afterScript();
+                // Nothing the render could do is left owed: the loop must
+                // not come back to it at once.
+                paint_owed = false;
+                loop.rendered(usys.nowMs(), usys.nowMs() - t0);
+            },
+            .fonts, .pictures => {
+                continueLoad(act);
+                loop.ranTask();
+            },
+            .overdraw => {
+                fillOverdraw();
+                loop.ranTask();
+            },
+            .load_task => {
+                const t0 = usys.nowMs();
+                _ = scripts.runLoadTask();
+                const ms = usys.nowMs() - t0;
+                ld.t_load_tasks += ms;
+                noteTask(scripts.last_task_name, ms);
+                maybeReclaim();
+                scheduleWake();
+                runPendingNavigation();
+                finishLoadIfDone();
+                loop.ranTask();
+            },
+            .tasks => {
+                const t0 = usys.nowMs();
+                _ = scripts.runDueUntil(scripts.now(), scripts.now() + @as(f64, @floatFromInt(web.eventloop.frame_ms)));
+                noteTask(scripts.last_task_name, usys.nowMs() - t0);
+                maybeReclaim();
+                scheduleWake();
+                runPendingNavigation();
+                loop.ranTask();
+            },
+            .idle => {
+                const now = scripts.now();
+                var end = now + @as(f64, @floatFromInt(web.eventloop.idle_ms));
+                if (scripts.nextDue()) |d| end = @max(now + 1, @min(end, d));
+                scripts.runIdle(end);
+                if (scripts.idle_wanted) idle_not_before = @intFromFloat(@max(0, end));
+                scheduleWake();
+                runPendingNavigation();
+                loop.ranTask();
+            },
+        }
+        // The turn's rendering opportunity, for the observers: once the
+        // command's layouts and scroll steps are done.
+        if (observers_owed or (scripts_up and scripts.observersWanted())) renderObservers();
+    }
+}
+
+/// A command from the host: input, a navigation, a resize, a tick.
+fn serveCommand(cmd: wire.HostResp) void {
+    {
+        switch (cmd) {
             .load => |c| {
                 const off = @min(c.off, data_len);
                 const len = @min(c.len, data_len - off);
@@ -4551,8 +5005,13 @@ fn serve() noreturn {
             .scroll => |s| {
                 const steps = scroll_stats.steps;
                 cmd_began = usys.cycles();
-                scrollWheel(@floatFromInt(@as(i64, @bitCast(s.dy))));
+                const commits_before = commits_made;
+                if (s.serial != 0) scroll_serial = @intCast(s.serial & 0xff_ffff);
+                scrollWheel(@floatFromInt(@as(i64, @bitCast(s.dy))), s.shown != 0);
                 timedStep(steps);
+                // The window hears that it was taken even when nothing was
+                // painted (at an end, or a listener cancelled it).
+                if (s.serial != 0 and commits_made == commits_before) sendTile(true);
             },
             .pointer => |p| pointer(std.enums.fromInt(wire.PointerKind, p.kind) orelse .move, p.x, p.y),
             .key => |k| {
@@ -4609,9 +5068,6 @@ fn serve() noreturn {
             .traverse => |t| traverse(@bitCast(t.delta)),
             else => {},
         }
-        // The turn's rendering opportunity, for the observers: once the
-        // command's layouts and scroll steps are done.
-        if (observers_owed or (scripts_up and scripts.observersWanted())) renderObservers();
     }
 }
 

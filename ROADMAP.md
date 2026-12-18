@@ -2609,17 +2609,72 @@ not fix, each verified by reading:
      `webpage: its forced layouts` and webshot's WEBSHOT_WHY). Finer:
      key a shadow sheet's rules by what they can match, carry
      `:nth-child` direction, raise the log's bound.
-  3. *A compositor that scrolls a layer*: the page hands over a surface
+  3. ~~*A compositor that scrolls a layer*: the page hands over a surface
      taller than the view (or its pinned boxes as layers) and the
-     compositor moves it, so a step costs only the band that came in —
-     the way past Reddit's translucent pinned columns, which no keep can
-     cover. A larger design: the window, the compositor and the page's
-     surface contract change.
+     compositor moves it~~ (2026-12-18, answered in the window, not the
+     compositor: the page's buffer is a tile `over` rows taller each way
+     and the window moves it at once, the page catching up when it can;
+     DESIGN, "Scrolling that does not wait for the page"). What is left
+     of it: pinned boxes as a layer of their own, so a translucent
+     pinned column moves right while the page is behind (next entry).
   4. *What the board must confirm*: the `webpage: its forced layouts:
      … restyled N of M elements, K kept their layout` lines, `webpage:
      scrolled … moved N` (was "0 px kept"), and the browser drill's
      `-Dweb-check` run on hardware (it ran under QEMU: 40 compared, 0
      mismatched).
+- **A page that answers while its scripts run (2026-12-18; DESIGN, "The
+  page answers while its scripts run, and shows itself early").** The
+  page's loop looks at its input between every two tasks, renders at a
+  frame rate and paints its first frame before its fonts, pictures and
+  deferred scripts. Left, ranked by what the board pays:
+  1. *A single long task is still deaf*: a 4.4 s bundle runs 4.4 s.
+     Scrolling no longer needs the page (the window moves its tile:
+     DESIGN, "Scrolling that does not wait for the page"); clicks, hover
+     and keys a listener takes wait for it, and after 5 s the leaf says
+     the page is not answering. *Stop scripts* is not built: the engine
+     has the mechanism half-made (`Vm.step_limit` is counted at every
+     back-edge and call, and `on_budget` is heard once, then a
+     RangeError), but a check that can resume needs `budgetExceeded` to
+     let its hook raise the limit (lib/js), and the window needs a way to
+     raise a flag the page's interpreter reads without a new capability
+     (a word of the pixel buffer the window owns, read by the hook every
+     few million steps). Until then the window says "close the tab".
+  2. *rAF is a timer*: `requestAnimationFrame` callbacks run with the
+     tasks, not at the frame; HTML's order (rAF, then style and layout,
+     at the rendering opportunity) is approximated by rendering after
+     each slice.
+  3. *Parser-blocking scripts run on the whole parsed document*: one in
+     the body blocks the paint of what is above it; a sheet in the body
+     blocks the first paint (HTML blocks only those in the head). A
+     streaming parse would paint the head's content first.
+  4. *`load` fires after the pictures in view, before those near it*;
+     HTML waits for every picture. Pictures near the view are fetched
+     in order of the layout's boxes, in view first; nearer-first within
+     each set is not ordered.
+- **Asynchronous scrolling, what is left (2026-12-18; DESIGN, "Scrolling
+  that does not wait for the page").** Ranked:
+  1. *Fixed boxes move with the tile while the page is behind*: a fixed
+     header slides off and, scrolling back up, shows as a strip below
+     the top until the page's frame. Holding it still needs what is
+     under it: the page's pinned boxes as a second, small layer (their
+     rects and pixels with each frame) over a tile painted without them.
+     Sticky boxes likewise.
+  2. *What the board will say*: `page t2: the window scrolled … the page
+     caught up C ms later` and `webpage: that scroll's tile: … fills
+     painted P px in U us` — the cost of keeping the sides on the Pi
+     (each fill is up to two 273-row bands at 1920 wide, painted before a
+     task starts) is to be read there; a page whose every task changes
+     the document repaints its sides before each.
+  3. *Not counted for the non-passive rule*: `onwheel` handler
+     attributes and properties (a handler can cancel a wheel), and
+     `onkeydown`/`onkeypress` for the keys' fast path; listeners are
+     counted as added, never as removed.
+  4. *Scroll containers are the page's*: a wheel over one (Reddit's
+     carousel, a code block) waits for the page; sixteen are listed.
+  5. *A page on another node* (stage 12) has no tile: its rows ship as
+     the viewport's, and the window waits for it as before.
+  6. *Reduced motion*: no system setting yet; the smooth step should be
+     its first reader.
 - **A desktop that runs out of frames (2026-12-17).** The x86_64
   browser drill's machine (512 MB, 413 usable, 277 free after boot)
   ran out of physical frames with three slow downloads, two tabs and a

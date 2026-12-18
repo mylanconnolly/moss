@@ -252,7 +252,30 @@ pub const Command = union(enum) {
 /// a host 720 KB, and every mshrun carries two hosts).
 const Queued = struct {
     cmd: Command,
+    /// A scroll's serial and whether the window shows it already
+    /// (`sendScroll`); 0 and false for one sent with `send`.
+    serial: u32 = 0,
+    shown: bool = false,
+    /// When it was queued (ms): input waiting since (`inputWait`).
+    at: u64 = 0,
 };
+
+/// Rows above and below the viewport the window keeps in a page's buffer
+/// for an asynchronous scroll (`wire.HostResp.pixels.over`): half a view
+/// each way, at most `over_budget_px` pixels for both sides of a buffer
+/// (4 MB: 273 rows each way at 1920 wide). The buffers are the window's
+/// allocation, charged to it, handed to the page as before.
+pub const over_budget_px: u64 = 1 << 20;
+
+pub fn overRows(w: u32, h: u32) u32 {
+    if (w == 0 or h == 0) return 0;
+    return @intCast(@min(h / 2, over_budget_px / (2 * @as(u64, w))));
+}
+
+/// A scroll the window sent and the page has not acknowledged (its
+/// `tile` names the last serial it took): what the window shows past the
+/// page's own offset.
+pub const PendingScroll = struct { serial: u32, dy: i64, shown: bool, at: u64 };
 const text_slots = 4; // 0: the queued load's URL, 1: the queued find's text, 2: a dump's selector, 3: a paste's text
 
 pub const Page = struct {
@@ -301,7 +324,40 @@ pub const Page = struct {
     busy_since: u64 = 0,
     busy_cmd: []const u8 = "",
     heard_ms: u64 = 0,
+    /// When the page last asked for a command (`next` or `poll`): input
+    /// queued after it has waited since it was queued; input queued
+    /// before, since this (`inputWait`).
+    asked_ms: u64 = 0,
     commits: usize = 0,
+    /// Rows above and below the viewport in the pixel buffers (0: none:
+    /// a page relayed to another node, or a hidden one).
+    over: u32 = 0,
+    /// The tile of the frame shown (`wire.Event.tile`), and the one the
+    /// next commit shows.
+    tile: wire.Tile = .{ .y = 0, .serial = 0, .above = 0, .below = 0, .ground = 0xffffff, .now = false },
+    tile_next: ?wire.Tile = null,
+    /// The window's scrolls the page has not acknowledged, oldest first,
+    /// and the serial of the last sent.
+    pend: [32]PendingScroll = undefined,
+    n_pend: usize = 0,
+    scroll_serial: u32 = 0,
+    /// What the window must know to scroll without the page
+    /// (`wire.Event.scrolling`): its scroll containers, whether a wheel
+    /// listener may cancel, whether a key listener may take a key.
+    scrollers: [16]wire.Scroller = undefined,
+    n_scrollers: usize = 0,
+    scrollers_cut: bool = false,
+    wheel_cancels: bool = false,
+    keys_listened: bool = false,
+    /// The focused element's kind, as the page last said (empty: none).
+    focus_kind: [16]u8 = undefined,
+    focus_kind_len: usize = 0,
+    /// When the page last acknowledged a scroll of the window's (ms), and
+    /// how long the scrolls it took had waited (for the window's line).
+    caught_up_at: u64 = 0,
+    catch_n: u64 = 0,
+    catch_sum: u64 = 0,
+    catch_worst: u64 = 0,
     /// The last commit: what the page said its command cost it (us,
     /// from the command's arrival; 0 when it did not time one) and when
     /// it arrived here (cycles), for the window's frame log.
@@ -365,7 +421,46 @@ pub const Page = struct {
     pub fn pixels(p: *const Page) []const u32 {
         const va = p.frontVa();
         if (va == 0) return &.{};
-        return @as([*]const u32, @ptrFromInt(va))[0 .. @as(usize, p.w) * p.h];
+        return @as([*]const u32, @ptrFromInt(va))[@as(usize, p.w) * p.over .. @as(usize, p.w) * (p.over + p.h)];
+    }
+    /// The whole tile of the frame shown: `over` rows, the viewport,
+    /// `over` rows.
+    pub fn tilePixels(p: *const Page) []const u32 {
+        const va = p.frontVa();
+        if (va == 0) return &.{};
+        return @as([*]const u32, @ptrFromInt(va))[0 .. @as(usize, p.w) * (p.h + 2 * p.over)];
+    }
+    /// What the window shows past the page's own offset: the scrolls it
+    /// sent that the page has not taken yet and that the window may show
+    /// (`shown`).
+    pub fn shownAhead(p: *const Page) i64 {
+        var d: i64 = 0;
+        for (p.pend[0..p.n_pend]) |e| if (e.shown) {
+            d += e.dy;
+        };
+        return d;
+    }
+    /// Since when input has waited for the page (ms; 0: none waits): the
+    /// oldest queued command, or the page's last ask if it came later.
+    pub fn inputWait(p: *const Page, now: u64) u64 {
+        if (p.dead) return 0;
+        // The user's own: a wheel, the pointer, a key, a paste, a find, a
+        // load (not the host's `tick` or `idle`).
+        var since: ?u64 = null;
+        for (p.queue[0..p.qlen]) |q| switch (q.cmd) {
+            .scroll, .pointer, .key, .paste, .find, .load => {
+                since = q.at;
+                break;
+            },
+            else => {},
+        };
+        // A scroll the window showed and the page has not taken.
+        for (p.pend[0..p.n_pend]) |e| if (e.shown) {
+            since = @min(since orelse e.at, e.at);
+            break;
+        };
+        const t = since orelse return 0;
+        return now -| @max(t, p.asked_ms);
     }
     /// The shown buffer's address (0 when the page has none).
     pub fn frontVa(p: *const Page) u64 {
@@ -646,6 +741,10 @@ pub const Host = struct {
     /// (the `webnode` service); their opens, reads and storage are
     /// recorded for the window's broker instead of fetched.
     relay: bool = false,
+    /// Pages get a tile (`overRows` above and below the viewport): a
+    /// window that scrolls without its page asks for it (`guipage`); a
+    /// headless host's pages paint their viewport alone.
+    tiles: bool = false,
     next_key: u64 = 0x5eed_0f_a_b1e,
     /// LZ4 scratch for the pixel pieces (rows gathered or decoded, then
     /// the packed bytes), mapped when a host first relays or hosts a
@@ -1015,7 +1114,12 @@ pub const Host = struct {
             p.data_len = dm.data[1] * 4096;
         }
         if (p.w > 0 and p.h > 0) {
-            const pages = (@as(u64, p.w) * p.h * 4 + 4095) / 4096;
+            // The tile's rows above and below, but for a page relayed to
+            // another node (its rows ship as the viewport's).
+            p.over = if (h.relay or p.remote != null or !h.tiles) 0 else overRows(p.w, p.h);
+            p.tile = .{ .y = 0, .serial = 0, .above = 0, .below = 0, .ground = 0xffffff, .now = false };
+            p.tile_next = null;
+            const pages = (@as(u64, p.w) * (p.h + 2 * @as(u64, p.over)) * 4 + 4095) / 4096;
             const s = usys.shmCreate(pages);
             if (s.err != .ok) return false;
             const m = usys.shmMap(s.data[0]);
@@ -1206,6 +1310,46 @@ pub const Host = struct {
     }
 
     fn sendLocked(h: *Host, id: PageId, cmd: Command) bool {
+        return h.sendTagged(id, cmd, 0, false);
+    }
+
+    /// A scroll the window may show at once (`shown`) or must leave to
+    /// the page (a wheel listener may cancel it): named by a serial the
+    /// page acknowledges in its `tile`, and remembered until it does.
+    pub fn sendScroll(h: *Host, id: PageId, dy: i64, shown: bool) bool {
+        h.lock.acquire();
+        defer h.lock.release();
+        const p = &h.pages[id];
+        if (!p.used or p.dead) return false;
+        p.scroll_serial = (p.scroll_serial +% 1) & 0xff_ffff;
+        if (p.scroll_serial == 0) p.scroll_serial = 1;
+        if (p.n_pend == p.pend.len) {
+            // The page has taken none of the last 32: the oldest folds
+            // into the next (it is shown or not as that one is).
+            p.pend[1].dy += p.pend[0].dy;
+            for (1..p.n_pend) |i| p.pend[i - 1] = p.pend[i];
+            p.n_pend -= 1;
+        }
+        p.pend[p.n_pend] = .{ .serial = p.scroll_serial, .dy = dy, .shown = shown, .at = usys.nowMs() };
+        p.n_pend += 1;
+        return h.sendTagged(id, .{ .scroll = dy }, p.scroll_serial, shown);
+    }
+
+    /// A scroll left to the page whose wait ran out: the window shows it
+    /// now, and the page, when it takes it, may no longer cancel it.
+    pub fn showScroll(h: *Host, id: PageId, serial: u32) void {
+        h.lock.acquire();
+        defer h.lock.release();
+        const p = &h.pages[id];
+        for (p.pend[0..p.n_pend]) |*e| if (e.serial == serial) {
+            e.shown = true;
+        };
+        for (p.queue[0..p.qlen]) |*q| if (q.cmd == .scroll and q.serial == serial) {
+            q.shown = true;
+        };
+    }
+
+    fn sendTagged(h: *Host, id: PageId, cmd: Command, fold_serial: u32, fold_shown: bool) bool {
         const p = &h.pages[id];
         if (!p.used or p.dead) return false;
         // Input the page has not taken yet folds together: scrolls add up
@@ -1217,8 +1361,9 @@ pub const Host = struct {
             while (i > 0) {
                 i -= 1;
                 const q = &p.queue[i].cmd;
-                if (cmd == .scroll and q.* == .scroll) {
+                if (cmd == .scroll and q.* == .scroll and p.queue[i].shown == fold_shown) {
                     q.scroll += cmd.scroll;
+                    p.queue[i].serial = fold_serial;
                     return true;
                 }
                 if (cmd == .pointer and q.* == .pointer and q.pointer.kind == .move) {
@@ -1270,7 +1415,7 @@ pub const Host = struct {
                 else => .{ .paste = "" },
             };
         }
-        p.queue[p.qlen] = .{ .cmd = stored };
+        p.queue[p.qlen] = .{ .cmd = stored, .serial = fold_serial, .shown = fold_shown, .at = usys.nowMs() };
         p.qlen += 1;
         if (p.parked) |token| {
             p.parked = null;
@@ -1291,7 +1436,7 @@ pub const Host = struct {
                 @memcpy(p.data()[0..n], url_slice[0..n]);
                 break :blk .{ .load = .{ .off = 0, .len = n } };
             },
-            .scroll => |dy| .{ .scroll = .{ .dy = @bitCast(dy) } },
+            .scroll => |dy| .{ .scroll = .{ .dy = @bitCast(dy), .serial = q.serial, .shown = @intFromBool(q.shown) } },
             .pointer => |pt| .{ .pointer = .{ .kind = @intFromEnum(pt.kind), .x = pt.x, .y = pt.y } },
             .key => |k| .{ .key = .{ .code = k.code, .ch = k.ch, .word = k.word } },
             .dump => |d| blk: {
@@ -1391,15 +1536,27 @@ pub const Host = struct {
         };
         switch (req) {
             .attach_data => h.reply(.{ .data_buf = .{ .pages = wire.data_pages } }, p.data_shm),
-            .attach_pixels => if (p.px_shm != 0) h.reply(.{ .pixels = .{ .w = p.w, .h = p.h } }, p.px_shm) else h.reply(.none, 0),
-            .attach_back => if (p.back_shm != 0) h.reply(.{ .pixels = .{ .w = p.w, .h = p.h } }, p.back_shm) else h.reply(.none, 0),
+            .attach_pixels => if (p.px_shm != 0) h.reply(.{ .pixels = .{ .w = p.w, .h = p.h, .over = p.over } }, p.px_shm) else h.reply(.none, 0),
+            .attach_back => if (p.back_shm != 0) h.reply(.{ .pixels = .{ .w = p.w, .h = p.h, .over = p.over } }, p.back_shm) else h.reply(.none, 0),
             .attach_fonts => if (h.fonts_shm != 0) h.reply(.{ .fonts = .{ .len = h.fonts_len } }, h.fonts_shm) else h.reply(.none, 0),
             .attach_face => |q| if (h.faceFor(q.face)) |f| h.reply(.{ .fonts = .{ .len = f.len } }, f.shm) else h.reply(.none, 0),
             .attach_family => |q| if (h.familyFor(q.face)) |f| h.reply(.{ .fonts = .{ .len = f.len } }, f.shm) else h.reply(.none, 0),
             .next => {
                 h.flush_ready = true;
                 p.busy_since = 0;
+                p.asked_ms = p.heard_ms;
                 if (p.qlen > 0) h.answerNext(id, r.token) else p.parked = r.token;
+            },
+            // The page looks for input between its own tasks: a command
+            // if one waits, else `none` at once. It is working, not
+            // waiting: the watchdog counts from here.
+            .poll => {
+                p.asked_ms = p.heard_ms;
+                if (p.qlen > 0) h.answerNext(id, r.token) else {
+                    p.busy_since = p.heard_ms;
+                    p.busy_cmd = "its own tasks";
+                    h.reply(.none, 0);
+                }
             },
             .open => |o| if (h.relay) h.relayOpen(id, o.off, o.len, o.flags) else {
                 h.ioUnlocked();
@@ -1658,6 +1815,10 @@ pub const Host = struct {
             },
             .commit => {
                 p.commits += 1;
+                if (p.tile_next) |t| {
+                    applyTile(p, t);
+                    p.tile_next = null;
+                }
                 p.commit_work_us = shared.unpackLo(a);
                 p.commit_at = usys.cycles();
                 // A page names the buffer its frame is in; a remote page's
@@ -1678,7 +1839,11 @@ pub const Host = struct {
                 p.note_len = @min(@min(a, d.len), p.note.len);
                 p.note2_len = 0;
                 @memcpy(p.note[0..p.note_len], d[0..p.note_len]);
-                if (kind == .focus) p.focus_rect = b;
+                if (kind == .focus) {
+                    p.focus_rect = b;
+                    p.focus_kind_len = @min(p.note_len, p.focus_kind.len);
+                    @memcpy(p.focus_kind[0..p.focus_kind_len], p.note[0..p.focus_kind_len]);
+                }
             },
             .found => {
                 p.found_count = a;
@@ -1686,7 +1851,43 @@ pub const Host = struct {
             },
             .want_idle => {}, // the host's runtime answers it, not the record
             .wake => p.wake_at = usys.nowMs() + a,
+            .tile => {
+                const t = wire.unpackTile(a, b);
+                if (t.now) applyTile(p, t) else p.tile_next = t;
+            },
+            .scrolling => {
+                const n = @min(@min(a, d.len) / 16, p.scrollers.len);
+                p.scrollers_cut = a / 16 > n;
+                for (0..n) |i| p.scrollers[i] = wire.unpackScroller(std.mem.readInt(u64, d[i * 16 ..][0..8], .little), std.mem.readInt(u64, d[i * 16 + 8 ..][0..8], .little));
+                p.n_scrollers = n;
+                p.wheel_cancels = b & 1 != 0;
+                p.keys_listened = b & 2 != 0;
+            },
         }
+    }
+
+    /// The page's tile, and with it what of the window's scrolls it took:
+    /// those up to its serial are in its offset now.
+    fn applyTile(p: *Page, t: wire.Tile) void {
+        p.tile = t;
+        if (t.serial == 0) return;
+        var k: usize = 0;
+        while (k < p.n_pend) : (k += 1) {
+            // Serials wrap at 24 bits: taken when not ahead of the page's.
+            const ahead = (p.pend[k].serial -% t.serial) & 0xff_ffff;
+            if (ahead != 0 and ahead < 0x80_0000) break;
+        }
+        if (k == 0) return;
+        const now = usys.nowMs();
+        for (p.pend[0..k]) |e| if (e.shown) {
+            const w = now -| e.at;
+            p.catch_n += 1;
+            p.catch_sum += w;
+            p.catch_worst = @max(p.catch_worst, w);
+        };
+        for (k..p.n_pend) |i| p.pend[i - k] = p.pend[i];
+        p.n_pend -= k;
+        p.caught_up_at = now;
     }
 
     /// The clock the pages cannot hold: every page whose wake is due gets

@@ -154,6 +154,14 @@ pub const Options = struct {
     notes: ?*Notes = null,
     /// Filtered surfaces kept between paints (null: none kept).
     surfaces: ?*Surfaces = null,
+    /// Canvas rows above the viewport: the canvas is a taller tile with
+    /// the viewport `view_top` rows down (its rows are the document's
+    /// from `scroll_y`, the tile's top). What is placed by the viewport —
+    /// a fixed box, a background attached to it, where a sticky box
+    /// sticks — is placed there, so the rows above and below show only
+    /// what scrolls (an asynchronous scroll's overdraw, painted with a
+    /// clip outside the viewport). 0: the canvas is the viewport.
+    view_top: f64 = 0,
 };
 
 /// Filtered surfaces kept from one paint to the next (a filter's output,
@@ -368,7 +376,7 @@ fn mixWords(a: u32, b: u32, t: f64) u32 {
     return out;
 }
 
-fn rootBackground(l: *const Layout) ?u32 {
+pub fn rootBackground(l: *const Layout) ?u32 {
     const root = l.get(l.root);
     for (root.children.items) |c| {
         const root_el = l.get(c);
@@ -433,8 +441,19 @@ const Painter = struct {
     fn paintPositioned(p: *Painter, id: BoxId) Error!void {
         if (!layout.inFixed(p.l, id)) return p.paintBox(id);
         const saved = p.scroll;
-        p.scroll = 0;
+        p.scroll = -p.opts.view_top;
         defer p.scroll = saved;
+        if (p.opts.view_top == 0) return p.paintBox(id);
+        // In a tile, a fixed box shows in the viewport's rows only: one
+        // parked above it (a header slid out of view) must not appear in
+        // the rows above, which an asynchronous scroll shows.
+        const c = p.canvas;
+        defer p.canvas = c;
+        const v0: usize = @intFromFloat(@max(0, p.opts.view_top));
+        const v1: usize = @intFromFloat(@max(0, p.opts.view_top + p.l.viewport_h));
+        p.canvas.clip_y0 = @max(c.clip_y0, v0);
+        p.canvas.clip_y1 = @min(c.clip_y1, v1);
+        if (p.canvas.clip_y1 <= p.canvas.clip_y0) return;
         try p.paintBox(id);
     }
 
@@ -444,7 +463,7 @@ const Painter = struct {
     const Area = struct { x: f64, y: f64, w: f64, h: f64 };
 
     fn backgroundArea(p: *const Painter, b: *const Box) Area {
-        if (b.style.background_attachment == .fixed) return .{ .x = 0, .y = p.scroll, .w = p.l.viewport_w, .h = p.l.viewport_h };
+        if (b.style.background_attachment == .fixed) return .{ .x = 0, .y = p.scroll + p.opts.view_top, .w = p.l.viewport_w, .h = p.l.viewport_h };
         return .{ .x = b.x + b.border[3], .y = b.y + b.border[0], .w = b.w - b.border[1] - b.border[3], .h = b.h - b.border[0] - b.border[2] };
     }
 
@@ -468,7 +487,7 @@ const Painter = struct {
 
     fn gathered(p: *const Painter, id: BoxId) bool {
         if (p.opts.ink == null) return true;
-        return !p.inkOutside(id, if (layout.inFixed(p.l, id)) 0 else p.scroll);
+        return !p.inkOutside(id, if (layout.inFixed(p.l, id)) -p.opts.view_top else p.scroll);
     }
 
     fn paintBox(p: *Painter, id: BoxId) Error!void {
@@ -903,7 +922,7 @@ const Painter = struct {
         // A sticky box paints at its stuck offset, everything in it too.
         const saved_scroll = p.scroll;
         defer p.scroll = saved_scroll;
-        if (b.style.position == .sticky) p.scroll -= layout.stickyOffset(p.l, id, p.scroll);
+        if (b.style.position == .sticky) p.scroll -= layout.stickyOffset(p.l, id, p.scroll + p.opts.view_top);
         // A backdrop filter works on what is behind the box, before the
         // box paints (in a layer, `paintLayered` does it on the canvas
         // the layer goes onto).

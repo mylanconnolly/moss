@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>moss fixture: wheel</title>
+<style>
+  body { margin: 0; background: #ffffff; }
+  .band { height: 200px; }
+  .b0 { background: #1f77b4; } .b1 { background: #ff7f0e; } .b2 { background: #2ca02c; }
+  .b3 { background: #d62728; }
+</style></head>
+<body>
+<div class="band b0"></div><div class="band b1"></div><div class="band b2"></div><div class="band b3"></div>
+<div class="band b0"></div><div class="band b1"></div><div class="band b2"></div><div class="band b3"></div>
+<div class="band b0"></div><div class="band b1"></div><div class="band b2"></div><div class="band b3"></div>
+<script>
+  // A wheel listener that is not passive and cancels every wheel: the
+  // window must ask the page before it scrolls, and not scroll.
+  var n = 0;
+  document.body.addEventListener('wheel', function (e) {
+    e.preventDefault();
+    n += 1;
+    document.title = 'moss fixture: wheel cancelled ' + n + ' ' + (e.deltaY > 0 ? 'down' : 'up');
+  }, { passive: false });
+</script>
+</body></html>

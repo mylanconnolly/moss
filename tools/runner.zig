@@ -2095,6 +2095,100 @@ fn browserScroll(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, field: 
     return true;
 }
 
+/// Scrolling while the page is busy (boot/web/busy.html): once loaded,
+/// its script runs three seconds without giving its loop back, and
+/// wheel notches sent then must move the window at once — the window
+/// moves the page's tile (an asynchronous scroll) — and the page must
+/// catch up when its script is done, its fixed header back at the top.
+/// Then a page whose non-passive wheel listener cancels every wheel
+/// (boot/web/wheel.html): the window asks it first, and does not move.
+fn browserBusy(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, field: [2]u32) !bool {
+    if (!clickScanout(q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the busy page");
+    sleepMs(200);
+    if (!q.chord("meta_l", "a")) return false;
+    const done = countOccurrences(readLog(log_path), "page t2: load done") + 1;
+    if (!q.typeText("http://www.moss.test:8080/busy.html") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "page t2: load done", done, "the busy page never finished loading", spec, polls)) return false;
+    const r = pageRect(readLog(log_path), "t2") orelse return sfail(spec, log_path, "parse the busy page's rect");
+    const px = r[0] + r[2] / 2;
+    const py = r[1] + r[3] / 2;
+    if (!moveScanout(q, px, py)) return false;
+    if (!try waitLogN(log_path, "page t2: title \"moss fixture: busy looping\"", 1, "the busy page's script never started its loop", spec, polls)) return false;
+    _ = q.screendump(check_dir ++ "/browser-busy-0.ppm");
+    const before_img = readPpm(check_dir ++ "/browser-busy-0.ppm") orelse return sfail(spec, log_path, "read the busy screendump");
+    // One notch: inside the tile's rows below the view (half a view), so
+    // everything the window shows is the page's own pixels.
+    if (!q.sendButton("wheel-down", true) or !q.sendButton("wheel-down", false)) return false;
+    sleepMs(400); // the smooth step's 120 ms, and the window's frame
+    _ = q.screendump(check_dir ++ "/browser-busy-1.ppm");
+    const during_img = readPpm(check_dir ++ "/browser-busy-1.ppm") orelse return sfail(spec, log_path, "read the busy screendump");
+    // Below the fixed header (which moves with the tile until the page
+    // catches up), the page's rect compared.
+    const body: [4]u32 = .{ r[0], r[1] + 80, r[2], r[3] -| 80 };
+    const area = @as(usize, body[2]) * body[3];
+    // The screendump must have been taken while the page was still in
+    // its loop: else this proves nothing.
+    if (std.mem.indexOf(u8, readLog(log_path), "page t2: title \"moss fixture: busy done\"") != null) return sfail(spec, log_path, "the busy page's loop was over before the window was photographed (the drill was too slow to prove anything)");
+    const moved_px = countDiffIn(before_img, during_img, body);
+    if (moved_px * 10 < area) return sfail(spec, log_path, "the window did not scroll while the page was busy (its rect looks as it did)");
+    if (!try waitLogN(log_path, "page t2: title \"moss fixture: busy done\"", 1, "the busy page's loop never ended", spec, polls)) return false;
+    if (!try waitLogN(log_path, "page t2: the window scrolled ", 1, "the window never said what it scrolled without the page", spec, polls)) return false;
+    const log = readLog(log_path);
+    const at = std.mem.lastIndexOf(u8, log, "page t2: the window scrolled ").?;
+    const line = log[at .. std.mem.indexOfScalarPos(u8, log, at, '\n') orelse log.len];
+    std.debug.print("{s}: {s}\n", .{ spec.name, line });
+    const worst = numberAfter(line, "later (worst ") orelse return sfail(spec, log_path, "parse the window's scroll line");
+    if (worst < 1000) return sfail(spec, log_path, "the page caught up with the window's scroll too soon to have been busy");
+    if ((numberBefore(line, " steps without") orelse 0) == 0) return sfail(spec, log_path, "the window scrolled no step without the page");
+    // Caught up: the page's own frame at the place the window showed
+    // (the same colour under the pointer), its fixed header at the top.
+    sleepMs(500);
+    _ = q.screendump(check_dir ++ "/browser-busy-2.ppm");
+    const after_img = readPpm(check_dir ++ "/browser-busy-2.ppm") orelse return sfail(spec, log_path, "read the busy screendump");
+    const off_px = countDiffIn(during_img, after_img, body);
+    std.debug.print("{s}: while busy the window's move changed {d} of {d} px; the page's own frame after differs from it in {d}\n", .{ spec.name, moved_px, area, off_px });
+    if (off_px * 50 > area) return sfail(spec, log_path, "the page's frame after its loop is not where the window had scrolled");
+    if (!eqRgb(pixelAt(after_img, px, r[1] + 5), 0x12, 0x34, 0x56)) return sfail(spec, log_path, "the fixed header is not at the top after the page caught up");
+
+    // The wheel a listener cancels.
+    if (!clickScanout(q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the wheel page");
+    sleepMs(200);
+    if (!q.chord("meta_l", "a")) return false;
+    const wdone = countOccurrences(readLog(log_path), "page t2: load done") + 1;
+    if (!q.typeText("http://www.moss.test:8080/wheel.html") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "page t2: load done", wdone, "the wheel page never finished loading", spec, polls)) return false;
+    if (!moveScanout(q, px, py)) return false;
+    sleepMs(500);
+    _ = q.screendump(check_dir ++ "/browser-wheel-0.ppm");
+    const w0 = readPpm(check_dir ++ "/browser-wheel-0.ppm") orelse return sfail(spec, log_path, "read the wheel screendump");
+    _ = pixelAt(w0, px, py);
+    for (0..3) |_| {
+        if (!q.sendButton("wheel-down", true) or !q.sendButton("wheel-down", false)) return false;
+        sleepMs(60);
+    }
+    if (!try waitLogN(log_path, "page t2: title \"moss fixture: wheel cancelled ", 1, "the page's wheel listener never heard the wheel", spec, polls)) return false;
+    if (!try waitLogN(log_path, "webpage: a wheel listener cancelled the scroll", 1, "the page did not say its listener cancelled the scroll", spec, polls)) return false;
+    sleepMs(500);
+    _ = q.screendump(check_dir ++ "/browser-wheel-1.ppm");
+    const w1 = readPpm(check_dir ++ "/browser-wheel-1.ppm") orelse return sfail(spec, log_path, "read the wheel screendump");
+    if (countDiffIn(w0, w1, .{ r[0], r[1], r[2], r[3] }) * 100 > @as(usize, r[2]) * r[3]) return sfail(spec, log_path, "the window scrolled though the page's wheel listener cancelled it");
+    if (std.mem.indexOf(u8, readLog(log_path), "its wheel listener did not answer") != null) return sfail(spec, log_path, "the window gave up waiting for an idle page's wheel listener");
+    return true;
+}
+
+/// How many pixels differ between two screendumps inside a rect.
+fn countDiffIn(a: Ppm, b: Ppm, rect: [4]u32) usize {
+    var n: usize = 0;
+    var y: usize = rect[1];
+    while (y < rect[1] + rect[3] and y < a.h and y < b.h) : (y += 1) {
+        var x: usize = rect[0];
+        while (x < rect[0] + rect[2] and x < a.w and x < b.w) : (x += 1) if (!std.mem.eql(u8, &pixelAt(a, x, y), &pixelAt(b, x, y))) {
+            n += 1;
+        };
+    }
+    return n;
+}
+
 /// How many pixels of a colour lie inside a rect of a screendump.
 fn countRgbIn(img: Ppm, rect: [4]u32, r: u8, g: u8, b: u8) usize {
     var n: usize = 0;
@@ -2561,6 +2655,7 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         return false;
     }
     if (!try browserScroll(spec, log_path, polls, &q, field)) return false;
+    if (!try browserBusy(spec, log_path, polls, &q, field)) return false;
     // A page's localStorage reaches the disk, in the Browser's own
     // folder (its view is state/browser, nothing else of the home):
     // visits.html counts its visits there. Until 2026-12-13 the host was

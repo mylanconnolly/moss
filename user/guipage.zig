@@ -90,6 +90,25 @@ pub const Slot = struct {
     logged_y: usize = 0,
     logged_w: u32 = 0,
     logged_h: u32 = 0,
+    /// The asynchronous scroll (`scroll`): where the window shows the
+    /// page now (document pixels; null: where the page is), a smooth
+    /// move's start, end and moment, and a wheel the page was asked
+    /// about (a listener may cancel it) and until when it is waited for.
+    shown_y: ?f64 = null,
+    anim_from: f64 = 0,
+    anim_to: f64 = 0,
+    anim_t0: u64 = 0,
+    animating: bool = false,
+    wheel_moved: bool = false,
+    ask_serial: u32 = 0,
+    ask_until: u64 = 0,
+    /// The window moved what it shows since the last blit.
+    moved: bool = false,
+    /// This gesture's numbers, said when the input goes quiet.
+    as: AsyncStats = .{},
+    /// The page has left the user's input waiting `busy_after_ms` or
+    /// more: the leaf says so over its foot (`busyChanged`).
+    busy: bool = false,
 
     pub fn idText(s: *const Slot) []const u8 {
         return s.id[0..s.id_len];
@@ -105,6 +124,55 @@ pub const Slot = struct {
 };
 
 pub var slots: [max_slots]Slot = @splat(.{});
+
+/// An asynchronous scroll's numbers, for the line the window says when
+/// the input goes quiet (`tick`).
+pub const AsyncStats = struct {
+    steps: u64 = 0,
+    px: u64 = 0,
+    /// The blits that showed a move before the page's frame: their cost.
+    moves: u64 = 0,
+    move_us: u64 = 0,
+    worst_move_us: u64 = 0,
+    /// Rows shown as the page's ground (past the tile), in pixels.
+    ground_px: u64 = 0,
+    /// Wheels a listener was asked about, and those it let time run out.
+    asked: u64 = 0,
+    timed_out: u64 = 0,
+    /// Wheels over a scroll container, left to the page.
+    to_page: u64 = 0,
+};
+
+/// A page that has left the user's input waiting this long is shown as
+/// busy (a script running: scrolling still works, a click waits).
+pub const busy_after_ms: u64 = 5000;
+
+/// Whether any shown page's busy state changed since the last check
+/// (the window renders again to show or hide its note), said in the log.
+pub fn busyChanged() bool {
+    const now = usys.nowMs();
+    var changed = false;
+    for (&slots) |*s| {
+        if (!s.used or s.w == 0) continue;
+        host.lock.acquire();
+        const wait = host.page(s.page).inputWait(now);
+        host.lock.release();
+        const busy = wait >= busy_after_ms;
+        if (busy == s.busy) continue;
+        s.busy = busy;
+        changed = true;
+        if (busy) webhost.logf(log_h, "page {s}: busy: the user's input has waited {d} ms (a script is running); said over its foot", .{ s.idText(), wait }) else webhost.logf(log_h, "page {s}: answering again", .{s.idText()});
+    }
+    return changed;
+}
+
+/// How long the window waits for a page whose non-passive wheel listener
+/// may cancel a scroll before it scrolls anyway (and says so): what a
+/// browser's compositor waits for its main thread, give or take.
+const wheel_ask_ms: u64 = 150;
+/// A smooth wheel step: an ease-out over this long, restarted from where
+/// it is by each notch (the notches add up).
+const smooth_ms: u64 = 120;
 
 /// What a page reported, for the app: `{ id, kind, text, code }`.
 pub const Event = struct {
@@ -246,6 +314,7 @@ fn ensureHost(it: *mshl.Interp) bool {
     if (!available()) return false;
     if (!host_ready) {
         host.reset(log_h, spawner, net.?);
+        host.tiles = true; // the window scrolls without its pages
         if (!host.init()) return refuse("no channel for the pages");
         if (storage_view != 0 and storage_dir_len > 0) host.setStorageDir(storage_view, storage_buf, storage_dir[0..storage_dir_len]);
         if (view != 0) _ = host.loadFontsFrom(view, view_buf, if (view_is_assets) "" else "assets/");
@@ -418,6 +487,7 @@ pub fn dirty() bool {
 /// This slot's page, shown, has committed since its last blit.
 pub fn slotDirty(s: *const Slot) bool {
     if (!s.used or s.w == 0) return false;
+    if (s.moved) return true;
     host.lock.acquire();
     const c = host.page(s.page).commits;
     host.lock.release();
@@ -689,7 +759,40 @@ pub fn blit(s: *Slot, ctx: *anyopaque, row: *const fn (ctx: *anyopaque, index: u
         host.lock.release();
         return false;
     }
-    for (0..s.h) |index| row(ctx, index, px[index * s.w .. index * s.w + s.w]);
+    // Where the window shows the page: its own frame's offset, or ahead
+    // of it by the scrolls the page has not taken (`shownY`); rows past
+    // what the tile holds are the page's ground.
+    const t_move = usys.cycles();
+    const d: i64 = if (p.over > 0) @as(i64, @intFromFloat(@round(shownY(s, p)))) - @as(i64, @intCast(p.tile.y)) else 0;
+    if (d == 0) {
+        for (0..s.h) |index| row(ctx, index, px[index * s.w .. index * s.w + s.w]);
+    } else {
+        const tile = p.tilePixels();
+        const over: i64 = p.over;
+        const hh: i64 = s.h;
+        const lo: i64 = -@as(i64, p.tile.above);
+        const hi: i64 = hh + @as(i64, p.tile.below);
+        const ground = groundRow(p.tile.ground, s.w);
+        var ground_rows: u64 = 0;
+        for (0..s.h) |index| {
+            const r = @as(i64, @intCast(index)) + d;
+            if (r >= lo and r < hi) {
+                const at: usize = @intCast((over + r) * @as(i64, s.w));
+                row(ctx, index, tile[at .. at + s.w]);
+            } else {
+                row(ctx, index, ground);
+                ground_rows += 1;
+            }
+        }
+        s.as.ground_px += ground_rows * s.w;
+    }
+    if (s.moved) {
+        const us = (usys.cycles() -| t_move) / @max(usys.cycleHz() / 1_000_000, 1);
+        s.as.moves += 1;
+        s.as.move_us += us;
+        s.as.worst_move_us = @max(s.as.worst_move_us, us);
+        s.moved = false;
+    }
     const fresh = s.blitted != p.commits;
     s.blitted = p.commits;
     const work = p.commit_work_us;
@@ -723,15 +826,139 @@ pub fn pointer(s: *Slot, kind: wire.PointerKind, x: u32, y: u32) void {
     s.touched();
 }
 
-pub fn scroll(s: *Slot, dy: i64) void {
-    _ = host.send(s.page, .{ .scroll = dy });
+/// A wheel notch (or a key's scroll) over the page, at leaf point
+/// (`x`, `y`): when the page keeps a tile and the point is not over one
+/// of its scroll containers, the window moves what it shows at once —
+/// smoothly, over `smooth_ms` — and tells the page, which paints the new
+/// place when it can (an asynchronous scroll: the page may be in a
+/// script for seconds). A page with a wheel listener that may cancel is
+/// asked first, for `wheel_ask_ms`; a wheel over a scroll container is
+/// the page's alone. The page learns only the scroll, as before.
+pub fn scroll(s: *Slot, dy: i64, x: u32, y: u32) void {
     s.touched();
+    host.lock.acquire();
+    const p = host.page(s.page);
+    const can = p.over > 0 and p.remote == null and p.commits > 0 and s.ended_len == 0;
+    var over_scroller = false;
+    if (can) {
+        const view_y: i64 = @intFromFloat(@round(shownY(s, p)));
+        for (p.scrollers[0..p.n_scrollers]) |sc| {
+            const top: i64 = if (sc.fixed) @intCast(sc.y) else @as(i64, @intCast(sc.y)) - view_y;
+            if (x >= sc.x and x < sc.x + sc.w and @as(i64, y) >= top and @as(i64, y) < top + @as(i64, sc.h)) over_scroller = true;
+        }
+        over_scroller = over_scroller or p.scrollers_cut;
+    }
+    const ask = p.wheel_cancels;
+    host.lock.release();
+    if (!can or over_scroller) {
+        if (can) s.as.to_page += 1;
+        _ = host.send(s.page, .{ .scroll = dy });
+        return;
+    }
+    s.as.steps += 1;
+    s.as.px += @abs(dy);
+    if (ask) {
+        // The page may cancel it: asked, and shown only when it answers
+        // (its frame) or the wait runs out (`tick`).
+        s.as.asked += 1;
+        _ = host.sendScroll(s.page, dy, false);
+        host.lock.acquire();
+        s.ask_serial = p.scroll_serial;
+        host.lock.release();
+        s.ask_until = usys.nowMs() + wheel_ask_ms;
+        return;
+    }
+    _ = host.sendScroll(s.page, dy, true);
+    s.wheel_moved = true;
+    s.moved = true;
+}
+
+/// Where the window shows slot `s`'s page now (document pixels): the
+/// page's own offset plus the scrolls it has not taken, clamped to the
+/// document, eased toward that when a wheel moved it. Holding the lock.
+fn shownY(s: *Slot, p: *const webhost.Page) f64 {
+    const max: f64 = @floatFromInt(p.extent -| s.h);
+    const target = std.math.clamp(@as(f64, @floatFromInt(p.tile.y)) + @as(f64, @floatFromInt(p.shownAhead())), 0, @max(0, max));
+    const now = usys.nowMs();
+    const cur = s.shown_y orelse target;
+    if (target != s.anim_to) {
+        if (s.wheel_moved) {
+            // A notch: from where it shows to the new end, eased.
+            s.anim_from = cur;
+            s.anim_t0 = now;
+            s.animating = true;
+        } else {
+            // The page moved itself (a script, a find, a load): at once.
+            s.animating = false;
+        }
+        s.anim_to = target;
+        s.wheel_moved = false;
+    }
+    var y = target;
+    if (s.animating) {
+        const t = @as(f64, @floatFromInt(now -| s.anim_t0)) / @as(f64, @floatFromInt(smooth_ms));
+        if (t >= 1) {
+            s.animating = false;
+        } else {
+            const e = 1 - (1 - t) * (1 - t) * (1 - t); // ease-out cubic
+            y = s.anim_from + (target - s.anim_from) * e;
+        }
+    }
+    s.shown_y = y;
+    return y;
+}
+
+/// A page whose shown place is easing toward its end: the window ticks
+/// at a frame's rate and blits it each tick.
+pub fn animating() bool {
+    for (&slots) |*s| if (s.used and s.animating) return true;
+    return false;
+}
+
+/// A row of the page's ground, `w` wide.
+var ground_buf: [4096]u32 = undefined;
+var ground_colour: ?u32 = null;
+fn groundRow(colour: u32, w: u32) []const u32 {
+    if (ground_colour == null or ground_colour.? != colour) {
+        @memset(&ground_buf, colour);
+        ground_colour = colour;
+    }
+    return ground_buf[0..@min(w, ground_buf.len)];
+}
+
+/// A key that scrolls the document (Space, Page Up/Down, the arrows,
+/// Home, End), for an asynchronous scroll when nothing in the page would
+/// take it: no element focused and no key listener. Its distance, or
+/// null (the page takes the key).
+fn keyScroll(s: *Slot, ch: u8) ?i64 {
+    const kb = shared.keyboard;
+    host.lock.acquire();
+    defer host.lock.release();
+    const p = host.page(s.page);
+    if (p.over == 0 or p.remote != null or p.keys_listened or p.focus_kind_len > 0) return null;
+    const h: i64 = s.h;
+    const view_at: i64 = @intFromFloat(@round(s.shown_y orelse @as(f64, @floatFromInt(p.tile.y))));
+    return switch (ch) {
+        kb.up => -40,
+        kb.down => 40,
+        0x1e => -@divTrunc(h * 9, 10),
+        0x1f, ' ' => @divTrunc(h * 9, 10),
+        kb.home => -view_at,
+        kb.end => @as(i64, @intCast(p.extent)) - view_at,
+        else => null,
+    };
 }
 
 /// A key for the page: its legacy byte, the character it types, and the
 /// whole key event word (0 when the window has none); a word alone (`ch`
 /// and `cp` 0) is a key that types nothing: a release, a modifier.
 pub fn key(s: *Slot, ch: u8, cp: u21, word: u64) void {
+    // A key that only scrolls the document takes the wheel's way (its
+    // release, a word alone, goes to no one: nothing listens).
+    if (ch != 0 or cp == 0) if (keyScroll(s, ch)) |dy| {
+        if (dy != 0) scroll(s, dy, 0, 0);
+        return;
+    };
     _ = host.send(s.page, .{ .key = .{ .code = ch, .ch = cp, .word = word } });
     s.touched();
 }
@@ -757,11 +984,57 @@ pub fn tick() void {
     host.watchdog(page_silence_limit_ms);
     const now = usys.nowMs();
     for (&slots) |*s| {
-        if (!s.used or s.idle_sent) continue;
+        if (!s.used) continue;
+        // A wheel the page was asked about: answered (its serial taken),
+        // or shown now that the wait ran out — said, never silent.
+        if (s.ask_serial != 0) {
+            host.lock.acquire();
+            const p = host.page(s.page);
+            var waiting = false;
+            for (p.pend[0..p.n_pend]) |e| if (e.serial == s.ask_serial) {
+                waiting = true;
+            };
+            host.lock.release();
+            if (!waiting) {
+                s.ask_serial = 0;
+            } else if (now >= s.ask_until) {
+                host.showScroll(s.page, s.ask_serial);
+                webhost.logf(log_h, "page {s}: its wheel listener did not answer in {d} ms; scrolled without it", .{ s.idText(), wheel_ask_ms });
+                s.as.timed_out += 1;
+                s.ask_serial = 0;
+                s.wheel_moved = true;
+                s.moved = true;
+            }
+        }
+        if (s.animating) s.moved = true;
+        // The gesture's line, once the input is quiet and the page has
+        // taken every scroll the window showed (or long after).
+        if (s.as.steps + s.as.to_page > 0 and now - s.last_cmd_ms >= idle_after_ms) {
+            host.lock.acquire();
+            const left = host.page(s.page).n_pend;
+            host.lock.release();
+            if (left == 0 or now - s.last_cmd_ms >= page_silence_limit_ms) sayAsync(s);
+        }
+        if (s.idle_sent) continue;
         if (now - s.last_cmd_ms < idle_after_ms) continue;
         s.idle_sent = true;
         _ = host.send(s.page, .idle);
     }
+}
+
+/// The gesture's line: what the window did without the page.
+fn sayAsync(s: *Slot) void {
+    const a = s.as;
+    s.as = .{};
+    if (a.steps == 0 and a.to_page == 0) return;
+    host.lock.acquire();
+    const p = host.page(s.page);
+    const c = .{ p.catch_n, p.catch_sum, p.catch_worst };
+    p.catch_n = 0;
+    p.catch_sum = 0;
+    p.catch_worst = 0;
+    host.lock.release();
+    webhost.logf(log_h, "page {s}: the window scrolled {d} px in {d} steps without the page: the tile moved in {d} us a step (worst {d}); the page caught up {d} ms later (worst {d}, {d} steps); {d} px shown as ground; {d} asked of a wheel listener ({d} not answered); {d} over a scroller, left to the page", .{ s.idText(), a.px, a.steps, if (a.moves > 0) a.move_us / a.moves else 0, a.worst_move_us, if (c[0] > 0) c[1] / c[0] else 0, c[2], c[0], a.ground_px, a.asked, a.timed_out, a.to_page });
 }
 
 /// A page's own state for the app: the state the broker last reported.

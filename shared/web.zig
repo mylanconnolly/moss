@@ -105,13 +105,20 @@ pub const PageReq = union(enum(u64)) {
     /// asks for it: `fonts` with the cap of a buffer holding the file, as
     /// `attach_face`, or `none`.
     attach_family: struct { face: u64 },
+    /// The next command if one is queued, else `none` at once: a page
+    /// with work of its own (a load's deferred scripts, timers due,
+    /// pictures) looks for input between its tasks without waiting.
+    poll: void,
 };
 
 pub const HostResp = union(enum(u64)) {
     ok: void,
     none: void,
     data_buf: struct { pages: u64 },
-    pixels: struct { w: u64, h: u64 },
+    /// A viewport `w` × `h`; the buffer is `over` rows taller above and
+    /// below it (`w` × (`h` + 2 × `over`), the viewport `over` rows down):
+    /// the tile an asynchronous scroll shows (`Event.tile`).
+    pixels: struct { w: u64, h: u64, over: u64 = 0 },
     fonts: struct { len: u64 },
     /// The resource is open: its status, and at data[0..] the final URL
     /// (after redirects) then the content type, by length.
@@ -130,8 +137,11 @@ pub const HostResp = union(enum(u64)) {
     tick: void,
     /// Whether the pages loaded from now on run their scripts (`on` = 1).
     scripts: struct { on: u64 },
-    /// Scroll by `dy` document pixels (an i64).
-    scroll: struct { dy: u64 },
+    /// Scroll by `dy` document pixels (an i64). `serial` names it (the
+    /// page acknowledges the last it took in its `tile`); `shown` = 1:
+    /// the window moved the page's tile already (an asynchronous scroll),
+    /// so the page's `wheel` listeners hear it and cannot cancel it.
+    scroll: struct { dy: u64, serial: u64 = 0, shown: u64 = 0 },
     /// The pointer: `kind` is a `PointerKind`, at viewport (x, y).
     pointer: struct { kind: u64, x: u64, y: u64 },
     /// A key: `code` its legacy byte (an action, a control code,
@@ -221,7 +231,56 @@ pub const Event = enum(u64) {
     /// was. A page that dies without one (a fault) is said to have
     /// stopped without a word.
     ended = 14,
+    /// The tile of the frame the next `commit` shows (or, `b` bit 63 set,
+    /// of the frame shown now): `a` = the viewport's scroll offset
+    /// (document pixels, bits 0-39) and the serial of the last `scroll`
+    /// the page took (bits 40-63); `b` = how many rows above the viewport
+    /// (bits 48-62) and below it (bits 32-47) hold the document as it is,
+    /// and the page's ground, 0xRRGGBB (bits 0-23), which the window
+    /// shows past them. See `packTile`.
+    tile = 15,
+    /// What the window must know to scroll without the page: data[0..a]
+    /// holds `a / 16` scroll containers (`packScroller`: a wheel over one
+    /// is the page's), and `b` bit 0 says a `wheel` listener that is not
+    /// passive may cancel a scroll (the window asks the page first), bit
+    /// 1 that a key listener may take a key (the window leaves the keys
+    /// to the page).
+    scrolling = 16,
 };
+
+pub const Tile = struct { y: u64, serial: u32, above: u32, below: u32, ground: u32, now: bool };
+
+pub fn packTile(t: Tile) [2]u64 {
+    return .{
+        (t.y & 0xff_ffff_ffff) | (@as(u64, t.serial & 0xff_ffff) << 40),
+        (@as(u64, @intFromBool(t.now)) << 63) | (@as(u64, @min(t.above, 0x7fff)) << 48) | (@as(u64, @min(t.below, 0xffff)) << 32) | (t.ground & 0xff_ffff),
+    };
+}
+
+pub fn unpackTile(a: u64, b: u64) Tile {
+    return .{ .y = a & 0xff_ffff_ffff, .serial = @intCast(a >> 40), .above = @intCast((b >> 48) & 0x7fff), .below = @intCast((b >> 32) & 0xffff), .ground = @intCast(b & 0xff_ffff), .now = (b >> 63) != 0 };
+}
+
+/// A scroll container, for `Event.scrolling`: its box in document
+/// pixels (in the viewport's when `fixed`), two words.
+pub const Scroller = struct { x: u32, y: u64, w: u32, h: u32, fixed: bool };
+
+pub fn packScroller(s: Scroller) [2]u64 {
+    return .{ (@as(u64, s.x & 0xffff) << 48) | (@as(u64, s.w & 0xffff) << 32) | s.h, (s.y & 0x7fff_ffff_ffff_ffff) | (@as(u64, @intFromBool(s.fixed)) << 63) };
+}
+
+pub fn unpackScroller(w0: u64, w1: u64) Scroller {
+    return .{ .x = @intCast(w0 >> 48), .w = @intCast((w0 >> 32) & 0xffff), .h = @truncate(w0), .y = w1 & 0x7fff_ffff_ffff_ffff, .fixed = (w1 >> 63) != 0 };
+}
+
+test "a tile and a scroller pack and unpack" {
+    const t: Tile = .{ .y = 123456789, .serial = 0xabcdef, .above = 451, .below = 300, .ground = 0x1b1c1d, .now = true };
+    const w = packTile(t);
+    try std.testing.expectEqual(t, unpackTile(w[0], w[1]));
+    const s: Scroller = .{ .x = 20, .y = 98765, .w = 400, .h = 300, .fixed = true };
+    const v = packScroller(s);
+    try std.testing.expectEqual(s, unpackScroller(v[0], v[1]));
+}
 
 pub const ThemeFlags = struct {
     pub const dark: u64 = 1;

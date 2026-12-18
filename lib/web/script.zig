@@ -137,6 +137,7 @@ pub const Task = enum {
     load_event,
     observers,
     intersection_callback,
+    idle_callback,
 
     pub fn text(t: Task) []const u8 {
         return switch (t) {
@@ -150,6 +151,7 @@ pub const Task = enum {
             .load_event => "a load event",
             .observers => "a resize observer's callback",
             .intersection_callback => "an intersection observer's callback",
+            .idle_callback => "an idle callback",
         };
     }
 };
@@ -967,6 +969,9 @@ const Timer = struct {
 
 pub const ReadyState = enum { loading, interactive, complete };
 
+/// Where the page's own document's load is (`Page.runLoadTask`).
+pub const LoadStage = enum { scripts, dom_content_loaded, load, done };
+
 const HistoryEntry = struct { url: []u8, state: Value };
 const SessionItem = struct { key: []u8, value: []u8 };
 const Observation = struct {
@@ -1154,6 +1159,33 @@ pub const Page = struct {
     /// a parse it should not pay for every other mutation.
     sheets_dirty: bool = false,
     ready_state: ReadyState = .loading,
+    /// The page's own document's load after its parser-blocking scripts
+    /// (`beginScripts`), as tasks the embedder runs one at a time
+    /// between its input (`runLoadTask`): the scripts that run when the
+    /// document has finished parsing (HTML §13.2.7 "the end": the
+    /// `defer` and `async` classic scripts with a `src`, and the module
+    /// scripts, in document order), then `DOMContentLoaded`, then
+    /// `load`. Until 2026-12-18 they all ran inside one call with the
+    /// parse, and a site's twelve seconds of them took no input.
+    load_list: std.ArrayList(NodeId) = .empty,
+    load_pos: usize = 0,
+    load_stage: LoadStage = .done,
+    /// The last load task: what it was and what it cost (by `host.clock`),
+    /// for the embedder's log.
+    last_task_name: []const u8 = "",
+    /// `requestIdleCallback`s are waiting (the prelude's list): the
+    /// embedder offers them its idle time (`runIdle`).
+    idle_wanted: bool = false,
+    /// What the embedder's window must know to scroll without the page
+    /// (an asynchronous scroll): how many `wheel` or `mousewheel`
+    /// listeners were added, how many of them not passive (one may cancel
+    /// a scroll, so the window asks first), and how many key listeners
+    /// (`keydown`, `keypress`: one may take a Space or an arrow). Counted
+    /// as added, never taken back: a removed listener makes the window
+    /// ask when it need not, never the other way.
+    wheel_listeners: u32 = 0,
+    wheel_cancelable: u32 = 0,
+    key_listeners: u32 = 0,
     /// When no host clock is set: the time the tests advance by hand.
     fake_now: f64 = 0,
     scripts_run: u32 = 0,
@@ -1316,6 +1348,7 @@ pub const Page = struct {
         p.iterators.deinit(p.a);
         p.pending_loads.deinit(p.a);
         p.pending_scripts.deinit(p.a);
+        p.load_list.deinit(p.a);
         p.scrolled_elements.deinit(p.a);
         p.scrollend_elements.deinit(p.a);
         p.slot_seen.deinit(p.a);
@@ -1872,6 +1905,9 @@ pub const Page = struct {
         _ = try vm.defineNative(g, "__urlParse", 2, urlParseNative);
         _ = try vm.defineNative(g, "__perfNow", 0, perfNowNative);
         _ = try vm.defineNative(g, "__postTask", 1, postTaskNative);
+        // The page's own window offers its idle time to `requestIdleCallback`
+        // (`runIdle`); a frame's keeps the prelude's timer stand-in.
+        if (frame_owner == null) _ = try vm.defineNative(g, "__idleWant", 0, idleWantNative);
         _ = try vm.defineNative(g, "__currentScript", 0, currentScriptNative);
         _ = try vm.defineNative(g, "__parseHTMLUnsafe", 1, parseHTMLUnsafeNative);
         _ = try vm.defineNative(g, "__lazy", 1, lazyNative);
@@ -2447,10 +2483,124 @@ pub const Page = struct {
     /// classic, parser-inserted ones: inline text or a fetched `src`),
     /// then fire `DOMContentLoaded` and `load`.
     pub fn runScripts(p: *Page) void {
+        p.beginScripts();
+        while (p.runLoadTask()) {}
+    }
+
+    /// The page's own document's parser-blocking scripts — a classic
+    /// script with no `src`, or with one and neither `defer` nor
+    /// `async` (HTML §4.12.1.1 "prepare the script element" steps
+    /// 31-32) — in document order, as the parser meets them; the rest
+    /// of the document's load waits as tasks (`runLoadTask`). The
+    /// document is `interactive` after them, as the parser's "the end"
+    /// sets it before the deferred scripts run.
+    pub fn beginScripts(p: *Page) void {
         const task_was = p.task;
         defer p.task = task_was;
         p.task = .script;
-        p.runScriptsIn(0);
+        const vm = p.vm;
+        const saved_realm = vm.realm;
+        defer {
+            vm.switchRealm(saved_realm);
+            p.switchTo(0);
+        }
+        p.switchTo(0);
+        p.load_list.clearRetainingCapacity();
+        p.load_pos = 0;
+        p.load_stage = .done;
+        if (p.docs.items[0].scripts_off) return;
+        if (p.docs.items[0].realm) |r| vm.switchRealm(r);
+        var list: std.ArrayList(NodeId) = .empty;
+        defer list.deinit(p.a);
+        p.collectParserScripts(&list) catch return;
+        for (list.items) |id| {
+            p.switchTo(0);
+            if (p.parserBlocking(id)) {
+                p.last_task_name = "a parser-blocking script";
+                p.runScriptElement(id);
+            } else p.load_list.append(p.a, id) catch {};
+        }
+        p.switchTo(0);
+        p.ready_state = .interactive;
+        p.load_stage = .scripts;
+    }
+
+    /// The next task of the document's load (`beginScripts`): one
+    /// deferred, async or module script, or `DOMContentLoaded`, or
+    /// `load` — each its own task with a microtask checkpoint after it,
+    /// so the embedder looks for input and renders between them (HTML
+    /// §8.1.7.3's processing model: one task a turn). False when the
+    /// load has no task left (nothing was run).
+    pub fn runLoadTask(p: *Page) bool {
+        if (p.load_stage == .done) return false;
+        const task_was = p.task;
+        defer p.task = task_was;
+        p.task = .script;
+        const vm = p.vm;
+        const saved_realm = vm.realm;
+        defer {
+            vm.switchRealm(saved_realm);
+            p.switchTo(0);
+        }
+        p.switchTo(0);
+        if (p.docs.items[0].realm) |r| vm.switchRealm(r);
+        switch (p.load_stage) {
+            .scripts => {
+                if (p.load_pos < p.load_list.items.len) {
+                    const id = p.load_list.items[p.load_pos];
+                    p.load_pos += 1;
+                    p.last_task_name = if (isModuleScript(p, id)) "a module script" else if (p.doc.getAttr(id, "async") != null) "an async script" else "a deferred script";
+                    if (id < p.doc.nodes.len and p.doc.get(id).kind == .element) p.runScriptElement(id);
+                    return true;
+                }
+                p.load_stage = .dom_content_loaded;
+                return p.runLoadTask();
+            },
+            .dom_content_loaded => {
+                // A microtask checkpoint after each: an async listener's
+                // continuation runs now, not at the next timer (a page
+                // with no timer would wait for ever — a site's entry page
+                // that awaits, then submits a form).
+                p.last_task_name = "DOMContentLoaded";
+                _ = p.fireSimple(p.document_obj.asValue(), "DOMContentLoaded", true, false);
+                p.runJobs();
+                p.load_stage = .load;
+                return true;
+            },
+            .load => {
+                p.last_task_name = "the load event";
+                p.ready_state = .complete;
+                _ = p.fireSimple(p.vm.global.asValue(), "load", false, false);
+                p.runJobs();
+                p.load_stage = .done;
+                return true;
+            },
+            .done => return false,
+        }
+    }
+
+    /// Whether the document's load still has tasks (`runLoadTask`).
+    pub fn loadTasksLeft(p: *const Page) bool {
+        return p.load_stage != .done;
+    }
+
+    /// The document's parser-inserted script elements, in document
+    /// order, each marked started (so moving one never runs it again).
+    fn collectParserScripts(p: *Page, list: *std.ArrayList(NodeId)) !void {
+        var w = p.doc.walk(dom.document_id);
+        while (w.next()) |id| if (p.doc.isHtml(id, "script")) {
+            p.doc.node(id).flags.script_started = true;
+            try list.append(p.a, id);
+        };
+    }
+
+    /// A parser-blocking script: classic, and inline or with neither
+    /// `defer` nor `async` (both apply only to a classic script with a
+    /// `src`; a module script is deferred unless `async`).
+    fn parserBlocking(p: *Page, id: NodeId) bool {
+        if (isModuleScript(p, id)) return false;
+        if (p.doc.getAttr(id, "src") == null) return true;
+        return p.doc.getAttr(id, "defer") == null and p.doc.getAttr(id, "async") == null;
     }
 
     /// Document `di`'s scripts, in its realm when it has one.
@@ -2467,21 +2617,18 @@ pub const Page = struct {
         if (p.docs.items[di].realm) |r| vm.switchRealm(r);
         var list: std.ArrayList(NodeId) = .empty;
         defer list.deinit(p.a);
-        var w = p.doc.walk(dom.document_id);
-        while (w.next()) |id| if (p.doc.isHtml(id, "script")) {
-            // The parser's: started now, so moving one never runs it again.
-            p.doc.node(id).flags.script_started = true;
-            list.append(p.a, id) catch return;
-        };
-        // Classic scripts as the parser meets them; module scripts are
-        // deferred, so they run after, in document order.
+        p.collectParserScripts(&list) catch return;
+        // A frame's load runs whole, inside the call that made it: the
+        // parser-blocking scripts as the parser meets them, then the
+        // deferred, async and module ones in document order (the page's
+        // own document takes these as tasks: `beginScripts`).
         for (list.items) |id| {
             p.switchTo(di);
-            if (!isModuleScript(p, id)) p.runScriptElement(id);
+            if (p.parserBlocking(id)) p.runScriptElement(id);
         }
         for (list.items) |id| {
             p.switchTo(di);
-            if (isModuleScript(p, id)) p.runScriptElement(id);
+            if (!p.parserBlocking(id)) p.runScriptElement(id);
         }
         p.switchTo(di);
         p.ready_state = .interactive;
@@ -3238,6 +3385,31 @@ pub const Page = struct {
         return ok;
     }
 
+    /// The wheel turned over `id` (null: the document) by `dy` CSS pixels
+    /// (UI Events §5.1.2: a WheelEvent that bubbles and is composed,
+    /// `deltaMode` 0); false when a listener cancelled it, which only a
+    /// `cancelable` one can — the window shows a scroll it did not wait
+    /// for (an asynchronous scroll), and a listener hears it then as one
+    /// it cannot stop.
+    pub fn wheel(p: *Page, id: ?NodeId, x: u64, y: u64, dy: f64, cancelable: bool) bool {
+        p.resetDoc();
+        const target = if (id) |n| (p.wrapValue(n) catch return true) else p.document_obj.asValue();
+        const ev = p.newEvent(I.mouse_event, "wheel", true, cancelable, true) catch return true;
+        ev.internal(Slot).flags |= ev_composed;
+        p.setEventProp(ev, "deltaX", Value.fromInt(0)) catch {};
+        p.setEventProp(ev, "deltaY", Value.fromF64(dy)) catch {};
+        p.setEventProp(ev, "deltaZ", Value.fromInt(0)) catch {};
+        p.setEventProp(ev, "deltaMode", Value.fromInt(0)) catch {};
+        p.setEventProp(ev, "clientX", Value.fromInt(@intCast(@min(x, 1 << 30)))) catch {};
+        p.setEventProp(ev, "clientY", Value.fromInt(@intCast(@min(y, 1 << 30)))) catch {};
+        const ok = p.dispatch(target, ev) catch |e| {
+            p.reportError(e, "wheel");
+            return true;
+        };
+        p.runJobs();
+        return ok or !cancelable;
+    }
+
     /// The host moved the focus (a click, Tab; null: to the viewport):
     /// the focus events, as HTML §6.6.4's focus update steps fire them.
     pub fn moveFocus(p: *Page, id: ?NodeId) void {
@@ -3853,6 +4025,16 @@ pub const Page = struct {
     /// Run every timer and animation frame due at `now_ms`, in order;
     /// true when any ran. Microtasks run after each.
     pub fn runDue(p: *Page, now_ms: f64) bool {
+        return p.runDueUntil(now_ms, null);
+    }
+
+    /// `runDue` within a budget: no further task starts once the page's
+    /// clock (`now`) reaches `deadline` — what is left is due at once
+    /// (`nextDue`), for the embedder's next turn, after it has looked
+    /// for input and rendered. A task is never cut: a script runs to its
+    /// end; the budget bounds how many follow it (a storm of zero-delay
+    /// timers, a queue of inserted scripts) before the loop turns.
+    pub fn runDueUntil(p: *Page, now_ms: f64, deadline: ?f64) bool {
         p.resetDoc();
         const task_was = p.task;
         defer p.task = task_was;
@@ -3861,8 +4043,10 @@ pub const Page = struct {
         ran = p.runScrollSteps(now_ms) or ran;
         // Scripts a script inserted, in order.
         while (p.pending_scripts.items.len > 0) {
+            if (ran and p.pastDeadline(deadline)) return ran;
             const item = p.pending_scripts.orderedRemove(0);
             ran = true;
+            p.last_task_name = "an inserted script";
             if (item.doc >= p.docs.items.len) continue;
             p.switchTo(item.doc);
             if (item.id >= p.doc.nodes.len or p.doc.get(item.id).kind != .element) continue;
@@ -3871,8 +4055,10 @@ pub const Page = struct {
         }
         // Frames and pictures inserted since: loaded, then their `load`.
         while (p.pending_loads.items.len > 0) {
+            if (ran and p.pastDeadline(deadline)) return ran;
             const item = p.pending_loads.orderedRemove(0);
             ran = true;
+            p.last_task_name = "a load event";
             p.switchTo(item.doc);
             if (p.doc.get(item.id).kind != .element) continue;
             if (p.doc.isHtml(item.id, "iframe") or p.doc.isHtml(item.id, "object") or p.doc.isHtml(item.id, "frame")) {
@@ -3891,8 +4077,10 @@ pub const Page = struct {
         const n_posted = p.posted.items.len;
         for (0..n_posted) |_| {
             if (p.posted.items.len == 0) break;
+            if (ran and p.pastDeadline(deadline)) return ran;
             const f = p.posted.orderedRemove(0);
             ran = true;
+            p.last_task_name = "a posted message";
             const vm = p.vm;
             const mark = vm.heap.tempMark();
             defer vm.heap.tempRelease(mark);
@@ -3915,7 +4103,9 @@ pub const Page = struct {
                 if (best == null or t.when < p.timers.items[best.?].when or (t.when == p.timers.items[best.?].when and t.id < p.timers.items[best.?].id)) best = k;
             }
             const k = best orelse break;
+            if (ran and p.pastDeadline(deadline)) return ran;
             var t = p.timers.items[k];
+            p.last_task_name = if (t.raf) "an animation frame" else "a timer";
             if (t.interval) |iv| {
                 p.timers.items[k].when = now_ms + iv;
             } else {
@@ -3938,6 +4128,43 @@ pub const Page = struct {
             p.runJobs();
         }
         return ran;
+    }
+
+    /// An idle period (requestIdleCallback §5 "start an idle period"):
+    /// the callbacks asked for before it run until the page's clock
+    /// reaches `deadline` (the embedder's: no input waiting, no task due
+    /// before it, at most 50 ms on), each seeing the time left. A
+    /// callback asked for inside it waits for the next one.
+    pub fn runIdle(p: *Page, deadline: f64) void {
+        if (!p.idle_wanted) return;
+        p.idle_wanted = false;
+        const vm = p.vm;
+        const saved_realm = vm.realm;
+        defer {
+            vm.switchRealm(saved_realm);
+            p.resetDoc();
+        }
+        p.switchTo(0);
+        const task_was = p.task;
+        defer p.task = task_was;
+        p.task = .idle_callback;
+        p.last_task_name = "an idle callback";
+        const f = vm.get(vm.global, .{ .atom = vm.atom("__idleRun") catch return }, vm.global.asValue()) catch return;
+        if (!vm.isCallable(f)) return;
+        const mark = vm.heap.tempMark();
+        defer vm.heap.tempRelease(mark);
+        const left = vm.callRooted(f, vm.global.asValue(), &.{Value.fromF64(deadline)}) catch |e| {
+            p.reportError(e, "an idle callback");
+            p.runJobs();
+            return;
+        };
+        p.runJobs();
+        if (left.isNumber() and left.asNumber() > 0) p.idle_wanted = true;
+    }
+
+    fn pastDeadline(p: *Page, deadline: ?f64) bool {
+        const d = deadline orelse return false;
+        return p.now() >= d;
     }
 
     /// When the next timer is due, or null with none pending.
@@ -5343,6 +5570,15 @@ fn addEventListener(vm: *Vm, this: Value, args: []const Value, _: Value) Error!V
     }
     const list = (try p.listenerList(o, true)).?;
     if (try p.hasListener(list, type_v, cb, flags)) return Value.undefined_;
+    {
+        var tb: [16]u8 = undefined;
+        const tn = js.builtins.utf8Clip(vm, Vm.asString(type_v), &tb);
+        const eq = std.mem.eql;
+        if (eq(u8, tn, "wheel") or eq(u8, tn, "mousewheel")) {
+            p.wheel_listeners +|= 1;
+            if (flags & Page.flag_passive == 0) p.wheel_cancelable +|= 1;
+        } else if (eq(u8, tn, "keydown") or eq(u8, tn, "keypress")) p.key_listeners +|= 1;
+    }
     try vm.arrayPush(list, type_v);
     try vm.arrayPush(list, cb);
     try vm.arrayPush(list, Value.fromInt(flags));
@@ -11047,6 +11283,11 @@ fn postTaskNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value 
     return Value.undefined_;
 }
 
+fn idleWantNative(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
+    pageOf(vm).idle_wanted = true;
+    return Value.undefined_;
+}
+
 fn perfNowNative(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
     return Value.fromF64(pageOf(vm).now());
 }
@@ -12583,6 +12824,8 @@ const TestHost = struct {
         if (std.mem.endsWith(u8, abs_url, "/late.js")) return "export const late = 'late';";
         if (std.mem.endsWith(u8, abs_url, "/hole/b.js")) return "import './gone.js'; export const b = 1;";
         if (std.mem.endsWith(u8, abs_url, "/classic.js")) return "var fromClassic = 'classic';";
+        if (std.mem.endsWith(u8, abs_url, "/defer1.js")) return "order.push('defer:' + document.readyState);";
+        if (std.mem.endsWith(u8, abs_url, "/async1.js")) return "order.push('async');";
         if (std.mem.endsWith(u8, abs_url, "/frame.html")) return "<html><body><p id='fp'>in the frame</p><script>parent.got = (typeof top.marker) + ':' + (Array === parent.Array ? 'same' : 'own') + ':' + (frameElement.tagName) + ':' + document.getElementById('fp').textContent; parent.count = (parent.count || 0) + 1; window.fromFrame = 7;</script></body></html>";
         return null;
     }
@@ -13457,6 +13700,84 @@ test "script: a module graph that failed to load fails again for the next graph 
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualStrings("undefined,undefined,1", out);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, tp.host.lines.items, "Cannot find module './gone.js'"));
+}
+
+test "script: the load runs as tasks: parser-blocking scripts first, then each deferred one, DOMContentLoaded, load" {
+    const tp = try TestPage.open(
+        \\<head><title>t</title><script>var order = ['inline:' + document.readyState];</script>
+        \\<script src="/defer1.js" defer></script><script type="module">order.push('module');</script>
+        \\<script src="/async1.js" async></script><script defer>order.push('inline-defer-blocks');</script></head><body>
+        \\<script src="/classic.js"></script><script>order.push('blocking:' + fromClassic);
+        \\document.addEventListener('DOMContentLoaded', function () { order.push('dcl'); });
+        \\addEventListener('load', function () { order.push('load:' + document.readyState); console.log(order.join(' ')); });</script></body>
+    );
+    defer tp.close();
+    tp.page.beginScripts();
+    // Only the parser-blocking ones ran (an inline script's `defer` is
+    // not one); the document is interactive, and three tasks of scripts,
+    // then DOMContentLoaded and load, wait.
+    try std.testing.expectEqual(ReadyState.interactive, tp.page.ready_state);
+    try std.testing.expect(tp.page.loadTasksLeft());
+    try tp.evalOk("if (order.join(' ') !== 'inline:loading inline-defer-blocks blocking:classic') throw new Error(order.join(' '))");
+    var tasks: usize = 0;
+    var names: [8][]const u8 = undefined;
+    while (tp.page.runLoadTask()) : (tasks += 1) names[tasks] = tp.page.last_task_name;
+    try std.testing.expectEqual(@as(usize, 5), tasks);
+    try std.testing.expectEqualStrings("a deferred script", names[0]);
+    try std.testing.expectEqualStrings("a module script", names[1]);
+    try std.testing.expectEqualStrings("an async script", names[2]);
+    try std.testing.expectEqualStrings("DOMContentLoaded", names[3]);
+    try std.testing.expectEqualStrings("the load event", names[4]);
+    const last = std.mem.lastIndexOf(u8, tp.host.lines.items, "log:").?;
+    try std.testing.expectEqualStrings("log:inline:loading inline-defer-blocks blocking:classic defer:interactive module async dcl load:complete\n", tp.host.lines.items[last..]);
+}
+
+var storm_clock: f64 = 0;
+fn stormNow() f64 {
+    storm_clock += 3;
+    return storm_clock;
+}
+
+test "script: a storm of zero-delay timers yields within a frame's budget, and idle callbacks get idle time" {
+    const tp = try TestPage.open(
+        \\<body><script>var n = 0, chained = 0, idle = [];
+        \\for (var i = 0; i < 100; i++) setTimeout(function () { n++; }, 0);
+        \\(function f() { chained++; if (chained < 50) setTimeout(f, 0); })();
+        \\requestIdleCallback(function (d) { idle.push('a:' + (d.timeRemaining() > 0) + ':' + d.didTimeout); requestIdleCallback(function () { idle.push('c'); }); });
+        \\requestIdleCallback(function (d) { idle.push('b'); });</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    tp.vm.host_now = stormNow;
+    defer tp.vm.host_now = null;
+    storm_clock = 0;
+    // Every timer is due; the clock moves 3 ms a reading, and a frame's
+    // budget (16 ms) lets a handful run before the loop turns.
+    _ = tp.page.runDueUntil(1e9, 16);
+    const out = tp.page.evalText("n + chained", std.testing.allocator).?;
+    defer std.testing.allocator.free(out);
+    const ran = try std.fmt.parseInt(u32, out, 10);
+    try std.testing.expect(ran > 1 and ran < 10);
+    // What is left is due at once: the loop's next turn runs it.
+    try std.testing.expect(tp.page.nextDue().? <= 1e9);
+    var turns: usize = 1;
+    while (tp.page.nextDue() != null and turns < 400) : (turns += 1) {
+        storm_clock = 0;
+        _ = tp.page.runDueUntil(1e9, 16);
+    }
+    try tp.evalOk("if (n !== 100 || chained !== 50) throw new Error(n + ' ' + chained)");
+    try std.testing.expect(turns > 10);
+    // Idle time: the two callbacks asked for run in one period with time
+    // left; the one asked for inside it waits for the next.
+    try std.testing.expect(tp.page.idle_wanted);
+    storm_clock = 0;
+    tp.page.runIdle(50);
+    try tp.evalOk("if (idle.join() !== 'a:true:false,b') throw new Error(idle.join())");
+    try std.testing.expect(tp.page.idle_wanted);
+    storm_clock = 0;
+    tp.page.runIdle(50);
+    try tp.evalOk("if (idle.join() !== 'a:true:false,b,c') throw new Error(idle.join())");
+    try std.testing.expect(!tp.page.idle_wanted);
 }
 
 test "script: module scripts run deferred through the loader, location and history move the page" {

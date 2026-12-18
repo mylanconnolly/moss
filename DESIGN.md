@@ -24381,6 +24381,318 @@ causes (140 px each) are gone; the dots are centred.
   reduced from their own corners disagree at the seam. Aligning to the
   whole layer's grid made them the same pixels.
 
+### The page answers while its scripts run, and shows itself early (as built, 2026-12-18)
+
+The board's log of one heavy load: navigation at 0, the document,
+sheets and first pictures in at 3.7 s (pictures 1.7 s of it), then
+scripts back to back until 16 s — single tasks of 1.2, 4.4, 1.4 and
+1.2 s — and for all of it the page could not scroll or take a click.
+The page domain is one thread; until today it took input only between
+*commands*, and a navigation was one command: `present` parsed, ran
+every script element (parser-blocking, `defer`, `async`, module, then
+`DOMContentLoaded` and `load`), read the sheets, loaded the web fonts,
+laid out and painted — the first frame — and then fetched and decoded
+every picture within four viewports before it asked for the next
+command. The scripts the log showed after the pictures were the next
+command's: a site's loader inserts its bundles as script elements, and
+a `tick` ran `runDue`, which ran every inserted script, every posted
+message and every due timer in one call. On the host (`webshot` with
+`WEBSHOT_TASKS=1`, the cached front page, all fetches blocked) that
+site's parser-blocking scripts take 10 ms and its eight load tasks 5;
+the settle is 1,106 tasks, 7 of them 50 ms or more, the longest an
+inserted script of 581 ms (the board's 4.4 s).
+
+*As built: the event loop.* `lib/web/eventloop.zig` is the page's turn
+as a policy the serve loop asks (`Loop.next`) and host tests check:
+
+1. **Input first.** A page with work of its own asks with `poll`
+   (`PageReq.poll`, new: the next command if one is queued, else `none`
+   at once) instead of `next`, after every task and every rendering;
+   commands are drained before anything else runs. Only with nothing to
+   do does it block in `next`.
+2. **Rendering at a frame rate.** When the document changed and a frame
+   is due — `frame_ms` (16) since the last, or twice the last
+   rendering's cost if that is longer, so a page whose layout costs
+   300 ms is not laid out after every 16 ms task — style, layout and
+   paint (`afterScript`). With nothing else to do it renders at once.
+3. **One slice of tasks.** One task of the document's load
+   (`script.Page.runLoadTask`: a deferred, async or module script, then
+   `DOMContentLoaded`, then `load`, each its own task with its
+   microtask checkpoint), or the timers, posted messages and inserted
+   scripts due now within a frame's budget (`runDueUntil`: no task
+   starts once the page's clock passes the deadline; what is left is
+   due at once and runs next turn, after input), or a frame's worth of
+   pictures. A task is never cut: a 4 s script runs 4 s, and step 3
+   below is what keeps scrolling alive through it.
+4. **Idle.** `requestIdleCallback` runs in real idle time: the page's own
+   window queues the callbacks in the prelude, `__idleWant` tells the
+   page, and the loop, with no input, render or task waiting, calls
+   `runIdle(deadline)` with the next timer's time or 50 ms on
+   (requestIdleCallback §5); `timeRemaining()` counts down to it, a
+   callback asked for inside a period waits for the next, and one that
+   keeps asking cannot spin the core: the next period starts no sooner
+   than the last one's deadline (a wake asked of the host). A frame's
+   window keeps the old timer stand-in. Until today it was a 1 ms
+   `setTimeout` that said 50 ms were left.
+
+Against HTML's processing model (§8.1.7.3): a turn there is one task,
+the microtask checkpoint, and "update the rendering" when a rendering
+opportunity has come (the resize and scroll steps, animation frame
+callbacks, style and layout, the observers, paint), idle periods when
+nothing else waits; input is a task source a browser prefers. Here
+input is not a task but the host's queue, looked at between every two
+tasks; the resize and scroll steps still run at the head of
+`runDueUntil`, and the observers after each command and each turn's
+work (`renderObservers`), as before. `requestAnimationFrame`
+callbacks are still timers due at once and run with the tasks, not at
+the frame (residual: a page's rAF loop and its tasks share a slice).
+Timers nested more than five deep are clamped to 4 ms (§8.6, as
+before); a timer due later than now waits on the host's clock (`wake`)
+as before, while one due now runs from the loop without a round trip
+through the window's 40 ms tick.
+
+*As built: the load after the first paint.* `present` now parses, runs
+the parser-blocking scripts (`beginScripts`: a classic script that is
+inline, or has a `src` and neither `defer` nor `async`, in document
+order; HTML §4.12.1.1 steps 31-32; the document is `interactive`
+after them, as "the end" (§13.2.7) sets it before the deferred
+scripts), reads the sheets, lays out and paints, and returns: the
+window has the page as parsed and styled. Then the loop carries the
+load on (`continueLoad`, `Load`): web fonts (a fallback face painted
+first; the text set again once they arrive, one relayout), the
+pictures in the view (`loadPicturesBy(.in_view, deadline)`: a frame's
+budget a turn, at least one picture a turn), the deferred, async and
+module scripts in document order, `DOMContentLoaded`, `load`, then the
+pictures near the view; `loaded in` and the host's `load done` come
+when all of that is done. What blocks the first paint, checked against
+HTML §4.2.4.1 ("render-blocking") and §13.2.7: the parser-blocking
+scripts, run over the whole parsed document — one in the body blocks
+the paint of what is above it, where a browser could paint that first
+— and every sheet the parser made (`<link rel=stylesheet>`, `<style>`,
+their imports). HTML makes only those before the body render-blocking
+(a document allows render-blocking elements until its body exists); a
+sheet in the body blocks here, as the big engines block the content
+after it. Web fonts (`font-display: auto` would hide text for a block
+period; this shows the fallback at once), pictures, `defer`, `async`
+and module scripts do not. The frames' documents still load whole
+inside the call that makes them, with the same order (parser-blocking,
+then the rest in document order — classic `defer` scripts and modules
+interleaved as HTML's list has them; they ran classic first before).
+
+*What the log says, per navigation:* `webpage: first paint at N ms:
+fetch, parse, parser-blocking scripts, sheets, style+layout, paint; K
+load tasks, pictures and fonts follow`; `webpage: interactive at N ms`
+(the first turn with the load's scripts done and no task due: input is
+answered at once from then); `webpage: a long task: <what>, N ms
+without input` for each task of 250 ms or more (forty a page at most);
+the `loaded in` line, its scripts split into those before the first
+paint and those in tasks; and a summary, `first paint at, first
+contentful paint at (text or a picture: Paint Timing §4), interactive
+at; the load ran N tasks, the longest M ms (what)`.
+
+Measured (x86_64 under KVM, the browser drill's fixtures; the page
+paints its first frame before its fonts, pictures and deferred scripts
+now): the images page first paint 54 ms, contentful 90, loaded 133
+(its web font 23 ms and pictures 43 ms after the first frame, where
+the first frame came after the font before); the long page first paint
+51 ms, loaded 128 (pictures 65); the components page (a module and an
+inserted loader) first paint 134 ms, interactive 202, its module 40 ms
+a task of its own. On the board, the heavy load's first frame should
+come at about 2 s (3.7 less the pictures), interactive when its
+loader's bundles have run, and no stretch without input longer than
+its longest bundle (4.4 s): the `a long task` lines will name them.
+Checked: `eventloop`'s tests (input between every two deferred
+scripts, the load's order after the first paint, a frame waiting for
+its due time while tasks run); `script`'s (the load as tasks — a
+`defer` on an inline script blocks, `readyState` is `interactive` in a
+deferred script, the five tasks named; a storm of 100 zero-delay timers
+and a 50-deep chain runs a handful a 16 ms budget and is left due;
+idle callbacks run with time left and one asked for inside waits);
+the webpage, browser, browser+1x and webbar drills on x86_64.
+
+*Lessons.*
+- A load is not one command. Whatever runs inside one call is invisible
+  and deaf for its whole length, so "the page loads, then it is
+  interactive" was "the page is not there, then it is", with every
+  picture and script between.
+- The scripts a log shows after a load are often not the document's:
+  a loader inserts them, and the old `runDue` ran a whole queue of
+  inserted scripts as one turn. The fix for both was the same: a task
+  per turn, input between.
+- An idle callback that is given idle time can ask for more forever; an
+  idle period must end and the next must wait, or "idle" is a spin.
+
+### Scrolling that does not wait for the page (as built, 2026-12-18)
+
+The event loop above takes input between tasks, but a task is never
+cut: the board's heavy page runs single bundles of 1.2 to 4.4 s, and
+for each of them the page domain cannot paint. So scrolling must not
+need the page. A browser's answer is a compositor thread that moves
+layers the main thread rastered; moss's answer keeps the capability
+model as it stands — no new authority for the page, nothing the
+compositor learns about pages — and puts the moving in the page's
+*host*, the window's side, which owns the window's pixels for the leaf
+and hears the wheel and the keys first.
+
+*Who owns what.*
+- **The tile** is the page's pixel buffer made taller: the window
+  (`webhost`, for a host that asks: `Host.tiles`, set by `guipage`; a
+  headless host and a page relayed to another node keep the viewport
+  alone) creates each of the two buffers `over` rows taller above and
+  below the viewport (`HostResp.pixels.over`), half a view each way, at
+  most 1 Mpx for both sides of a buffer (`overRows`: 4 MB, 273 rows at
+  1920 wide). The buffers are the window's allocation, charged to it,
+  mapped by the page as before; the page paints, the window shows.
+- **The page** keeps its viewport painting exactly as it was (`px` and
+  `back` point `over` rows into the buffer) and keeps the sides
+  (`web.scroll.Overdraw`): rows above and below the viewport holding
+  the document as it is now, painted with `paint.Options.view_top` — a
+  fixed box, a viewport-attached background and a stuck sticky box are
+  placed by the viewport, `over` rows down, and clipped to its rows, so
+  the sides hold only what scrolls. A scroll step keeps them with a band:
+  the rows the viewport left are painted into the side they left on
+  (as `scrollTo` paints the band that came in), the rest of each side
+  moves with the step, and what moved past its end is dropped; a step
+  of `over` rows or more drops both. The loop's `overdraw` action paints
+  what is missing (`fill`) into the frame shown — rows the window does
+  not show until told — before a task starts and before it waits: a
+  long task starts with a full tile. A whole paint drops the sides; a
+  change painted by damage cuts each side back to the rows between the
+  viewport and the first damage rect (`cut`): a list growing below the
+  view is not shown stale. With each commit the page sends `Event.tile`
+  (its scroll offset, how many rows above and below are good, its
+  ground colour, and the serial of the last scroll it took), applied by
+  the host with that commit; a change of the sides without a frame is
+  sent at once.
+- **The window** (`guipage`) shows the page at its own place: the
+  page's offset plus the scrolls it sent and the page has not taken
+  (`Page.pend`, by serial; `shownAhead`), clamped to the document. The
+  blit copies each row from the tile when it is within the good rows,
+  else a row of the page's ground — never what an older frame left —
+  and counts those pixels. A wheel over the page moves that place at
+  once, blits the leaf alone and commits (`blitPagesOnly`), then queues
+  the scroll for the page as before (`Host.sendScroll`: a serial, and
+  `shown`). The page applies it when it next looks at its input; its
+  frame carries the serial, the window drops the scrolls up to it, and
+  shows the page's frame at the same place.
+- **The compositor** is unchanged: the window's surface is the window's,
+  and the page's rows are copied into it as before, from a different
+  row of the buffer. No source-offset property was needed.
+
+*The security line* is where it was: the window shows only pixels the
+page painted, inside the page's rectangle (the blit's clip is the
+leaf's), or the page's ground; the page learns only its scroll offset
+(the `scroll` command it always had, with a serial); it holds no new
+capability and its buffer is the window's grant as before; the
+compositor learns nothing about pages.
+
+*Fixed and sticky boxes.* The plain, correct thing: the window shifts
+everything, so for the time the page is behind, a fixed header moves
+with the content — up and off the top when scrolling down, and on the
+way back up it moves down with what it was over, a strip of header
+below the top until the page's frame puts it back. The page's sides
+never hold a fixed box (one parked above the viewport, as Vector's
+header is, is clipped to the viewport's rows: the first test of the
+sides found it painted into the side above), so nothing appears in
+them that is not in the document there. Holding an opaque header still
+while the rest moves needs what is under it, which no buffer holds: a
+second layer, residual.
+
+*What a busy page's scripts observe:* nothing changes for them until
+the page runs: `scrollY`, `scroll` events (not cancelable), the
+intersection observers, sticky offsets and scroll-linked effects
+update at the page's next turn, as in every browser that scrolls off
+the main thread. A **wheel listener that is not passive** can cancel a
+scroll: the page now dispatches `wheel` (a MouseEvent with `deltaY`,
+UI Events §5.1.2) to the element under the pointer when the page has
+any wheel listener, and tells the window (`Event.scrolling`, after each
+layout and each task, when it changed) whether one that is not passive
+was ever added — `passive` defaults to true for the window, the
+document, `html` and `body` (DOM §2.7, as the engine already did). With
+one, the window asks first: it sends the scroll unshown and waits
+`wheel_ask_ms` (150 ms) for the page's frame (or its bare tile saying
+it took the serial); a listener that cancelled leaves the window where
+it was (`webpage: a wheel listener cancelled the scroll`); a page that
+does not answer in time is scrolled anyway — the queued command is
+marked shown, so the page's listener hears it as one it cannot cancel —
+and the window says so (`page t2: its wheel listener did not answer in
+150 ms; scrolled without it`). Counted as added, never taken back: a
+removed listener makes the window ask when it need not, never the
+other way; `onwheel` handler attributes are not counted (residual).
+
+*Scroll containers* (an `overflow: auto` element, a carousel) stay
+with the page: the page sends the window their rectangles (document
+coordinates, or the viewport's for one in a fixed box; sixteen at
+most, more says "cut" and every wheel goes to the page), and a wheel
+over one is the page's alone, as before.
+
+*Keys.* Space, Page Up/Down, the arrows, Home and End take the same
+way when nothing in the page would take them: no element focused (the
+window keeps the kind the page's `focus` event named) and no `keydown`
+or `keypress` listener (`Event.scrolling` bit 1). The window sends the
+distance the page's own default would have (40 px, 0.9 of the view, to
+the ends) as a scroll; the key's release still goes to the page.
+Scrollbar drags: the page leaf has no scrollbar of the window's (the
+page paints none), so there is none to drag.
+
+*Smooth scrolling.* With the moving in the window, it runs at the
+window's frame rate whatever the page does: each notch eases from where
+the window shows the page to the new end over 120 ms (cubic ease-out),
+a notch during the ease restarting it from where it is, so notches add
+up; the window's loop ticks at 16 ms while a page eases and at its
+page tick (40 ms) after. A move the page made itself (a script's
+`scrollTo`, a find, a load) is shown at once. There is no system
+reduced-motion setting yet to honour (residual: when Settings has one,
+the ease is its first reader).
+
+*What the logs say.* The window, once the input is quiet and the page
+has taken every scroll it showed: `page t2: the window scrolled N px in
+K steps without the page: the tile moved in M us a step (worst W); the
+page caught up C ms later (worst X, S steps); P px shown as ground; A
+asked of a wheel listener (T not answered); B over a scroller, left to
+the page`. The page, with each scroll's two lines: `webpage: that
+scroll's tile: R rows each way; the steps painted N px a step into its
+sides; F fills painted P px in U us`. A page that has left the user's
+input waiting 5 s or more is said (`page t2: busy: …`) and shown: a
+strip over the leaf's foot in the window's colours says the page is
+not answering, scrolling still works, clicks wait, and closing the tab
+stops it; `page t2: answering again` when it does.
+
+Measured: `zig build perf` (the heavy fixture, 1920x902, host
+ReleaseSafe), `scroll while busy`: a tile of 273 rows each way, first
+filled in 1.1 ms; the window's move of 200 px (a row copy of the view
+from the tile) 0.33 ms, no pixel past the tile; the page's catch-up
+2.4 ms (405,232 px into the viewport, 384,000 into the side the view
+left), then the side's missing rows, 384,000 px in 1.0 ms. The browser
+drill under KVM (`browserBusy`): `boot/web/busy.html` runs a 3 s loop
+after its load; a notch sent during it moves the window at once — the
+tile moved in 133 us, 169,328 of 386,512 px of the page's rect below
+its header changed while the page's title still said it was looping —
+and when the loop ends the page's own frame differs from what the
+window showed in 0 px there, its fixed header back at the top; the
+window's line: `the page caught up 3035 ms later`. `boot/web/wheel.html`
+cancels every wheel from a non-passive listener on `body`: the window
+asks, the page says it cancelled, and its rect has not changed. The
+long page's own twenty steps (986x472, 1.5x) cost the page 1.72 ms a
+step where they cost 1.22: the side the view left is a second band a
+step (147,900 px), and the fills after a step's input stops are about
+as much again; the window shows each notch in 0.1-0.3 ms without
+waiting for either. Every relayout of the drill still matched one from
+scratch (`-Dweb-check`: 30 compared, 0 mismatched), and Reddit's host
+loop under `WEBSHOT_CHECKINC` 15 compared, 0 mismatched.
+
+*Lessons.*
+- The thing that moves pixels when the owner is busy must already hold
+  the pixels it will need: the tile is painted before a task starts,
+  not when the scroll comes.
+- A tile's sides are the document without what the viewport places;
+  a fixed box parked outside the viewport is the one that leaks into
+  them, and only a test that kept sides through steps against sides
+  painted afresh found it.
+- A window that is ahead of its page must count what it is ahead by,
+  by serial: offsets alone cannot say whether the page's frame already
+  holds a scroll.
+
 ### A second tab's page keeps the window's height (as built, 2026-12-17)
 
 On the board, maximized: one tab's page was `1920x902` at y 95; after

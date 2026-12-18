@@ -1411,3 +1411,230 @@ test "cull: shaped glyphs (marks above, below, before their base) are inside the
     const steps = [_]f64{ 7, 13, 1, 40, 25, 60, 3, 90, 119, 33, -5, -48, -1, -100, -20, -77, -200, 300, -64 };
     _ = try scrollsLikeWhole(mixed_scroll_page ++ shaped_lines, &steps, false, 160, 240, .{});
 }
+
+// ------------------------------------------------------------ the tile
+
+/// An asynchronous scroll's tile: the viewport's buffer is `m` rows
+/// taller above and below it, so the page's host can move what it shows
+/// at once when the user scrolls and the page is busy (a script running
+/// for seconds), before the page paints the new place. The viewport
+/// rows are `m` down; `above` and `below` count the rows next to it that
+/// hold the document as it is now — what scrolls, never a fixed box
+/// (painted with `paint.Options.view_top`: placed by the viewport, which
+/// is outside these rows) — and the host shows a row past them as the
+/// page's ground, never what an older frame left there.
+///
+/// A scroll step keeps the counts with little painting: the rows the
+/// viewport left are painted into the side it left them on (a band, as
+/// the band that came in is painted into the viewport by `scrollTo`),
+/// the rest of each side moves with the step, and what moved past its
+/// end is dropped. `fill` paints what is missing when the page has a
+/// moment (the loop's `overdraw`); a change of the document cuts the
+/// counts back to the rows its damage leaves alone (`cut`), and a whole
+/// paint to none.
+pub const Overdraw = struct {
+    /// Rows above and below the viewport (0: no tile).
+    m: usize = 0,
+    above: usize = 0,
+    below: usize = 0,
+
+    /// Valid rows wanted at `y` in a document `extent` tall: no more than
+    /// the document has above and below the viewport.
+    pub fn need(o: *const Overdraw, y: f64, extent: f64, h: usize) [2]usize {
+        const above: usize = @intFromFloat(@max(0, @floor(y)));
+        const below: usize = @intFromFloat(@max(0, @floor(extent - y - @as(f64, @floatFromInt(h)))));
+        return .{ @min(o.m, above), @min(o.m, below) };
+    }
+
+    pub fn owed(o: *const Overdraw, y: f64, extent: f64, h: usize) bool {
+        if (o.m == 0) return false;
+        const n = o.need(y, extent, h);
+        return o.above < n[0] or o.below < n[1];
+    }
+
+    /// The rows `dst` keeps of `src` after the viewport moved from
+    /// `old_y` to `new_y` (whole pixels; `dst` may be `src`), and the
+    /// rows it left painted into its side. The viewport rows are not
+    /// touched (`scrollTo` does them). Pixels painted.
+    pub fn step(o: *Overdraw, l: *const Layout, dst: [*]u32, src: [*]const u32, w: usize, h: usize, old_y: f64, new_y: f64, ground: u32, opts: paint.Options) paint.Error!usize {
+        if (o.m == 0) return 0;
+        const m = o.m;
+        const dyf = new_y - old_y;
+        if (dyf == 0) {
+            if (@intFromPtr(dst) != @intFromPtr(src)) o.copyValid(dst, src, w, h);
+            return 0;
+        }
+        if (dyf != @round(dyf) or @abs(dyf) >= @as(f64, @floatFromInt(m))) {
+            o.above = 0;
+            o.below = 0;
+            return 0;
+        }
+        const d: usize = @intFromFloat(@abs(dyf));
+        const below0 = m + h; // the below side's first row
+        var painted: usize = 0;
+        if (dyf > 0) {
+            // Down: the above side moves up by d, and the d rows the
+            // viewport left are painted next to it.
+            const keep = @min(o.above, m - d);
+            moveRows(dst, src, w, m - d - keep, m - keep, keep);
+            painted += try o.band(l, dst, w, h, new_y, m - d, m, ground, opts);
+            o.above = keep + d;
+            // The below side moves up by d: its first d rows are the
+            // viewport's now.
+            const kb = o.below -| d;
+            moveRows(dst, src, w, below0, below0 + d, kb);
+            o.below = kb;
+        } else {
+            // Up: the below side moves down by d, the rows the viewport
+            // left painted at its top; the above side moves down by d.
+            const keep = @min(o.below, m - d);
+            moveRows(dst, src, w, below0 + d, below0, keep);
+            painted += try o.band(l, dst, w, h, new_y, below0, below0 + d, ground, opts);
+            o.below = keep + d;
+            const ka = o.above -| d;
+            moveRows(dst, src, w, m - ka, m - ka - d, ka);
+            o.above = ka;
+        }
+        return painted;
+    }
+
+    /// Paint what is missing at `y` into `tile` (in place: the host shows
+    /// none of those rows until told). Pixels painted.
+    pub fn fill(o: *Overdraw, l: *const Layout, tile: [*]u32, w: usize, h: usize, y: f64, extent: f64, ground: u32, opts: paint.Options) paint.Error!usize {
+        if (o.m == 0) return 0;
+        const n = o.need(y, extent, h);
+        var painted: usize = 0;
+        if (o.above < n[0]) {
+            painted += try o.band(l, tile, w, h, y, o.m - n[0], o.m - o.above, ground, opts);
+            o.above = n[0];
+        }
+        if (o.below < n[1]) {
+            painted += try o.band(l, tile, w, h, y, o.m + h + o.below, o.m + h + n[1], ground, opts);
+            o.below = n[1];
+        }
+        return painted;
+    }
+
+    /// A change of the document painted where `rects` say (document
+    /// coordinates) at `y`: the rows next to the viewport up to the
+    /// first damage stay; the rest are owed again.
+    pub fn cut(o: *Overdraw, y: f64, h: usize, rects: []const damage.Rect) void {
+        const top = y - @as(f64, @floatFromInt(o.above));
+        const vb = y + @as(f64, @floatFromInt(h));
+        const bot = vb + @as(f64, @floatFromInt(o.below));
+        for (rects) |r| {
+            if (r.y0 < y and r.y1 > top) o.above = @min(o.above, @as(usize, @intFromFloat(@max(0, @floor(y - r.y1)))));
+            if (r.y1 > vb and r.y0 < bot) o.below = @min(o.below, @as(usize, @intFromFloat(@max(0, @floor(r.y0 - vb)))));
+        }
+    }
+
+    /// The valid rows of `src` into `dst` (a frame painted into the other
+    /// buffer keeps the sides the shown one has).
+    pub fn copyValid(o: *const Overdraw, dst: [*]u32, src: [*]const u32, w: usize, h: usize) void {
+        if (o.m == 0 or @intFromPtr(dst) == @intFromPtr(src)) return;
+        const a0 = (o.m - o.above) * w;
+        @memcpy(dst[a0 .. o.m * w], src[a0 .. o.m * w]);
+        const b0 = (o.m + h) * w;
+        @memcpy(dst[b0 .. b0 + o.below * w], src[b0 .. b0 + o.below * w]);
+    }
+
+    /// Tile rows [r0, r1) (outside the viewport) painted for a viewport
+    /// at `y`: the document from `y - m` down the tile, the viewport's
+    /// own boxes placed in its rows and so clipped away.
+    fn band(o: *const Overdraw, l: *const Layout, tile: [*]u32, w: usize, h: usize, y: f64, r0: usize, r1: usize, ground: u32, opts_in: paint.Options) paint.Error!usize {
+        if (r1 <= r0) return 0;
+        var opts = opts_in;
+        opts.view_top = @floatFromInt(o.m);
+        opts.focus = null;
+        var canvas = ui.Canvas.init(tile, w, o.m + h + o.m);
+        canvas.clip_y0 = r0;
+        canvas.clip_y1 = r1;
+        canvas.fillRect(0, r0, w, r1 - r0, ground);
+        try paint.paintWith(l, &canvas, y - @as(f64, @floatFromInt(o.m)), opts);
+        return (r1 - r0) * w;
+    }
+};
+
+/// `n` rows from row `from` of `src` to row `to` of `dst` (the same
+/// buffer or not; overlapping rows are copied in the safe direction).
+fn moveRows(dst: [*]u32, src: [*]const u32, w: usize, to: usize, from: usize, n: usize) void {
+    if (n == 0) return;
+    const d = dst[to * w .. (to + n) * w];
+    const s = src[from * w .. (from + n) * w];
+    if (to <= from) std.mem.copyForwards(u32, d, s) else std.mem.copyBackwards(u32, d, s);
+}
+
+fn tileLike(r: Rendered, a: std.mem.Allocator, m: usize, y: f64) ![]u32 {
+    const tile = try a.alloc(u32, r.w * (r.h + 2 * m));
+    var canvas = ui.Canvas.init(tile.ptr, r.w, r.h + 2 * m);
+    canvas.fillAll(0xffffff);
+    try paint.paintWith(r.l, &canvas, y - @as(f64, @floatFromInt(m)), .{ .view_top = @floatFromInt(m) });
+    return tile;
+}
+
+test "scroll: a tile's viewport is the viewport painted alone, fixed and sticky boxes where they are" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ long_page, pinned_page }) |src| {
+        const r = try layOut(a, src, 160, 120);
+        const want = try a.alloc(u32, r.w * r.h);
+        const m: usize = 60;
+        for ([_]f64{ 0, 7, 50, 130, 200 }) |y| {
+            _ = try paintWhole(r.l, .{ .dst = want.ptr, .src = want.ptr, .w = r.w, .h = r.h }, y, .{});
+            const tile = try tileLike(r, a, m, y);
+            try std.testing.expectEqualSlices(u32, want, tile[m * r.w .. (m + r.h) * r.w]);
+            // Above and below, no fixed box: the header's colour is in
+            // the viewport's rows only.
+            for (tile[0 .. m * r.w]) |px| try std.testing.expect(px & 0xffffff != 0x123456);
+        }
+    }
+}
+
+test "scroll: the tile's sides kept by steps equal sides painted afresh" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try layOut(a, long_page, 160, 120);
+    const m: usize = 60;
+    const th = r.h + 2 * m;
+    const pins = try Pins.collect(a, r.l);
+    const extent = r.l.height;
+    for ([_]bool{ false, true }) |double| {
+        const bufs = [2][]u32{ try a.alloc(u32, r.w * th), try a.alloc(u32, r.w * th) };
+        var shown: usize = 0;
+        var o: Overdraw = .{ .m = m };
+        var y: f64 = 0;
+        _ = try paintWhole(r.l, .{ .dst = bufs[0].ptr + m * r.w, .src = bufs[0].ptr + m * r.w, .w = r.w, .h = r.h }, 0, .{});
+        _ = try o.fill(r.l, bufs[0].ptr, r.w, r.h, y, extent, 0xffffff, .{});
+        const steps = [_]f64{ 7, 13, 40, 59, 3, -5, -48, -20, 30, -59, 61, 25, -9 };
+        for (steps, 0..) |dy, k| {
+            const max_y = @max(0, @floor(extent - @as(f64, @floatFromInt(r.h))));
+            const ny = @min(max_y, @max(0, y + dy));
+            const dst: usize = if (double) shown ^ 1 else shown;
+            const fd: Frame = .{ .dst = bufs[dst].ptr + m * r.w, .src = bufs[shown].ptr + m * r.w, .w = r.w, .h = r.h };
+            _ = try scrollTo(r.l, &pins, fd, y, ny, .{});
+            _ = try o.step(r.l, bufs[dst].ptr, bufs[shown].ptr, r.w, r.h, y, ny, 0xffffff, .{});
+            shown = dst;
+            y = ny;
+            // Every other step the missing rows are filled, as the
+            // page's loop does when it has a moment.
+            if (k % 2 == 1) _ = try o.fill(r.l, bufs[shown].ptr, r.w, r.h, y, extent, 0xffffff, .{});
+            const want = try tileLike(r, a, m, y);
+            const got = bufs[shown];
+            const a0 = (m - o.above) * r.w;
+            try std.testing.expectEqualSlices(u32, want[a0 .. m * r.w], got[a0 .. m * r.w]);
+            const b0 = (m + r.h) * r.w;
+            try std.testing.expectEqualSlices(u32, want[b0 .. b0 + o.below * r.w], got[b0 .. b0 + o.below * r.w]);
+            try std.testing.expectEqualSlices(u32, want[m * r.w .. b0], got[m * r.w .. b0]);
+        }
+        try std.testing.expect(o.above > 0 or o.below > 0);
+    }
+    // A change below the viewport cuts the side below at it.
+    var o: Overdraw = .{ .m = m, .above = 60, .below = 60 };
+    o.cut(100, 120, &.{.{ .x0 = 0, .y0 = 250, .x1 = 10, .y1 = 260 }});
+    try std.testing.expectEqual(@as(usize, 30), o.below);
+    try std.testing.expectEqual(@as(usize, 60), o.above);
+    o.cut(100, 120, &.{.{ .x0 = 0, .y0 = 0, .x1 = 10, .y1 = 70 }});
+    try std.testing.expectEqual(@as(usize, 30), o.above);
+}

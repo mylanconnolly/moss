@@ -374,6 +374,32 @@ pub const source =
     \\    };
     \\    def(g, 'XMLSerializer', XS);
     \\  }
+    \\  // requestIdleCallback: the page's own window runs the callbacks in its embedder's idle time
+    \\  // (`__idleWant` asks for it, `__idleRun(deadline)` is called with it and answers how many wait);
+    \\  // a frame's runs each from a timer with 50 ms to spare.
+    \\  if (miss('requestIdleCallback') && typeof __idleWant === 'function') {
+    \\    var iq = [], iseq = 0;
+    \\    def(g, 'requestIdleCallback', function (cb, o) {
+    \\      if (typeof cb !== 'function') throw new TypeError("Failed to execute 'requestIdleCallback' on 'Window': parameter 1 is not of type 'Function'.");
+    \\      var e = { id: ++iseq, cb: cb, t: 0 };
+    \\      iq.push(e);
+    \\      if (o && o.timeout > 0) e.t = setTimeout(function () { var k = iq.indexOf(e); if (k < 0) return; iq.splice(k, 1); cb({ didTimeout: true, timeRemaining: function () { return 0; } }); }, o.timeout);
+    \\      __idleWant();
+    \\      return e.id;
+    \\    });
+    \\    def(g, 'cancelIdleCallback', function (id) { for (var k = 0; k < iq.length; k++) if (iq[k].id === id) { if (iq[k].t) clearTimeout(iq[k].t); iq.splice(k, 1); return; } });
+    \\    def(g, '__idleRun', function (end) {
+    \\      var run = iq, dl = { didTimeout: false, timeRemaining: function () { return Math.max(0, end - performance.now()); } };
+    \\      iq = [];
+    \\      for (var k = 0; k < run.length; k++) {
+    \\        if (k > 0 && performance.now() >= end) { iq = run.slice(k).concat(iq); break; }
+    \\        var e = run[k];
+    \\        if (e.t) clearTimeout(e.t);
+    \\        try { e.cb(dl); } catch (x) { reportError(x); }
+    \\      }
+    \\      return iq.length;
+    \\    });
+    \\  }
     \\  if (miss('requestIdleCallback')) {
     \\    def(g, 'requestIdleCallback', function (cb, o) { return setTimeout(function () { cb({ didTimeout: false, timeRemaining: function () { return 50; } }); }, (o && o.timeout) ? Math.min(o.timeout, 1) : 1); });
     \\    def(g, 'cancelIdleCallback', function (id) { clearTimeout(id); });

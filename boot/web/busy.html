@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>moss fixture: busy</title>
+<style>
+  body { margin: 0; background: #ffffff; font: 16px sans-serif; }
+  header { position: fixed; top: 0; left: 0; right: 0; height: 40px; background: #123456; color: #fff; }
+  .band { height: 200px; }
+  .b0 { background: #1f77b4; } .b1 { background: #ff7f0e; } .b2 { background: #2ca02c; }
+  .b3 { background: #d62728; } .b4 { background: #9467bd; } .b5 { background: #8c564b; }
+  .b6 { background: #e377c2; } .b7 { background: #7f7f7f; } .b8 { background: #bcbd22; }
+  .b9 { background: #17becf; }
+</style></head>
+<body>
+<header>a fixed header</header>
+<div id="bands"></div>
+<script>
+  // Coloured bands 200 px tall, three screens of them: where the window
+  // shows the page is read from its colours.
+  var bands = document.getElementById('bands');
+  for (var i = 0; i < 40; i++) {
+    var d = document.createElement('div');
+    d.className = 'band b' + (i % 10);
+    bands.appendChild(d);
+  }
+  // After the load, the page's script runs for three seconds without
+  // giving the loop back: the page cannot paint, and the window scrolls
+  // without it. Its title says when it starts and when it is done.
+  addEventListener('load', function () {
+    setTimeout(function () {
+      document.title = 'moss fixture: busy looping';
+      var t = performance.now();
+      while (performance.now() - t < 3000) {}
+      document.title = 'moss fixture: busy done';
+    }, 400);
+  });
+</script>
+</body></html>

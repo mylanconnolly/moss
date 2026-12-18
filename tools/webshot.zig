@@ -1137,6 +1137,7 @@ fn perfScenarios(c: *ScriptCtx) void {
     }
     const l = c.layout orelse return;
     scrollBenchN(l, c.faces, c.vw, c.vh, 100, 20) catch {};
+    scrollBusyBench(l, c.vw, c.vh) catch {};
 }
 
 fn sayPerf(c: *const ScriptCtx, name: []const u8, us: u64) void {
@@ -1207,6 +1208,47 @@ fn scrollBenchN(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, v
     }
     if (i == 0) return;
     std.debug.print("webshot: perf: a {d}-step scroll of {d} px steps: {d} us a step, {d} px painted and {d} moved a step of {d}; {d} steps differ from a whole paint\n", .{ i, step, @divTrunc(total_us, @as(i64, @intCast(i))), painted / i, moved / i, vw * vh, differ });
+}
+
+/// Scrolling while the page is busy: the window moves the page's tile
+/// (`web.scroll.Overdraw`) at once, three notches of 100 px, eased, and
+/// the page catches up when its task ends — a band into the viewport and
+/// one into the tile's side, then the side's missing rows filled. Timed
+/// as each side does it; the viewport the window showed is checked
+/// against the page's frame at the same place.
+fn scrollBusyBench(l: *web.layout.Layout, vw: usize, vh: usize) !void {
+    const Clock = std.Io.Clock;
+    const m: usize = @intCast(@min(vh / 2, (1 << 20) / (2 * vw)));
+    const th = vh + 2 * m;
+    const bufs = [2][]u32{ try gpa.alloc(u32, vw * th), try gpa.alloc(u32, vw * th) };
+    const pins = try web.scroll.Pins.collect(gpa, l);
+    const extent = l.get(l.root).h;
+    var o: web.scroll.Overdraw = .{ .m = m };
+    _ = try web.scroll.paintWhole(l, .{ .dst = bufs[0].ptr + m * vw, .src = bufs[0].ptr + m * vw, .w = vw, .h = vh }, 0, .{});
+    const t_fill0 = Clock.awake.now(io);
+    _ = try o.fill(l, bufs[0].ptr, vw, vh, 0, extent, 0xffffff, .{});
+    const fill0_us = @divTrunc(t_fill0.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us);
+    // The window: the viewport shown d rows on from the page's frame, a
+    // row at a time from the tile (as `guipage.blit` copies it).
+    const shown = try gpa.alloc(u32, vw * vh);
+    const d: usize = @min(200, o.below -| 1);
+    const t_move = Clock.awake.now(io);
+    for (0..vh) |row| @memcpy(shown[row * vw .. row * vw + vw], bufs[0][(m + row + d) * vw ..][0..vw]);
+    const move_us = @divTrunc(t_move.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us);
+    // The page, when its task is done: the step it was asked for.
+    const t_step = Clock.awake.now(io);
+    const fd: web.scroll.Frame = .{ .dst = bufs[1].ptr + m * vw, .src = bufs[0].ptr + m * vw, .w = vw, .h = vh };
+    const r = try web.scroll.scrollTo(l, &pins, fd, 0, @floatFromInt(d), .{});
+    const side_px = try o.step(l, bufs[1].ptr, bufs[0].ptr, vw, vh, 0, @floatFromInt(d), 0xffffff, .{});
+    const step_us = @divTrunc(t_step.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us);
+    const t_fill = Clock.awake.now(io);
+    const fill_px = try o.fill(l, bufs[1].ptr, vw, vh, @floatFromInt(d), extent, 0xffffff, .{});
+    const fill_us = @divTrunc(t_fill.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us);
+    var differ: usize = 0;
+    for (shown, bufs[1][m * vw .. (m + vh) * vw]) |a, b| if (a != b) {
+        differ += 1;
+    };
+    std.debug.print("webshot: perf: scroll while busy: a tile of {d} rows each way (first filled in {d} us); the window moved it {d} px in {d} us, 0 px shown as ground; the page caught up in {d} us ({d} px into the viewport, {d} into the tile's side), then filled {d} px in {d} us; {d} px of the window's view differ from the page's frame (fixed boxes move with the tile until the page catches up)\n", .{ m, fill0_us, d, move_us, step_us, r.pixels, side_px, fill_px, fill_us, differ });
 }
 
 // ------------------------------------------------------------ scripts
@@ -1929,14 +1971,40 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
         }
     }
     const t0 = std.Io.Clock.awake.now(io);
-    page.runScripts();
+    // As the page domain runs them: the parser-blocking scripts before
+    // the first paint, then each task of the load (a deferred, async or
+    // module script, DOMContentLoaded, load) with input between.
+    page.beginScripts();
+    const t_blocking = std.Io.Clock.awake.now(io);
+    var load_tasks: usize = 0;
+    var longest_ms: i96 = 0;
+    var longest_name: []const u8 = "";
+    while (true) {
+        const a = std.Io.Clock.awake.now(io);
+        if (!page.runLoadTask()) break;
+        load_tasks += 1;
+        const ms = @divTrunc(a.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms);
+        if (ms > longest_ms) {
+            longest_ms = ms;
+            longest_name = page.last_task_name;
+        }
+    }
     const t_run = std.Io.Clock.awake.now(io);
+    std.debug.print("webshot: scripts before the first paint (parser-blocking) {d} ms; then {d} load tasks in {d} ms, the longest {d} ms ({s})\n", .{ @divTrunc(t0.durationTo(t_blocking).nanoseconds, std.time.ns_per_ms), load_tasks, @divTrunc(t_blocking.durationTo(t_run).nanoseconds, std.time.ns_per_ms), longest_ms, longest_name });
     // The clock is ours: jump to each due time, as the drill does,
     // until the page is quiet or the settle budget is spent.
     var ticks: usize = 0;
     var last_report: f64 = 0;
     const frame_ms: f64 = if (std.c.getenv("WEBSHOT_FRAME_MS")) |v| @floatFromInt(std.fmt.parseInt(u32, std.mem.span(v), 10) catch 100) else 100;
     var next_frame: f64 = 0;
+    // WEBSHOT_TASKS=1: the settle one task a turn, each timed (the
+    // longest the page would not look at its input).
+    const per_task = std.c.getenv("WEBSHOT_TASKS") != null;
+    var settle_tasks: usize = 0;
+    var settle_long: usize = 0;
+    var settle_longest: i96 = 0;
+    var settle_longest_name: []const u8 = "";
+    defer if (per_task) std.debug.print("webshot: settle: {d} tasks, {d} of 50 ms or more, the longest {d} ms ({s})\n", .{ settle_tasks, settle_long, settle_longest, settle_longest_name });
     while (true) : (ticks += 1) {
         // The observers' rendering opportunity (see `observerFrame`).
         if (fake_now >= next_frame or page.nextDue() == null) {
@@ -1946,7 +2014,20 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
         const at = @max(fake_now + 1, due);
         if (at > settle_ms or ticks > 20_000) break;
         fake_now = at;
-        _ = page.runDue(at);
+        if (per_task) {
+            // One task a turn, as the page domain's loop takes them with
+            // its input between (its budget cuts after the first here,
+            // where the clock stands still); each timed.
+            const a = std.Io.Clock.awake.now(io);
+            _ = page.runDueUntil(at, at);
+            const ms = @divTrunc(a.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms);
+            settle_tasks += 1;
+            if (ms >= 50) settle_long += 1;
+            if (ms > settle_longest) {
+                settle_longest = ms;
+                settle_longest_name = page.last_task_name;
+            }
+        } else _ = page.runDue(at);
         if (fake_now - last_report >= 1000) {
             last_report = fake_now;
             std.debug.print("webshot: scripts: {d} ms of page time, {d} timers pending, heap {d} KB, meta {d} KB\n", .{ @as(u64, @intFromFloat(fake_now)), page.pendingTimers(), vm.heap.live_bytes / 1024, js_meta.live / 1024 });

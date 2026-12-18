@@ -269,6 +269,9 @@ const pad = ui.space.inset; // window inset for content
 
 /// How often the loop looks in on live pages (their commits and news).
 const page_tick_ms: u64 = 40;
+/// While a page's shown place eases toward a wheel's end (`guipage`'s
+/// smooth scroll): a frame at 60 Hz.
+const smooth_tick_ms: u64 = 16;
 
 // The laid-out content height, from the measuring pass — the frame's
 // window is sized to it before the surface is created (`sizeToContent`).
@@ -1169,6 +1172,7 @@ fn layoutPage(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usi
             drawStrTrunc(x + 16, y + 16, R_UI, text, avail_w -| 32, pal.text, pal.bg);
         }
     }
+    if (s.busy) drawBusy(x, y, avail_w, h);
     wf.clip_x0 = sx0;
     wf.clip_y0 = sy0;
     wf.clip_x1 = sx1;
@@ -1231,6 +1235,18 @@ fn pageExtras(rec: mshl.Record) guipage.Extras {
     return .{ .zoom = @intCast(@max(25, leaf_zoom * seed / 100)), .theme = theme, .find = strField(rec, "find"), .find_nav = if (rec.get("find_nav")) |n| (if (n == .int) n.int else 0) else 0, .step = intField(rec, "step", 0), .step_nav = intField(rec, "step_nav", 0) };
 }
 
+/// A page that has left the user's input waiting (`guipage.busyChanged`):
+/// a strip over its foot says so, in the window's own colours — the
+/// window's words, drawn after the page's pixels, never the page's.
+fn drawBusy(x: usize, y: usize, w: usize, h: usize) void {
+    const strip = lineOf(R_UI) * 2;
+    if (h < strip * 2) return;
+    const top = y + h - strip;
+    fillRect(x, top, w, strip, pal.surface);
+    fillRect(x, top, w, 1, pal.border);
+    drawStrTrunc(x + 16, top + strip / 4, R_UI, "This page is not answering: a script is running. Scrolling still works; clicks wait for it. Close the tab to stop it.", w -| 32, pal.text, pal.surface);
+}
+
 const BlitCtx = struct { x: usize, y: usize };
 
 /// One row of a page into the surface: clipped to the window's clip
@@ -1282,6 +1298,7 @@ fn blitPagesOnly() bool {
         wf.draw_offset_y = s.blit_offset_y;
         var ctx: BlitCtx = .{ .x = s.x, .y = s.y };
         _ = guipage.blit(s, @ptrCast(&ctx), blitRow);
+        if (s.busy) drawBusy(s.x, s.y, s.w, s.h);
     };
     return true;
 }
@@ -3790,6 +3807,12 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             if (ev.kind == 2) {
                 guipage.tick();
                 guipicture.tick();
+                // A page that stopped answering, or answers again: the
+                // window says so over its foot.
+                if (guipage.busyChanged() and !minimized) break :input;
+                // A smooth scroll eases at a frame's rate, then the tick
+                // goes back to the page's.
+                if (guipage.live()) wf.tick_ms = if (guipage.animating()) smooth_tick_ms else if (app_tick_ms == 0) page_tick_ms else @min(app_tick_ms, page_tick_ms);
                 // A page's news first: an event for `update`, or a fresh
                 // commit to blit.
                 if (guipage.take()) |pe| {
@@ -3837,7 +3860,14 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                 if (wheel != 0 and dialog_shown) continue :input; // the body is behind a sheet
                 if (wheel != 0) {
                     if (hitWidget(nfocus, ev.x, ev.y)) |wi| if (focusables[wi].is_page) {
-                        guipage.scroll(pageOf(focusables[wi]), -@as(i64, wheel) * pageNotch());
+                        const f = focusables[wi];
+                        guipage.scroll(pageOf(f), -@as(i64, wheel) * pageNotch(), @intCast(ev.x -| f.bx), @intCast(@max(0, @as(isize, @intCast(ev.y)) - f.sy)));
+                        // Shown now, not at the page's frame (an
+                        // asynchronous scroll: the page may be busy).
+                        if (guipage.dirty() and !minimized and !wf.dragging and blitPagesOnly()) {
+                            if (!wf.commitSurface()) return it.fail("gui: commit failed", .{});
+                        }
+                        wf.tick_ms = if (guipage.animating()) smooth_tick_ms else page_tick_ms;
                         continue :input;
                     };
                     if (hitWidget(nfocus, ev.x, ev.y)) |wi| if (focusables[wi].is_list) {
