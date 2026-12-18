@@ -157,19 +157,42 @@ def go [state, url, exact] {
   }
 }
 
-# The known-bad sites seam. Another domain is being built to answer "is
-# this URL listed" (ROADMAP Open, "Known bad sites": a list service the
-# browser asks over a channel, lookups on the machine). Until it is
-# joined, `known-bad` asks only `known-bad-test`, a fixed list of names
-# under the reserved `.test` domain (no real site can have one), which
-# the browser drill navigates to. The join replaces the body of
-# `known-bad` with the service's question; its answer is nothing, or
-# `{ host, why, list }`, and `warning-view` shows it.
+# Known-bad sites. The machine's list service (`sitecheck`, a domain of
+# its own that fetches and keeps the lists) is asked over the channel
+# this program is given, when it is given one: `site-check` answers
+# listed, clean, or unavailable and why. Nothing leaves the machine. The
+# fixed `known-bad-test` list of names under the reserved `.test` domain
+# (no real site can have one) is asked first, for the browser's drill.
+# The answer is nothing, or `{ host, why, list }`, and `warning-view`
+# shows it.
 def known-bad [url] {
   let host = (url-shown $url).host
   match ((known-bad-test) | find (fn [e] { $e.host == $host })) {
-    nothing => nothing
+    nothing => (match (site-check $url) {
+        ok $r => (match $r.verdict {
+            "listed" => { host: $host, why: $r.category, list: ("the list " + $r.list) }
+            _ => nothing
+          })
+        _ => nothing
+      })
     $e => { host: $host, why: $e.why, list: $e.list }
+  }
+}
+
+# What Settings says of the protection: on with how many lists, or off
+# and why. `unavailable` is never shown as "clean".
+def known-bad-state [] {
+  match (site-check "state.invalid") {
+    ok $r => (match $r.verdict {
+        "unavailable" => (match $r.why {
+            "not-given" => "Known-bad sites: off. This browser was given no list service."
+            "no-lists-enabled" => "Known-bad sites: off. No list is enabled; an administrator enables lists with site-list-enable."
+            "not-loaded-yet" => "Known-bad sites: lists are enabled and none has arrived yet."
+            _ => "Known-bad sites: the list service did not answer."
+          })
+        _ => ("Known-bad sites: on. " + (str $r.loaded) + " of " + (str $r.enabled) + " enabled lists are loaded; each address you open is asked of them on this machine.")
+      })
+    _ => "Known-bad sites: the list service did not answer."
   }
 }
 
@@ -953,7 +976,7 @@ def settings-view [state] {
           { kind: "row", gap: 8, children: [{ kind: "button", id: "clear-history", label: "Clear History" } { kind: "label", flex: 1, wrap: true, muted: true, text: "Deletes the list of pages visited and the suggestions made from it. Bookmarks stay." }] }
           { kind: "row", gap: 8, children: [{ kind: "button", id: "clear-storage", label: "Clear Site Storage" } { kind: "label", flex: 1, wrap: true, muted: true, text: "Deletes what sites kept on this machine (localStorage). A page open now keeps its own until it is loaded again." }] }
           { kind: "label", wrap: true, muted: true, text: "Cookies: none are kept (moss has no cookie jar yet), so there are none to clear." }
-          { kind: "label", wrap: true, muted: true, text: "Known-bad sites: not available yet. The list service is not built; a built-in test list of reserved .test names stands in for it." }
+          { kind: "label", wrap: true, muted: true, text: (known-bad-state) }
         ] }
       { kind: "section", title: "About", children: [
           { kind: "label", wrap: true, text: ("Web, moss's browser" + (version-words)) }
