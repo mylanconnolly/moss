@@ -23,6 +23,16 @@ pub inline fn widen(h: u32) u64 {
     return @as(u64, h) *% 0x9E3779B97F4A7C15;
 }
 
+/// Every byte under 0x80: eight at a time, then the tail.
+pub fn isAscii(text: []const u8) bool {
+    var i: usize = 0;
+    while (i + 8 <= text.len) : (i += 8) {
+        if (std.mem.readInt(u64, text[i..][0..8], .little) & 0x8080808080808080 != 0) return false;
+    }
+    while (i < text.len) : (i += 1) if (text[i] >= 0x80) return false;
+    return true;
+}
+
 pub const String = extern struct {
     header: Cell,
     /// Code units.
@@ -168,6 +178,14 @@ pub const Strings = struct {
     pub fn fromUtf8(t: *Strings, text: []const u8) Error!*String {
         const pg = profile.enter(t.heap.prof, "string from UTF-8", false);
         defer pg.leave();
+        // ASCII, which most text a page hands over is: one copy (decoding
+        // each byte as UTF-8, twice, was 230 ns a call on a heavy load's
+        // 381,000 conversions).
+        if (isAscii(text)) {
+            const s = try t.allocFlat(text.len, false);
+            @memcpy(s.data.flat[0..text.len], text);
+            return s;
+        }
         // Count units and whether any exceeds Latin-1.
         var units: usize = 0;
         var wide = false;
@@ -332,6 +350,8 @@ pub const Strings = struct {
         const pg = profile.enter(t.heap.prof, "string to UTF-8", false);
         defer pg.leave();
         const s = try t.flatten(s_in);
+        // Latin-1 that is ASCII is its own UTF-8.
+        if (s.latin1()) |l| if (isAscii(l)) return a.dupe(u8, l);
         // Sized first, filled second: one allocation of the exact length,
         // so a caller's fixed buffer holds what fits in it (a growing list
         // asked for twice the text and fell back to the heap, and leaked).
