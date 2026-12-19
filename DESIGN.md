@@ -18296,7 +18296,10 @@ broker never sees a page's cross-origin request at all. The request is
 synchronous underneath: the page holds one capability, so a fetch
 blocks the page until the body is in, and a slow server is a slow
 script; the promise resolves at the next microtask checkpoint like any
-other, so a page cannot tell — except by the clock. The fixture fetches
+other, so a page cannot tell — except by the clock. (Since 2026-12-18
+it is not: the page starts a request and goes on, the host's workers
+fetch side by side, and the head and the body's chunks come back as
+the page next asks for work — "Requests that do not block the page".) The fixture fetches
 a page of its own origin, is refused another origin, and reads a 404
 through XHR; the drill finds all three in the rendered document.
 
@@ -25971,6 +25974,249 @@ expandos. (4) An inline cache keyed on the receiver's shape alone is
 stale the moment a prototype between gains the key; carry an epoch.
 (5) On a host shared with builds, only interleaved A/B runs (and CPU
 time) say anything below 15%.
+
+### Requests that do not block the page (as built, 2026-12-18)
+
+The profiler's first lines from the board named the cost plainly: two
+of a heavy site's longest script tasks were `native __fetch` for 53%
+and 13% of their time. A script's request was synchronous underneath
+(stage 11d): the page's one thread sat in the broker call until the
+whole body was in, so every request was dead time, requests could not
+overlap, and the page took no input meanwhile. And the broker behind
+it, serving every page from one thread, opened one connection at a
+time. The same shape held for everything else a page loads: a
+loader's ten inserted bundles, a module's imports, the pictures, the
+sheets, the web fonts — fetched one after another, each a wait.
+
+The capability model stands as it was: the page holds one channel and
+only calls; the host only serves; the host alone touches the network,
+the TLS sessions and the storage; nothing in the kernel changed and no
+syscall was added. What changed is that a request no longer has to be
+answered whole inside the call that asked for it.
+
+*The protocol* (`shared/web.zig`). `fetch_start` carries a request as
+`open` lays it out — URL, body, the page's origin for a cross-origin
+one — plus a script's own headers (`fetchHeadersLen`), a priority
+(`netqueue.Priority`: the document, then what blocks rendering, then a
+script's own requests, then pictures in the view, near it, the rest)
+and `fetch_detached` for an answer nobody takes; the host answers at
+once with an id, `busy` (the page has as many at the host as it may),
+or `none` (a relay's page, an exit's client, a host that serves its
+own addresses: those open and read as before, the page told once and
+for its life). News is not a stream of events: when the page next
+calls `poll` or `next` and no command waits, the host answers
+`fetches` with a mask of the page's requests that have something new,
+and the page takes each with `fetch_take`, whose answer carries the
+head the first time (final URL and type in the data buffer, the status,
+whether a redirect led there, how long it waited in the queues) and as
+many body bytes as fit after it, and the end — `done`, or `failed` with
+the refusal's code. A small resource that is all in by the time the
+page looks is two round trips (start; take — the mask rides on a call
+the page makes anyway); an event per head, per chunk and per end would
+have been a poll and a read each. `fetch_take` with `wait` parks the
+call until that request has news: a script element whose turn it is,
+a synchronous XMLHttpRequest. `fetch_drop` lets one go (`keep`: it
+goes on at the host, unread: a `keepalive` request past a navigation).
+The watchdog leaves a page parked on a take alone: its silence is the
+network's.
+
+*The host* (`user/webfetch.zig`, the policy in `lib/web/netqueue.zig`,
+host-tested). A table of 24 requests and four fetch workers, one block
+of the host program's own memory (about 4 MB) mapped the first time a page
+starts a request, kept for the next host when its own goes
+(`stop`/`spare`). Who owns what: the table, its rings, the workers and
+their stacks are the host's; a request's ring is the bytes the page has
+not taken yet; the page's copy is the page's. The host's HTTP client is
+HTTP/1.1, one request on a connection at a time, no pipelining, no
+HTTP/2, so concurrency is connections. And connections are not the
+host's to spend freely: the network service has sixteen sockets for the
+whole system (`user/net/tcp.zig`, a megabyte of receive buffer each),
+every listener and every program's connections among them, and a
+closed socket lingers up to two seconds; on loopback (the drills'
+fixtures) a connection is two of them. The first cut — six workers, six
+to an origin as browsers allow, twelve connections and a pool of six
+kept-alive ones — starved the system: the browser drill's slow fixture
+could not accept its fourth download and the TLS fixture refused a
+handshake with `no_space`. The bounds are:
+
+| bound | value | why |
+|---|---|---|
+| workers | 4 | requests on the wire at once (a worker holds its connection while it reads) |
+| per origin | 4 | browsers allow six over HTTP/1.1 (RFC 9112 §9.4 leaves it to the client); the sockets allow fewer |
+| connections | 6 | reading, or paused on a full ring; each a socket and maybe a TLS session |
+| per page | 4 connections, 12 requests | a page that starts many and reads none cannot take the host's every connection |
+| pool | 2, closed after 3 s unused | a kept-alive connection holds a socket all the while |
+| ring | 64 KB a request | the socket is not read past it: the request pauses, its worker goes to another, it reads on once the page has taken 16 KB |
+| TLS sessions | 4 + 6 + 2 + 4 | the program's (`tlscmds.reserve`): the table's connections, the pool's, the pages' own |
+
+So a page that reads nothing costs the host 12 × 64 KB, and a host with
+four such pages 3 MB, never more. A worker takes the next page round
+the table that has a request it may start (pages take turns), and that
+page's most urgent (then a paused body, then the oldest). A request the
+page is waiting on (a parked take) may start past the connection bounds
+(`Entry.urgent`): a page waiting on a request queued behind four of its
+own paused ones — paused because the waiting page reads none of them —
+would wait for ever. A finished response's connection goes to the pool,
+keyed by scheme+host+port, for the next request to the same place; an
+open refused for want of a socket closes the pool's and tries once
+more, and a subresource that still cannot be had is opened the page's
+old way. HTTPS first and the exit node are the serving thread's alone
+(a navigation, never a script's request).
+
+Threads and the network view were the work. The host has one view of
+netsvc and the view has one buffer: every worker has a `Net` of its
+own over the same view — its own bell, its own copy of what it
+receives (`Net.stash`) — and every operation that writes or reads the
+view's buffer takes one lock across its call (`Net.buf_lock`); the
+host's own `Net` takes it too from the moment the table exists, so a
+download beside the workers is safe. A socket rings the bell of the
+`Net` that watches it, so a connection that moves between workers (a
+paused body read on by another, a pooled connection reused) is bound to
+the bell of the worker that has it now (`Net.watch`,
+`tlscmds.rebind`). The TLS module's slots are taken under its own lock
+(two workers once took the same slot), the roots checked under it, and
+each session keeps its own open times (`tlscmds.openTimes`; the
+program-wide `last_open_ms` was another worker's). The broker's open
+and read take a `Work` — the view and the URL, head and request
+buffers — so the serving thread's `brokerOpen` and a worker's run the
+same code on different memory.
+
+*The page* (`user/pagenet.zig`). Three kinds: `whole` — a subresource
+started early and found by its URL when the page asks for it
+(`findWhole`, `waitWhole`), its bytes gathering in the document heap
+(at most 16 MB of them before anyone asks); `stream` — a script's own,
+each arrival delivered to the script layer as a task; `detached` — a
+beacon. Past the host's bound a request waits in the page's own queue,
+most urgent first, started as the host's end. A navigation drops them
+all (a `keepalive` one is detached instead). A request that cannot be
+had this way — the table full, the host saying `none`, one still in
+the page's queue when a script must have it now — is opened the old
+way, whole, and its log line says so (`made whole: the page waited`).
+
+*Scripts* (`lib/web/script.zig`, `script_prelude.zig`). `fetch()`
+resolves when the head arrives (Fetch §5.6) and its body is a network
+body (`NB`): `text()`, `json()`, `arrayBuffer()`, `blob()` resolve at
+its end; `Response.body` is a byte stream fed a chunk as each arrives
+(`streams.fromSource`); `clone()` tees it. A signal aborts it on its
+way (the host lets the request go). A script's headers go with it: the
+host keeps what Fetch §2.2.2 lets a page set (no `Host`, `Cookie`,
+`Origin`, `Content-Length`, the connection's own, `Proxy-`/`Sec-`),
+nothing with a line break in it, and for a cross-origin request only
+the CORS-safelisted ones (this host sends no preflight). An
+XMLHttpRequest goes through readyState 2 with the head, 3 and
+`progress` with each chunk, 4 with `load` and `loadend` (XHR §3.6.6);
+`setRequestHeader` is kept; `abort()` fires `abort`. A synchronous one
+(`open(…, false)`) takes its own request alone, its arrivals delivered
+inside the waiting script without a microtask checkpoint, and the page
+says once that it used one. `navigator.sendBeacon` starts a detached
+POST and returns at once (false past 64 KB, or on a host that would
+make it whole and block).
+
+*Loading.* The document is parsed whole before any script runs here
+(`present`), so there is no unparsed rest for a speculative scanner to
+read ahead in; its equivalent is `preload`: the moment the parse is
+done, before the first script runs, every subresource the parsed
+document names starts — the sheets and the parser-blocking scripts
+first, then the deferred, async and module scripts and the preloads,
+then the first twelve pictures — and a parser-blocking script waits for
+its own bytes only. A script element a script inserts starts its fetch
+when it is prepared (HTML §4.12.1.1 step 31); the loop runs the
+inserted scripts in the order they were inserted, each once its bytes
+are in (`Host.ready`), and a deferred, async or module script of the
+load waits the same way — input and frames go on while it does, and
+the host's news wakes the loop. A module's imports start before the
+first is waited for (`Vm.host_prefetch`, HTML §8.1.5.4); `import()` of
+a module not in yet returns its promise at once and waits in
+`Vm.pending_imports` (`Vm.host_ready`, `module.retryImports`), a task
+of the loop's when it is in. The linked sheets not read yet start
+together before the cascade reads them; the web fonts all start, then
+load in turn. The load's picture passes start every picture of the
+pass (24 at most, the view's first), decode what is in, and come back
+for the rest as requests end (`picturesMayGo`), rather than wait for
+each in turn.
+
+*What the log says now.* One line per script's request when its
+answer is in and it is known how it was read, with the query left out
+on purpose (a URL carries tokens): `webpage: fetch GET
+http://site/svc/feed → 200 text/vnd.x+html 14 KB in 312 ms (waited 4 ms
+in queue); read as text`; `… (redirected)`, `…, cut short: protocol`,
+`… failed: policy … nothing to read`; `… not read in 10 s` and `… not
+read before the page went` for a body nobody read; `webpage: fetch GET
+… → 200: threw: <message>` when the script it went to threw (a
+rejection the page then swallows leaves this, and no `caught:`); `… →
+200: json: the body (text/html, 14 bytes) is not JSON: …`. At most 60
+lines in ten seconds; the next after a cut says how many were left
+out. The host's `webhost: page N request K: <url>: connect+head M ms`
+lines say which worker's connection was new and which reused.
+
+*Measured* (x86_64 under KVM, the `webpage` drill; the slow server is
+`tools/delay-responder.zig`, a host process per connection answering
+everything under `/d/` 200 ms late, so N requests side by side are N
+servers side by side):
+
+| page | before | after |
+|---|---|---|
+| pictures page (2 scripts, a sheet, 8 pictures, each 200 ms late): loaded | 2,753 ms | 1,129 ms |
+| — first paint / interactive | 726 / 2,727 ms | 486 / 505 ms |
+| loader (10 inserted bundles × 3 fetches, each 200 ms late): all in | 8,931 ms | 2,388 ms |
+| — interactive / its longest task | 8,909 ms / 889 ms (an inserted script, waiting for its fetches) | 43 ms / under 1 ms |
+
+(With six workers and six to an origin, before the sockets were
+counted, the same pages took 938 and 1,642 ms.)
+
+The loader is 40 requests to one origin: four at a time is ten waves of
+200 ms; one after another it was forty.
+The drill asserts both (under 1.6 s and 5 s: generous for a loaded
+host, well under the serial times). The loader is interactive at once
+now because an inserted script is not a task until its bytes are in:
+the page answers input while its bundles are on the wire. The browser drill's own pages are
+served at once by the fixture, so their numbers move only by the
+requests that went side by side (the components page's module and
+loader, the images page's pictures).
+
+*The infinite feed.* Reading how the site's partial loader works (the
+cached bundles, read in place for the sequence only) found the cause
+the log could not show: the partial asks for its reply by `Accept` —
+its own partial type first, HTML after — and refuses a reply of any
+other type, throwing into its own catch, which turns the error into an
+event nobody hears. Our fetch never sent a script's headers at all:
+the broker sent its own `Accept` (documents first), so the server had
+no reason to answer with the partial's type. The first part the page
+shows came with the document; the request for the next was made once,
+answered, refused by the part itself, and nothing more was ever asked.
+Fixed by the headers above; the fixture's feed now does what the site
+does (`feed.html` asks by `Accept` and refuses another type; `webfix`
+answers the partial type only when asked for it), so the browser drill
+pages through it only if the header arrives. The other cases the
+partial's path could have stumbled on are each a host test now and
+were right: a reply that is not `ok` (the part's error path), a
+redirected one (`redirected` is true and nothing else changes), a
+declarative shadow root in the reply (innerHTML and insertAdjacentHTML
+leave it a template, as HTML says; `setHTMLUnsafe` attaches it), an
+IntersectionObserver target already above the root when first observed
+(its first entry says not intersecting, at once), one inside the
+margin (intersecting at once), a scroll of thousands of pixels between
+two frames (the entry comes), a root margin in pixels and in percent,
+and the document as the root (the viewport's edge). The board's next
+run will say whether the feed's request now comes back with the
+partial type (`webpage: fetch GET …/svc/… → 200 text/vnd…`), and if it
+does not, what the part threw.
+
+*Lessons.*
+- A page's request is not one call. Whatever is answered inside the
+  page's call is invisible to everything else the page could be doing,
+  and to every other request it could have made meanwhile.
+- One network view shared by several threads needs its one buffer under
+  one lock and a bell per thread; a socket rings whoever watched it
+  last, so a connection that changes hands must be watched again.
+- A broker that does not send what the script asked for is a silent
+  rewrite of the request. The site's own loader swallowed the result;
+  only reading its sequence found it.
+- A static table with non-zero defaults is in the image: 128 request
+  records were 30 KB of a page image with 90 KB to spare.
+- Count the sockets before the connections. Six to an origin is what a
+  browser on a desktop allows; a network service with sixteen for the
+  whole system, shared with the servers the drills talk to, allows four.
 
 ## Distribution: the fabric
 

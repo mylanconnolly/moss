@@ -2546,10 +2546,11 @@ not fix, each verified by reading:
   says, `script.Page.taken_unseen`), and ~~still restyles and lays out
   the whole document~~ restyles only what it can reach since 2026-12-18
   (and, since the incremental layout of 2026-12-18, lays out only what
-  a change moves, copying the rest). A page's fetches are one
+  a change moves, copying the rest). ~~A page's fetches are one
   connection at a time through one serving thread: a page with several
   scripts waits for each in turn (the portal's two came after its
-  579 ms document on the board). A first touch of an origin's storage
+  579 ms document on the board).~~ (2026-12-18: six at a time beside
+  the page, DESIGN "Requests that do not block the page".) A first touch of an origin's storage
   still reads its file under the host's lock, and a download's open
   holds the broker's lock for its handshake (a page's fetch waits behind
   it, holding the host's). The window's blit copies a page's pixels
@@ -2953,15 +2954,49 @@ not fix, each verified by reading:
 - **What the Streams Standard left (2026-12-17; DESIGN, "Streams,
   attribute nodes").** WPT's `streams/` and `compression/` directories
   are not in the fetched tree, so there is no floor: add them to
-  `tools/fetch-wpt.sh testharness` and set one. A fetched body arrives
+  `tools/fetch-wpt.sh testharness` and set one. ~~A fetched body arrives
   whole and its stream gives one chunk (the page's channel carries a
-  resource at a time); a stream as a *request* body is refused;
+  resource at a time)~~ (2026-12-18: a chunk as each arrives, but on a
+  host that makes requests whole); a stream as a *request* body is refused;
   decompression is whole-input, answered at `flush`, and
   `CompressionStream` is not built (the deflater would not fit the page
   image); streams do not
   transfer through `postMessage`. A Blob holds text, so a Blob of bytes
   that are not UTF-8 is lossy; `FormData` is sent url-encoded, not
   multipart.
+- **Requests that do not block the page, what is left (2026-12-18;
+  DESIGN, "Requests that do not block the page").** Ranked:
+  1. *The board's feed*: the next log should show the feed's request
+     coming back with the partial's own type now that a script's
+     `Accept` reaches the server (`webpage: fetch GET …/svc/… → 200
+     text/vnd…`); if it does not, the line after it says what the part
+     threw or that its body was never read.
+  2. *The page image has about 60 KB left on x86_64* (5.70 of 5.77 MB):
+     the next growth needs the stage raised or the prelude's chunks
+     compressed.
+  3. *Sixteen sockets for the system, HTTP/1.1 only*: the network
+     service's `max_socks` is the real bound (four to an origin, six
+     connections a host, a pool of two closed after 3 s); raising it is
+     a megabyte of receive buffer a socket, charged to netsvc on every
+     machine. One request a connection, no pipelining, no HTTP/2 (which
+     would be one connection an origin with streams); a body that
+     trickles holds its worker (the stall limit is 10 s).
+  4. *Still whole*: the navigation's document, a host that makes
+     requests whole (a relay's page, an exit's client, Help's own
+     addresses), and a request past the host's bound when a script must
+     have it now; a module graph's deeper levels load as the graph is
+     walked (each level's siblings side by side); a sheet's `@import`s
+     one after another.
+  5. *Inserted scripts run in insertion order*: HTML runs a
+     script-inserted `async` one as soon as it is in; the engine does
+     not keep "force async" apart from `async = false`, so all keep
+     their order (fetched side by side).
+  6. *What a response says*: only its type of the headers; `Set-Cookie`
+     is not kept (there is no cookie jar at the host); a cross-origin
+     request keeps only the safelisted headers, as there is no preflight.
+  7. *Fairness is by turns, not by bytes*: a page holds at most four
+     connections and twelve requests, so two greedy pages can hold the
+     host's six connections between them.
 - **The web APIs a mainstream site may need that are absent
   (2026-12-17; DESIGN, "The globals a framework bundle expects"),
   ranked by how likely a site needs one.** (1) `indexedDB` (a site that
