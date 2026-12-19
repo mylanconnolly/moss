@@ -6,7 +6,9 @@
 //! category is slow.
 //!
 //! `ITIMER_PROF` sends the process `SIGPROF` once per period of CPU time
-//! (1,000 Hz by default, `*_NATIVE_PROFILE_HZ`); the handler records the
+//! (1,000 Hz by default, `*_NATIVE_PROFILE_HZ` — but the kernel charges
+//! CPU time at its tick, so a rate above `CONFIG_HZ` gets the tick's:
+//! the report says the rate it got); the handler records the
 //! interrupted PC and, when the build keeps frame pointers (`zig build
 //! -Dframe-pointers`), the return addresses of up to 31 callers found by
 //! walking the frame chain — bounded by the interrupted stack pointer
@@ -119,6 +121,10 @@ pub fn stop(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !void {
     const off: itimerval = .{ .interval = .{ .sec = 0, .usec = 0 }, .value = .{ .sec = 0, .usec = 0 } };
     _ = linux.syscall3(.setitimer, @intFromEnum(linux.ITIMER.PROF), @intFromPtr(&off), 0);
     const taken = @min(next.load(.monotonic), samples.len);
+    // The rate the samples came at: per second of the process's CPU time.
+    const ru = std.posix.getrusage(0);
+    const cpu_s = @as(f64, @floatFromInt(ru.utime.sec + ru.stime.sec)) + @as(f64, @floatFromInt(ru.utime.usec + ru.stime.usec)) / 1e6;
+    const got_hz: u64 = if (cpu_s > 0) @intFromFloat(@as(f64, @floatFromInt(taken)) / cpu_s) else 0;
     const Ctx = struct {
         pub fn hash(_: @This(), k: []const usize) u64 {
             return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(k));
@@ -137,7 +143,7 @@ pub fn stop(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !void {
     var w: std.Io.Writer.Allocating = .init(gpa);
     defer w.deinit();
     const ww = &w.writer;
-    try ww.print("# nativeprof hz={d} samples={d} lost={d} stacks={d}\n", .{ hz, taken, lost.load(.monotonic), stacks.count() });
+    try ww.print("# nativeprof hz={d} (got {d} per CPU second) samples={d} lost={d} stacks={d}\n", .{ hz, got_hz, taken, lost.load(.monotonic), stacks.count() });
     // The executable's own mapping, so a position-independent build is
     // symbolised by offset.
     if (std.Io.Dir.cwd().readFileAlloc(io, "/proc/self/maps", gpa, .limited(1 << 20))) |maps| {
@@ -157,7 +163,7 @@ pub fn stop(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !void {
         try ww.writeByte('\n');
     }
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = w.written() });
-    std.debug.print("nativeprof: {d} samples ({d} lost) at {d} Hz in {s}; tools/nativeprof.py {s}\n", .{ taken, lost.load(.monotonic), hz, path, path });
+    std.debug.print("nativeprof: {d} samples ({d} lost) at {d} Hz asked, {d} got, in {s}; tools/nativeprof.py {s}\n", .{ taken, lost.load(.monotonic), hz, got_hz, path, path });
     std.heap.page_allocator.free(samples);
     samples = &.{};
 }

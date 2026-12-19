@@ -652,8 +652,10 @@ barriers in the virtio drivers, and `user/vmm.zig`.
 - Where the host tools' native code spends its time, without `perf`
   (the account's `perf_event_paranoid` is 2): `JS_NATIVE_PROFILE=1 zig
   build js -Dframe-pointers -- FILES` (also `WEBSHOT_` and `JSBENCH_`)
-  samples the process on `ITIMER_PROF` (1,000 Hz, `*_NATIVE_PROFILE_HZ`)
-  into `native-profile.txt` (`*_NATIVE_PROFILE_OUT`), and
+  samples the process on `ITIMER_PROF` (1,000 Hz, `*_NATIVE_PROFILE_HZ`;
+  the kernel's tick caps it — CPU time is charged per tick, so asking
+  for 4,000 got ~920 here, and the report says what it got) into
+  `native-profile.txt` (`*_NATIVE_PROFILE_OUT`), and
   `tools/nativeprof.py FILE` symbolises it with `llvm-addr2line -f -i`:
   self time (inlined frames named, `inner < outer`), total time and the
   hottest stacks; `--focus NAME` keeps the samples with NAME on the
