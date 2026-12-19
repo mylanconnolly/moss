@@ -85,6 +85,9 @@ pub const Req = struct {
     /// Taken by the page that started it (`waitWhole`'s caller).
     taken: bool = false,
     t_start: u64 = 0,
+    /// Which of the page's documents it is for, and what for
+    /// (`wire.Req`: the `off` word's high half).
+    req: wire.Req = .{},
     /// When the host took it (it waited here before, past the bound).
     t_hosted: u64 = 0,
     t_end: u64 = 0,
@@ -103,6 +106,9 @@ pub const Net = struct {
     reqs: *[max_reqs]Req = undefined,
     /// The host serves none of this: every request opens and reads.
     off: bool = false,
+    /// What the next `start` is for (the page sets it from the engine:
+    /// the document a script runs in, a subresource's kind).
+    next_req: wire.Req = .{},
     /// Requests that ended: a count the loop compares (`ended_seen`).
     completions: u64 = 0,
     /// A local end (refused at start) waits to be delivered.
@@ -146,7 +152,7 @@ pub const Net = struct {
         const a = n.cb.alloc();
         const r = &n.reqs[i];
         const gen = r.gen +% 1;
-        r.* = .{ .used = true, .gen = gen, .kind = kind, .prio = prio, .image = image, .creds = creds, .post = post, .max = max, .t_start = usys.nowMs() };
+        r.* = .{ .used = true, .gen = gen, .kind = kind, .prio = prio, .image = image, .creds = creds, .post = post, .max = max, .t_start = usys.nowMs(), .req = n.next_req };
         r.url = a.dupe(u8, url) catch return n.freeing(i);
         r.body = a.dupe(u8, body) catch return n.freeing(i);
         r.origin = a.dupe(u8, origin) catch return n.freeing(i);
@@ -206,7 +212,7 @@ pub const Net = struct {
         const script_req: u64 = if (r.kind == .whole) 0 else wire.open_cors | (@as(u64, r.creds) << wire.open_creds_shift);
         const flags: u64 = (if (r.post) @as(u64, 1) else 0) | script_req | (if (r.image) wire.open_image else 0) | (if (r.kind == .detached) wire.fetch_detached else 0) |
             (@as(u64, r.body.len) << 8) | (@as(u64, r.origin.len) << 32) | (@as(u64, @intFromEnum(r.prio)) << 48) | (@as(u64, r.headers.len) << 52);
-        switch (n.cb.call(.{ .fetch_start = .{ .off = 0, .len = r.url.len, .flags = flags } })) {
+        switch (n.cb.call(.{ .fetch_start = .{ .off = r.req.put(0), .len = r.url.len, .flags = flags } })) {
             .started => |s| {
                 r.host_id = s.id;
                 r.t_hosted = usys.nowMs();

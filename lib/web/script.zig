@@ -20,6 +20,7 @@ const dom = @import("dom.zig");
 const html = @import("html.zig");
 const selectors = @import("selectors.zig");
 const url = @import("url.zig");
+const framing = @import("framing.zig");
 const css = @import("css.zig");
 const stylelib = @import("style.zig");
 const invalidate = @import("invalidate.zig");
@@ -88,6 +89,13 @@ pub const Host = struct {
     /// with `out.refused` saying why. `origin` is the page's for a
     /// cross-origin request (the host does the CORS check), else empty.
     request: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, abs_url: []const u8, post: bool, body: []const u8, origin: []const u8, out: *Response) bool = null,
+    /// A frame's navigation (HTML §7.4.2 for a child navigable): the
+    /// document at `abs_url` for the page's frame slot `slot`, from its
+    /// document slot `parent` under referrer policy `policy`, whole into
+    /// `a`. The host decides whether it may be framed (`X-Frame-Options`,
+    /// `frame-ancestors`) and records it as that slot's: the page's later
+    /// requests for the slot are answered for it. False when refused.
+    frame_load: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, abs_url: []const u8, parent: u4, slot: u4, policy: u3, out: *Response) bool = null,
     /// A script's request started without waiting (`fetch`,
     /// XMLHttpRequest, `navigator.sendBeacon`): the id its arrivals come
     /// back under (`Page.netDeliver`), or null when the host cannot (the
@@ -404,6 +412,8 @@ pub const interfaces = [_]Iface{
         .{ .name = "implementation", .get = getImplementation },
         .{ .name = "doctype", .get = getDoctype },
         .{ .name = "location", .get = getLocation },
+        .{ .name = "referrer", .get = getReferrer },
+        .{ .name = "domain", .get = getDomain, .set = setDomain },
         .{ .name = "forms", .get = getForms },
         .{ .name = "images", .get = getImages },
         .{ .name = "links", .get = getLinks },
@@ -723,6 +733,19 @@ pub const interfaces = [_]Iface{
         .{ .name = "text", .get = getTextContent, .set = setTextContent },
         .{ .name = "crossOrigin", .get = getCrossOriginAttr, .set = setCrossOriginAttr },
         .{ .name = "integrity", .get = getIntegrityAttr, .set = setIntegrityAttr },
+    } },
+    // A canvas this engine does not draw (2026-12-19): no rendering
+    // context (`getContext` answers null, as HTML §4.12.5.1 allows for a
+    // type not supported), its size as its attributes say, and
+    // `toDataURL` "data:," — the spec's answer for a bitmap with nothing
+    // in it, said plainly rather than a picture that was never drawn.
+    .{ .name = "HTMLCanvasElement", .parent = "HTMLElement", .attrs = &.{
+        .{ .name = "width", .get = canvasWidth, .set = setWidthAttr },
+        .{ .name = "height", .get = canvasHeight, .set = setHeightAttr },
+    }, .methods = &.{
+        .{ .name = "getContext", .len = 1, .f = getNull },
+        .{ .name = "toDataURL", .len = 0, .f = canvasToDataURL },
+        .{ .name = "transferControlToOffscreen", .len = 0, .f = getNull },
     } },
     .{ .name = "HTMLImageElement", .parent = "HTMLElement", .attrs = &.{
         .{ .name = "width", .get = imageWidth, .set = setWidthAttr },
@@ -1053,6 +1076,28 @@ const DocEntry = struct {
     url: []const u8,
     /// `document.referrer` (empty: none), by the referrer policy.
     referrer: []const u8 = "",
+    /// A frame's origin, serialized ("null": opaque; empty: the page's
+    /// own document, whose origin is its `url`'s), its window's name,
+    /// the slot the host knows its requests by (`Page.requestDoc`) and
+    /// the one it holds (freed when it goes), its sandbox.
+    origin: []const u8 = "",
+    name: []const u8 = "",
+    slot: u4 = 0,
+    own_slot: u4 = 0,
+    sandbox: Sandbox = .{},
+    ready: ReadyState = .loading,
+    /// Its window's `location`, the realm's cross-origin window maker
+    /// and message helpers (taken from its prelude), its own history.
+    loc: Value = Value.undefined_,
+    xo_make: Value = Value.undefined_,
+    dom_exc: Value = Value.undefined_,
+    msg_clone: Value = Value.undefined_,
+    msg_deliver: Value = Value.undefined_,
+    hist_len: u32 = 1,
+    hist_state: Value = Value.null_,
+    /// A frame whose element left the document: torn down
+    /// (`tearDownFrame`); its entry stays, its realm is let go.
+    gone: bool = false,
     /// A frame's document runs its scripts in a realm of its own, with
     /// its own interface objects; null for the page's document (whose
     /// table is the page's) and for documents made by scripts (a
@@ -1247,12 +1292,30 @@ pub const Page = struct {
     /// Live ranges and node iterators: the DOM's mutations move them.
     ranges: std.ArrayList(Value) = .empty,
     iterators: std.ArrayList(Value) = .empty,
+    /// Frames (2026-12-19): the host's slots in use (bit per slot), the
+    /// cross-origin windows made, window messages on their way, frame
+    /// navigations waiting for the loop, how many frames are live and
+    /// how many were torn down; the page's own document's referrer and
+    /// origin (cached by its URL).
+    frame_slots: u16 = 1,
+    xo: std.ArrayList(XoEntry) = .empty,
+    messages: std.ArrayList(Message) = .empty,
+    next_msg: u64 = 0,
+    frame_navs: std.ArrayList(FrameNav) = .empty,
+    live_frames: u32 = 0,
+    frames_torn: u32 = 0,
+    torn_pending: bool = false,
+    referrer: []const u8 = "",
+    top_origin: [512]u8 = undefined,
+    top_origin_len: usize = 0,
+    top_origin_for: [512]u8 = undefined,
+    top_origin_for_len: usize = 0,
     /// The import map's `imports`, keys and values as given, read from
     /// the document on the first module load (null until then).
     import_map: ?std.ArrayList(ImportEntry) = null,
     /// Frames and pictures inserted by script: each gets its `load`
     /// event from the next turn of the loop (a task, not a microtask).
-    pending_loads: std.ArrayList(struct { doc: u32, id: NodeId }) = .empty,
+    pending_loads: std.ArrayList(PendingLoad) = .empty,
     /// Script elements a script inserted (HTML §4.12.1.1 "prepare the
     /// script element"): a `src` or a module runs from the loop's next
     /// turn, in insertion order, then hears `load` (or `error`).
@@ -1387,6 +1450,11 @@ pub const Page = struct {
         p.history.deinit(p.a);
         p.focus_value.deinit(p.a);
         p.posted.deinit(p.a);
+        for (p.messages.items) |m| p.a.free(m.origin);
+        p.messages.deinit(p.a);
+        for (p.frame_navs.items) |n| p.a.free(n.url);
+        p.frame_navs.deinit(p.a);
+        p.xo.deinit(p.a);
         for (p.observers.items) |*ob| ob.free(p.a);
         p.observers.deinit(p.a);
         p.mutation_records.deinit(p.a);
@@ -1440,7 +1508,7 @@ pub const Page = struct {
             // fields, its shadow root's state): it lives with the node.
             const rooted = if (di == 0)
                 p.inMainTree(id) or p.isCustomNode(id)
-            else if (di < p.docs.items.len and p.docs.items[di].owner != null)
+            else if (di < p.docs.items.len and p.docs.items[di].owner != null and !p.docs.items[di].gone)
                 p.inDocTree(di, id)
             else
                 false;
@@ -1470,7 +1538,24 @@ pub const Page = struct {
         m.markValue(p.slot_fn);
         observers.trace(&p.obs, m);
         for (p.watched.items) |s| m.markCell(s.cell());
-        for (p.docs.items) |d| m.markValue(d.view);
+        for (p.docs.items) |d| {
+            m.markValue(d.view);
+            m.markValue(d.loc);
+            m.markValue(d.xo_make);
+            m.markValue(d.dom_exc);
+            m.markValue(d.msg_clone);
+            m.markValue(d.msg_deliver);
+            m.markValue(d.hist_state);
+        }
+        for (p.xo.items) |e| {
+            m.markValue(e.proxy);
+            m.markValue(e.pm);
+            m.markValue(e.loc);
+        }
+        for (p.messages.items) |msg| {
+            m.markValue(msg.data);
+            m.markValue(msg.ports);
+        }
         // The live ranges are not roots: one nothing else holds goes
         // (`domFinalizer` drops it from the list), or every Range a page
         // ever made would live, and every mutation walk them all.
@@ -1547,7 +1632,9 @@ pub const Page = struct {
         table.* = .{};
         p.docs.items[idx].ifaces = table;
         const r = try vm.createRealm();
+        r.tag = idx;
         p.docs.items[idx].realm = r;
+        p.live_frames += 1;
         defer {
             vm.switchRealm(saved_realm);
             p.switchTo(saved_doc);
@@ -1570,9 +1657,9 @@ pub const Page = struct {
     /// The document of the realm running now (HTML's "current global
     /// object's associated Document"): a frame's for its realm, else
     /// the page's.
-    fn realmDocument(p: *Page) u32 {
-        for (p.docs.items, 0..) |d, i| if (d.realm) |r| if (r == p.vm.realm) return @intCast(i);
-        return 0;
+    fn realmDocument(p: *const Page) u32 {
+        const t = p.vm.realm.tag;
+        return if (t < p.docs.items.len) @intCast(t) else 0;
     }
 
     fn newDocument(p: *Page, markup: ?[]const u8, is_html: bool, owner: ?struct { doc: u32, id: NodeId }, url_text: []const u8) Error!u32 {
@@ -1610,23 +1697,120 @@ pub const Page = struct {
     /// its `src` (an object's `data`) fetched through the host, parsed
     /// as the page's document was; nothing to fetch gives an empty one.
     fn frameDocument(p: *Page, id: NodeId) Error!u32 {
-        for (p.docs.items, 0..) |d, i| if (d.owner) |o| if (o.doc == p.cur and o.id == id) return @intCast(i);
-        const owner_doc = p.cur;
+        for (p.docs.items, 0..) |d, i| if (d.owner) |o| if (o.doc == p.cur and o.id == id and !d.gone) return @intCast(i);
+        return p.loadFrame(p.cur, id, null);
+    }
+
+    /// Load frame element `id` of document `owner_doc` (HTML §7.4.2
+    /// "navigate" a child navigable): its `srcdoc`, its `src` (or
+    /// `nav_url`, a navigation of the frame) through the host's frame
+    /// navigation — which decides whether the document may be framed and
+    /// records it as the frame's — or `about:blank`. The document gets
+    /// its own URL, origin, referrer, name and realm, and its scripts run.
+    fn loadFrame(p: *Page, owner_doc: u32, id: NodeId, nav_url: ?[]const u8) Error!u32 {
+        p.switchTo(owner_doc);
         var scratch = std.heap.ArenaAllocator.init(p.a);
         defer scratch.deinit();
         const sa = scratch.allocator();
+        const parent_url = p.docUrlOf(owner_doc);
+        var origin: []const u8 = p.originOf(owner_doc);
+        var slot: u4 = p.docs.items[owner_doc].slot;
+        var own_slot: u4 = 0;
         var markup: []const u8 = "";
         var abs: []const u8 = "about:blank";
-        const attr = if (p.doc.isHtml(id, "object")) "data" else "src";
-        if (p.doc.getAttr(id, attr)) |raw| if (raw.len > 0) {
-            const base = url.parse(sa, p.url, null) catch null;
-            if (url.parse(sa, raw, if (base) |*b| b else null)) |u| {
-                abs = try u.href(sa);
-                if (p.host.fetch) |f| if (f(p.host.ctx, abs)) |text| {
-                    markup = text;
-                };
-            } else |_| {}
+        var referrer: []const u8 = "";
+        const is_iframe = p.doc.isHtml(id, "iframe");
+        // The sandbox (HTML §7.6.5): flags that refuse unless allowed.
+        var sb: Sandbox = .{};
+        if (is_iframe) if (p.doc.getAttr(id, "sandbox")) |v| {
+            sb.on = true;
+            var it = std.mem.tokenizeAny(u8, v, " \t\r\n\x0c");
+            while (it.next()) |t| {
+                if (std.ascii.eqlIgnoreCase(t, "allow-scripts")) sb.scripts = true;
+                if (std.ascii.eqlIgnoreCase(t, "allow-same-origin")) sb.same_origin = true;
+                if (std.ascii.eqlIgnoreCase(t, "allow-forms")) sb.forms = true;
+                if (std.ascii.eqlIgnoreCase(t, "allow-popups")) sb.popups = true;
+                if (std.ascii.eqlIgnoreCase(t, "allow-top-navigation")) sb.top_nav = true;
+            }
         };
+        // A sandboxed document's frames are sandboxed as much at least.
+        if (p.docs.items[owner_doc].sandbox.on) {
+            const ps = p.docs.items[owner_doc].sandbox;
+            if (!sb.on) sb = ps else {
+                sb.scripts = sb.scripts and ps.scripts;
+                sb.same_origin = sb.same_origin and ps.same_origin;
+                sb.forms = sb.forms and ps.forms;
+                sb.popups = sb.popups and ps.popups;
+                sb.top_nav = sb.top_nav and ps.top_nav;
+            }
+        }
+        const srcdoc: ?[]const u8 = if (is_iframe and nav_url == null) p.doc.getAttr(id, "srcdoc") else null;
+        if (srcdoc) |sd| {
+            // HTML §7.4.2.3: an about:srcdoc document of the parent's origin.
+            markup = sd;
+            abs = "about:srcdoc";
+            referrer = try sa.dupe(u8, parent_url);
+        } else {
+            const attr = if (p.doc.isHtml(id, "object")) "data" else "src";
+            const raw: []const u8 = nav_url orelse (p.doc.getAttr(id, attr) orelse "");
+            if (raw.len > 0) {
+                const base = url.parse(sa, parent_url, null) catch null;
+                if (url.parse(sa, raw, if (base) |*b| b else null)) |u| {
+                    abs = try u.href(sa);
+                } else |_| {}
+            }
+            if (std.ascii.startsWithIgnoreCase(abs, "about:")) {
+                // about:blank: the parent's origin, synchronously.
+            } else if (std.ascii.startsWithIgnoreCase(abs, "javascript:")) {
+                abs = "about:blank";
+            } else if (std.ascii.startsWithIgnoreCase(abs, "data:")) {
+                // A data: document has an opaque origin (HTML §7.4.2 step
+                // "navigate to a fetch response": a data: URL's is opaque).
+                if (url.decodeData(sa, abs) catch null) |d| markup = d.bytes;
+                origin = "null";
+                slot = no_document_slot;
+            } else {
+                const policy: framing.Policy = if (is_iframe) (if (p.doc.getAttr(id, "referrerpolicy")) |rp| framing.Policy.parseToken(rp) orelse .default else .default) else .default;
+                var rbuf: [2048]u8 = undefined;
+                if (framing.referrer(policy, parent_url, abs, &rbuf)) |r| {
+                    referrer = try sa.dupe(u8, r);
+                }
+                if (p.host.frame_load) |fl| {
+                    own_slot = p.takeFrameSlot();
+                    if (own_slot == 0) {
+                        p.logf(.warn, "frame: {s} not loaded: the page has {d} frames already", .{ abs[0..@min(abs.len, 120)], max_frame_slots });
+                        origin = "null";
+                        slot = no_document_slot;
+                    } else {
+                        var res: Response = .{};
+                        if (fl(p.host.ctx, sa, abs, p.docs.items[owner_doc].slot, own_slot, @intFromEnum(policy), &res)) {
+                            markup = res.body;
+                            abs = try sa.dupe(u8, res.url);
+                            origin = try sa.dupe(u8, originText(sa, abs));
+                            slot = own_slot;
+                        } else {
+                            // A refused navigation (the network, or a document
+                            // that forbids being framed) leaves an empty
+                            // document of an opaque origin: the frame still
+                            // fires `load` (as browsers do), and nothing in it
+                            // can speak for the site it named.
+                            p.logf(.log, "frame: {s} not shown: {s}", .{ abs[0..@min(abs.len, 120)], res.refused });
+                            p.freeFrameSlot(own_slot);
+                            own_slot = 0;
+                            origin = "null";
+                            slot = no_document_slot;
+                        }
+                    }
+                } else {
+                    // A host with no frame navigation (the tests' own): the
+                    // document fetched as before, its origin its URL's.
+                    if (p.host.fetch) |f| if (f(p.host.ctx, abs)) |text| {
+                        markup = text;
+                    };
+                    origin = try sa.dupe(u8, originText(sa, abs));
+                }
+            }
+        }
         // A picture or plain text in a frame is a document around it.
         const lower = try std.ascii.allocLowerString(sa, abs);
         if (std.mem.endsWith(u8, lower, ".png") or std.mem.endsWith(u8, lower, ".jpg") or std.mem.endsWith(u8, lower, ".jpeg") or std.mem.endsWith(u8, lower, ".gif") or std.mem.endsWith(u8, lower, ".webp")) {
@@ -1653,12 +1837,440 @@ pub const Page = struct {
                 if (!std.mem.eql(u8, ns, "http://www.w3.org/1999/xhtml")) scripts_ok = false;
             }
         }
+        // A sandbox without allow-same-origin: a unique opaque origin
+        // (requests go as a document with none); without allow-scripts,
+        // nothing runs.
+        if (sb.on and !sb.same_origin) {
+            origin = "null";
+            slot = no_document_slot;
+        }
+        if (sb.on and !sb.scripts) scripts_ok = false;
+        const name = if (is_iframe) (p.doc.getAttr(id, "name") orelse "") else "";
+        const name_copy = try sa.dupe(u8, name);
         const idx = try p.newDocument(markup, true, .{ .doc = owner_doc, .id = id }, abs);
-        p.docs.items[idx].scripts_off = !scripts_ok;
+        {
+            const e = &p.docs.items[idx];
+            const da = e.arena.?.allocator();
+            e.origin = try da.dupe(u8, origin);
+            e.referrer = try da.dupe(u8, referrer);
+            e.name = try da.dupe(u8, name_copy);
+            e.slot = slot;
+            e.own_slot = own_slot;
+            e.sandbox = sb;
+            e.scripts_off = !scripts_ok;
+        }
         // Its own realm, and its scripts run in it.
         p.realmFor(idx, .{ .doc = owner_doc, .id = id }) catch |e| p.reportError(e, "a frame's realm");
-        if (scripts_ok) p.runScriptsIn(idx);
+        p.defineFrameIndex(owner_doc) catch {};
+        if (scripts_ok) p.runScriptsIn(idx) else p.docs.items[idx].ready = .complete;
         return idx;
+    }
+
+    /// The page's frame slots (`wire.Req.doc`): 1..14, taken by a frame
+    /// the host navigated, freed when it goes.
+    fn takeFrameSlot(p: *Page) u4 {
+        var s: u5 = 1;
+        while (s <= max_frame_slots) : (s += 1) {
+            const bit = @as(u16, 1) << @intCast(s);
+            if (p.frame_slots & bit == 0) {
+                p.frame_slots |= bit;
+                return @intCast(s);
+            }
+        }
+        return 0;
+    }
+
+    fn freeFrameSlot(p: *Page, s: u4) void {
+        if (s == 0 or s == no_document_slot) return;
+        p.frame_slots &= ~(@as(u16, 1) << s);
+    }
+
+    /// The URL of document `i` (the page's own is `url`).
+    fn docUrlOf(p: *const Page, i: u32) []const u8 {
+        return if (i == 0 or i >= p.docs.items.len) p.url else p.docs.items[i].url;
+    }
+
+    /// Document `i`'s origin, serialized ("null" for an opaque one).
+    fn originOf(p: *Page, i: u32) []const u8 {
+        if (i != 0 and i < p.docs.items.len and p.docs.items[i].origin.len > 0) return p.docs.items[i].origin;
+        if (p.top_origin_len == 0 or !std.mem.eql(u8, p.top_origin_for[0..@min(p.top_origin_for_len, p.top_origin_for.len)], p.url[0..@min(p.url.len, p.top_origin_for.len)])) p.computeTopOrigin();
+        return p.top_origin[0..p.top_origin_len];
+    }
+
+    fn computeTopOrigin(p: *Page) void {
+        var fba_buf: [4096]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+        const o = originText(fba.allocator(), p.url);
+        const n = @min(o.len, p.top_origin.len);
+        @memcpy(p.top_origin[0..n], o[0..n]);
+        p.top_origin_len = n;
+        const m = @min(p.url.len, p.top_origin_for.len);
+        @memcpy(p.top_origin_for[0..m], p.url[0..m]);
+        p.top_origin_for_len = p.url.len;
+    }
+
+    /// HTML §7.1.1 "same origin": tuple origins equal; an opaque origin
+    /// only with itself (the same document here).
+    fn sameOriginDocs(p: *Page, a: u32, b: u32) bool {
+        if (a == b) return true;
+        const oa = p.originOf(a);
+        const ob = p.originOf(b);
+        if (std.mem.eql(u8, oa, "null") or std.mem.eql(u8, ob, "null")) return false;
+        return std.mem.eql(u8, oa, ob);
+    }
+
+    /// The document whose realm called the running native (HTML's
+    /// incumbent settings object, near enough): the viewer for the
+    /// same-origin checks.
+    fn incumbent(p: *Page) u32 {
+        if (p.vm.native_caller) |r| return @intCast(r.tag);
+        return p.realmDocument();
+    }
+
+    /// Which of the page's documents a request made now is for, as the
+    /// host numbers them (`wire.Req.doc`): the running realm's frame,
+    /// or 0 for the page's own. A torn-down frame's left-over code asks
+    /// as a document with none (`no_document_slot`: no origin, no
+    /// cookies at the host).
+    pub fn requestDoc(p: *const Page) u4 {
+        const d = p.realmDocument();
+        if (d == 0 or d >= p.docs.items.len) return 0;
+        const e = &p.docs.items[d];
+        if (e.gone) return no_document_slot;
+        return e.slot;
+    }
+
+    /// The window document `i` has, as document `viewer` may see it: its
+    /// global when they are of one origin, else the cross-origin
+    /// WindowProxy (HTML §7.2.3: only `postMessage`, `location`'s
+    /// setter, `close`, `closed`, `focus`, `blur`, `frames`, `length`,
+    /// `top`, `parent`, `opener`, `self` and `window`; anything else is a
+    /// SecurityError), made once per (viewer, target) in the viewer's
+    /// realm so `===` holds. Null for a document that is gone.
+    fn windowFor(p: *Page, viewer: u32, target: u32) Error!Value {
+        if (target >= p.docs.items.len) return Value.null_;
+        if (target != 0 and (p.docs.items[target].gone or p.docs.items[target].realm == null)) return Value.null_;
+        if (p.sameOriginDocs(viewer, target)) return p.viewOf(target);
+        for (p.xo.items) |e| if (e.viewer == viewer and e.target == target) return e.proxy;
+        const make = p.docs.items[viewer].xo_make;
+        if (!make.isObject()) return Value.null_;
+        const vm = p.vm;
+        const saved_realm = vm.realm;
+        defer vm.switchRealm(saved_realm);
+        if (viewer == 0) vm.switchRealm(vm.realms.items[0]) else if (p.docs.items[viewer].realm) |r| vm.switchRealm(r);
+        const proxy = try vm.callRooted(make, Value.undefined_, &.{Value.fromInt(@intCast(target))});
+        try p.xo.append(p.a, .{ .viewer = viewer, .target = target, .proxy = proxy });
+        return proxy;
+    }
+
+    /// The document whose window global `v` is, if any.
+    fn docOfGlobal(p: *Page, v: Value) ?u32 {
+        if (!v.isObject()) return null;
+        const o = Vm.asObject(v);
+        if (o == p.vm.globalOf(p.vm.realms.items[0])) return 0;
+        for (p.docs.items, 0..) |d, i| if (d.realm) |r| if (!d.gone and p.vm.globalOf(r) == o) return @intCast(i);
+        return null;
+    }
+
+    /// The parent document of frame document `i` (itself for the top).
+    fn parentDoc(p: *const Page, i: u32) u32 {
+        if (i == 0 or i >= p.docs.items.len) return 0;
+        const o = p.docs.items[i].owner orelse return 0;
+        return o.doc;
+    }
+
+    /// Document `i`'s live child frames, the `k`th in creation order (the
+    /// window's indexed access, `frames[k]`); null past the last.
+    fn childFrame(p: *const Page, i: u32, k: u32) ?u32 {
+        var n: u32 = 0;
+        for (p.docs.items, 0..) |d, j| if (d.owner) |o| if (o.doc == i and !d.gone and d.realm != null) {
+            if (n == k) return @intCast(j);
+            n += 1;
+        };
+        return null;
+    }
+
+    fn childCount(p: *const Page, i: u32) u32 {
+        var n: u32 = 0;
+        for (p.docs.items) |d| if (d.owner) |o| if (o.doc == i and !d.gone and d.realm != null) {
+            n += 1;
+        };
+        return n;
+    }
+
+    /// `window[k]` for each of a window's frames: an accessor on its
+    /// global, added as frames come (the global is an ordinary object).
+    fn defineFrameIndex(p: *Page, owner_doc: u32) Error!void {
+        const vm = p.vm;
+        const n = p.childCount(owner_doc);
+        if (n == 0) return;
+        const g: *Object = if (owner_doc == 0) vm.globalOf(vm.realms.items[0]) else if (p.docs.items[owner_doc].realm) |r| vm.globalOf(r) else return;
+        const saved_realm = vm.realm;
+        defer vm.switchRealm(saved_realm);
+        if (owner_doc == 0) vm.switchRealm(vm.realms.items[0]) else vm.switchRealm(p.docs.items[owner_doc].realm.?);
+        var k: u32 = 0;
+        while (k < n) : (k += 1) {
+            const ik: Key = .{ .index = k };
+            if (try vm.objects.getOwn(g, ik) != null) continue;
+            const getter = try vm.newNative("get frame", 0, windowIndexGet, Value.fromInt(@intCast(k)));
+            try vm.defineAccessor(g, ik, getter, null, .{ .enumerable = false, .configurable = true });
+        }
+    }
+
+    /// Frames whose element left its document are torn down (HTML
+    /// §7.3.1.3 "destroy a child navigable": the element removed): their
+    /// documents, timers, messages and realm go. Cheap when there are
+    /// none; called on each removal and each turn of the loop.
+    fn sweepFrames(p: *Page) void {
+        if (p.live_frames == 0) return;
+        var i: usize = 1;
+        while (i < p.docs.items.len) : (i += 1) {
+            const d = p.docs.items[i];
+            if (d.gone or d.realm == null) continue;
+            const o = d.owner orelse continue;
+            const od = p.docs.items[o.doc];
+            if (od.gone or o.id >= od.doc.nodes.len or !od.doc.isConnected(o.id)) p.tearDownFrame(@intCast(i));
+        }
+    }
+
+    fn tearDownFrame(p: *Page, di: u32) void {
+        const e = &p.docs.items[di];
+        if (e.gone) return;
+        e.gone = true;
+        if (p.live_frames > 0) p.live_frames -= 1;
+        p.freeFrameSlot(e.own_slot);
+        e.own_slot = 0;
+        const r = e.realm;
+        // Its frames first.
+        for (p.docs.items, 0..) |d, j| if (d.owner) |o| if (o.doc == di and !d.gone) p.tearDownFrame(@intCast(j));
+        // Its timers and animation frames, by the realm of their callback.
+        if (r) |realm_p| {
+            var k: usize = 0;
+            while (k < p.timers.items.len) {
+                const t = p.timers.items[k];
+                if (funcRealm(t.func) == realm_p) {
+                    _ = p.timers.orderedRemove(k);
+                    continue;
+                }
+                k += 1;
+            }
+            var q: usize = 0;
+            while (q < p.posted.items.len) {
+                if (funcRealm(p.posted.items[q]) == realm_p) {
+                    _ = p.posted.orderedRemove(q);
+                    continue;
+                }
+                q += 1;
+            }
+        }
+        // Messages to it, and the cross-origin views it had or was.
+        var m: usize = 0;
+        while (m < p.messages.items.len) {
+            if (p.messages.items[m].target == di or p.messages.items[m].source == di) {
+                p.a.free(p.messages.items[m].origin);
+                _ = p.messages.orderedRemove(m);
+                continue;
+            }
+            m += 1;
+        }
+        var x: usize = 0;
+        while (x < p.xo.items.len) {
+            if (p.xo.items[x].viewer == di or p.xo.items[x].target == di) {
+                _ = p.xo.orderedRemove(x);
+                continue;
+            }
+            x += 1;
+        }
+        var s: usize = 0;
+        while (s < p.pending_scripts.items.len) {
+            if (p.pending_scripts.items[s].doc == di) {
+                _ = p.pending_scripts.orderedRemove(s);
+                continue;
+            }
+            s += 1;
+        }
+        var l: usize = 0;
+        while (l < p.pending_loads.items.len) {
+            if (p.pending_loads.items[l].doc == di) {
+                _ = p.pending_loads.orderedRemove(l);
+                continue;
+            }
+            l += 1;
+        }
+        var n: usize = 0;
+        while (n < p.frame_navs.items.len) {
+            if (p.frame_navs.items[n].doc == di) {
+                p.a.free(p.frame_navs.items[n].url);
+                _ = p.frame_navs.orderedRemove(n);
+                continue;
+            }
+            n += 1;
+        }
+        e.loc = Value.undefined_;
+        e.xo_make = Value.undefined_;
+        e.dom_exc = Value.undefined_;
+        e.msg_clone = Value.undefined_;
+        e.msg_deliver = Value.undefined_;
+        e.hist_state = Value.null_;
+        if (e.ifaces) |t| p.a.destroy(t);
+        e.ifaces = null;
+        e.realm = null;
+        if (r) |realm_p| p.vm.dropRealm(realm_p);
+        p.frames_torn += 1;
+        p.torn_pending = true;
+    }
+
+    /// A frame's navigation (`location.href = …` in it, or of it from a
+    /// window that may): the frame's document is replaced by a new one
+    /// from `abs`, from the loop's next turn, and its element hears
+    /// `load` again.
+    fn queueFrameNav(p: *Page, di: u32, abs: []const u8) Error!void {
+        if (di == 0 or di >= p.docs.items.len or p.docs.items[di].gone) return;
+        try p.frame_navs.append(p.a, .{ .doc = di, .url = try p.a.dupe(u8, abs) });
+    }
+
+    fn runFrameNav(p: *Page, nav: FrameNav) void {
+        defer p.a.free(nav.url);
+        if (nav.doc >= p.docs.items.len or p.docs.items[nav.doc].gone) return;
+        const o = p.docs.items[nav.doc].owner orelse return;
+        p.tearDownFrame(nav.doc);
+        _ = p.loadFrame(o.doc, o.id, nav.url) catch |e| p.reportError(e, "a frame's navigation");
+        p.switchTo(o.doc);
+        const target = p.wrapValue(o.id) catch return;
+        p.task = .load_event;
+        _ = p.fireSimple(target, "load", false, false);
+        p.runJobs();
+        p.resetDoc();
+    }
+
+    /// A message posted to document `target`'s window from document
+    /// `source`'s (HTML §9.3.3 "window post message steps"): the target
+    /// origin checked — "*" any, "/" the source's own, else an origin a
+    /// mismatch of which drops the message silently — and the data
+    /// cloned into the target's realm now (a DataCloneError is the
+    /// sender's), its transferred ports moved there; delivered as a task.
+    fn postTo(p: *Page, target: u32, source: u32, args: []const Value) Error!Value {
+        const vm = p.vm;
+        if (target >= p.docs.items.len or (target != 0 and (p.docs.items[target].gone or p.docs.items[target].realm == null))) return Value.undefined_;
+        var sc = Scratch.init(vm);
+        defer sc.deinit();
+        var target_origin: []const u8 = "/";
+        var transfer = arg(args, 2);
+        const opt = arg(args, 1);
+        if (opt.isObject() and !vm.isCallable(opt)) {
+            const t = try vm.get(Vm.asObject(opt), .{ .atom = try vm.atom("targetOrigin") }, opt);
+            if (!t.isUndefined()) target_origin = try strArg(vm, t, sc.a());
+            transfer = try vm.get(Vm.asObject(opt), .{ .atom = try vm.atom("transfer") }, opt);
+        } else if (!opt.isUndefined()) target_origin = try strArg(vm, opt, sc.a());
+        const want: []const u8 = if (std.mem.eql(u8, target_origin, "/")) p.originOf(source) else if (std.mem.eql(u8, target_origin, "*")) "*" else blk: {
+            const u = url.parse(sc.a(), target_origin, null) catch return throwDom(vm, .SyntaxError, "postMessage: the target origin is not a URL");
+            break :blk try u.origin(sc.a());
+        };
+        if (!std.mem.eql(u8, want, "*") and !std.mem.eql(u8, want, p.originOf(target))) return Value.undefined_;
+        const clone = p.docs.items[target].msg_clone;
+        if (!clone.isObject()) return Value.undefined_;
+        const saved_realm = vm.realm;
+        if (target == 0) vm.switchRealm(vm.realms.items[0]) else vm.switchRealm(p.docs.items[target].realm.?);
+        const pair_v = vm.callRooted(clone, Value.undefined_, &.{ arg(args, 0), transfer }) catch |e| {
+            vm.switchRealm(saved_realm);
+            return e;
+        };
+        vm.switchRealm(saved_realm);
+        if (!pair_v.isObject()) return Value.undefined_;
+        const pair = Vm.asObject(pair_v);
+        const data = try vm.get(pair, .{ .index = 0 }, pair_v);
+        const ports = try vm.get(pair, .{ .index = 1 }, pair_v);
+        // A task of the posted message task source (HTML §9.3.3 step 8),
+        // in order with a MessagePort's and `__postTask`'s: a native that
+        // delivers message `id` goes on the same queue.
+        p.next_msg += 1;
+        const id = p.next_msg;
+        const f = try vm.newNative("deliverMessage", 0, deliverQueuedMessage, Value.fromInt(@intCast(id & 0x3fff_ffff)));
+        try p.messages.append(p.a, .{ .id = @intCast(id & 0x3fff_ffff), .target = target, .source = source, .data = data, .ports = ports, .origin = try p.a.dupe(u8, p.originOf(source)) });
+        try p.posted.append(p.a, f.asValue());
+        return Value.undefined_;
+    }
+
+    /// One posted window message, delivered: a `message` event at the
+    /// target's window with the sender's origin, a window of the sender's
+    /// as the target may see it, and the ports.
+    fn deliverMessage(p: *Page, m: Message) void {
+        defer p.a.free(m.origin);
+        if (m.target >= p.docs.items.len) return;
+        const e = p.docs.items[m.target];
+        if (m.target != 0 and (e.gone or e.realm == null)) return;
+        const deliver = e.msg_deliver;
+        if (!deliver.isObject()) return;
+        const vm = p.vm;
+        const mark = vm.heap.tempMark();
+        defer vm.heap.tempRelease(mark);
+        if (m.data.isCell()) vm.heap.tempPush(m.data.asCell());
+        if (m.ports.isCell()) vm.heap.tempPush(m.ports.asCell());
+        const src = p.windowFor(m.target, m.source) catch Value.null_;
+        if (src.isCell()) vm.heap.tempPush(src.asCell());
+        const origin = vm.str(m.origin) catch return;
+        if (origin.isCell()) vm.heap.tempPush(origin.asCell());
+        const saved_realm = vm.realm;
+        defer vm.switchRealm(saved_realm);
+        if (m.target == 0) vm.switchRealm(vm.realms.items[0]) else vm.switchRealm(e.realm.?);
+        p.switchTo(m.target);
+        p.task = .message;
+        _ = vm.callRooted(deliver, Value.undefined_, &.{ m.data, origin, src, m.ports }) catch |err| p.reportError(err, "a window's message");
+        p.runJobs();
+        p.resetDoc();
+    }
+
+    /// A navigation of document `target`'s window asked by document
+    /// `viewer` (its `location` set, from inside or from a window that
+    /// may): `raw` resolved against the viewer's URL. A frame's is
+    /// queued; the top's, from a frame of another origin or a sandbox
+    /// without `allow-top-navigation`, is refused (browsers block a
+    /// cross-origin frame's top navigation without the user's gesture,
+    /// and the engine has none to give).
+    fn navigateOther(p: *Page, viewer: u32, target: u32, raw: []const u8) Error!void {
+        var scratch = std.heap.ArenaAllocator.init(p.a);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        const base = url.parse(sa, p.docUrlOf(viewer), null) catch null;
+        const u = url.parse(sa, raw, if (base) |*b| b else null) catch return p.vm.throwError(.SyntaxError, "not a valid URL");
+        const abs = try u.href(sa);
+        if (target == 0) {
+            if (viewer == 0) return p.navigateTo(raw);
+            const sb = p.docs.items[viewer].sandbox;
+            if ((sb.on and !sb.top_nav) or !p.sameOriginDocs(viewer, 0)) {
+                p.logf(.warn, "frame: a frame of {s} may not navigate the page (to {s})", .{ p.originOf(viewer), abs[0..@min(abs.len, 120)] });
+                return;
+            }
+            return p.navigateTo(abs);
+        }
+        // A fragment of the same document is no navigation.
+        const cur = p.docUrlOf(target);
+        const here = cur[0 .. std.mem.indexOfScalar(u8, cur, '#') orelse cur.len];
+        const there = abs[0 .. std.mem.indexOfScalar(u8, abs, '#') orelse abs.len];
+        if (std.mem.eql(u8, here, there) and abs.len > there.len) return p.frameUrlChanged(target, abs);
+        try p.queueFrameNav(target, abs);
+    }
+
+    /// A frame's URL changed within its document (a fragment,
+    /// `pushState`): its `location` follows; a fragment fires
+    /// `hashchange` at its window.
+    fn frameUrlChanged(p: *Page, di: u32, next: []const u8) Error!void {
+        const e = &p.docs.items[di];
+        if (e.gone) return;
+        const old = e.url;
+        const da = e.arena.?.allocator();
+        e.url = try da.dupe(u8, next);
+        if (e.loc.isObject()) try p.fillLocationFor(Vm.asObject(e.loc), e.url, di);
+        const old_base = old[0 .. std.mem.indexOfScalar(u8, old, '#') orelse old.len];
+        const new_base = next[0 .. std.mem.indexOfScalar(u8, next, '#') orelse next.len];
+        if (std.mem.eql(u8, old_base, new_base) and !std.mem.eql(u8, old, next) and std.mem.indexOfScalar(u8, next, '#') != null) {
+            if (e.realm) |r| {
+                const saved = p.vm.realm;
+                defer p.vm.switchRealm(saved);
+                p.vm.switchRealm(r);
+                _ = p.fireSimple(p.vm.global.asValue(), "hashchange", false, false);
+            }
+        }
     }
 
     /// A document's `defaultView`: the window for the page's own, a
@@ -1666,6 +2278,7 @@ pub const Page = struct {
     /// `getComputedStyle`), made once.
     fn viewOf(p: *Page, i: u32) Error!Value {
         if (i == 0) return p.vm.globalOf(p.vm.realms.items[0]).asValue();
+        if (p.docs.items[i].gone) return Value.null_;
         if (p.docs.items[i].realm) |r| return p.vm.globalOf(r).asValue();
         if (p.docs.items[i].view.isObject()) return p.docs.items[i].view;
         const vm = p.vm;
@@ -1858,16 +2471,18 @@ pub const Page = struct {
             // A frame's window: its parent is the owner document's window,
             // its top the page's, and it knows its element.
             const cur = p.cur;
-            const parent_v = try p.viewOf(fo.doc);
-            try vm.defineValue(g, "parent", parent_v, .hidden);
-            try vm.defineValue(g, "top", vm.globalOf(vm.realms.items[0]).asValue(), .hidden);
-            p.switchTo(fo.doc);
-            const fe = try p.wrapValue(fo.id);
-            p.switchTo(cur);
-            try vm.defineValue(g, "frameElement", fe, .hidden);
+            _ = fo;
+            // `parent`, `top` and `frameElement` as the caller may see
+            // them (a cross-origin caller gets a cross-origin window, and
+            // no element).
+            try vm.defineGetter(g, "parent", windowParentGet);
+            try vm.defineGetter(g, "top", windowTopGet);
+            try vm.defineGetter(g, "frameElement", frameElementGet);
             const loc = try vm.newObject();
-            try vm.defineValue(loc, "href", try vm.str(p.docs.items[cur].url), .default);
+            p.docs.items[cur].loc = loc.asValue();
+            try p.fillLocationFor(loc, p.docs.items[cur].url, cur);
             try vm.defineValue(g, "location", loc.asValue(), .hidden);
+            try vm.defineValue(g, "name", try vm.str(p.docs.items[cur].name), .default);
         } else {
             try vm.defineValue(g, "parent", g.asValue(), .hidden);
             try vm.defineValue(g, "top", g.asValue(), .hidden);
@@ -1876,6 +2491,20 @@ pub const Page = struct {
             try p.fillLocation();
             try vm.defineValue(g, "location", p.location_obj.asValue(), .hidden);
         }
+        // Every window: its frames' count, its messages, and what the
+        // cross-origin windows its realm makes ask (`xoGet`).
+        {
+            const lg = try vm.newNative("get length", 0, windowLength, Value.undefined_);
+            const ls = try vm.newNative("set length", 1, windowLengthSet, Value.undefined_);
+            try vm.defineAccessor(g, .{ .atom = try vm.atom("length") }, lg, ls, .{ .enumerable = true, .configurable = true });
+        }
+        _ = try vm.defineNative(g, "postMessage", 1, windowPostMessage);
+        try vm.defineGetter(g, "closed", windowClosed);
+        try vm.defineValue(g, "opener", Value.null_, .default);
+        _ = try vm.defineNative(g, "__xoGet", 4, xoGet);
+        _ = try vm.defineNative(g, "__xoSet", 3, xoSet);
+        _ = try vm.defineNative(g, "__xoKeys", 1, xoKeys);
+        _ = try vm.defineNative(g, "__xoDeny", 1, xoDeny);
         const nav = try vm.newObject();
         if (frame_owner == null) p.navigator_obj = nav;
         try vm.defineValue(nav, "userAgent", try vm.str(@import("agent.zig").user_agent), .default);
@@ -1976,6 +2605,7 @@ pub const Page = struct {
         _ = try vm.defineNative(g, "__digest", 2, digestNative);
         _ = try vm.defineNative(g, "__mediaMatches", 1, mediaMatchesNative);
         p.runSource(comptime lazy.minified(@import("script_prelude.zig").source), "the web APIs prelude");
+        try p.takePreludeHooks();
         if (frame_owner == null) p.stamp(3);
         if (frame_owner == null) p.scripts_run = 0; // the page's own count starts at its scripts
         try p.installDomException();
@@ -1986,8 +2616,21 @@ pub const Page = struct {
         _ = try vm.defineNative(g, "scrollTo", 0, scrollToNative);
         _ = try vm.defineNative(g, "scroll", 0, scrollToNative);
         _ = try vm.defineNative(g, "scrollBy", 0, scrollByNative);
-        try vm.defineValue(g, "innerWidth", Value.fromInt(@intCast(p.viewport_w)), .hidden);
-        try vm.defineValue(g, "innerHeight", Value.fromInt(@intCast(p.viewport_h)), .hidden);
+        // A frame's viewport is its element's size (its `width` and
+        // `height`, else 300×150: frames are not laid out here); the
+        // window's outer size is the viewport's (no chrome of its own).
+        var vw_: u32 = p.viewport_w;
+        var vh_: u32 = p.viewport_h;
+        if (frame_owner) |fo| {
+            const od = p.docs.items[fo.doc].doc;
+            vw_ = if (od.getAttr(fo.id, "width")) |v| std.fmt.parseInt(u32, std.mem.trim(u8, v, " px"), 10) catch 300 else 300;
+            vh_ = if (od.getAttr(fo.id, "height")) |v| std.fmt.parseInt(u32, std.mem.trim(u8, v, " px"), 10) catch 150 else 150;
+        }
+        try vm.defineValue(g, "innerWidth", Value.fromInt(@intCast(vw_)), .hidden);
+        try vm.defineValue(g, "innerHeight", Value.fromInt(@intCast(vh_)), .hidden);
+        try vm.defineValue(g, "outerWidth", Value.fromInt(@intCast(p.viewport_w)), .hidden);
+        try vm.defineValue(g, "outerHeight", Value.fromInt(@intCast(p.viewport_h)), .hidden);
+        inline for (.{ "screenX", "screenY", "screenLeft", "screenTop" }) |n| try vm.defineValue(g, n, Value.fromInt(0), .hidden);
         try vm.defineValue(g, "devicePixelRatio", Value.fromInt(1), .hidden);
         try vm.defineValue(g, "scrollX", Value.fromInt(0), .hidden);
         try vm.defineValue(g, "scrollY", Value.fromInt(0), .hidden);
@@ -2014,7 +2657,9 @@ pub const Page = struct {
             try vm.defineValue(proto, c.legacy, Value.fromInt(c.code), .frozen);
         }
         try vm.defineValue(vm.global, "DOMException", ctor.asValue(), .hidden);
-        p.dom_exception_proto = proto.asValue();
+        // Each realm its own (a frame's overwrote the page's until
+        // 2026-12-19, and kept the frame's realm alive with it).
+        if (p.realmDocument() == 0) p.dom_exception_proto = proto.asValue() else p.docs.items[p.realmDocument()].dom_exc = proto.asValue();
         const nf = try vm.newObject();
         inline for (node_filter_consts) |c| try vm.defineValue(nf, c.name, Value.fromF64(c.value), .frozen);
         try vm.defineValue(vm.global, "NodeFilter", nf.asValue(), .hidden);
@@ -2026,8 +2671,11 @@ pub const Page = struct {
         p.viewport_said = true;
         p.viewport_w = w;
         p.viewport_h = h;
-        p.vm.defineValue(p.vm.global, "innerWidth", Value.fromInt(@intCast(w)), .hidden) catch {};
-        p.vm.defineValue(p.vm.global, "innerHeight", Value.fromInt(@intCast(h)), .hidden) catch {};
+        const g = p.vm.globalOf(p.vm.realms.items[0]);
+        p.vm.defineValue(g, "innerWidth", Value.fromInt(@intCast(w)), .hidden) catch {};
+        p.vm.defineValue(g, "innerHeight", Value.fromInt(@intCast(h)), .hidden) catch {};
+        p.vm.defineValue(g, "outerWidth", Value.fromInt(@intCast(w)), .hidden) catch {};
+        p.vm.defineValue(g, "outerHeight", Value.fromInt(@intCast(h)), .hidden) catch {};
     }
 
     /// The viewport's scroll position, for `window.scrollX/Y`.
@@ -2131,13 +2779,35 @@ pub const Page = struct {
     }
 
     fn fillLocation(p: *Page) Error!void {
+        return p.fillLocationFor(p.location_obj, p.url, 0);
+    }
+
+    /// What the prelude leaves for the engine (`__xoMake`, the cross-
+    /// origin window maker; `__msgHelpers`, a message's clone and
+    /// delivery), taken into the current document's entry and removed
+    /// from the global with the natives they call: a page script never
+    /// sees them.
+    fn takePreludeHooks(p: *Page) Error!void {
         const vm = p.vm;
-        const loc = p.location_obj;
+        const g = vm.global;
+        const e = &p.docs.items[p.realmDocument()];
+        e.xo_make = try vm.get(g, .{ .atom = try vm.atom("__xoMake") }, g.asValue());
+        const mh = try vm.get(g, .{ .atom = try vm.atom("__msgHelpers") }, g.asValue());
+        if (mh.isObject()) {
+            e.msg_clone = try vm.get(Vm.asObject(mh), .{ .index = 0 }, mh);
+            e.msg_deliver = try vm.get(Vm.asObject(mh), .{ .index = 1 }, mh);
+        }
+        for ([_][]const u8{ "__xoMake", "__msgHelpers", "__xoGet", "__xoSet", "__xoKeys", "__xoDeny" }) |n| _ = try vm.deleteProperty(g, .{ .atom = try vm.atom(n) });
+    }
+
+    /// Fill a window's `location` for `href`, document `di`'s.
+    fn fillLocationFor(p: *Page, loc: *Object, href_in: []const u8, di: u32) Error!void {
+        const vm = p.vm;
         var scratch = std.heap.ArenaAllocator.init(p.a);
         defer scratch.deinit();
         const sa = scratch.allocator();
-        const u = url.parse(sa, p.url, null) catch null;
-        var href: []const u8 = p.url;
+        const u = url.parse(sa, href_in, null) catch null;
+        var href: []const u8 = href_in;
         var protocol: []const u8 = "";
         var hostport: []const u8 = "";
         var hostname: []const u8 = "";
@@ -2181,7 +2851,26 @@ pub const Page = struct {
         try vm.defineValue(loc, "port", try vm.str(port), .default);
         try vm.defineValue(loc, "pathname", try vm.str(pathname), .default);
         try vm.defineValue(loc, "search", try vm.str(search), .default);
-        try vm.defineValue(loc, "origin", try vm.str(origin), .default);
+        // A frame's origin is its own as its navigation set it (a sandbox
+        // makes it opaque whatever its URL).
+        try vm.defineValue(loc, "origin", try vm.str(if (di != 0) p.originOf(di) else origin), .default);
+        // `ancestorOrigins` (HTML §7.10.4): the origins of the documents
+        // above, parent first, as a DOMStringList (`item`, `contains`).
+        {
+            var list: [17]Value = undefined;
+            var n: usize = 0;
+            var d = di;
+            while (d != 0 and n < list.len) {
+                d = p.parentDoc(d);
+                list[n] = try vm.str(p.originOf(d));
+                n += 1;
+            }
+            const arr = try vm.arrayFromList(list[0..n]);
+            _ = try vm.defineNative(arr, "item", 1, stringListItem);
+            _ = try vm.defineNative(arr, "contains", 1, stringListContains);
+            arr.extensible = false;
+            try vm.defineValue(loc, "ancestorOrigins", arr.asValue(), .default);
+        }
         _ = try vm.defineNative(loc, "toString", 0, locationToString);
         _ = try vm.defineNative(loc, "reload", 0, locationReload);
         _ = try vm.defineNative(loc, "assign", 1, locationAssign);
@@ -2507,7 +3196,8 @@ pub const Page = struct {
         for (p.pending_loads.items) |pl| mark(live, pl.doc);
         for (p.observers.items) |ob| mark(live, ob.doc);
         for (p.docs.items, 0..) |*e, di| {
-            if (di == 0 or e.released or e.owner != null or e.realm != null or e.open or e.view.isObject()) continue;
+            if (di == 0 or e.released or e.open) continue;
+            if (!e.gone and (e.owner != null or e.realm != null or e.view.isObject())) continue;
             if (live[di / 8] & (@as(u8, 1) << @intCast(di % 8)) != 0) continue;
             const ar = e.arena orelse continue;
             ar.deinit();
@@ -2602,6 +3292,7 @@ pub const Page = struct {
         if (eq(u8, name, "slot")) return I.slot;
         if (eq(u8, name, "meta")) return I.meta;
         if (eq(u8, name, "video")) return comptime ifaceIndex("HTMLVideoElement");
+        if (eq(u8, name, "canvas")) return comptime ifaceIndex("HTMLCanvasElement");
         if (eq(u8, name, "audio")) return comptime ifaceIndex("HTMLAudioElement");
         return I.html_element;
     }
@@ -2721,6 +3412,13 @@ pub const Page = struct {
                 return true;
             },
             .load => {
+                // The window's load waits for its frames (HTML §7.4.6.5
+                // "the iframe load event steps" delay the parent's load):
+                // the ones the parser made, and those inserted since.
+                p.loadParserFrames();
+                while (p.pending_loads.items.len > 0) p.runPendingLoad(p.pending_loads.orderedRemove(0));
+                p.switchTo(0);
+                if (p.docs.items[0].realm) |r| vm.switchRealm(r);
                 p.last_task_name = "the load event";
                 p.ready_state = .complete;
                 _ = p.fireSimple(p.vm.global.asValue(), "load", false, false);
@@ -2730,6 +3428,46 @@ pub const Page = struct {
             },
             .done => return false,
         }
+    }
+
+    /// A frame, picture or link inserted: a frame's document loaded, then
+    /// the element's `load`.
+    fn runPendingLoad(p: *Page, item: PendingLoad) void {
+        if (item.doc >= p.docs.items.len or (item.doc != 0 and p.docs.items[item.doc].gone)) return;
+        p.switchTo(item.doc);
+        if (item.id >= p.doc.nodes.len or p.doc.get(item.id).kind != .element) return;
+        if (p.doc.isHtml(item.id, "iframe") or p.doc.isHtml(item.id, "object") or p.doc.isHtml(item.id, "frame")) {
+            if (!isConnected(p.doc, item.id)) return;
+            _ = p.frameDocument(item.id) catch {};
+            p.switchTo(item.doc);
+        }
+        const target = p.wrapValue(item.id) catch return;
+        p.task = .load_event;
+        _ = p.fireSimple(target, "load", false, false);
+        p.runJobs();
+        p.resetDoc();
+    }
+
+    /// The page's own document's frames the parser made (an `<iframe>`
+    /// in the markup), loaded and told `load`, in document order.
+    fn loadParserFrames(p: *Page) void {
+        p.switchTo(0);
+        var ids: std.ArrayList(NodeId) = .empty;
+        defer ids.deinit(p.a);
+        var w = p.doc.walk(dom.document_id);
+        while (w.next()) |id| {
+            if (!(p.doc.isHtml(id, "iframe") or p.doc.isHtml(id, "frame"))) continue;
+            var loaded = false;
+            for (p.docs.items) |d| if (d.owner) |o| if (o.doc == 0 and o.id == id) {
+                loaded = true;
+            };
+            var queued = false;
+            for (p.pending_loads.items) |pl| if (pl.doc == 0 and pl.id == id) {
+                queued = true;
+            };
+            if (!loaded and !queued) ids.append(p.a, id) catch return;
+        }
+        for (ids.items) |id| p.runPendingLoad(.{ .doc = 0, .id = id });
     }
 
     /// Whether the document's load still has tasks (`runLoadTask`).
@@ -2806,15 +3544,18 @@ pub const Page = struct {
             if (!p.parserBlocking(id)) p.runScriptElement(id);
         }
         p.switchTo(di);
-        p.ready_state = .interactive;
+        p.docs.items[di].ready = .interactive;
         // A microtask checkpoint after each: an async listener's
         // continuation runs now, not at the next timer (a page with no
         // timer would wait for ever — a site's entry page that awaits,
-        // then submits a form).
-        _ = p.fireSimple(p.document_obj.asValue(), "DOMContentLoaded", true, false);
+        // then submits a form). The frame's own document hears
+        // DOMContentLoaded (it went to the page's until 2026-12-19).
+        const fdoc = p.wrapValue(dom.document_id) catch return;
+        _ = p.fireSimple(fdoc, "DOMContentLoaded", true, false);
         p.runJobs();
+        if (p.docs.items[di].gone) return;
         p.switchTo(di);
-        p.ready_state = .complete;
+        p.docs.items[di].ready = .complete;
         _ = p.fireSimple(p.vm.global.asValue(), "load", false, false);
         p.runJobs();
     }
@@ -2889,7 +3630,7 @@ pub const Page = struct {
             var scratch = std.heap.ArenaAllocator.init(p.a);
             defer scratch.deinit();
             const sa = scratch.allocator();
-            const base = url.parse(sa, p.url, null) catch null;
+            const base = url.parse(sa, p.docUrlOf(p.cur), null) catch null;
             const abs = blk: {
                 const u = url.parse(sa, src, if (base) |*b| b else null) catch break :blk src;
                 break :blk u.href(sa) catch src;
@@ -2969,7 +3710,7 @@ pub const Page = struct {
     /// not fetched (a `data:` or `blob:` URL is its own text).
     fn scriptSrcAbs(p: *Page, id: NodeId, sa: std.mem.Allocator) ?[]const u8 {
         const src = p.doc.getAttr(id, "src") orelse return null;
-        const base = url.parse(sa, p.url, null) catch null;
+        const base = url.parse(sa, p.docUrlOf(p.cur), null) catch null;
         const u = url.parse(sa, src, if (base) |*b| b else null) catch return null;
         const abs = u.href(sa) catch return null;
         if (std.ascii.startsWithIgnoreCase(abs, "data:") or std.ascii.startsWithIgnoreCase(abs, "blob:")) return null;
@@ -4345,7 +5086,7 @@ pub const Page = struct {
     /// When the next task is due (a timer, a message, an inserted script;
     /// not an animation frame), or null.
     pub fn nextTaskDue(p: *Page) ?f64 {
-        if (p.pending_loads.items.len > 0 or p.pendingScriptReady() or p.importsDue() or p.posted.items.len > 0) return p.now();
+        if (p.pending_loads.items.len > 0 or p.pendingScriptReady() or p.importsDue() or p.posted.items.len > 0 or p.frame_navs.items.len > 0) return p.now();
         if (p.scroll_owed or p.resize_owed or p.scrolled_elements.items.len > 0) return p.now();
         var best: ?f64 = p.scrollend_at;
         for (p.timers.items) |t| if (!t.raf and (best == null or t.when < best.?)) {
@@ -4382,23 +5123,29 @@ pub const Page = struct {
             js.module.retryImports(p.vm) catch {};
             p.runJobs();
         }
+        p.sweepFrames();
+        // A frame torn down: its realm and its document's arena go back
+        // now, between tasks (no code of it on the stack).
+        if (p.torn_pending) {
+            p.torn_pending = false;
+            p.vm.heap.collect();
+            p.releaseDocuments();
+        }
+        // Frames navigated (`location` set in or of one): each a task.
+        while (p.frame_navs.items.len > 0) {
+            if (ran and p.pastDeadline(deadline)) return ran;
+            const nav = p.frame_navs.orderedRemove(0);
+            ran = true;
+            p.last_task_name = "a frame's navigation";
+            p.runFrameNav(nav);
+        }
         // Frames and pictures inserted since: loaded, then their `load`.
         while (p.pending_loads.items.len > 0) {
             if (ran and p.pastDeadline(deadline)) return ran;
             const item = p.pending_loads.orderedRemove(0);
             ran = true;
             p.last_task_name = "a load event";
-            p.switchTo(item.doc);
-            if (p.doc.get(item.id).kind != .element) continue;
-            if (p.doc.isHtml(item.id, "iframe") or p.doc.isHtml(item.id, "object") or p.doc.isHtml(item.id, "frame")) {
-                _ = p.frameDocument(item.id) catch {};
-                p.switchTo(item.doc);
-            }
-            const target = p.wrapValue(item.id) catch continue;
-            p.task = .load_event;
-            _ = p.fireSimple(target, "load", false, false);
-            p.runJobs();
-            p.resetDoc();
+            p.runPendingLoad(item);
         }
         // Messages posted before this turn, each its own task; one a
         // handler posts is the next turn's (a scheduler that loops by
@@ -4554,7 +5301,7 @@ pub const Page = struct {
 
     /// When the next timer is due, or null with none pending.
     pub fn nextDue(p: *Page) ?f64 {
-        if (p.pending_loads.items.len > 0 or p.pendingScriptReady() or p.importsDue() or p.posted.items.len > 0) return p.now();
+        if (p.pending_loads.items.len > 0 or p.pendingScriptReady() or p.importsDue() or p.posted.items.len > 0 or p.frame_navs.items.len > 0) return p.now();
         if (p.scroll_owed or p.resize_owed or p.scrolled_elements.items.len > 0) return p.now();
         var best: ?f64 = p.scrollend_at;
         for (p.timers.items) |t| if (best == null or t.when < best.?) {
@@ -5082,6 +5829,7 @@ pub const Page = struct {
         p.touchAt(.removed, parent, if (p.doc.get(id).kind == .element) p.doc.get(id).name else "");
         p.notifyWith(.child_list, parent, null, &.{}, &.{id}, .{ .prev = prev, .next = next });
         if (was_connected) ceDisconnected(p, id);
+        if (was_connected) p.sweepFrames();
     }
 
     fn setText(p: *Page, id: NodeId, text: []const u8) Error!void {
@@ -6230,7 +6978,8 @@ fn getIsConnected(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value 
 
 fn getBaseURI(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     _ = try thisNode(vm, this);
-    return jsStr(vm, pageOf(vm).url);
+    const p = pageOf(vm);
+    return jsStr(vm, p.docUrlOf(p.cur));
 }
 
 fn appendChild(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
@@ -6900,6 +7649,8 @@ fn getContentDocument(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Va
     const id = try thisElement(vm, this);
     if (!(p.doc.isHtml(id, "iframe") or p.doc.isHtml(id, "object") or p.doc.isHtml(id, "frame") or p.doc.isHtml(id, "embed"))) return Value.null_;
     const di = try p.frameDocument(id);
+    // HTML §4.8.5: null unless the caller is of the document's origin.
+    if (!p.sameOriginDocs(p.incumbent(), di)) return Value.null_;
     p.switchTo(di);
     return p.wrapValue(dom.document_id);
 }
@@ -6909,7 +7660,7 @@ fn getContentWindow(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Valu
     const id = try thisElement(vm, this);
     if (!(p.doc.isHtml(id, "iframe") or p.doc.isHtml(id, "object") or p.doc.isHtml(id, "frame"))) return Value.null_;
     const di = try p.frameDocument(id);
-    return p.viewOf(di);
+    return p.windowFor(p.incumbent(), di);
 }
 
 fn getDoctype(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
@@ -7023,7 +7774,10 @@ fn checkName(vm: *Vm, name: []const u8, qualified: bool) Error!void {
 
 fn getLocation(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     _ = try thisNode(vm, this);
-    return pageOf(vm).location_obj.asValue();
+    const p = pageOf(vm);
+    if (p.cur == 0) return p.location_obj.asValue();
+    const l = p.docs.items[p.cur].loc;
+    return if (l.isObject()) l else Value.null_;
 }
 
 fn collectByTag(vm: *Vm, this: Value, names: []const []const u8) Error!Value {
@@ -7069,12 +7823,14 @@ fn getLinks(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
 
 fn getDocumentURL(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     _ = try thisNode(vm, this);
-    return jsStr(vm, pageOf(vm).url);
+    const p = pageOf(vm);
+    return jsStr(vm, p.docUrlOf(p.cur));
 }
 
 fn getReadyState(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     _ = try thisNode(vm, this);
-    return jsStr(vm, @tagName(pageOf(vm).ready_state));
+    const p = pageOf(vm);
+    return jsStr(vm, @tagName(if (p.cur == 0) p.ready_state else if (p.docs.items[p.cur].owner != null) p.docs.items[p.cur].ready else ReadyState.complete));
 }
 
 fn getDefaultView(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
@@ -7755,7 +8511,7 @@ fn urlAttrGetter(vm: *Vm, this: Value, name: []const u8) Error!Value {
     const raw = p.doc.getAttr(id, name) orelse return jsStr(vm, "");
     var sc = Scratch.init(vm);
     defer sc.deinit();
-    const base = url.parse(sc.a(), p.url, null) catch null;
+    const base = url.parse(sc.a(), p.docUrlOf(p.cur), null) catch null;
     const u = url.parse(sc.a(), raw, if (base) |*b| b else null) catch return jsStr(vm, raw);
     return jsStr(vm, try u.href(sc.a()));
 }
@@ -8134,7 +8890,7 @@ fn getHref(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     // Resolved against the document, as the IDL attribute is.
     var sc = Scratch.init(vm);
     defer sc.deinit();
-    const base = url.parse(sc.a(), p.url, null) catch null;
+    const base = url.parse(sc.a(), p.docUrlOf(p.cur), null) catch null;
     const u = url.parse(sc.a(), raw, if (base) |*b| b else null) catch return jsStr(vm, raw);
     return jsStr(vm, try u.href(sc.a()));
 }
@@ -9228,15 +9984,30 @@ fn locationToString(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
     return jsStr(vm, pageOf(vm).url);
 }
 
-fn locationGetHref(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
-    return jsStr(vm, pageOf(vm).url);
+/// Which document's `location` `this` is.
+fn locDoc(p: *Page, this: Value) u32 {
+    if (this.isObject()) {
+        const o = Vm.asObject(this);
+        if (o == p.location_obj) return 0;
+        for (p.docs.items, 0..) |d, i| if (d.loc.isObject() and Vm.asObject(d.loc) == o) return @intCast(i);
+    }
+    return p.realmDocument();
 }
 
-fn locationSetHref(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+fn locationGetHref(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    return jsStr(vm, p.docUrlOf(locDoc(p, this)));
+}
+
+fn locationSetHref(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     var sc = Scratch.init(vm);
     defer sc.deinit();
-    try p.navigateTo(try strArg(vm, arg(args, 0), sc.a()));
+    const d = locDoc(p, this);
+    const raw = try strArg(vm, arg(args, 0), sc.a());
+    if (d == 0) {
+        try p.navigateTo(raw);
+    } else try p.navigateOther(p.incumbent(), d, raw);
     return Value.undefined_;
 }
 
@@ -9244,26 +10015,39 @@ fn locationAssign(vm: *Vm, this: Value, args: []const Value, nt: Value) Error!Va
     return locationSetHref(vm, this, args, nt);
 }
 
-fn locationReload(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
+fn locationReload(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
+    const d = locDoc(p, this);
+    if (d != 0) {
+        try p.queueFrameNav(d, p.docUrlOf(d));
+        return Value.undefined_;
+    }
     if (p.host.navigate) |f| f(p.host.ctx, p.url);
     return Value.undefined_;
 }
 
-fn locationGetHash(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
+fn locationGetHash(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
-    if (std.mem.indexOfScalar(u8, p.url, '#')) |i| {
-        if (i + 1 < p.url.len) return jsStr(vm, p.url[i..]);
+    const u = p.docUrlOf(locDoc(p, this));
+    if (std.mem.indexOfScalar(u8, u, '#')) |i| {
+        if (i + 1 < u.len) return jsStr(vm, u[i..]);
     }
     return jsStr(vm, "");
 }
 
-fn locationSetHash(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+fn locationSetHash(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     var sc = Scratch.init(vm);
     defer sc.deinit();
     var frag = try strArg(vm, arg(args, 0), sc.a());
     if (frag.len > 0 and frag[0] == '#') frag = frag[1..];
+    const d = locDoc(p, this);
+    if (d != 0) {
+        const cur = p.docUrlOf(d);
+        const base = if (std.mem.indexOfScalar(u8, cur, '#')) |i| cur[0..i] else cur;
+        try p.frameUrlChanged(d, try std.fmt.allocPrint(sc.a(), "{s}#{s}", .{ base, frag }));
+        return Value.undefined_;
+    }
     const base = if (std.mem.indexOfScalar(u8, p.url, '#')) |i| p.url[0..i] else p.url;
     const next = try std.fmt.allocPrint(sc.a(), "{s}#{s}", .{ base, frag });
     if (std.mem.eql(u8, next, p.url)) return Value.undefined_;
@@ -9277,6 +10061,20 @@ fn historyPush(vm: *Vm, args: []const Value, replace: bool) Error!Value {
     const p = pageOf(vm);
     var sc = Scratch.init(vm);
     defer sc.deinit();
+    const d = p.realmDocument();
+    if (d != 0) {
+        // A frame's own history: its URL and state, its length (the
+        // window's joint session history is the host's, of the page).
+        const u = arg(args, 2);
+        if (!u.isNullish()) {
+            const raw = try strArg(vm, u, sc.a());
+            const next = sameOriginUrl(p, raw, sc.a()) orelse return throwDom(vm, .SecurityError, "a history entry must be same-origin");
+            try p.frameUrlChanged(d, next);
+        }
+        p.docs.items[d].hist_state = arg(args, 0);
+        if (!replace) p.docs.items[d].hist_len += 1;
+        return Value.undefined_;
+    }
     var next_url: []const u8 = p.url;
     const u = arg(args, 2);
     if (!u.isNullish()) {
@@ -9296,11 +10094,13 @@ fn historyReplaceState(vm: *Vm, _: Value, args: []const Value, _: Value) Error!V
 }
 
 fn historyBack(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
+    if (pageOf(vm).realmDocument() != 0) return Value.undefined_;
     try pageOf(vm).historyGo(-1);
     return Value.undefined_;
 }
 
 fn historyForward(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
+    if (pageOf(vm).realmDocument() != 0) return Value.undefined_;
     try pageOf(vm).historyGo(1);
     return Value.undefined_;
 }
@@ -9319,12 +10119,14 @@ fn historyGoNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value
 
 fn historyLength(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
+    if (p.realmDocument() != 0) return Value.fromInt(@intCast(p.docs.items[p.realmDocument()].hist_len));
     try p.historySeed();
     return Value.fromInt(@intCast(p.history.items.len));
 }
 
 fn historyState(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
+    if (p.realmDocument() != 0) return p.docs.items[p.realmDocument()].hist_state;
     try p.historySeed();
     return p.history.items[p.history_index].state;
 }
@@ -9366,7 +10168,7 @@ fn hostLoad(vm: *Vm, referrer: ?[]const u8, specifier_in: []const u8) Error!?js.
     // resolves against the document (HTML §8.1.6.5's fallback to the
     // settings object's base URL). Taken as the base, its name made
     // `import('./x.js')` in an inline script a module that never loads.
-    const base = (if (referrer) |r| url.parse(sa, r, null) catch null else null) orelse (url.parse(sa, p.url, null) catch null);
+    const base = (if (referrer) |r| url.parse(sa, r, null) catch null else null) orelse (url.parse(sa, p.docUrlOf(p.realmDocument()), null) catch null);
     const u = url.parse(sa, specifier, if (base) |*b| b else null) catch return null;
     // The canonical name has no fragment: one module per resource.
     const abs = u.serialize(sa, true) catch return null;
@@ -9384,7 +10186,7 @@ fn moduleUrl(p: *Page, referrer: ?[]const u8, specifier_in: []const u8, sa: std.
     const relative = std.mem.startsWith(u8, specifier, "./") or std.mem.startsWith(u8, specifier, "../") or std.mem.startsWith(u8, specifier, "/");
     const absolute = std.mem.indexOf(u8, specifier, "://") != null;
     if (!relative and !absolute) return null;
-    const base = (if (referrer) |r| url.parse(sa, r, null) catch null else null) orelse (url.parse(sa, p.url, null) catch null);
+    const base = (if (referrer) |r| url.parse(sa, r, null) catch null else null) orelse (url.parse(sa, p.docUrlOf(p.realmDocument()), null) catch null);
     const u = url.parse(sa, specifier, if (base) |*b| b else null) catch return null;
     return u.serialize(sa, true) catch null;
 }
@@ -10442,6 +11244,23 @@ fn imageWidth(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
 fn imageHeight(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     return imageSize(vm, this, 1);
 }
+fn canvasSize(vm: *Vm, this: Value, name: []const u8, default: i32) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    const v = p.doc.getAttr(id, name) orelse return Value.fromInt(default);
+    const n = std.fmt.parseInt(i32, std.mem.trim(u8, v, " \t\r\n"), 10) catch return Value.fromInt(default);
+    return Value.fromInt(if (n < 0) default else n);
+}
+fn canvasWidth(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    return canvasSize(vm, this, "width", 300);
+}
+fn canvasHeight(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    return canvasSize(vm, this, "height", 150);
+}
+fn canvasToDataURL(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    _ = try thisElement(vm, this);
+    return jsStr(vm, "data:,");
+}
 fn setWidthAttr(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     return attrSetter(vm, this, "width", try vm.toStringValue(arg(args, 0)));
 }
@@ -11098,7 +11917,7 @@ fn scrollsAxis(p: *Page, id: NodeId, axis: u1) bool {
 const Resolved = struct { url: []const u8, origin: []const u8 };
 
 fn resolveRequest(p: *Page, raw: []const u8, a: std.mem.Allocator) ?Resolved {
-    const base = url.parse(a, p.url, null) catch return null;
+    const base = url.parse(a, p.docUrlOf(p.realmDocument()), null) catch return null;
     const u = url.parse(a, raw, &base) catch return null;
     const o1 = base.origin(a) catch return null;
     const o2 = u.origin(a) catch return null;
@@ -11109,7 +11928,7 @@ fn resolveRequest(p: *Page, raw: []const u8, a: std.mem.Allocator) ?Resolved {
 /// The absolute URL of a request, resolved against the document, when
 /// it is same-origin; null otherwise.
 fn sameOriginUrl(p: *Page, raw: []const u8, a: std.mem.Allocator) ?[]const u8 {
-    const base = url.parse(a, p.url, null) catch return null;
+    const base = url.parse(a, p.docUrlOf(p.realmDocument()), null) catch return null;
     const u = url.parse(a, raw, &base) catch return null;
     const o1 = base.origin(a) catch return null;
     const o2 = u.origin(a) catch return null;
@@ -11153,6 +11972,359 @@ fn doRequest(p: *Page, req: Request, a: std.mem.Allocator, out: *Response) bool 
         return false;
     };
     return f(p.host.ctx, a, req.url, req.post, req.body, req.origin, out);
+}
+
+
+// ------------------------------------------------------------- frames
+
+/// The page's frame slots: 1..14 a frame's document as the host
+/// recorded it; 15 a document with none (opaque: a sandbox, a data: URL,
+/// a refused navigation, a torn-down frame's left-over code).
+const max_frame_slots = 14;
+const no_document_slot: u4 = 15;
+
+/// HTML §7.6.5's sandboxing flags this engine keeps: each refused
+/// unless its `allow-` token is there.
+const Sandbox = struct {
+    on: bool = false,
+    scripts: bool = false,
+    same_origin: bool = false,
+    forms: bool = false,
+    popups: bool = false,
+    top_nav: bool = false,
+};
+
+const PendingLoad = struct { doc: u32, id: NodeId };
+
+/// A window's view of another of another origin (`Page.windowFor`).
+const XoEntry = struct { viewer: u32, target: u32, proxy: Value, pm: Value = Value.undefined_, loc: Value = Value.undefined_ };
+
+/// A window message on its way (`Page.postTo`).
+const Message = struct { id: u32, target: u32, source: u32, data: Value, ports: Value, origin: []u8 };
+
+/// A posted window message's turn (`Page.postTo` queued this native).
+fn deliverQueuedMessage(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id: u32 = @intCast(nativeData(vm).asInt());
+    for (p.messages.items, 0..) |m, i| if (m.id == id) {
+        _ = p.messages.orderedRemove(i);
+        p.deliverMessage(m);
+        break;
+    };
+    return Value.undefined_;
+}
+
+/// A frame's navigation waiting for the loop (`Page.queueFrameNav`).
+const FrameNav = struct { doc: u32, url: []u8 };
+
+/// A URL's origin, serialized ("null" when it has none).
+fn originText(a: std.mem.Allocator, u_text: []const u8) []const u8 {
+    const u = url.parse(a, u_text, null) catch return "null";
+    return u.origin(a) catch "null";
+}
+
+/// The realm a callback was made in (a timer's, a posted task's).
+fn funcRealm(v: Value) ?*js.vm.Realm {
+    if (!v.isObject()) return null;
+    const o = Vm.asObject(v);
+    if (o.class != .function) return null;
+    return Vm.functionData(o).realm;
+}
+
+/// The document of the window `this` is (a frame's getter is called on
+/// its global, by any window that may); null for the global of a frame
+/// torn down (its window is closed: no parent, no frames).
+fn thisWindowDoc(p: *Page, this: Value) ?u32 {
+    if (p.docOfGlobal(this)) |d| return d;
+    if (this.isObject()) return null;
+    return p.realmDocument();
+}
+
+/// `window.closed` (HTML §7.2.2.1): true once the frame was torn down.
+fn windowClosed(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    return Value.fromBool(thisWindowDoc(pageOf(vm), this) == null);
+}
+
+/// `window[k]`: the `k`th of the window's frames.
+fn windowIndexGet(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const k: u32 = @intCast(nativeData(vm).asInt());
+    const d = thisWindowDoc(p, this) orelse return Value.undefined_;
+    const c = p.childFrame(d, k) orelse return Value.undefined_;
+    return p.windowFor(p.incumbent(), c);
+}
+
+/// `window.length`: how many frames the window has.
+fn windowLength(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    return Value.fromInt(@intCast(p.childCount(thisWindowDoc(p, this) orelse return Value.fromInt(0))));
+}
+
+fn windowParentGet(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const d = thisWindowDoc(p, this) orelse return Value.null_;
+    if (d != 0 and p.docs.items[d].gone) return Value.null_;
+    return p.windowFor(p.incumbent(), p.parentDoc(d));
+}
+
+fn windowTopGet(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const d = thisWindowDoc(p, this) orelse return Value.null_;
+    if (d != 0 and p.docs.items[d].gone) return Value.null_;
+    return p.windowFor(p.incumbent(), 0);
+}
+
+/// `window.frameElement` (HTML §7.2.4): the frame's element, or null
+/// when the caller is not of the element's document's origin.
+fn frameElementGet(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const d = thisWindowDoc(p, this) orelse return Value.null_;
+    if (d == 0 or d >= p.docs.items.len or p.docs.items[d].gone) return Value.null_;
+    const o = p.docs.items[d].owner orelse return Value.null_;
+    if (!p.sameOriginDocs(p.incumbent(), o.doc)) return Value.null_;
+    const saved = p.cur;
+    defer p.switchTo(saved);
+    p.switchTo(o.doc);
+    return p.wrapValue(o.id);
+}
+
+/// `window.postMessage(message, targetOrigin | options, transfer)` on a
+/// window of the caller's own origin (the cross-origin one is
+/// `xoPostMessage`).
+fn windowPostMessage(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const target = p.docOfGlobal(this) orelse p.realmDocument();
+    if (args.len == 0) return vm.throwTypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.");
+    return p.postTo(target, p.incumbent(), args);
+}
+
+fn xoPostMessage(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const target: u32 = @intCast(nativeData(vm).asInt());
+    if (args.len == 0) return vm.throwTypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.");
+    return p.postTo(target, p.incumbent(), args);
+}
+
+fn xoDenied(vm: *Vm, p: *Page, target: u32, what: []const u8) Error {
+    var b: [400]u8 = undefined;
+    const msg = std.fmt.bufPrint(&b, "Blocked a frame with origin \"{s}\" from accessing a cross-origin frame ({s} of a window of \"{s}\").", .{ p.originOf(p.realmDocument()), what, p.originOf(target) }) catch "Blocked a frame from accessing a cross-origin frame.";
+    return throwDom(vm, .SecurityError, msg);
+}
+
+/// The cross-origin WindowProxy's [[Get]], [[HasProperty]] and
+/// [[GetOwnProperty]] (HTML §7.2.3.3 CrossOriginGetOwnPropertyHelper and
+/// CrossOriginPropertyFallback), called by the proxy the viewer's realm
+/// made (`__xoMake` in the prelude): `__xoGet(target, key, proxy, mode)`,
+/// mode 0 get, 1 has. The checks are here, not in the proxy: a script
+/// that reached this native directly is held to the same rules, the
+/// viewer being the realm that called it.
+fn xoGet(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const target: u32 = @intFromFloat(std.math.clamp(try vm.toIntegerOrInfinity(arg(args, 0)), 0, 4096));
+    const key = arg(args, 1);
+    const proxy = arg(args, 2);
+    const has = vm.toBoolean(arg(args, 3));
+    const viewer = p.realmDocument();
+    if (target >= p.docs.items.len) return Value.undefined_;
+    const gone = target != 0 and (p.docs.items[target].gone or p.docs.items[target].realm == null);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const name: []const u8 = if (key.isString()) try strArg(vm, key, sc.a()) else "";
+    if (gone) {
+        if (std.mem.eql(u8, name, "closed")) return if (has) Value.true_ else Value.true_;
+        return if (has) Value.false_ else Value.undefined_;
+    }
+    if (p.sameOriginDocs(viewer, target)) {
+        const real = try p.viewOf(target);
+        const k = try vm.toPropertyKey(key);
+        if (has) return Value.fromBool(try vm.hasProperty(Vm.asObject(real), k));
+        return vm.get(Vm.asObject(real), k, real);
+    }
+    if (key.isSymbol()) {
+        // `then`, @@toStringTag, @@hasInstance, @@isConcatSpreadable read
+        // as undefined (CrossOriginPropertyFallback); others are denied.
+        const sym = js.vm.Vm.asSymbol(key);
+        if (sym == vm.symbols.to_string_tag or sym == vm.symbols.has_instance or sym == vm.symbols.is_concat_spreadable) return if (has) Value.false_ else Value.undefined_;
+        return xoDenied(vm, p, target, "a symbol property");
+    }
+    const entry: *XoEntry = blk: {
+        for (p.xo.items) |*e| if (e.viewer == viewer and e.target == target) break :blk e;
+        return xoDenied(vm, p, target, name);
+    };
+    const safe = [_][]const u8{ "window", "self", "frames", "top", "parent", "opener", "closed", "length", "postMessage", "close", "focus", "blur", "location" };
+    for (safe) |s| if (std.mem.eql(u8, s, name)) {
+        if (has) return Value.true_;
+        if (std.mem.eql(u8, name, "window") or std.mem.eql(u8, name, "self") or std.mem.eql(u8, name, "frames")) return proxy;
+        if (std.mem.eql(u8, name, "top")) return p.windowFor(viewer, 0);
+        if (std.mem.eql(u8, name, "parent")) return p.windowFor(viewer, p.parentDoc(target));
+        if (std.mem.eql(u8, name, "opener")) return Value.null_;
+        if (std.mem.eql(u8, name, "closed")) return Value.false_;
+        if (std.mem.eql(u8, name, "length")) return Value.fromInt(@intCast(p.childCount(target)));
+        if (std.mem.eql(u8, name, "postMessage")) {
+            if (!entry.pm.isObject()) entry.pm = (try vm.newNative("postMessage", 1, xoPostMessage, Value.fromInt(@intCast(target)))).asValue();
+            return entry.pm;
+        }
+        if (std.mem.eql(u8, name, "location")) {
+            if (!entry.loc.isObject()) entry.loc = (try xoLocation(vm, target)).asValue();
+            return entry.loc;
+        }
+        return (try vm.newNative(name, 0, noopNative, Value.undefined_)).asValue();
+    };
+    if (name.len > 0 and name.len < 6 and std.ascii.isDigit(name[0])) if (std.fmt.parseInt(u32, name, 10)) |k| {
+        const c = p.childFrame(target, k) orelse return if (has) Value.false_ else Value.undefined_;
+        if (has) return Value.true_;
+        return p.windowFor(viewer, c);
+    } else |_| {};
+    if (std.mem.eql(u8, name, "then")) return if (has) Value.false_ else Value.undefined_;
+    return xoDenied(vm, p, target, name);
+}
+
+/// The cross-origin WindowProxy's [[Set]]: only `location` (a
+/// navigation of the frame); `__xoSet(target, key, value)`.
+fn xoSet(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const target: u32 = @intFromFloat(std.math.clamp(try vm.toIntegerOrInfinity(arg(args, 0)), 0, 4096));
+    const key = arg(args, 1);
+    const viewer = p.realmDocument();
+    if (target >= p.docs.items.len) return Value.false_;
+    if (p.sameOriginDocs(viewer, target) and !(target != 0 and p.docs.items[target].gone)) {
+        const real = try p.viewOf(target);
+        if (!real.isObject()) return Value.false_;
+        return Value.fromBool(try vm.set(Vm.asObject(real), try vm.toPropertyKey(key), arg(args, 2), real));
+    }
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const name: []const u8 = if (key.isString()) try strArg(vm, key, sc.a()) else "";
+    if (std.mem.eql(u8, name, "location")) {
+        try p.navigateOther(viewer, target, try strArg(vm, arg(args, 2), sc.a()));
+        return Value.true_;
+    }
+    return xoDenied(vm, p, target, name);
+}
+
+/// `__xoDeny(target, what)`: a defineProperty, deleteProperty or the
+/// like on a cross-origin window.
+fn xoDeny(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const target: u32 = @intFromFloat(std.math.clamp(try vm.toIntegerOrInfinity(arg(args, 0)), 0, 4096));
+    if (target < p.docs.items.len and p.sameOriginDocs(p.realmDocument(), target)) return Value.true_;
+    return xoDenied(vm, p, target, "defining or deleting a property");
+}
+
+/// The cross-origin window's own keys (HTML §7.2.3.6
+/// CrossOriginOwnPropertyKeys): the safe names and its frames' indices.
+fn xoKeys(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const target: u32 = @intFromFloat(std.math.clamp(try vm.toIntegerOrInfinity(arg(args, 0)), 0, 4096));
+    var list: [32]Value = undefined;
+    var n: usize = 0;
+    if (target < p.docs.items.len) {
+        const c = @min(p.childCount(target), 16);
+        var k: u32 = 0;
+        while (k < c) : (k += 1) {
+            var b: [8]u8 = undefined;
+            list[n] = try vm.str(std.fmt.bufPrint(&b, "{d}", .{k}) catch "0");
+            n += 1;
+        }
+    }
+    for ([_][]const u8{ "window", "self", "location", "close", "closed", "focus", "blur", "frames", "length", "top", "opener", "parent", "postMessage" }) |s| {
+        list[n] = try vm.str(s);
+        n += 1;
+    }
+    return (try vm.arrayFromList(list[0..n])).asValue();
+}
+
+/// A cross-origin window's `location` (HTML §7.10.5's cross-origin
+/// Location: `href` may be set, never read; `replace` may be called).
+fn xoLocation(vm: *Vm, target: u32) Error!*Object {
+    const o = try vm.newObject();
+    const data = Value.fromInt(@intCast(target));
+    const g = try vm.newNative("get href", 0, xoLocGetHref, data);
+    const s = try vm.newNative("set href", 1, xoLocSetHref, data);
+    try vm.defineAccessor(o, .{ .atom = try vm.atom("href") }, g, s, .{ .enumerable = false, .configurable = false });
+    const r = try vm.newNative("replace", 1, xoLocSetHref, data);
+    try vm.defineValue(o, "replace", r.asValue(), .frozen);
+    o.extensible = false;
+    return o;
+}
+
+fn xoLocGetHref(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    return xoDenied(vm, p, @intCast(nativeData(vm).asInt()), "location.href");
+}
+
+fn xoLocSetHref(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    try p.navigateOther(p.realmDocument(), @intCast(nativeData(vm).asInt()), try strArg(vm, arg(args, 0), sc.a()));
+    return Value.undefined_;
+}
+
+/// `document.referrer` (HTML §3.1.3): the frame's, as its navigation
+/// set it by the referrer policy; the page's own as the host said.
+fn getReferrer(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    _ = try thisNode(vm, this);
+    return jsStr(vm, if (p.cur == 0) p.referrer else p.docs.items[p.cur].referrer);
+}
+
+/// `document.domain` (HTML §7.1.2): the origin's host, or "" for an
+/// opaque one. Setting it changes nothing here: documents are
+/// origin-keyed, as Chrome has made them by default (2023); a value that
+/// is not the host or a registrable suffix of it is a SecurityError.
+fn getDomain(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    _ = try thisNode(vm, this);
+    const o = p.originOf(p.cur);
+    const sep = std.mem.indexOf(u8, o, "://") orelse return jsStr(vm, "");
+    var host = o[sep + 3 ..];
+    if (host.len > 0 and host[0] == '[') {
+        if (std.mem.indexOfScalar(u8, host, ']')) |i| host = host[0 .. i + 1];
+    } else if (std.mem.lastIndexOfScalar(u8, host, ':')) |i| host = host[0..i];
+    return jsStr(vm, host);
+}
+
+fn setDomain(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    _ = try thisNode(vm, this);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const want = try strArg(vm, arg(args, 0), sc.a());
+    const cur_v = try getDomain(vm, this, &.{}, Value.undefined_);
+    const cur = try strArg(vm, cur_v, sc.a());
+    const ok = cur.len > 0 and (std.ascii.eqlIgnoreCase(want, cur) or (cur.len > want.len + 1 and std.ascii.endsWithIgnoreCase(cur, want) and cur[cur.len - want.len - 1] == '.' and std.mem.indexOfScalar(u8, want, '.') != null));
+    if (!ok) return throwDom(vm, .SecurityError, "document.domain: not the document's host or a suffix of it");
+    return Value.undefined_;
+}
+
+/// A DOMStringList's `item(i)` over an array.
+fn stringListItem(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    if (!this.isObject()) return Value.null_;
+    const i = try vm.toIntegerOrInfinity(arg(args, 0));
+    if (i < 0 or i > 1e6) return Value.null_;
+    const v = try vm.get(Vm.asObject(this), .{ .index = @intFromFloat(i) }, this);
+    return if (v.isUndefined()) Value.null_ else v;
+}
+
+fn stringListContains(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    if (!this.isObject()) return Value.false_;
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const want = try strArg(vm, arg(args, 0), sc.a());
+    const n = Vm.arrayLength(Vm.asObject(this));
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        const v = try vm.get(Vm.asObject(this), .{ .index = i }, this);
+        if (v.isString() and std.mem.eql(u8, try strArg(vm, v, sc.a()), want)) return Value.true_;
+    }
+    return Value.false_;
+}
+
+/// Assigning `window.length` replaces it (a [Replaceable] attribute): a
+/// script's own global `length` keeps its value.
+fn windowLengthSet(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    if (this.isObject()) try vm.defineValue(Vm.asObject(this), "length", arg(args, 0), .default);
+    return Value.undefined_;
 }
 
 /// A native that closes over a string: `text()` and `json()` on a
@@ -11342,7 +12514,7 @@ fn sheetHref(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const raw = p.doc.getAttr(id, "href") orelse return Value.null_;
     var sc = Scratch.init(vm);
     defer sc.deinit();
-    const base = url.parse(sc.a(), p.url, null) catch null;
+    const base = url.parse(sc.a(), p.docUrlOf(p.cur), null) catch null;
     const u = url.parse(sc.a(), raw, if (base) |*b| b else null) catch return jsStr(vm, raw);
     return jsStr(vm, try u.href(sc.a()));
 }
@@ -11576,7 +12748,7 @@ fn urlParseNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value 
     // The base: the one given, else the document's (a relative `new
     // URL('x')` throws in browsers; here it resolves, which serves pages
     // better than an error would).
-    const base_text = if (base_v.isUndefined()) p.url else try strArg(vm, base_v, a);
+    const base_text = if (base_v.isUndefined()) p.docUrlOf(p.realmDocument()) else try strArg(vm, base_v, a);
     var base = url.parse(a, base_text, null) catch return Value.null_;
     const u = url.parse(a, input, &base) catch return Value.null_;
     const o = try vm.newObject();
@@ -12013,7 +13185,9 @@ const node_filter_consts = [_]struct { name: []const u8, value: f64 }{
 /// A DOMException instance: name, message and the legacy code, own.
 fn domException(vm: *Vm, name: []const u8, msg: []const u8) Error!Value {
     const p = pageOf(vm);
-    const proto = if (p.dom_exception_proto.isObject()) p.dom_exception_proto else vm.intrinsics.error_prototype.asValue();
+    const here = p.realmDocument();
+    const own = if (here != 0 and here < p.docs.items.len) p.docs.items[here].dom_exc else p.dom_exception_proto;
+    const proto = if (own.isObject()) own else if (p.dom_exception_proto.isObject()) p.dom_exception_proto else vm.intrinsics.error_prototype.asValue();
     const o = try vm.objects.create(proto, .error_, 0);
     try vm.defineValue(o, "name", try vm.str(name), .hidden);
     try vm.defineValue(o, "message", try vm.str(msg), .hidden);
@@ -13412,6 +14586,12 @@ const TestHost = struct {
     aborted: std.ArrayList(u8) = .empty,
     notes: std.ArrayList(u8) = .empty,
     mpage: ?*Page = null,
+    /// Frames: what was navigated (`frameLoad`), and the markup another
+    /// origin's frame document has.
+    frames_asked: std.ArrayList(u8) = .empty,
+    frame_doc: ?[]const u8 = null,
+    /// The frame slot each storage operation was asked for.
+    storage_docs: std.ArrayList(u8) = .empty,
     fn start(ctx: *anyopaque, abs_url: []const u8, post: bool, body_text: []const u8, _: []const u8, headers: []const u8, keepalive: bool, detached: bool, _: Creds) ?u32 {
         const h: *TestHost = @ptrCast(@alignCast(ctx));
         const line = std.fmt.allocPrint(h.a, "{d}:{s} {s} {s}{s}{s}{s}{s};", .{ h.n_started, if (post) "POST" else "GET", abs_url, body_text, if (keepalive) " keepalive" else "", if (detached) " beacon" else "", if (headers.len > 0) " | " else "", headers }) catch return null;
@@ -13530,6 +14710,26 @@ const TestHost = struct {
         if (std.mem.endsWith(u8, abs_url, "/frame.html")) return "<html><body><p id='fp'>in the frame</p><script>parent.got = (typeof top.marker) + ':' + (Array === parent.Array ? 'same' : 'own') + ':' + (frameElement.tagName) + ':' + document.getElementById('fp').textContent; parent.count = (parent.count || 0) + 1; window.fromFrame = 7;</script></body></html>";
         return null;
     }
+    /// A frame's navigation, as a page host answers it: documents of
+    /// two origins (`other.test` is cross-origin to the page's
+    /// `example.test`), one that forbids framing, and the rest as
+    /// `fetch` has them. What was asked is kept in `frames_asked`.
+    fn frameLoad(ctx: *anyopaque, a: std.mem.Allocator, abs_url: []const u8, parent: u4, slot: u4, policy: u3, out: *Response) bool {
+        const h: *TestHost = @ptrCast(@alignCast(ctx));
+        const line = std.fmt.allocPrint(h.a, "{s} from {d} as {d} policy {d};", .{ abs_url, parent, slot, policy }) catch return false;
+        defer h.a.free(line);
+        h.frames_asked.appendSlice(h.a, line) catch {};
+        if (std.mem.indexOf(u8, abs_url, "/deny") != null) {
+            out.refused = "framing";
+            return false;
+        }
+        const body: []const u8 = if (h.frame_doc) |d| (if (std.mem.indexOf(u8, abs_url, "other.test") != null) d else null) orelse "" else "";
+        out.body = if (body.len > 0) body else (fetch(ctx, abs_url) orelse "");
+        out.url = a.dupe(u8, abs_url) catch return false;
+        out.status = 200;
+        out.content_type = "text/html";
+        return true;
+    }
     fn navigate(ctx: *anyopaque, abs_url: []const u8) void {
         const h: *TestHost = @ptrCast(@alignCast(ctx));
         h.navigated.appendSlice(h.a, abs_url) catch {};
@@ -13560,6 +14760,7 @@ const TestHost = struct {
     fn storage(ctx: *anyopaque, op: StorageOp, session: bool, key: []const u8, value: []const u8, buf: []u8) StorageResult {
         const h: *TestHost = @ptrCast(@alignCast(ctx));
         const store = if (session) &h.session_store else &h.store;
+        if (h.page) |pg| h.storage_docs.append(h.a, "0123456789abcdef"[pg.requestDoc()]) catch {};
         switch (op) {
             .cookie_enabled => return .{ .count = 1 },
             .cookie_get => {
@@ -13731,7 +14932,7 @@ const TestPage = struct {
         tp.host.doc = tp.doc;
         tp.host.ua = &tp.ua;
         tp.host.page = &tp.page;
-        try tp.page.init(tp.vm, tp.doc, ta, .{ .ctx = tp.host, .log = TestHost.log, .rect = TestHost.rect, .computed = TestHost.computed, .computed_pseudo = TestHost.computedPseudo, .scroll = TestHost.scroll, .request = TestHost.request, .fetch = TestHost.fetch, .navigate = TestHost.navigate, .changed = TestHost.changed, .submit = TestHost.submit, .activate = TestHost.activate, .storage = TestHost.storage, .ua_sheet = &tp.ua });
+        try tp.page.init(tp.vm, tp.doc, ta, .{ .ctx = tp.host, .log = TestHost.log, .rect = TestHost.rect, .computed = TestHost.computed, .computed_pseudo = TestHost.computedPseudo, .scroll = TestHost.scroll, .request = TestHost.request, .fetch = TestHost.fetch, .frame_load = TestHost.frameLoad, .navigate = TestHost.navigate, .changed = TestHost.changed, .submit = TestHost.submit, .activate = TestHost.activate, .storage = TestHost.storage, .ua_sheet = &tp.ua });
         try tp.page.setUrl("http://example.test:8080/dir/page.html?q=1#top");
         tp.page.log_caught = false;
         return tp;
@@ -13762,6 +14963,8 @@ const TestPage = struct {
         tp.host.started.deinit(ta);
         tp.host.aborted.deinit(ta);
         tp.host.notes.deinit(ta);
+        tp.host.frames_asked.deinit(ta);
+        tp.host.storage_docs.deinit(ta);
         ta.destroy(tp.host);
         tp.arena.deinit();
         ta.destroy(tp);
@@ -15734,6 +16937,223 @@ test "script: a read of null says where the null came from" {
     };
     // A page's own string is measured, never quoted.
     try std.testing.expect(std.mem.indexOf(u8, out, "private-token") == null);
+}
+
+test "script: a cross-origin frame has its own document and origin, and only the safe window members" {
+    // The third-party widget's shape (2026-12-19): the page makes an
+    // invisible frame of another origin with a query; the frame's script
+    // reads its own location, referrer and name, resolves URLs against
+    // its own base, is held off the parent, and talks to it by messages.
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  var got = [];
+        \\  window.addEventListener('message', function (e) { got.push(JSON.stringify(e.data) + '|' + e.origin + '|' + (e.source === f.contentWindow)); });
+        \\  var f = document.createElement('iframe');
+        \\  f.setAttribute('name', 'widget');
+        \\  f.src = 'http://other.test:9090/w/anchor.html?k=1#frag';
+        \\  f.style.display = 'none';
+        \\  document.body.appendChild(f);
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.host.page = &tp.page;
+    tp.host.frame_doc =
+        \\<html><body><script id="s">
+        \\  var r = [location.href, location.origin, location.search, location.hash, document.URL, document.referrer, location.ancestorOrigins.length, location.ancestorOrigins[0], location.ancestorOrigins.contains('http://example.test:8080'), window.name, self === top, parent === top, document.currentScript && document.currentScript.id, document.scripts.length, document.readyState];
+        \\  var a = document.createElement('a'); a.href = 'api2/log'; r.push(a.href);
+        \\  var x = new XMLHttpRequest(); x.open('GET', 'api2/jserrorlogging', false); x.send(); r.push(x.responseURL);
+        \\  try { parent.document; r.push('read parent.document'); } catch (e) { r.push(e.name); }
+        \\  try { r.push(String(frameElement)); } catch (e) { r.push('fe:' + e.name); }
+        \\  try { parent.location.href; r.push('read parent href'); } catch (e) { r.push('href:' + e.name); }
+        \\  r.push(typeof parent.postMessage, parent.length, parent.frames === parent, parent.self === parent, parent.closed);
+        \\  window.addEventListener('message', function (e) {
+        \\    parent.postMessage({ echo: e.data, origin: e.origin, srcIsParent: e.source === parent, ports: e.ports.length }, 'http://example.test:8080');
+        \\    if (e.ports[0]) e.ports[0].postMessage('via port');
+        \\  });
+        \\  parent.postMessage('wrong origin', 'http://nope.test');
+        \\  parent.postMessage({ ready: r }, 'http://example.test:8080');
+        \\  localStorage.setItem('k', 'v');
+        \\</script></body></html>
+    ;
+    tp.page.runScripts();
+    var t: f64 = 0;
+    while (t < 200) : (t += 10) _ = tp.page.runDue(t);
+    try tp.evalOk(
+        \\var cw = f.contentWindow, o = [];
+        \\o.push(f.contentDocument === null, cw === frames[0], window.length, cw.parent === window, cw.top === window, cw.closed, typeof cw.postMessage, cw.self === cw, cw.window === cw);
+        \\try { cw.document; o.push('read'); } catch (e) { o.push(e.name); }
+        \\try { 'document' in cw; o.push('in'); } catch (e) { o.push(e.name); }
+        \\try { cw.location.href; o.push('href read'); } catch (e) { o.push(e.name); }
+        \\try { cw.foo = 1; o.push('set'); } catch (e) { o.push(e.name); }
+        \\o.push(Object.getPrototypeOf(cw) === null, cw.then === undefined);
+        \\console.log('parent:', o.join(','));
+        \\console.log('got:', got.join(' ; '));
+        \\var mc = new MessageChannel();
+        \\mc.port1.onmessage = function (e) { console.log('port:', e.data); };
+        \\cw.postMessage({ hello: 1 }, 'http://other.test:9090', [mc.port2]);
+        \\cw.postMessage('dropped', 'http://example.test:8080');
+    );
+    t = 200;
+    while (t < 400) : (t += 10) _ = tp.page.runDue(t);
+    try tp.evalOk("console.log('got2:', got.slice(1).join(' ; '))");
+    const out = tp.host.lines.items;
+    const want = [_][]const u8{
+        "got: {\"ready\":[\"http://other.test:9090/w/anchor.html?k=1#frag\",\"http://other.test:9090\",\"?k=1\",\"#frag\",\"http://other.test:9090/w/anchor.html?k=1#frag\",\"http://example.test:8080/\",1,\"http://example.test:8080\",true,\"widget\",false,true,\"s\",1,\"loading\",\"http://other.test:9090/w/api2/log\",\"http://other.test:9090/w/api2/jserrorlogging\",\"SecurityError\",\"null\",\"href:SecurityError\",\"function\",1,true,true,false]}|http://other.test:9090|true",
+        "parent: true,true,1,true,true,false,function,true,true,SecurityError,SecurityError,SecurityError,SecurityError,true,true",
+        "got2: {\"echo\":{\"hello\":1},\"origin\":\"http://example.test:8080\",\"srcIsParent\":true,\"ports\":1}|http://other.test:9090|true",
+        "port: via port",
+    };
+    for (want) |w| if (std.mem.indexOf(u8, out, w) == null) {
+        std.debug.print("missing {s} in:\n{s}\n", .{ w, out });
+        return error.TestUnexpectedResult;
+    };
+    // The message to the wrong origin and the one the frame was not of
+    // were dropped: one 'ready', one echo.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "wrong origin") + 1);
+    try std.testing.expect(std.mem.indexOf(u8, out, "dropped") == null);
+    // The host was asked for slot 1 from the page's document, by the
+    // default policy; the frame's storage was asked as slot 1.
+    try std.testing.expect(std.mem.indexOf(u8, tp.host.frames_asked.items, "http://other.test:9090/w/anchor.html?k=1#frag from 0 as 1 policy 0;") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, tp.host.storage_docs.items, '1') != null);
+}
+
+test "script: a frame that forbids framing, a sandboxed one, srcdoc and about:blank" {
+    const tp = try TestPage.open(
+        \\<body>
+        \\<iframe id="deny" src="http://other.test:9090/deny"></iframe>
+        \\<iframe id="sb" sandbox srcdoc="<script>parent.ran = 1</script><p>x</p>"></iframe>
+        \\<iframe id="sbs" sandbox="allow-scripts" srcdoc="<script>try { parent.document; parent.leak = 1 } catch (e) { top.postMessage(e.name + ':' + location.origin + ':' + origin, '*') }</script>"></iframe>
+        \\<iframe id="sd" srcdoc="<p id=q>hi</p><script>parent.sd = document.getElementById('q').textContent + ':' + location.href + ':' + (parent.document.title)</script>"></iframe>
+        \\<iframe id="blank"></iframe>
+        \\<script>
+        \\  var loads = [], msgs = [];
+        \\  window.onmessage = function (e) { msgs.push(e.data + '|' + e.origin); };
+        \\  ['deny', 'sb', 'sbs', 'sd', 'blank'].forEach(function (id) { document.getElementById(id).addEventListener('load', function () { loads.push(id); }); });
+        \\  document.title = 'T';
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    var t: f64 = 0;
+    while (t < 200) : (t += 10) _ = tp.page.runDue(t);
+    try tp.evalOk(
+        \\var b = document.getElementById('blank');
+        \\console.log('r:', loads.sort().join(','), typeof ran, typeof leak, sd, msgs.join(';'), b.contentDocument.body !== null, b.contentWindow.location.href, b.contentDocument.URL, document.getElementById('deny').contentDocument === null, document.getElementById('deny').contentWindow.location !== undefined);
+    );
+    const out = tp.host.lines.items;
+    const w = "r: blank,deny,sb,sbs,sd undefined undefined hi:about:srcdoc:T SecurityError:null:null|null true about:blank about:blank true true";
+    if (std.mem.indexOf(u8, out, w) == null) {
+        std.debug.print("missing {s} in:\n{s}\n", .{ w, out });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "script: a frame removed tears its realm down, and frames made and removed in a loop return the heap" {
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  var n = 0;
+        \\  function once() {
+        \\    var f = document.createElement('iframe');
+        \\    f.src = 'http://other.test:9090/w/anchor.html?n=' + (n++);
+        \\    document.body.appendChild(f);
+        \\    return f;
+        \\  }
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.host.frame_doc = "<html><body><script>var big = []; for (var i = 0; i < 2000; i++) big.push({ i: i, s: 'x' + i }); setInterval(function () { parent.postMessage('tick', '*'); }, 5);</script></body></html>";
+    tp.page.runScripts();
+    var t: f64 = 0;
+    var live: [3]usize = undefined;
+    for (0..30) |round| {
+        try tp.evalOk("var fr = once();");
+        var k: usize = 0;
+        while (k < 4) : (k += 1) {
+            t += 10;
+            _ = tp.page.runDue(t);
+        }
+        try tp.evalOk("fr.remove(); fr = null;");
+        t += 10;
+        _ = tp.page.runDue(t);
+        tp.vm.heap.collect();
+        tp.vm.heap.collect();
+        if (round == 9) live[0] = tp.vm.heap.live_bytes;
+        if (round == 19) live[1] = tp.vm.heap.live_bytes;
+        if (round == 29) live[2] = tp.vm.heap.live_bytes;
+    }
+    // Every frame's realm went: the realms are the page's alone, no
+    // timer of a frame is left, and the heap is level across the rounds.
+    try std.testing.expectEqual(@as(usize, 1), tp.vm.realms.items.len);
+    try std.testing.expectEqual(@as(usize, 0), tp.page.timers.items.len);
+    try std.testing.expectEqual(@as(u32, 30), tp.page.frames_torn);
+    try std.testing.expect(live[2] <= live[0] + (64 << 10));
+    try std.testing.expect(live[1] <= live[0] + (64 << 10));
+}
+
+test "script: what a widget's frame reads at its start has the shapes browsers give" {
+    // The values a third-party widget reads first (boot/web/widget.html
+    // checks the same on the target): each of the type and shape a
+    // browser gives, never null or undefined where a browser has a
+    // string, an array or an object.
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  var f = document.createElement('iframe');
+        \\  f.setAttribute('name', 'w-frame');
+        \\  f.src = 'http://other.test:9090/w/widget.html?k=abc#frag';
+        \\  document.body.appendChild(f);
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.host.frame_doc =
+        \\<html><body><script id="w">
+        \\  var fails = [];
+        \\  var t = function (name, f) { try { if (!f()) fails.push(name); } catch (e) { fails.push(name + ' threw ' + e.message); } };
+        \\  var str = function (v) { return typeof v === 'string'; };
+        \\  var num = function (v) { return typeof v === 'number' && isFinite(v); };
+        \\  var fn = function (v) { return typeof v === 'function'; };
+        \\  t('location.hash', function () { return location.hash === '#frag'; });
+        \\  t('ancestorOrigins', function () { return location.ancestorOrigins.length === 1 && location.ancestorOrigins.item(0) === 'http://example.test:8080'; });
+        \\  t('referrer', function () { return document.referrer === 'http://example.test:8080/'; });
+        \\  t('domain', function () { return document.domain === 'other.test'; });
+        \\  t('currentScript', function () { return document.currentScript.id === 'w'; });
+        \\  t('scripts', function () { return document.scripts.length === 1; });
+        \\  t('cookie', function () { return str(document.cookie); });
+        \\  t('name', function () { return window.name === 'w-frame'; });
+        \\  t('ua', function () { return /^Mozilla\/5\.0 \([^)]+\) /.test(navigator.userAgent) && navigator.userAgent.match(/\(([^)]*)\)/) !== null; });
+        \\  t('languages', function () { return Array.isArray(navigator.languages) && str(navigator.languages[0]); });
+        \\  t('platform', function () { return str(navigator.platform); });
+        \\  t('hardwareConcurrency', function () { return num(navigator.hardwareConcurrency); });
+        \\  t('deviceMemory', function () { return num(navigator.deviceMemory); });
+        \\  t('plugins', function () { return num(navigator.plugins.length) && fn(navigator.plugins.item); });
+        \\  t('mimeTypes', function () { return num(navigator.mimeTypes.length); });
+        \\  t('webdriver', function () { return navigator.webdriver === false; });
+        \\  t('screen', function () { return num(screen.width) && num(screen.height) && num(screen.availWidth) && num(screen.colorDepth); });
+        \\  t('window sizes', function () { return num(innerWidth) && num(innerHeight) && num(outerWidth) && num(outerHeight) && num(devicePixelRatio); });
+        \\  t('performance', function () { return num(performance.now()) && num(performance.timing.navigationStart) && num(performance.timeOrigin) && Array.isArray(performance.getEntriesByType('navigation')) && Array.isArray(performance.getEntries()); });
+        \\  t('timeZone', function () { return str(Intl.DateTimeFormat().resolvedOptions().timeZone); });
+        \\  t('stack', function () { var s = new Error('x').stack; return str(s) && /\n    at /.test(s); });
+        \\  t('native toString', function () { return /^function \w*\(\) \{\s*\[native code\]\s*\}$/.test(Function.prototype.toString.call(Math.max)) && /\[native code\]/.test(String(document.createElement)); });
+        \\  t('canvas', function () { var c = document.createElement('canvas'); return c.getContext('2d') === null && /^data:[^,]*,/.test(c.toDataURL()) && c.width === 300 && c instanceof HTMLCanvasElement; });
+        \\  t('crypto', function () { return crypto.getRandomValues(new Uint8Array(8)).length === 8; });
+        \\  t('TextEncoder', function () { return new TextEncoder().encode('ab').length === 2; });
+        \\  t('base64', function () { return atob(btoa('moss')) === 'moss'; });
+        \\  t('raf', function () { return fn(requestAnimationFrame); });
+        \\  t('MutationObserver', function () { return fn(new MutationObserver(function () {}).observe); });
+        \\  t('history', function () { return num(history.length) && history.state === null; });
+        \\  t('origin', function () { return origin === 'http://other.test:9090' && isSecureContext === false; });
+        \\  parent.postMessage('fails: ' + (fails.join(' | ') || 'none'), '*');
+        \\</script></body></html>
+    ;
+    tp.page.log_caught = true;
+    try tp.evalOk("window.onmessage = function (e) { console.log(e.data); };");
+    tp.page.runScripts();
+    var t: f64 = 0;
+    while (t < 100) : (t += 10) _ = tp.page.runDue(t);
+    const out = tp.host.lines.items;
+    if (std.mem.indexOf(u8, out, "log:fails: none") == null) {
+        std.debug.print("{s}\n", .{out});
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "script: the APIs a feed's partial loader uses on a reply, each as a browser answers" {

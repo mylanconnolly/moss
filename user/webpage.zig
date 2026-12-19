@@ -556,7 +556,20 @@ var worst_forced_us: u64 = 0;
 var worst_forced_buf: [360]u8 = undefined;
 var worst_forced_len: usize = 0;
 
+/// What the next request is for (`Sec-Fetch-Dest`), set around a fetch.
+var next_dest: wire.Dest = .empty;
+
+/// Which of the page's documents a request is for, as the engine says
+/// (the realm a script runs in: a frame's, or the page's), and what for:
+/// the `off` word's high half (`wire.Req`). The host answers for that
+/// document only as it recorded it.
+fn reqNow() wire.Req {
+    return .{ .doc = if (scripts_up) scripts.requestDoc() else 0, .dest = next_dest };
+}
+
 fn scriptFetch(_: *anyopaque, abs_url: []const u8) ?[]const u8 {
+    next_dest = .script;
+    defer next_dest = .empty;
     const body = fetchResource(abs_url, 4 << 20);
     // One line per script, with the arena's fill: the BBC's page filled
     // its 40 MB document arena with 2 MB of document on the device
@@ -714,10 +727,13 @@ fn netNews(mask: u64) void {
 fn prefetch(url_text: []const u8, prio: web.netqueue.Priority, image: bool) void {
     if (!std.ascii.startsWithIgnoreCase(url_text, "http:") and !std.ascii.startsWithIgnoreCase(url_text, "https:")) return;
     if (net_page.findWhole(url_text) != null) return;
+    net_page.next_req = reqNow();
     _ = net_page.start(url_text, false, "", "", "", .whole, prio, 4 << 20, image, 0);
 }
 
 fn scriptPrefetch(_: *anyopaque, abs_url: []const u8, prio: u3) void {
+    next_dest = .script;
+    defer next_dest = .empty;
     prefetch(abs_url, std.enums.fromInt(web.netqueue.Priority, prio) orelse .rest, false);
 }
 
@@ -730,6 +746,7 @@ fn scriptReady(_: *anyopaque, abs_url: []const u8) bool {
 
 fn scriptStart(_: *anyopaque, url_text: []const u8, post: bool, body: []const u8, origin: []const u8, headers: []const u8, keepalive: bool, detached: bool, creds: script.Creds) ?u32 {
     costs.requests += 1;
+    net_page.next_req = reqNow();
     const h = net_page.start(url_text, post, body, origin, headers, if (detached) .detached else .stream, if (detached) .rest else .fetch, 0, false, @intFromEnum(creds)) orelse return null;
     if (net_page.get(h)) |r| r.keepalive = keepalive;
     return h;
@@ -800,6 +817,61 @@ fn scriptRequest(_: *anyopaque, a: std.mem.Allocator, url_text: []const u8, post
             },
         }
     }
+}
+
+/// A frame's navigation (`Host.frame_load`): slot `slot`'s document,
+/// from document `parent`, opened as a frame navigation and read whole
+/// (a document's cap). The host records what it admitted; a refusal
+/// says why (`framing`: the document forbids being framed here).
+fn scriptFrameLoad(_: *anyopaque, a: std.mem.Allocator, url_text: []const u8, parent: u4, slot: u4, policy: u3, out: *script.Response) bool {
+    const t = usys.cycles();
+    costs.requests += 1;
+    defer costs.request_us += usSince(t);
+    const t_ms = usys.nowMs();
+    switch (openUrlReq(url_text, false, "", "", 0, .{ .doc = parent, .target = slot, .policy = policy, .frame_nav = true })) {
+        .ok => |st| out.status = @intCast(@min(st, 999)),
+        .refused => |code| {
+            out.refused = @tagName(code);
+            var line: [400]u8 = undefined;
+            _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: frame {d}: {s} refused: {s} in {d} ms", .{ slot, pagenet.urlNoQuery(url_text), out.refused, usys.nowMs() -| t_ms }) catch "webpage: frame refused");
+            return false;
+        },
+    }
+    out.url = a.dupe(u8, res_url[0..res_url_len]) catch return false;
+    out.content_type = a.dupe(u8, res_type[0..res_type_len]) catch return false;
+    var bytes: std.ArrayList(u8) = .empty;
+    while (true) {
+        const chunk = switch (call(.{ .read = .{ .max = data_len } })) {
+            .chunk => |c| c,
+            else => {
+                out.refused = "protocol";
+                return false;
+            },
+        };
+        const n = @min(chunk.len, data_len);
+        if (bytes.items.len + n > (8 << 20)) {
+            _ = call(.cancel);
+            out.refused = "too_large";
+            return false;
+        }
+        bytes.appendSlice(a, data[0..n]) catch {
+            _ = call(.cancel);
+            out.refused = "memory";
+            return false;
+        };
+        switch (std.enums.fromInt(wire.ChunkEnd, chunk.done) orelse .failed) {
+            .more => {},
+            .done => break,
+            .failed => {
+                out.refused = "the body was cut short";
+                return false;
+            },
+        }
+    }
+    out.body = bytes.items;
+    var line: [400]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: frame {d}: {s} \u{2192} {d} {s} {d} KB in {d} ms", .{ slot, pagenet.urlNoQuery(out.url), out.status, mimeOf(out.content_type), (out.body.len + 1023) / 1024, usys.nowMs() -| t_ms }) catch "webpage: frame loaded");
+    return true;
 }
 
 /// The fetch line for a script's request made whole (a host that serves
@@ -930,7 +1002,7 @@ fn scriptStorage(_: *anyopaque, op: script.StorageOp, session: bool, k: []const 
         .cookie_set => .cookie_set,
         .cookie_enabled => .cookie_enabled,
     };
-    const flag: u64 = if (session) wire.storage_session else 0;
+    const flag: u64 = (if (session) wire.storage_session else 0) | (@as(u64, reqNow().doc) << wire.storage_frame_shift);
     if (k.len > data_len) return .quota;
     var key_len: u64 = k.len;
     var val: []const u8 = v;
@@ -1047,7 +1119,7 @@ fn runScripts(doc: *dom.Document) void {
     // The bindings cascade a frame's document themselves (the page lays
     // out only its own): they need the user-agent sheet, parsed once.
     _ = uaSheet(env());
-    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .element_scroll_x = scriptElementScrollX, .scroll_size = scriptScrollSize, .boxes = scriptBoxes, .request = scriptRequest, .start = scriptStart, .abort = scriptAbort, .wait = scriptWait, .note = scriptNote, .prefetch = scriptPrefetch, .ready = scriptReady, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .focused = scriptFocused, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock }) catch {
+    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .element_scroll_x = scriptElementScrollX, .scroll_size = scriptScrollSize, .boxes = scriptBoxes, .request = scriptRequest, .frame_load = scriptFrameLoad, .start = scriptStart, .abort = scriptAbort, .wait = scriptWait, .note = scriptNote, .prefetch = scriptPrefetch, .ready = scriptReady, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .focused = scriptFocused, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock }) catch {
         _ = usys.warn(glog, "webpage: the bindings did not fit");
         return;
     };
@@ -1946,12 +2018,16 @@ fn openUrlFrom(url_text: []const u8, post: bool, body: []const u8, origin: []con
 }
 
 fn openUrlFlags(url_text: []const u8, post: bool, body: []const u8, origin: []const u8, extra: u64) Opened {
+    return openUrlReq(url_text, post, body, origin, extra, reqNow());
+}
+
+fn openUrlReq(url_text: []const u8, post: bool, body: []const u8, origin: []const u8, extra: u64, req: wire.Req) Opened {
     if (url_text.len + body.len + origin.len > data_len or body.len > 0xffffff or origin.len > 0xffff) return .{ .refused = .bad_url };
     @memcpy(data[0..url_text.len], url_text);
     @memcpy(data[url_text.len .. url_text.len + body.len], body);
     @memcpy(data[url_text.len + body.len .. url_text.len + body.len + origin.len], origin);
     const flags: u64 = (if (post) @as(u64, 1) else 0) | extra | (@as(u64, body.len) << 8) | (@as(u64, origin.len) << 32);
-    const opened = switch (call(.{ .open = .{ .off = 0, .len = url_text.len, .flags = flags } })) {
+    const opened = switch (call(.{ .open = .{ .off = req.put(0), .len = url_text.len, .flags = flags } })) {
         .opened => |o| o,
         .refused => |r| return .{ .refused = std.enums.fromInt(wire.RefuseCode, r.code) orelse .protocol },
         else => return .{ .refused = .protocol },
@@ -2527,7 +2603,10 @@ fn sheetFetch(_: *anyopaque, href: []const u8, base_text: ?[]const u8) ?web.styl
     for (sheet_cache[0..n_sheet_cache]) |c| if (std.mem.eql(u8, c.url, url_found)) return .{ .text = c.text, .url = c.url };
     if (n_sheet_cache == max_sheets) return null;
     const url_text = a.dupe(u8, url_found) catch return null;
-    const bytes = fetchResourceInto(a, url_text, max_sheet_bytes) orelse {
+    next_dest = .style;
+    const fetched = fetchResourceInto(a, url_text, max_sheet_bytes);
+    next_dest = .empty;
+    const bytes = fetched orelse {
         logLine("webpage: sheet not loaded: ", url_text);
         return null;
     };

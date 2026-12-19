@@ -87,6 +87,9 @@ inline fn callNative(vm: *Vm, o: *Object, fd: *FunctionData, n: vmod.NativeFn, t
     // A native runs in its realm too (what it makes gets that realm's
     // prototypes).
     const caller_realm = vm.realm;
+    const saved_caller = vm.native_caller;
+    vm.native_caller = caller_realm;
+    defer vm.native_caller = saved_caller;
     if (fd.realm) |r| vm.switchRealm(r);
     defer vm.switchRealm(caller_realm);
     const rbase = vm.reaction_count;

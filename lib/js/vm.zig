@@ -238,6 +238,12 @@ pub const Realm = struct {
     global_lex_epoch: usize = 1,
     /// The embedder's handle (a page's document index).
     tag: usize = 0,
+    /// Let go by the embedder (`Vm.dropRealm`: a frame's document torn
+    /// down): no longer a root. Its record lives while a function of
+    /// it does (`seen` in a collection), and goes at the first idle
+    /// collection that finds none.
+    dead: bool = false,
+    seen: bool = false,
 };
 
 pub const ErrorKind = enum { Error, TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError, AggregateError };
@@ -357,6 +363,9 @@ pub const Vm = struct {
     /// The native function object being called (so a native reads the
     /// data it closed over).
     current_native: ?*Object = null,
+    /// The realm a native was called from (HTML's incumbent realm, for
+    /// `postMessage`'s source): set around each native call.
+    native_caller: ?*Realm = null,
     /// The latest nullish results (`NullOrigin`), and the one matched to
     /// the base of the error being thrown now (cleared by the embedder's
     /// `on_throw`, or by the next match).
@@ -574,12 +583,35 @@ pub const Vm = struct {
         }
     }
 
+    /// A dead realm something still refers to: its state is marked
+    /// (once a collection) and its record kept.
+    fn markRealm(vm: *Vm, r: *Realm, m: *heap.Marker) void {
+        if (!r.dead or r.seen or r == vm.realm) return;
+        r.seen = true;
+        realm.traceIntrinsics(&r.intrinsics, m);
+        m.markCell(r.global.cell());
+        var it = r.global_lex.iterator();
+        while (it.next()) |e| {
+            m.markCell(e.key_ptr.*.cell());
+            m.markValue(e.value_ptr.v);
+        }
+    }
+
+    /// The embedder lets realm `r` go (a frame's document torn down):
+    /// it stops being a root now; its record is freed once nothing of
+    /// it is left (`weakClear`).
+    pub fn dropRealm(vm: *Vm, r: *Realm) void {
+        if (r == vm.realms.items[0]) return;
+        r.dead = true;
+        vm.objects.weak_roots = true;
+    }
+
     fn traceObject(vm: *Vm, o: *Object, m: *heap.Marker) void {
-        _ = vm;
         Objects.trace(o, m);
         switch (o.class) {
             .function => {
                 const f = o.internal(FunctionData);
+                if (f.realm) |r| vm.markRealm(r, m);
                 if (f.code) |c| m.markCell(c.cell());
                 if (f.env) |e| m.markCell(e.cell());
                 m.markValue(f.home_object);
@@ -675,8 +707,9 @@ pub const Vm = struct {
             m.markCell(e.key_ptr.*.cell());
             m.markValue(e.value_ptr.v);
         }
-        // The other realms' state, kept in their records.
-        for (vm.realms.items) |r| if (r != vm.realm) {
+        // The other realms' state, kept in their records (a dead one's
+        // only through what refers to it: `markRealm`).
+        for (vm.realms.items) |r| if (r != vm.realm and !r.dead) {
             realm.traceIntrinsics(&r.intrinsics, m);
             m.markCell(r.global.cell());
             var rit = r.global_lex.iterator();
@@ -698,6 +731,7 @@ pub const Vm = struct {
         // Frames and their register windows.
         for (vm.frames.items) |f| {
             m.markCell(f.code.cell());
+            vm.markRealm(f.realm, m);
             if (f.func) |fo| m.markCell(fo.cell());
             if (f.co) |co| m.markCell(co.cell());
             m.markValue(f.this);
@@ -744,6 +778,7 @@ pub const Vm = struct {
         if (vm.host_ephemerons) |f| if (f(vm, m)) {
             changed = true;
         };
+        if (vm.objects.rootEphemerons(m)) changed = true;
         return changed;
     }
 
@@ -754,6 +789,7 @@ pub const Vm = struct {
         // The megamorphic cache names cells it does not keep (a name
         // whose last code died): it starts empty after each collection.
         @memset(&vm.mega_ic, .{});
+        if (vm.objects.clearDeadRoots() > 0) vm.resetCodeCaches();
         var n: usize = 0;
         for (vm.weak_objects.items) |o| {
             if (!o.header.marked) continue;
@@ -766,6 +802,44 @@ pub const Vm = struct {
             }
         }
         vm.weak_objects.shrinkRetainingCapacity(n);
+        // Dead realms nothing referred to go, when no code is running
+        // (a native's caller realm lives on the Zig stack, unseen).
+        var k: usize = 0;
+        while (k < vm.realms.items.len) {
+            const r = vm.realms.items[k];
+            if (r.dead and !r.seen and r != vm.realm and vm.frames.items.len == 0 and vm.depth == 0) {
+                _ = vm.realms.orderedRemove(k);
+                r.global_lex.deinit(vm.meta);
+                vm.meta.destroy(r);
+                continue;
+            }
+            r.seen = false;
+            k += 1;
+        }
+        var any_dead = false;
+        for (vm.realms.items) |r| any_dead = any_dead or r.dead;
+        vm.objects.weak_roots = any_dead;
+    }
+
+    /// Every live code's inline caches emptied (during a collection's
+    /// clear pass: the marked codes are the live ones): shapes died, and
+    /// a cache naming one by its address could match another made there.
+    fn resetCodeCaches(vm: *Vm) void {
+        var w = vm.heap.walk();
+        while (w.next()) |c| {
+            if (c.kind != .code or !c.marked) continue;
+            const d = c.as(Code).data;
+            for (d.props) |*ps| {
+                const more = ps.ic.more;
+                if (more) |mm| mm.* = .{};
+                ps.ic = .{ .more = more };
+            }
+            for (d.globals) |*gs| {
+                const more = gs.ic.more;
+                if (more) |mm| mm.* = .{};
+                gs.ic = .{ .more = more };
+            }
+        }
     }
 
     /// AddToKeptObjects: a WeakRef target lives to the end of the job.

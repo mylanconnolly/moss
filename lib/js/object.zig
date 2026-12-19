@@ -260,6 +260,8 @@ pub const Objects = struct {
     /// prototype P start here. Keyed by the prototype's cell (null for
     /// no prototype).
     root_shapes: std.AutoHashMapUnmanaged(u64, *Shape) = .empty,
+    /// The root shapes are ephemerons, not roots (`markRoots`).
+    weak_roots: bool = false,
     /// Bumped by every structural change to an object that is some
     /// object's prototype: the add-property caches' validity.
     proto_epoch: u64 = 1,
@@ -281,9 +283,53 @@ pub const Objects = struct {
         os.root_shapes.deinit(os.meta);
     }
 
+    /// The root shapes are roots: every shape lives for the VM's life,
+    /// which the inline caches rely on (a cache names a shape by its
+    /// address). While a realm has been let go (`Vm.dropRealm`) they are
+    /// ephemerons on their prototype instead — one lives while its
+    /// prototype does — and a collection that frees any resets every
+    /// live code's caches (`Vm.resetCodeCaches`): a torn-down frame's
+    /// realm is all prototypes, and as roots they kept it for ever
+    /// (2026-12-19). A prototype-less root shape is always kept.
     pub fn markRoots(os: *Objects, m: *heap.Marker) void {
         var it = os.root_shapes.valueIterator();
-        while (it.next()) |s| m.markCell(s.*.cell());
+        while (it.next()) |s| if (!os.weak_roots or !s.*.proto.isCell()) m.markCell(s.*.cell());
+    }
+
+    /// The ephemeron step: a root shape whose prototype is marked is.
+    pub fn rootEphemerons(os: *Objects, m: *heap.Marker) bool {
+        if (!os.weak_roots) return false;
+        var changed = false;
+        var it = os.root_shapes.valueIterator();
+        while (it.next()) |s| {
+            const sh = s.*;
+            if (sh.cell().marked or !sh.proto.isCell()) continue;
+            if (!sh.proto.asCell().marked) continue;
+            m.markCell(sh.cell());
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// After marking: the root shapes that died leave the table (their
+    /// prototype's address may come back as another object's). How many.
+    pub fn clearDeadRoots(os: *Objects) usize {
+        if (!os.weak_roots) return 0;
+        var total: usize = 0;
+        while (true) {
+            var buf: [256]u64 = undefined;
+            var n: usize = 0;
+            var it = os.root_shapes.iterator();
+            while (it.next()) |e| if (!e.value_ptr.*.cell().marked) {
+                buf[n] = e.key_ptr.*;
+                n += 1;
+                if (n == buf.len) break;
+            };
+            for (buf[0..n]) |k| _ = os.root_shapes.remove(k);
+            total += n;
+            if (n < buf.len) break;
+        }
+        return total;
     }
 
     // ------------------------------------------------------- shapes

@@ -324,6 +324,15 @@ pub const Page = struct {
     /// one's (`docOrigin`), never the page's `url` report.
     doc: [url_max]u8 = undefined,
     doc_len: usize = 0,
+    /// The document's `Referrer-Policy`, as its answer said.
+    doc_policy: web.framing.Policy = .default,
+    /// The page's frames' documents, by the slot the page numbers them
+    /// with (`wire.Req.doc`; 0 is `doc`): the final URL of each frame
+    /// navigation this host opened and admitted, and the slot of the
+    /// document it was opened in. Requests the page makes for a frame
+    /// are answered for this record, never for an origin the page names.
+    /// A new top-level document clears them.
+    frames: [wire.max_frames]FrameRec = @splat(.{}),
     /// The next navigation is the user's (a `load` the window sent),
     /// not the page's own (a link, a form, a script): same-site for
     /// cookies whatever the document before it.
@@ -652,9 +661,33 @@ pub const Client = struct {
     /// Null (a download, the window's own fetch, an exit's client): no
     /// cookies are sent or kept. Cleared by the open it is for.
     jar: ?JarReq = null,
+    /// A document's answer (a navigation's, a frame's): its
+    /// `X-Frame-Options` and `Content-Security-Policy` values, kept for
+    /// the framing check the open makes (`frameVerdict`), and its
+    /// `Referrer-Policy` (null: none said).
+    xfo: [128]u8 = undefined,
+    xfo_len: usize = 0,
+    has_xfo: bool = false,
+    csp: [2048]u8 = undefined,
+    csp_len: usize = 0,
+    resp_policy: ?web.framing.Policy = null,
 
     pub fn fallbackHost(c: *const Client) []const u8 {
         return c.fallback[0..c.fallback_len];
+    }
+};
+
+/// A frame's document as the host recorded it (`Page.frames`).
+pub const frame_url_max = 4096;
+pub const FrameRec = struct {
+    url: [frame_url_max]u8 = undefined,
+    len: usize = 0,
+    parent: u4 = 0,
+    live: bool = false,
+    policy: web.framing.Policy = .default,
+
+    pub fn urlText(f: *const FrameRec) []const u8 {
+        return f.url[0..f.len];
     }
 };
 
@@ -673,10 +706,24 @@ pub const JarReq = struct {
     user: bool = false,
     /// A script's request: same-origin or CORS, decided here.
     cors: bool = false,
+    /// The document the request is made for (the page's own or one of
+    /// its frames', by the host's record): its URL, for `Referer` and
+    /// `Sec-Fetch-Site`; empty for an opaque one.
+    src: [2048]u8 = undefined,
+    src_len: usize = 0,
+    /// A frame's navigation (`Sec-Fetch-Dest: iframe`), and what a
+    /// subresource is for.
+    frame_nav: bool = false,
+    dest: wire.Dest = .empty,
+    image: bool = false,
+    policy: web.framing.Policy = .default,
     creds: u64 = wire.creds_include,
 
     pub fn topUrl(j: *const JarReq) []const u8 {
         return j.top[0..j.top_len];
+    }
+    pub fn srcUrl(j: *const JarReq) []const u8 {
+        return j.src[0..j.src_len];
     }
     pub fn originText(j: *const JarReq) []const u8 {
         return j.origin[0..j.origin_len];
@@ -1761,6 +1808,76 @@ pub const Host = struct {
     fn noteDocument(p: *Page, url: []const u8) void {
         p.doc_len = @min(url.len, p.doc.len);
         @memcpy(p.doc[0..p.doc_len], url[0..p.doc_len]);
+        p.doc_policy = .default;
+        for (&p.frames) |*f| f.live = false;
+    }
+
+    /// The URL of the page's document `slot` as the host recorded it
+    /// (0: the page's own; a frame's: the navigation it admitted), or
+    /// empty for none (an error page, a slot not loaded).
+    pub fn docOf(p: *const Page, slot: u4) []const u8 {
+        if (slot == 0) return docUrl(p);
+        const f = &p.frames[slot];
+        return if (f.live) f.urlText() else "";
+    }
+
+    /// Whether every document from `slot` up to the top is same-site
+    /// with the top (RFC 6265bis §5.2.1: the "site for cookies" of a
+    /// nested document is the top's only when the whole chain is).
+    fn chainSameSite(p: *const Page, slot: u4) bool {
+        const top = p.doc[0..p.doc_len];
+        var s = slot;
+        var n: usize = 0;
+        while (s != 0 and n < wire.max_frames) : (n += 1) {
+            const f = &p.frames[s];
+            if (!f.live or !mosslib.web.cookies.sameSite(top, f.urlText())) return false;
+            s = f.parent;
+        }
+        return true;
+    }
+
+    /// Whether a document from `url` may be shown in frame slot `parent`'s
+    /// document and its ancestors, by the answer's headers the client
+    /// kept (`Client.xfo`, `Client.csp`).
+    fn frameVerdict(p: *const Page, c: *const Client, parent: u4, url: []const u8) web.framing.Verdict {
+        var anc: [wire.max_frames + 1][]const u8 = undefined;
+        var n: usize = 0;
+        var s = parent;
+        while (n < wire.max_frames) {
+            anc[n] = if (s == 0) p.doc[0..p.doc_len] else p.frames[s].urlText();
+            n += 1;
+            if (s == 0) break;
+            s = p.frames[s].parent;
+        }
+        const csps = [_][]const u8{c.csp[0..c.csp_len]};
+        return web.framing.framing(if (c.has_xfo) c.xfo[0..c.xfo_len] else null, if (c.csp_len > 0) &csps else &.{}, url, anc[0..n]);
+    }
+
+    /// Whom a storage operation of document `slot` is for: its origin
+    /// (null: opaque), URL and the top-level document's URL (for the
+    /// third-party rule), by the host's record. A frame of another site
+    /// than the top's gets its storage partitioned by the top's site
+    /// (as current browsers do: Chrome, Firefox and Safari key a
+    /// third-party frame's storage by the top-level site), under a name
+    /// that still groups it with its own site in Settings.
+    const StorageWho = struct { origin: ?[]const u8, url: []const u8, top: []const u8 };
+    fn storageFor(p: *const Page, slot: u4, obuf: []u8) StorageWho {
+        if (slot == 0) return .{ .origin = docOrigin(p, obuf), .url = docUrl(p), .top = "" };
+        const url = docOf(p, slot);
+        const top = p.doc[0..p.doc_len];
+        // The URL is parsed in a scratch of its own (a widget's long
+        // query did not fit half the caller's buffer, and its storage
+        // was refused, 2026-12-19); the origin is copied out.
+        var pb: [8192]u8 = undefined;
+        const o_tmp = originOf(url, &pb) orelse return .{ .origin = null, .url = "", .top = top };
+        if (o_tmp.len > obuf.len / 2) return .{ .origin = null, .url = "", .top = top };
+        @memcpy(obuf[0..o_tmp.len], o_tmp);
+        const o = obuf[0..o_tmp.len];
+        if (chainSameSite(p, slot)) return .{ .origin = o, .url = url, .top = top };
+        var hb: [256]u8 = undefined;
+        const t = mosslib.web.cookies.target(top, &hb) orelse return .{ .origin = null, .url = url, .top = top };
+        const name = std.fmt.bufPrint(obuf[obuf.len / 2 ..], "{s}/partitioned-by/{s}", .{ o, mosslib.web.cookies.site(t.host) }) catch return .{ .origin = null, .url = url, .top = top };
+        return .{ .origin = name, .url = url, .top = top };
     }
 
     fn storageReq(h: *Host, id: PageId, op_raw: u64, key_len_raw: u64, value_len_raw: u64) void {
@@ -1776,7 +1893,11 @@ pub const Host = struct {
         var out: webstore.Out = undefined;
         var change: ?webstore.Change = null;
         var obuf: [1024]u8 = undefined;
-        const origin = docOrigin(p, &obuf);
+        // The document asking: the page's own, or a frame the host
+        // loaded for it (`storageFor`: by the host's record).
+        const slot: u4 = @truncate(op_raw >> wire.storage_frame_shift);
+        const who = storageFor(p, slot, &obuf);
+        const origin = who.origin;
         const st = webstore.ensure(h) orelse return h.refuse(.memory);
         // The key and value are read where they lie: the page waits in
         // this call, and a page that wrote over them meanwhile would
@@ -1787,7 +1908,7 @@ pub const Host = struct {
             @memcpy(kbuf[0..key_len], d[0..key_len]);
             break :blk kbuf[0..key_len];
         } else d[0..key_len];
-        out = webstore.op(st, .{ .page = id, .badge = p.badge, .origin = origin, .url = docUrl(p) }, op_raw, arg, key, d[key_len .. key_len + value_len], d, &change);
+        out = webstore.op(st, .{ .page = id, .badge = p.badge, .origin = origin, .url = who.url, .top = who.top, .page_is_frame = slot != 0 }, op_raw & 0xffff, arg, key, d[key_len .. key_len + value_len], d, &change);
         if (change) |c| h.storageChanged(id, origin.?, c);
         switch (out) {
             .ok => h.reply(.ok, 0),
@@ -2020,8 +2141,11 @@ pub const Host = struct {
         return true;
     }
 
-    fn relayOpen(h: *Host, id: PageId, off: u64, len: u64, flags: u64) void {
+    fn relayOpen(h: *Host, id: PageId, off_word: u64, len: u64, flags: u64) void {
         const p = &h.pages[id];
+        // A relayed page's requests are all its top document's: the
+        // window's broker keeps no frame records for it (a residual).
+        const off = off_word & 0xffff_ffff;
         const d = p.data();
         if (off > d.len or len > d.len - off or len == 0 or len > 0xffff) return h.refuse(.bad_url);
         const body_len: usize = @intCast(@min((flags >> 8) & 0xffffff, h.body.len));
@@ -2982,6 +3106,13 @@ pub const Host = struct {
         // A navigation's redirect chain stays same-site, or has left it
         // (RFC 6265bis §5.2.2: a cross-site hop makes the rest so).
         var chain_same = true;
+        // `Sec-Fetch-Site` over the chain (Fetch Metadata §2.4: the
+        // worst relation any hop had to the initiator).
+        var fetch_site: web.framing.Site = .none;
+        c.xfo_len = 0;
+        c.has_xfo = false;
+        c.csp_len = 0;
+        c.resp_policy = null;
         while (true) {
             if (hops > max_redirects) return .{ .refused = .redirects };
             fba.reset();
@@ -3092,6 +3223,40 @@ pub const Host = struct {
             if (cookie.len > 0) {
                 all[n_hdrs] = .{ .name = "Cookie", .value = cookie };
                 n_hdrs += 1;
+            }
+            // A page's request says where it comes from: `Referer` by the
+            // document's referrer policy (Referrer Policy §8.3, the
+            // default strict-origin-when-cross-origin), and the Fetch
+            // Metadata headers (§2), all from the host's record of the
+            // document the request is for. A navigation the user asked
+            // for (typed, a bookmark) has neither referrer nor initiator.
+            var ref_buf: [2048]u8 = undefined;
+            if (jr) |*j| {
+                const user_nav = j.nav and j.user;
+                if (!user_nav) fetch_site = web.framing.Site.worst(fetch_site, web.framing.site(j.srcUrl(), url));
+                if (!user_nav and j.src_len > 0 and n_hdrs + 5 < all.len) {
+                    if (web.framing.referrer(j.policy, j.srcUrl(), url, &ref_buf)) |r| {
+                        all[n_hdrs] = .{ .name = "Referer", .value = r };
+                        n_hdrs += 1;
+                    }
+                }
+                if (n_hdrs + 4 < all.len) {
+                    const navigating = j.nav or j.frame_nav;
+                    const dest: []const u8 = if (j.nav) "document" else if (j.frame_nav) "iframe" else if (j.image) "image" else if (j.cors) "empty" else switch (j.dest) {
+                        .empty => "empty",
+                        .script => "script",
+                        .style => "style",
+                        .font => "font",
+                    };
+                    all[n_hdrs] = .{ .name = "Sec-Fetch-Site", .value = if (user_nav) "none" else fetch_site.word() };
+                    all[n_hdrs + 1] = .{ .name = "Sec-Fetch-Mode", .value = if (navigating) "navigate" else if (j.cors) "cors" else "no-cors" };
+                    all[n_hdrs + 2] = .{ .name = "Sec-Fetch-Dest", .value = dest };
+                    n_hdrs += 3;
+                    if (user_nav) {
+                        all[n_hdrs] = .{ .name = "Sec-Fetch-User", .value = "?1" };
+                        n_hdrs += 1;
+                    }
+                }
             }
             const hdrs: []const http.Header = all[0..n_hdrs];
             http.formatRequest(a, &req, if (post) "POST" else "GET", target.path, host_text, hdrs, body, true) catch {
@@ -3282,6 +3447,46 @@ pub const Host = struct {
                     return .{ .refused = .policy };
                 }
             }
+            // A document's answer: what decides whether it may be framed,
+            // and its referrer policy, for the open to apply.
+            if (jr) |*j| if (j.nav or j.frame_nav) {
+                for (head.headers) |hd| {
+                    if (std.ascii.eqlIgnoreCase(hd.name, "x-frame-options")) {
+                        // Several headers are one list (HTML §7.1.7 step 3).
+                        const room = c.xfo.len - c.xfo_len;
+                        const sep: []const u8 = if (c.has_xfo) "," else "";
+                        if (sep.len + hd.value.len <= room) {
+                            @memcpy(c.xfo[c.xfo_len..][0..sep.len], sep);
+                            @memcpy(c.xfo[c.xfo_len + sep.len ..][0..hd.value.len], hd.value);
+                            c.xfo_len += sep.len + hd.value.len;
+                        } else {
+                            // Past what is kept: read as DENY (refusing is
+                            // the safe way to be wrong).
+                            @memcpy(c.xfo[0..4], "DENY");
+                            c.xfo_len = 4;
+                        }
+                        c.has_xfo = true;
+                    } else if (std.ascii.eqlIgnoreCase(hd.name, "content-security-policy")) {
+                        // Every enforced policy's directives, one list: a
+                        // `frame-ancestors` in any of them decides.
+                        const sep: []const u8 = if (c.csp_len > 0) ";" else "";
+                        if (c.csp_len + sep.len + hd.value.len <= c.csp.len) {
+                            @memcpy(c.csp[c.csp_len..][0..sep.len], sep);
+                            @memcpy(c.csp[c.csp_len + sep.len ..][0..hd.value.len], hd.value);
+                            c.csp_len += sep.len + hd.value.len;
+                        } else if (std.ascii.indexOfIgnoreCase(hd.value, "frame-ancestors") != null and c.csp_len + sep.len + 26 <= c.csp.len) {
+                            // Too long to keep whole: a frame-ancestors in
+                            // it is kept as 'none' (refusing, not guessing).
+                            const none = "frame-ancestors 'none'";
+                            @memcpy(c.csp[c.csp_len..][0..sep.len], sep);
+                            @memcpy(c.csp[c.csp_len + sep.len ..][0..none.len], none);
+                            c.csp_len += sep.len + none.len;
+                        }
+                    } else if (std.ascii.eqlIgnoreCase(hd.name, "referrer-policy")) {
+                        if (web.framing.Policy.parseHeader(hd.value)) |rp| c.resp_policy = rp;
+                    }
+                }
+            };
             // Where the time went: the timings are what a slow page is
             // measured by (resolve+connect, the TLS handshake, the head).
             if (reused) {
@@ -3373,14 +3578,37 @@ pub const Host = struct {
     /// a page that sent its origin (the older wire) made a script's
     /// request; the origin it sent is not used.
     pub fn jarReq(p: *Page, flags: u64, legacy_cors: bool) JarReq {
+        return jarReqFor(p, flags, legacy_cors, .{});
+    }
+
+    /// `jarReq` for a request made for document `req.doc` of the page
+    /// (a frame's, by the host's record of it: an unknown slot is an
+    /// opaque document, with no origin and no cookies).
+    pub fn jarReqFor(p: *Page, flags: u64, legacy_cors: bool, req: wire.Req) JarReq {
         var j: JarReq = .{};
-        j.top_len = @min(p.doc_len, j.top.len);
-        @memcpy(j.top[0..j.top_len], p.doc[0..j.top_len]);
-        var ob: [1024]u8 = undefined;
-        if (docOrigin(p, &ob)) |o| if (o.len <= j.origin.len) {
+        // A frame whose chain leaves the top's site has no site for
+        // cookies (`top` empty): every request it makes is third-party.
+        if (req.doc == 0 or chainSameSite(p, req.doc)) {
+            j.top_len = @min(p.doc_len, j.top.len);
+            @memcpy(j.top[0..j.top_len], p.doc[0..j.top_len]);
+        }
+        const src = if (req.frame_nav) docOf(p, req.doc) else docOf(p, req.doc);
+        if (src.len <= j.src.len) {
+            @memcpy(j.src[0..src.len], src);
+            j.src_len = src.len;
+        }
+        var ob: [8192]u8 = undefined;
+        if (originOf(src, &ob)) |o| if (o.len <= j.origin.len) {
             @memcpy(j.origin[0..o.len], o);
             j.origin_len = o.len;
         };
+        j.frame_nav = req.frame_nav;
+        j.dest = req.dest;
+        j.image = flags & wire.open_image != 0;
+        // The request's policy, else its document's (Referrer Policy
+        // §8.3: the element's attribute, then the document's).
+        const doc_policy = if (req.doc == 0) p.doc_policy else p.frames[req.doc].policy;
+        j.policy = if (req.policy != 0) @enumFromInt(req.policy) else doc_policy;
         j.nav = flags & wire.open_look != 0;
         if (j.nav) {
             j.user = p.nav_user;
@@ -3395,9 +3623,12 @@ pub const Host = struct {
         return j;
     }
 
-    fn open(h: *Host, id: PageId, off: u64, len: u64, flags: u64) void {
+    fn open(h: *Host, id: PageId, off_word: u64, len: u64, flags: u64) void {
         const p = &h.pages[id];
         const d = p.data();
+        const req = wire.Req.of(off_word);
+        const off = off_word & 0xffff_ffff;
+        if (req.frame_nav) return h.openFrame(id, req, off, len, flags);
         if (off > d.len or len > d.len - off or len == 0) return h.refuse(.bad_url);
         // A POST's body follows the URL in the data buffer; copied out,
         // since the buffer is about to carry the answer.
@@ -3411,7 +3642,7 @@ pub const Host = struct {
         const look = flags & wire.open_look != 0;
         p.client.look = look;
         p.client.image = flags & wire.open_image != 0;
-        p.client.jar = jarReq(p, flags, origin_len > 0);
+        p.client.jar = jarReqFor(p, flags, origin_len > 0, req);
         switch (h.brokerOpenFrom(&p.client, d[off .. off + len], flags & 1 != 0, h.body[0..body_len], h.origin_buf[0..origin_len], tag)) {
             .refused => |code| {
                 // A navigation that failed shows an error page: an opaque
@@ -3423,9 +3654,59 @@ pub const Host = struct {
                 // A navigation that opened a document: what the page
                 // shows next is that URL's (a download leaves the page
                 // as it was).
-                if (look and wire.isDocumentType(op.ct)) noteDocument(p, op.url);
+                if (look and wire.isDocumentType(op.ct)) {
+                    noteDocument(p, op.url);
+                    if (p.client.resp_policy) |rp| p.doc_policy = rp;
+                }
                 // The answer: status, then the final URL and the content
                 // type in the data buffer.
+                const url_len = @min(op.url.len, d.len);
+                @memcpy(d[0..url_len], op.url[0..url_len]);
+                const ct_len = @min(op.ct.len, d.len - url_len);
+                @memcpy(d[url_len .. url_len + ct_len], op.ct[0..ct_len]);
+                h.reply(.{ .opened = .{ .status = op.status, .url_len = url_len, .type_len = ct_len } }, 0);
+            },
+        }
+    }
+
+    /// A frame's navigation (HTML §7.4.2 "navigate" for a child
+    /// navigable): the page asks for slot `req.target`'s document from
+    /// its document `req.doc`. The host opens it as an `iframe`
+    /// navigation from that document, refuses a document whose
+    /// `X-Frame-Options` or `frame-ancestors` forbid this place among the
+    /// page's documents, and records what it admitted: the page's later
+    /// requests for that slot are this URL's. A failure leaves the slot
+    /// with no document (an opaque origin).
+    fn openFrame(h: *Host, id: PageId, req: wire.Req, off: u64, len: u64, flags: u64) void {
+        const p = &h.pages[id];
+        const d = p.data();
+        if (off > d.len or len > d.len - off or len == 0) return h.refuse(.bad_url);
+        if (req.target == 0 or req.target == req.doc) return h.refuse(.bad_url);
+        // The parent must be a document the host loaded for this page.
+        if (req.doc != 0 and !p.frames[req.doc].live) return h.refuse(.policy);
+        const f = &p.frames[req.target];
+        f.live = false;
+        var tag_buf: [32]u8 = undefined;
+        const tag = std.fmt.bufPrint(&tag_buf, "page {d} frame {d}", .{ id, req.target }) catch "page";
+        p.client.look = false;
+        p.client.image = false;
+        p.client.jar = jarReqFor(p, flags & ~(wire.open_look | wire.open_cors), false, req);
+        switch (h.brokerOpenFrom(&p.client, d[off .. off + len], false, "", "", tag)) {
+            .refused => |code| h.refuse(code),
+            .opened => |op| {
+                const verdict = frameVerdict(p, &p.client, req.doc, op.url);
+                if (verdict != .allowed) {
+                    logf(h.log, "webhost: {s}: {s}: not shown in a frame: {s}", .{ tag, op.url[0..@min(op.url.len, 200)], verdict.word() });
+                    h.brokerCancel(&p.client);
+                    return h.refuse(.framing);
+                }
+                if (op.url.len <= f.url.len) {
+                    @memcpy(f.url[0..op.url.len], op.url);
+                    f.len = op.url.len;
+                    f.parent = req.doc;
+                    f.policy = p.client.resp_policy orelse .default;
+                    f.live = true;
+                }
                 const url_len = @min(op.url.len, d.len);
                 @memcpy(d[0..url_len], op.url[0..url_len]);
                 const ct_len = @min(op.ct.len, d.len - url_len);

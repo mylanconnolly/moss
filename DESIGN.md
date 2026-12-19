@@ -19139,6 +19139,227 @@ could not hold Acid3's six frame realms (24 MB now, the page's size).
 root); a frame's `location` is only its `href`; the HTML tree builder
 still builds an XHTML document.
 
+**Frames of their own: a cross-origin widget's frame (as built,
+2026-12-19).** On the Pi a site's human-verification widget failed on
+every page, every 20 s: its parent made an invisible `<iframe>` of
+another origin, the frame's script read nulls where browsers give
+strings, never posted its "ready", and the parent timed out; and a
+relative URL inside the frame was resolved against the *parent's* URL.
+*How frames were built before.* An `<iframe>`'s document was a
+`dom.Document` of its own with a realm of its own (Acid3's round), but
+its URL was only its `location.href`; every other URL — `fetch`, XHR, a
+script's `src`, `a.href`, `document.URL`, `baseURI` — resolved against
+the page's; `parent` and `top` were the page's real window whatever the
+origin, `contentWindow` and `contentDocument` handed anyone everything;
+`DOMContentLoaded` and `readyState` of a frame's load went to the
+*page's* document; `postMessage` was a prelude function that dispatched
+at its own window with its own origin, so a frame's `parent.postMessage`
+told the parent it came from the parent; the host fetched the frame as
+an anonymous subresource ("script … fetched", the line on the board),
+knew nothing of it, and took no decision about it; a frame's realm
+lived for the page; `document.referrer`, `location.ancestorOrigins` and
+everything else of a frame's `location` were missing.
+
+*A frame's document is its own.* Each frame's `DocEntry` has its URL
+(the final one, after redirects), its origin as its navigation set it
+(serialized; "null" for an opaque one), its referrer, its window's
+name (the element's `name`), its sandbox, its readiness and its own
+`location` — every member, `ancestorOrigins` as a DOMStringList of the
+origins above it, `href`/`assign`/`replace`/`reload` navigating the
+frame only (a fragment is no navigation: `hashchange` at the frame's
+window), and its own small history (`pushState` in a frame moves the
+frame's URL, same-origin only; its `length` and `state`). A realm knows
+its document by its tag (`Realm.tag`), so "the document of the running
+code" is one read; URLs resolve against the document of the node a
+native is called on (`a.href`, a script's `src`, a sheet's `href`) or
+of the realm running (`fetch`, XHR, `new URL`, `import()`).
+`document.URL`, `baseURI`, `readyState`, `location`, `referrer`
+(Referrer Policy §8.3 by the frame element's `referrerpolicy`, else the
+default strict-origin-when-cross-origin), `domain` (the origin's host;
+setting it changes nothing — documents are origin-keyed, as Chrome has
+made them by default — and a value not a suffix of the host is a
+SecurityError) are per document. `srcdoc` is an `about:srcdoc` document
+of the parent's origin; `about:blank` (or no `src`) is there at once
+with the parent's origin; a `data:` document is opaque. A frame's
+window is the element's size (its attributes, else 300×150).
+
+*The host decides a frame's origin too.* A frame's navigation is an
+`open` the page marks as one (`wire.Req.frame_nav`, in the high half of
+`open`'s offset word, beside the document a request is for): "fill my
+frame slot N, from my document M". The host opens it as a frame
+navigation from M's document as *it* recorded it (`Sec-Fetch-Dest:
+iframe`, `Sec-Fetch-Mode: navigate`, `Sec-Fetch-Site` against M,
+`Referer` by M's policy), refuses a document whose `X-Frame-Options`
+(RFC 7034 and HTML §7.1.7: DENY; SAMEORIGIN against every ancestor; an
+invalid value or `ALLOW-FROM` ignored, as browsers do; several headers
+one list, conflicting ones a DENY) or CSP `frame-ancestors` (CSP3
+§6.4.2: `'none'`, `'self'`, `*`, scheme- and host-sources with wildcard
+hosts and ports; it overrides X-Frame-Options) forbids being shown in
+M and the documents above it (`web.framing.framing`, host-tested),
+and records what it admitted in the page's frame table
+(`Page.frames`: slot → final URL and parent slot). From then on a
+request the page makes for slot N — a subresource, a script's fetch or
+XHR, `document.cookie`, `localStorage` — is answered for that record
+and nothing else: the page says only "this is for my frame N that you
+loaded". An unknown slot, a refused navigation, a sandbox without
+`allow-same-origin`, a `data:` frame and a torn-down frame's left-over
+code ask as slot 15, a document with none: no origin, no cookies, no
+storage, no referrer. A new top-level document clears the table.
+Cookies: a frame's request and its `document.cookie` have the top's
+site for cookies only when the whole chain of frames is same-site with
+the top (RFC 6265bis §5.2.1); otherwise they are third-party, and the
+default setting blocks them — reads empty, writes dropped with a log
+line — as browsers with third-party cookies blocked do. Storage: a
+frame of another site than the top's gets `localStorage` and
+`sessionStorage` *partitioned* by the top-level site (Chrome, Firefox
+and Safari's present behaviour), stored as `<origin>/partitioned-by/
+<site>` so Settings still groups it with the frame's own site. Every
+request a page makes now carries `Referer` (by its document's policy:
+an element's `referrerpolicy`, else the document's `Referrer-Policy`
+header, which the host keeps per document, else the default) and Fetch
+Metadata (`Sec-Fetch-Site`, the worst relation over a redirect chain;
+`-Mode` navigate, cors or no-cors; `-Dest` document, iframe, image,
+script, style, font or empty, the last three as the page says what a
+subresource is for; `-User` on the user's own navigation).
+*What the host cannot enforce.* All of a tab's frames live in one page
+domain. An uncompromised engine keeps them apart (below); a page domain
+an exploit has taken can ask as any document the host loaded for that
+tab. The host still applies every rule by its own record — a framed
+site's cookies stay third-party by the frame's chain, its storage stays
+partitioned, no request can claim a document the host never admitted —
+but the compromised domain holds whatever those documents may do and
+sees their bytes as they arrive. That is site isolation not done, and
+frames make it more urgent (ROADMAP, "per-site page domains"): a
+compromised tab held the site it showed; now it holds every site that
+site frames — a widget's third-party origin included.
+
+*The same-origin policy between windows.* `contentWindow`, `frames[i]`
+and `window[i]` (accessors on the global, added as frames come),
+`parent`, `top` and `event.source` answer the real window when the
+caller is of its origin, else a cross-origin WindowProxy (HTML §7.2.3):
+a Proxy over nothing, made once per (viewer, target) in the viewer's
+realm, whose every step asks the engine (`xoGet`, `xoSet`, `xoKeys`,
+`xoDeny`), which checks the calling realm's origin itself — so the
+checks hold even for a script that reached those natives. Allowed:
+`window`, `self`, `frames`, `top`, `parent`, `opener` (null), `closed`,
+`length`, `postMessage`, `close`, `focus`, `blur`, `location` (a
+cross-origin Location: `href` may be set and never read, `replace` may
+be called) and the frames' indices; `then`, @@toStringTag,
+@@hasInstance and @@isConcatSpreadable read as undefined; anything
+else — a get, `in`, a set, a define, a delete — is a SecurityError
+DOMException ("Blocked a frame with origin …"). Its prototype is null.
+`contentDocument` is null and `frameElement` null across origins. A
+frame of another origin may not navigate the page (refused with a log
+line: browsers block it without the user's gesture, and there is none
+to give), nor may a sandbox without `allow-top-navigation`. The sandbox
+(HTML §7.6.5): scripts only with `allow-scripts`, an opaque origin
+unless `allow-same-origin`, a frame inside a sandbox sandboxed at least
+as much; `allow-forms` and `allow-popups` are kept but nothing in a
+frame submits or opens yet. `loading="lazy"` does not defer a frame
+(frames are not laid out, below), and `allow` (Permissions Policy) is
+ignored: nothing it governs exists here.
+
+*`postMessage`.* `postMessage(message, targetOrigin | { targetOrigin,
+transfer }, transfer)` on any window, the real or the cross-origin one:
+`"*"`, `"/"` (the sender's own origin) or an origin — a mismatch drops
+the message silently, a target that is not a URL is a SyntaxError — the
+sender being the realm that called (`Vm.native_caller`: the incumbent
+realm, set around every native call). The data is cloned into the
+*target's* realm at once (the realm's `structuredClone`; a
+DataCloneError is the sender's), its transferred `MessagePort`s moved
+there (a new port in the target's realm paired with the other end, the
+old one closed) and handed over as `event.ports`; the delivery is a
+task on the posted-message queue, in order with the ports' messages
+(React's scheduler's order held), firing `message` at the target's
+window with `origin` (the sender's, serialized), `source` (the
+sender's window as the target may see it, so `e.source.postMessage`
+replies) and `ports`. `onmessage` and `addEventListener` both hear it.
+An `ArrayBuffer` in the transfer list is copied, not detached;
+`messageerror` never fires (the clone happens on sending);
+`BroadcastChannel` stays a stub.
+
+*Lifecycle.* A frame in the markup loads before the page's `load` (the
+load stage drains the frames, then fires `load` at each element); one a
+script inserts loads from the loop's next turn; each element hears
+`load` after its document's scripts ran, and again after a navigation
+of the frame (a queued task: `location` set in or of it). The frame's
+own document hears `DOMContentLoaded` and its window `load`, and its
+`readyState` is its own. A navigation that fails — the network, a
+framing refusal, a full frame table — leaves an empty document of an
+opaque origin and still fires `load` (as browsers do), fast: the refusal
+is the host's answer to the one request. An element removed tears its
+frame down (`tearDownFrame`, on each removal and each turn of the loop):
+its frames, timers, animation frames, posted tasks, messages to and
+from it, queued navigations, its cross-origin views; its slot is freed;
+its window reads `closed` and has no `parent`; its realm is let go
+(`Vm.dropRealm`): no longer a root, kept while a function of it lives,
+its record freed at the first idle collection that finds none; its
+document's arena goes back with `releaseDocuments` once no wrapper of
+it is left.
+
+*Found on the way.* (1) Every prototype a VM ever used was immortal:
+the root-shape table (`Objects.root_shapes`, the empty shape for each
+prototype) was a root, and a realm is all prototypes — a removed frame
+kept 740 KB of cells for ever, and thirty frames filled the host
+tests' 24 MB heap. The root shapes stay roots (the inline caches name
+shapes by address and rely on it), except while a realm has been let
+go: then they are ephemerons on their prototype, and a collection that
+frees any resets every live code's caches (`Vm.resetCodeCaches`).
+(2) Each frame's realm replaced the page's `DOMException` prototype
+(`installDomException` wrote the page's field): the page's DOMExceptions
+were the last frame's, and that frame lived on through it; each realm
+keeps its own now. (3) A frame's wrappers were roots while its tree
+was whole, which a torn-down frame's always is.
+
+*The widget's own needs, by measurement.* A host test reads what such
+a frame reads first, and so does the fixture on the target
+(`boot/web/widget.html`, framed invisibly by `frames.html` across
+`www.moss.test:8080` and `[::1]:8080`): `location` with
+`ancestorOrigins`, `document.referrer`, `domain`, `currentScript`,
+`scripts`, `cookie`, `window.name`, the navigator's members, `screen`,
+the window's sizes, `performance` (`now`, `timing`, `timeOrigin`,
+`getEntriesByType`), `Intl…timeZone`, an Error's `stack`, a native's
+`toString`, a canvas, `crypto`, `TextEncoder`, base64,
+`requestAnimationFrame`, `MutationObserver`, `history`, `localStorage`,
+a relative XHR and its `Referer` and Fetch Metadata, a message with a
+port both ways. Wrong before this round: `document.referrer`
+(undefined), `location.ancestorOrigins`, `search`, `hash`, `origin`
+and the rest of a frame's `location` (undefined), `window.name` (the
+prelude's "" whatever the element said), `parent`/`top` across origins
+(the real window), `frameElement` across origins (the element),
+`document.domain` (undefined), `outerWidth`/`outerHeight` and
+`screenX`/`Y` (undefined), a canvas's `getContext` and `toDataURL`
+(undefined: `HTMLCanvasElement` was an alias of `HTMLElement`; now
+`getContext` answers null — the engine draws no canvas — `toDataURL`
+"data:,", and `width`/`height` reflect with 300×150), every relative URL
+in a frame (the parent's base), a frame's `readyState` and
+`DOMContentLoaded` (the page's), `postMessage`'s `origin` and `source`.
+The user agent stays moss's own (`Mozilla/5.0 (moss; aarch64)
+Moss/0.1`): the conventional `Mozilla/5.0 (…)` grammar a site's
+regular expression reads, with no other engine's tokens.
+
+*Where a null came from.* With all this, whatever the widget trips on
+next is named in the board's log by the caught line's provenance
+clause (above, "Where a null came from").
+
+*Tests.* `framing: referrer policy, the default and the rest`;
+`…Sec-Fetch-Site`; `…X-Frame-Options and frame-ancestors`; `script: a
+cross-origin frame has its own document and origin, and only the safe
+window members` (its location, referrer, name, relative URLs, the
+SecurityErrors both ways, `postMessage` with a port and a dropped
+target origin, the host asked for slot 1 by the default policy, the
+frame's storage asked as slot 1); `…a frame that forbids framing, a
+sandboxed one, srcdoc and about:blank`; `…a frame removed tears its
+realm down, and frames made and removed in a loop return the heap`
+(thirty frames, each 2,000 objects and an interval posting to the
+parent: one realm left, no timer, the heap level from the tenth to the
+thirtieth); `…what a widget's frame reads at its start has the shapes
+browsers give`. On the target, the webpage drill's step 11 loads
+`frames.html`: the widget's checks, the messages and port, the frame
+navigation's `Referer` and Fetch Metadata as the fixture server
+received them, the three refused frames, a same-origin frame read, a
+removed frame closed; and the host's record of the widget's frame.
+
 **Stage 12, a page on another node (as built, 2026-10-06).** The
 fabric decided the shape before a line was written: a remote channel
 carries four words and one attached buffer of at most eight pages,

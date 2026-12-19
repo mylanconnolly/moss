@@ -546,8 +546,10 @@ fn notifyPage(fx: *Fetches, pg: u8) void {
 }
 
 /// `fetch_start`: holding the host's lock; answers the page's call.
-pub fn start(h: *Host, pg: u8, off: u64, len: u64, flags: u64) void {
+pub fn start(h: *Host, pg: u8, off_word: u64, len: u64, flags: u64) void {
     const p = &h.pages[pg];
+    const req = wire.Req.of(off_word);
+    const off = off_word & 0xffff_ffff;
     // A relay's page is fetched for by its window's broker; an exit's
     // client fetches through a peer; a host that serves its own
     // addresses answers from memory. Each opens and reads as before.
@@ -582,7 +584,7 @@ pub fn start(h: *Host, pg: u8, off: u64, len: u64, flags: u64) void {
     s.detached = flags & wire.fetch_detached != 0;
     s.client = .{};
     // Its cookies and CORS by the host's record of the page, now.
-    s.client.jar = Host.jarReq(p, flags & ~wire.open_look, origin_len > 0);
+    s.client.jar = Host.jarReqFor(p, flags & ~wire.open_look, origin_len > 0, .{ .doc = req.doc, .policy = req.policy, .dest = req.dest });
     s.status = 0;
     s.ct_len = 0;
     s.redirected = false;

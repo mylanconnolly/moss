@@ -555,6 +555,12 @@ pub const Asker = struct {
     /// the page's word); null: an opaque origin, refused.
     origin: ?[]const u8,
     url: []const u8,
+    /// The top-level document's URL when the asker is a frame (empty:
+    /// the asker is the top-level document, or a frame whose chain left
+    /// the top's site): `document.cookie` in a frame of another site is
+    /// a third-party context.
+    top: []const u8 = "",
+    page_is_frame: bool = false,
 };
 
 /// One storage operation. `key` and `value` are the page's (copied out
@@ -811,8 +817,21 @@ fn cookieOp(s: *Sites, who: Asker, o: wire.StorageOp, value: []const u8, out: []
     // An opaque origin (an error page, a document of no URL) has none.
     if (who.origin == null or who.url.len == 0) return if (o == .cookie_get) .{ .text = 0 } else .ok;
     if (s.policy == .block_all) return if (o == .cookie_get) .{ .text = 0 } else .ok;
+    // A frame's document.cookie (RFC 6265bis §5.2's "site for
+    // cookies"): same-site with the top only when the host's record of
+    // the frame's chain is; otherwise a third-party context, which the
+    // default setting blocks — reads empty, writes dropped — as browsers
+    // with third-party cookies blocked do.
+    var same = true;
+    if (who.page_is_frame) {
+        same = who.top.len > 0 and cookies.sameSite(who.top, who.url);
+        if (!same and s.policy == .block_third) {
+            if (o == .cookie_set) webhost.logf(s.log, "webhost: cookies: document.cookie in a frame of {s} not kept (a third-party context)", .{who.origin.?});
+            return if (o == .cookie_get) .{ .text = 0 } else .ok;
+        }
+    }
     loadJar(s);
-    const ctx: cookies.Context = .{ .url = who.url, .http = false };
+    const ctx: cookies.Context = .{ .url = who.url, .http = false, .same_site = same };
     if (o == .cookie_get) return .{ .text = s.jar.header(ctx, wallMs(), out).len };
     const r = s.jar.store(value, ctx, wallMs());
     jarChanged(s);

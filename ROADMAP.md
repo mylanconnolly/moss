@@ -3349,6 +3349,31 @@ not fix, each verified by reading:
   document never hears one (frames are not laid out), there is no
   horizontal scroll to report, and `scrollend` is a 150 ms pause, not
   the end of a gesture the window knows about.
+- **Frames, what is left (2026-12-19; DESIGN, "Frames of their
+  own").** A frame's document has its own URL, origin, referrer, name,
+  `location`, history and realm; the host navigates it as a frame
+  (X-Frame-Options and `frame-ancestors` honoured, Fetch Metadata and
+  `Referer` sent), records it, and answers the page's requests for it by
+  that record; cross-origin windows are the HTML WindowProxy's safe
+  set; `postMessage` clones into the target's realm and moves ports; a
+  removed frame's realm and heap go back. Left: (a) **frames are not
+  laid out or painted** — an `<iframe>` is an empty box, its document
+  has no layout (its observers say "not in view"), takes no clicks,
+  wheel or focus; the widget's invisible frame needs none of it, a
+  visible one shows nothing: the next frames round is a replaced box
+  with its own viewport, painted clipped, scrolled and hit-tested on
+  its own; (b) a relayed page's (stage 12) frames are its top document's
+  at the window's broker, as before: no frame records there; (c) a
+  frame's `storage` events, `BroadcastChannel` (a stub), an
+  `ArrayBuffer` transferred by copy, `messageerror` never fired; (d)
+  `allow-forms`/`allow-popups` kept but nothing in a frame submits or
+  opens; Permissions Policy (`allow`) ignored; `loading="lazy"` frames
+  load at once; (e) the page's own `document.referrer` is empty (the
+  window does not tell the page what referred it); (f) `document.domain`
+  setting is accepted and changes nothing (origin-keyed); (g) a canvas
+  draws nothing (`getContext` is null, `toDataURL` "data:,"); (h) a
+  frame navigation is read whole before the frame's scripts run, as the
+  page's own subresource fetches were: it waits in the page's turn.
 - **The DOM-and-script layer against WPT, what still fails (2026-12-17;
   DESIGN, "WPT's script tests on the host").** `zig build wpt` passes
   49,824 of 71,181 subtests over thirteen directories with no crash or
@@ -4685,6 +4710,10 @@ not fix, each verified by reading:
     in DESIGN's security posture holds — a page domain is an address
     space, not a Spectre fix, and cross-site isolation is one page
     domain per site, first as one per tab, later per cross-site iframe.
+    Frames (2026-12-19) make the second step more urgent: a tab's frames
+    share its page domain, so a compromised tab now holds every site its
+    page frames (a third-party widget's origin included), though the
+    host still answers each frame's requests by its own record of it.
   - **Capacity to grow deliberately** (the lesson of the second GUI
     app: log the chain, raise the budget on purpose): the session's
     user budget (96 MB) against a page domain's (start at 32 MB; the

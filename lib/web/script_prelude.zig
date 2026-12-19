@@ -573,6 +573,47 @@ pub const source =
     \\    def(g, 'MessageChannel', function MessageChannel() { this.port1 = new MP(); this.port2 = new MP(); this.port1._other = this.port2; this.port2._other = this.port1; });
     \\  }
     \\  if (miss('postMessage')) def(g, 'postMessage', function postMessage(data, target) { var o = location.origin; var t = typeof target === 'object' && target !== null ? target.targetOrigin : target; if (t === undefined) t = '/'; t = String(t); if (t !== '*' && t !== '/' && t !== o) return; var d = postClone(data); __postTask(function () { g.dispatchEvent(new g.MessageEvent('message', { data: d, origin: o, source: g })); }); });
+    \\  // A window of another origin (HTML §7.2.3): a Proxy over nothing,
+    \\  // each of whose steps asks the engine (`__xoGet`, `__xoSet`,
+    \\  // `__xoKeys`, `__xoDeny`), which checks the calling realm's origin
+    \\  // itself. A window message's clone into this realm (its transferred
+    \\  // ports moved here) and its delivery. The engine takes these three
+    \\  // when the prelude is done and removes them from the window.
+    \\  (function () {
+    \\    var xg = __xoGet, xs = __xoSet, xk = __xoKeys, xd = __xoDeny, Px = Proxy;
+    \\    def(g, '__xoMake', function (idx) {
+    \\      var p = new Px({}, {
+    \\        get: function (t, k) { return xg(idx, k, p, false); },
+    \\        has: function (t, k) { return xg(idx, k, p, true); },
+    \\        set: function (t, k, v) { return xs(idx, k, v); },
+    \\        getOwnPropertyDescriptor: function (t, k) { if (!xg(idx, k, p, true)) return undefined; return { value: xg(idx, k, p, false), writable: false, enumerable: false, configurable: true }; },
+    \\        ownKeys: function () { return xk(idx); },
+    \\        defineProperty: function () { return xd(idx); },
+    \\        deleteProperty: function () { return xd(idx); },
+    \\        getPrototypeOf: function () { return null; },
+    \\        setPrototypeOf: function () { return false; },
+    \\        preventExtensions: function () { return false; },
+    \\        isExtensible: function () { return true; }
+    \\      });
+    \\      return p;
+    \\    });
+    \\    var isPort = function (t) { return t && typeof t === 'object' && typeof t.postMessage === 'function' && Object.prototype.hasOwnProperty.call(t, '_other'); };
+    \\    def(g, '__msgHelpers', [function (data, transfer) {
+    \\      var ports = [], moved = [], list = transfer === undefined || transfer === null ? [] : Array.prototype.slice.call(transfer);
+    \\      for (var i = 0; i < list.length; i++) {
+    \\        var t = list[i];
+    \\        if (!isPort(t)) continue;
+    \\        var np = new g.MessagePort(), o = t._other;
+    \\        np._other = o; if (o) o._other = np; t._other = null; t._closed = true;
+    \\        ports.push(np); moved.push([t, np]);
+    \\      }
+    \\      var swap = function (v) { for (var j = 0; j < moved.length; j++) if (moved[j][0] === v) return moved[j][1]; return v; };
+    \\      var d = isPort(data) ? swap(data) : (data === undefined || data === null || typeof data !== 'object' && typeof data !== 'function' ? data : g.structuredClone(data));
+    \\      return [d, Object.freeze(ports)];
+    \\    }, function (data, origin, source, ports) {
+    \\      g.dispatchEvent(new g.MessageEvent('message', { data: data, origin: origin, source: source, ports: ports }));
+    \\    }]);
+    \\  })();
     \\  if (miss('Notification')) { var Nt = function Notification() {}; Nt.permission = 'denied'; Nt.requestPermission = function () { return Promise.resolve('denied'); }; def(g, 'Notification', Nt); }
     \\  if (miss('Image')) def(g, 'Image', function Image(w, h) { var i = document.createElement('img'); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; });
     \\  if (miss('Audio')) def(g, 'Audio', function Audio(src) { var a = document.createElement('audio'); if (src !== undefined) a.src = src; return a; });

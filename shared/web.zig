@@ -508,6 +508,9 @@ pub const RefuseCode = enum(u64) {
     memory = 10,
     /// A storage write past the origin's quota.
     quota = 11,
+    /// A frame's navigation answered by a document that may not be
+    /// shown there (`X-Frame-Options`, CSP `frame-ancestors`).
+    framing = 12,
 };
 
 /// `PageReq.storage` operations. The origin is never the page's word:
@@ -539,6 +542,38 @@ pub const open_creds_shift: u6 = 4;
 pub const creds_same_origin: u64 = 0;
 pub const creds_omit: u64 = 1;
 pub const creds_include: u64 = 2;
+
+/// Frames (2026-12-19). A page's documents are numbered by the page:
+/// 0 its own (the top-level document), 1..15 its frames' (a slot the
+/// page reuses when a frame goes). The `off` word of `open` and
+/// `fetch_start` (an offset below 2^32) carries in its high bits which
+/// document a request is made for (`Req.doc`); the host answers for that
+/// document only as it recorded it — the URL of the frame navigation it
+/// opened itself — and never takes the page's word for an origin. A
+/// frame's navigation is an `open` with `Req.frame_nav`: `target` the
+/// slot it fills, `doc` its parent. `policy` is the request's referrer
+/// policy (`web.framing.Policy`; 0 the default) and `dest` what a
+/// subresource is for (`Sec-Fetch-Dest`).
+pub const Req = packed struct(u32) {
+    doc: u4 = 0,
+    target: u4 = 0,
+    policy: u3 = 0,
+    dest: Dest = .empty,
+    frame_nav: bool = false,
+    _: u18 = 0,
+
+    pub fn of(off: u64) Req {
+        return @bitCast(@as(u32, @truncate(off >> 32)));
+    }
+    /// The offset word with `r` in its high half.
+    pub fn put(r: Req, off: u64) u64 {
+        return (off & 0xffff_ffff) | (@as(u64, @as(u32, @bitCast(r))) << 32);
+    }
+};
+pub const Dest = enum(u2) { empty = 0, script = 1, style = 2, font = 3 };
+pub const max_frames: usize = 16;
+/// `storage`'s `op` bits 16..19: the document asking (as `Req.doc`).
+pub const storage_frame_shift: u6 = 16;
 
 /// The font buffer: `count` files, each a `[]u8` of `len` bytes, packed
 /// as a header of little-endian u32s (count, then each length) and the
