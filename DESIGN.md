@@ -27118,6 +27118,34 @@ as a shape like the other bullets (no system face has U+25B8). The
 reduction is `tools/testdata/web/accordion.html`. Not seen here: the
 body "bold" in the photo, which the saved page does not reproduce.
 
+**A round avatar drawn as a square.** The comments' 32 px avatars and
+an ad's logo showed flat squares. Which file arrived on the Pi is not
+in the saved page (its avatars were not cached and are not fetched
+here), so the formats a picture host serves were generated locally
+with PIL and drawn beside Chrome: CMYK and progressive CMYK JPEG,
+16-bit and grey-alpha PNG, a palette with `tRNS`, an APNG, a JPEG with
+an EXIF orientation, gray JPEG, lossy and lossless WebP, each in a
+`border-radius: 50%; object-fit: cover` box as the site draws avatars.
+Four things differed. `border-radius` did not trim a picture: CSS
+Backgrounds §5.3 trims a replaced element's content to its content
+edge's curve whatever its `overflow`, so `roundClipReplaced` keeps the
+corner squares and mixes them back by the curve's coverage, as the
+rounded overflow clip does — every round avatar on the web was square.
+A CMYK JPEG crashed the page domain: the decoder set its component
+count, refused the file, and its cleanup freed four components never
+made (a third component with a sampling factor of 0 did the same); the
+components start defined now, a second frame header is refused, and
+CMYK is decoded (Adobe's inverted inks, and YCCK, multiplied as
+libjpeg-turbo and Chrome do). An EXIF orientation was ignored, where
+`image-orientation: from-image` is CSS's initial value: the APP1
+segment's tag 274 now turns or mirrors the decoded picture.
+`tools/mkimages-extra.py` makes the CMYK and orientation corpus entries
+with references as a browser shows them (ImageMagick's own CMYK
+conversion is not a browser's). WebP is not built: the host's `Accept`
+asks for PNG, JPEG and GIF first, and nothing here shows a WebP
+arriving; if the Pi's log says `image not decoded (Unsupported)` on an
+avatar, that is the next thing to build.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

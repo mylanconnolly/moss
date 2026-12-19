@@ -744,10 +744,10 @@ pub const jpeg = struct {
     };
 
     const Component = struct {
-        id: u8,
-        h: u8,
-        v: u8,
-        tq: u8,
+        id: u8 = 0,
+        h: u8 = 1,
+        v: u8 = 1,
+        tq: u8 = 0,
         /// The plane's block dimensions and coefficient store.
         bw: usize = 0,
         bh: usize = 0,
@@ -854,8 +854,18 @@ pub const jpeg = struct {
         qt: [4][64]u16 = @splat(@splat(1)),
         dc: [4]Huffman = @splat(.{}),
         ac: [4]Huffman = @splat(.{}),
-        comps: [4]Component = undefined,
+        // Defined from the start: a frame refused half way still has
+        // its components freed (a CMYK file's four were freed before
+        // they were made, 2026-12-19: a crash on a picture).
+        comps: [4]Component = @splat(.{}),
         ncomp: usize = 0,
+        /// Adobe's APP14 colour transform (0: none, 1: YCbCr, 2: YCCK),
+        /// null without the segment; a four-component Adobe file stores
+        /// its CMYK inverted.
+        adobe: ?u8 = null,
+        /// EXIF's orientation (1-8; 1 as stored): CSS's `image-orientation:
+        /// from-image`, the initial value, turns the picture by it.
+        orientation: u8 = 1,
         w: usize = 0,
         h: usize = 0,
         hmax: u8 = 1,
@@ -908,11 +918,74 @@ pub const jpeg = struct {
                     if (!d.frame_seen) return Error.BadImage;
                     pos = try readScan(&d, bytes, seg, pos);
                 },
+                0xee => if (seg.len >= 12 and std.mem.eql(u8, seg[0..5], "Adobe")) {
+                    d.adobe = seg[11];
+                },
+                0xe1 => if (exifOrientation(seg)) |o| {
+                    d.orientation = o;
+                },
                 else => {}, // APPn, COM, DNL and the rest
             }
         }
         if (!d.frame_seen) return Error.BadImage;
-        return try output(&d);
+        const img = try output(&d);
+        if (d.orientation == 1) return img;
+        defer a.free(img.rgba);
+        return orient(a, img, d.orientation);
+    }
+
+    /// The orientation tag (0x0112) of an APP1 Exif segment's first IFD,
+    /// when it is one of the eight; anything malformed is none.
+    fn exifOrientation(seg: []const u8) ?u8 {
+        if (seg.len < 14 or !std.mem.eql(u8, seg[0..6], "Exif\x00\x00")) return null;
+        const t = seg[6..];
+        const big = if (std.mem.eql(u8, t[0..2], "MM")) true else if (std.mem.eql(u8, t[0..2], "II")) false else return null;
+        const rd16 = struct {
+            fn f(b: []const u8, at: usize, be: bool) ?u16 {
+                if (at + 2 > b.len) return null;
+                return if (be) std.mem.readInt(u16, b[at..][0..2], .big) else std.mem.readInt(u16, b[at..][0..2], .little);
+            }
+        }.f;
+        if (t.len < 8) return null;
+        const ifd: usize = if (big) std.mem.readInt(u32, t[4..8], .big) else std.mem.readInt(u32, t[4..8], .little);
+        const n = rd16(t, ifd, big) orelse return null;
+        var i: usize = 0;
+        while (i < n and i < 512) : (i += 1) {
+            const e = ifd + 2 + i * 12;
+            const tag = rd16(t, e, big) orelse return null;
+            if (tag != 0x0112) continue;
+            const v = rd16(t, e + 8, big) orelse return null;
+            return if (v >= 1 and v <= 8) @intCast(v) else null;
+        }
+        return null;
+    }
+
+    /// A picture turned and mirrored as EXIF orientation `o` says (TIFF
+    /// 6.0's tag 274: where the stored first row and column belong).
+    fn orient(a: std.mem.Allocator, img: Image, o: u8) Error!Image {
+        const w: usize = img.w;
+        const h: usize = img.h;
+        const swap = o >= 5;
+        const ow = if (swap) h else w;
+        const oh = if (swap) w else h;
+        const out = try a.alloc(u8, w * h * 4);
+        for (0..oh) |y| for (0..ow) |x| {
+            // The stored pixel shown at (x, y).
+            const sx_sy: [2]usize = switch (o) {
+                2 => .{ w - 1 - x, y },
+                3 => .{ w - 1 - x, h - 1 - y },
+                4 => .{ x, h - 1 - y },
+                5 => .{ y, x },
+                6 => .{ y, h - 1 - x },
+                7 => .{ w - 1 - y, h - 1 - x },
+                8 => .{ w - 1 - y, x },
+                else => .{ x, y },
+            };
+            const si = (sx_sy[1] * w + sx_sy[0]) * 4;
+            const di = (y * ow + x) * 4;
+            @memcpy(out[di..][0..4], img.rgba[si..][0..4]);
+        };
+        return .{ .w = @intCast(ow), .h = @intCast(oh), .rgba = out };
     }
 
     fn readDqt(d: *Decoder, seg: []const u8) Error!void {
@@ -958,12 +1031,13 @@ pub const jpeg = struct {
     fn readSof(d: *Decoder, seg: []const u8, progressive: bool) Error!void {
         if (seg.len < 6) return Error.BadImage;
         if (seg[0] != 8) return Error.Unsupported;
+        if (d.frame_seen) return Error.BadImage; // one frame
         d.h = std.mem.readInt(u16, seg[1..3], .big);
         d.w = std.mem.readInt(u16, seg[3..5], .big);
         try checkSize(d.w, d.h);
-        d.ncomp = seg[5];
-        if (d.ncomp == 0 or d.ncomp > 4 or seg.len < 6 + d.ncomp * 3) return Error.BadImage;
-        if (d.ncomp == 4) return Error.Unsupported; // CMYK
+        const ncomp: usize = seg[5];
+        if (ncomp == 0 or ncomp > 4 or ncomp == 2 or seg.len < 6 + ncomp * 3) return Error.BadImage;
+        d.ncomp = ncomp;
         d.progressive = progressive;
         var i: usize = 0;
         while (i < d.ncomp) : (i += 1) {
@@ -1243,14 +1317,31 @@ pub const jpeg = struct {
         while (y < d.h) : (y += 1) {
             var x: usize = 0;
             while (x < d.w) : (x += 1) {
-                var s: [3]u8 = .{ 0, 128, 128 };
+                var s: [4]u8 = .{ 0, 128, 128, 255 };
                 i = 0;
-                while (i < d.ncomp and i < 3) : (i += 1) {
+                while (i < d.ncomp) : (i += 1) {
                     const c = &d.comps[i];
                     s[i] = sampleAt(planes[i], c.bw * 8, c.bh * 8, x, y, c.h, c.v, d.hmax, d.vmax);
                 }
                 const o = (y * d.w + x) * 4;
-                if (d.ncomp == 1) {
+                if (d.ncomp == 4) {
+                    // CMYK (or YCCK, Adobe's transform 2), each ink
+                    // stored inverted by Adobe's writers: the colour is
+                    // the inverted ink times the inverted black.
+                    var cmy: [3]f32 = .{ @floatFromInt(s[0]), @floatFromInt(s[1]), @floatFromInt(s[2]) };
+                    if (d.adobe == 2) {
+                        const yy = cmy[0];
+                        const cb = cmy[1] - 128;
+                        const cr = cmy[2] - 128;
+                        cmy = .{ yy + 1.402 * cr, yy - 0.344136 * cb - 0.714136 * cr, yy + 1.772 * cb };
+                    }
+                    const inv = d.adobe != null;
+                    const k: f32 = if (inv) @floatFromInt(s[3]) else 255 - @as(f32, @floatFromInt(s[3]));
+                    for (0..3) |ch| {
+                        const v = std.math.clamp(cmy[ch], 0, 255);
+                        out[o + ch] = clamp8((if (inv) v else 255 - v) * k / 255);
+                    }
+                } else if (d.ncomp == 1) {
                     out[o] = s[0];
                     out[o + 1] = s[0];
                     out[o + 2] = s[0];
@@ -1301,6 +1392,21 @@ pub const jpeg = struct {
 // ---------------------------------------------------------------- tests
 
 const verbose = false;
+
+// A frame refused half way (2026-12-19): its components were freed
+// before they were made — a CMYK file, or a sampling factor of 0 on the
+// third — and the page domain crashed on a picture.
+test "images: a frame refused half way frees only what it made" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // SOI, SOF0 (8 bits, 8x8, three components, the third's sampling 0).
+    const bad = [_]u8{ 0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 8, 0, 8, 0, 8, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x00, 0, 0xff, 0xd9 };
+    try std.testing.expectError(Error.BadImage, decode(a, &bad));
+    // A second frame header is refused, not a second set of planes.
+    const twice = [_]u8{ 0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0xff, 0xc0, 0x00, 0x0b, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0xff, 0xd9 };
+    try std.testing.expectError(Error.BadImage, decode(a, &twice));
+}
 
 // The corpus: every picture under tools/testdata/images beside the
 // RGBA bytes ImageMagick decoded it to and its size; PNG and GIF must

@@ -3318,7 +3318,11 @@ not fix, each verified by reading:
   `toggle` is not fired for an `open` set by `setAttribute` or the
   parser, two in one task are not coalesced, `::details-content` is not
   parsed, and a summary whose content is block-level keeps its marker on
-  the same line, where Chrome gives it one of its own).
+  the same line, where Chrome gives it one of its own). ~~A round avatar
+  drawn square~~ (`border-radius` trims a picture; CMYK JPEG, which
+  crashed the page domain, and EXIF orientation: done). Left: WebP (lossy
+  and lossless) is not decoded — build it when a page's log shows one
+  arriving despite the `Accept` header; an APNG shows its first frame.
   Left: a text field's default width is `size` × 0.5 em, about 40 %
   narrower than Chrome's (the font's average character width); page CSS that styles an
   inline SVG's insides (`.icon path { fill: … }`) does not reach the

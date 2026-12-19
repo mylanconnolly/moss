@@ -1001,7 +1001,11 @@ const Painter = struct {
         if (p.layer_root == null or p.layer_root.? != id) p.backdrop(b);
         if (b.kind != .root and (b.kind != .inline_box or picture_bm != null) and b.kind != .anon_block) p.paintSelf(b, id);
         if (picture_bm) |bm| {
-            p.picture(b, bm);
+            {
+                const save = p.roundClipReplaced(b);
+                defer if (save) |sv| p.roundClipEnd(sv);
+                p.picture(b, bm);
+            }
             p.outline(b.x, b.y, b.w, b.h, p.radiiOf(b), b.style);
             return;
         }
@@ -1178,7 +1182,6 @@ const Painter = struct {
         if (layout.clipsAtEdge(b.style) and (b.style.overflow_clip_margin != 0 or b.style.overflow_clip_box != .padding_box)) return null;
         const outer = p.radiiOf(b);
         if (outer[0] <= 0 and outer[1] <= 0 and outer[2] <= 0 and outer[3] <= 0) return null;
-        const scratch = p.opts.scratch orelse return null;
         const bd = b.border;
         // The padding edge's radii: the outer less the wider border at
         // the corner (circular, as the painter's corners are).
@@ -1192,6 +1195,28 @@ const Painter = struct {
         const y = b.y + bd[0] - p.scroll;
         const w = b.w - bd[1] - bd[3];
         const h = b.h - bd[0] - bd[2];
+        return p.roundClipAt(x, y, w, h, r);
+    }
+
+    /// A replaced box's content is trimmed to its content edge's curve,
+    /// whatever its `overflow` (CSS Backgrounds 3 §5.3): a round avatar
+    /// is `border-radius: 50%` on an `img`, square until now.
+    fn roundClipReplaced(p: *Painter, b: *const Box) ?CornerSave {
+        const outer = p.radiiOf(b);
+        if (outer[0] <= 0 and outer[1] <= 0 and outer[2] <= 0 and outer[3] <= 0) return null;
+        const bd = b.border;
+        const pd = b.padding;
+        const r: [4]f64 = .{
+            @max(0, outer[0] - @max(bd[3] + pd[3], bd[0] + pd[0])),
+            @max(0, outer[1] - @max(bd[1] + pd[1], bd[0] + pd[0])),
+            @max(0, outer[2] - @max(bd[1] + pd[1], bd[2] + pd[2])),
+            @max(0, outer[3] - @max(bd[3] + pd[3], bd[2] + pd[2])),
+        };
+        return p.roundClipAt(b.x + bd[3] + pd[3] - p.dx, b.y + bd[0] + pd[0] - p.scroll, b.w - bd[1] - bd[3] - pd[1] - pd[3], b.h - bd[0] - bd[2] - pd[0] - pd[2], r);
+    }
+
+    fn roundClipAt(p: *Painter, x: f64, y: f64, w: f64, h: f64, r: [4]f64) ?CornerSave {
+        const scratch = p.opts.scratch orelse return null;
         if (w <= 0 or h <= 0) return null;
         const c = p.canvas;
         const cx0: f64 = @floatFromInt(c.clip_x0);
