@@ -27340,6 +27340,48 @@ picture is unchanged: the page states a mode, the host decides from its
 own record of the document whether the request is cross-origin and
 what of the answer the page may see.
 
+### A frame's refused read, named (as built, 2026-12-19)
+
+The widget's frame threw, every time, at its start: `uncaught
+SecurityError: Blocked a frame with origin "<the widget's>" from
+accessing a cross-origin frame (document of a window of "<the
+page's>")`. The frame's code could not be had, so the question was put
+to the engine instead: a host test runs, in a cross-origin frame, every
+way its script reaches its own window — `document`, `window`, `self`,
+`globalThis`, `window.window`, `frames`, `document.defaultView`, an
+element's `ownerDocument.defaultView`, `document.currentScript`, `this`
+at the top level and in a sloppy function, an event's `view`,
+`location` — and every allowed read of the parent (`parent.length`,
+`parent.frames === parent`, `top === parent`, `window.parent !==
+window`, `parent.postMessage`, `opener`), and each refused one
+(`parent.document`, `top.document`, `typeof parent.document`,
+`'document' in parent`, `parent.location.href`). All the own-window
+ones are the frame's; all the refused ones throw a `DOMException` of
+the frame's realm, named `SecurityError`, `code` 18, an `instanceof
+Error` too, caught where the script catches it. One was wrong: `new
+UIEvent(type, { view: window })` ignored `view` (and `detail`), so
+`event.view` was undefined; UI Events §3.1's init members are read now
+(a non-object `view` is a TypeError).
+
+So the engine refuses nothing a browser allows among the reads a frame
+makes of itself, and the board's read stays unexplained. Its log line
+now says what it was: an uncaught refused read is followed by `the read
+was '<member>' of <the top window | its parent | a frame of its own |
+another frame> (document N, cross-origin); the Window was reached as:
+<top | parent | a frame index | a frame element's contentWindow | a
+message event's source | …> at <the page's script, line and column,
+and the source around it>`, and `; through the engine's own code at …`
+when a prelude function made the read for it. How a window was reached
+is recorded by the getter that hands out the cross-origin proxy
+(`Page.xo_how`, kept on the proxy's entry); the message the script
+sees is unchanged (browsers' wording). The next board run names the
+member, the window and the line.
+
+The three rounds of 2026-12-19 above together grew the page image by
+about 6 KB (aarch64 5,103,464 → 5,109,848 bytes, x86_64 5,823,272 →
+5,829,624): the header and realm routing, the hyperlink utils, opaque
+responses, and these log lines.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

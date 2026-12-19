@@ -3063,6 +3063,14 @@ not fix, each verified by reading:
      widget's POST either allowed (it was no-cors: `→ opaque`) or still
      refused for a real CORS reason, with the host's preflight line if
      it carried a custom header.
+  6b. *The widget frame's SecurityError* (2026-12-19; DESIGN, "A frame's
+     refused read, named"): every own-window and parent read a
+     cross-origin frame makes behaves as in browsers in a host test,
+     so the board's refused `document` read is not reproduced. Its log
+     line now names the member, the window, how it was reached and the
+     script line: read the next board run's line and fix what it names
+     (or, if it is a read browsers refuse too, why the browser's run
+     never reaches it).
   7. *Fairness is by turns, not by bytes*: a page holds at most four
      connections and twelve requests, so two greedy pages can hold the
      host's six connections between them.

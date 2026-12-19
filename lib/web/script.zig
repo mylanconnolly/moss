@@ -1244,6 +1244,12 @@ pub const Page = struct {
     sheets_dirty: bool = false,
     /// A synchronous XMLHttpRequest was said in the log (once a page).
     sync_xhr_said: bool = false,
+    /// How the next cross-origin window handed out was reached ("top",
+    /// "parent", …: a static string), and the last refused read of one,
+    /// said with an uncaught SecurityError (`xoDenied`).
+    xo_how: []const u8 = "",
+    xo_detail: [480]u8 = undefined,
+    xo_detail_len: usize = 0,
     /// A script's request started without waiting, by id: the document
     /// whose realm started it (`__netStart` ran there), so its answer is
     /// delivered to that realm's `fetch` and nobody else's.
@@ -1966,7 +1972,14 @@ pub const Page = struct {
         if (target >= p.docs.items.len) return Value.null_;
         if (target != 0 and (p.docs.items[target].gone or p.docs.items[target].realm == null)) return Value.null_;
         if (p.sameOriginDocs(viewer, target)) return p.viewOf(target);
-        for (p.xo.items) |e| if (e.viewer == viewer and e.target == target) return e.proxy;
+        // How the script came by it (`xo_how`, set by the getter that
+        // hands it out), for the log line of a read it is refused.
+        const how = p.xo_how;
+        p.xo_how = "";
+        for (p.xo.items) |*e| if (e.viewer == viewer and e.target == target) {
+            if (how.len > 0) e.how = how;
+            return e.proxy;
+        };
         const make = p.docs.items[viewer].xo_make;
         if (!make.isObject()) return Value.null_;
         const vm = p.vm;
@@ -1974,7 +1987,7 @@ pub const Page = struct {
         defer vm.switchRealm(saved_realm);
         if (viewer == 0) vm.switchRealm(vm.realms.items[0]) else if (p.docs.items[viewer].realm) |r| vm.switchRealm(r);
         const proxy = try vm.callRooted(make, Value.undefined_, &.{Value.fromInt(@intCast(target))});
-        try p.xo.append(p.a, .{ .viewer = viewer, .target = target, .proxy = proxy });
+        try p.xo.append(p.a, .{ .viewer = viewer, .target = target, .proxy = proxy, .how = if (how.len > 0) how else "a window reference" });
         return proxy;
     }
 
@@ -2221,6 +2234,7 @@ pub const Page = struct {
         defer vm.heap.tempRelease(mark);
         if (m.data.isCell()) vm.heap.tempPush(m.data.asCell());
         if (m.ports.isCell()) vm.heap.tempPush(m.ports.asCell());
+        p.xo_how = "a message event's source";
         const src = p.windowFor(m.target, m.source) catch Value.null_;
         if (src.isCell()) vm.heap.tempPush(src.asCell());
         const origin = vm.str(m.origin) catch return;
@@ -4003,7 +4017,11 @@ pub const Page = struct {
                 if (!std.mem.eql(u8, where, "a promise nobody handled")) {
                     if (p.reportToWindow(thrown, text, where)) return;
                 }
-                p.logf(.err, "script: uncaught {s} ({s})", .{ text, where });
+                // A refused cross-origin read says which and how (the
+                // message itself is the one browsers give).
+                if (p.xo_detail_len > 0 and std.mem.indexOf(u8, text, "Blocked a frame") != null) {
+                    p.logf(.err, "script: uncaught {s} ({s}); {s}", .{ text, where, p.xo_detail[0..p.xo_detail_len] });
+                } else p.logf(.err, "script: uncaught {s} ({s})", .{ text, where });
             },
         }
     }
@@ -6662,6 +6680,20 @@ fn construct(vm: *Vm, this: Value, args: []const Value, new_target: Value) Error
     const ev = try p.newEvent(idx, type_name, bubbles, cancelable, false);
     if (composed) ev.internal(Slot).flags |= ev_composed;
     if (idx == I.custom_event) try p.setEventProp(ev, "detail", detail);
+    // UIEventInit (UI Events §3.1): `view`, a Window or null, and
+    // `detail`, a number (a widget's frame made one with its own window).
+    if (idx == ifaceIndex("UIEvent") or idx == I.mouse_event or idx == ifaceIndex("KeyboardEvent") or idx == ifaceIndex("InputEvent") or idx == ifaceIndex("FocusEvent")) {
+        var view = Value.null_;
+        if (init.isObject()) {
+            const v = try vm.get(Vm.asObject(init), .{ .atom = try vm.atom("view") }, init);
+            if (!v.isNullish()) {
+                if (!v.isObject()) return vm.throwTypeError("Failed to construct 'UIEvent': member view is not of type Window.");
+                view = v;
+            }
+        }
+        try p.setEventProp(ev, "view", view);
+        if (detail.isNumber()) try p.setEventProp(ev, "detail", detail) else try p.setEventProp(ev, "detail", Value.fromInt(0));
+    }
     // The prototype a subclass asked for.
     if (!proto.eqlBits(p.protosOf()[idx].asValue())) _ = try vm.setPrototypeOf(ev, proto);
     return ev.asValue();
@@ -7699,6 +7731,7 @@ fn getContentWindow(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Valu
     const id = try thisElement(vm, this);
     if (!(p.doc.isHtml(id, "iframe") or p.doc.isHtml(id, "object") or p.doc.isHtml(id, "frame"))) return Value.null_;
     const di = try p.frameDocument(id);
+    p.xo_how = "a frame element's contentWindow";
     return p.windowFor(p.incumbent(), di);
 }
 
@@ -12054,7 +12087,7 @@ const Sandbox = struct {
 const PendingLoad = struct { doc: u32, id: NodeId };
 
 /// A window's view of another of another origin (`Page.windowFor`).
-const XoEntry = struct { viewer: u32, target: u32, proxy: Value, pm: Value = Value.undefined_, loc: Value = Value.undefined_ };
+const XoEntry = struct { viewer: u32, target: u32, proxy: Value, pm: Value = Value.undefined_, loc: Value = Value.undefined_, how: []const u8 = "a window reference" };
 
 /// A window message on its way (`Page.postTo`).
 const Message = struct { id: u32, target: u32, source: u32, data: Value, ports: Value, origin: []u8 };
@@ -12108,6 +12141,7 @@ fn windowIndexGet(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value 
     const k: u32 = @intCast(nativeData(vm).asInt());
     const d = thisWindowDoc(p, this) orelse return Value.undefined_;
     const c = p.childFrame(d, k) orelse return Value.undefined_;
+    p.xo_how = "a frame index (window[k])";
     return p.windowFor(p.incumbent(), c);
 }
 
@@ -12121,6 +12155,7 @@ fn windowParentGet(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value
     const p = pageOf(vm);
     const d = thisWindowDoc(p, this) orelse return Value.null_;
     if (d != 0 and p.docs.items[d].gone) return Value.null_;
+    p.xo_how = "parent";
     return p.windowFor(p.incumbent(), p.parentDoc(d));
 }
 
@@ -12128,6 +12163,7 @@ fn windowTopGet(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const d = thisWindowDoc(p, this) orelse return Value.null_;
     if (d != 0 and p.docs.items[d].gone) return Value.null_;
+    p.xo_how = "top";
     return p.windowFor(p.incumbent(), 0);
 }
 
@@ -12163,6 +12199,39 @@ fn xoPostMessage(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
 }
 
 fn xoDenied(vm: *Vm, p: *Page, target: u32, what: []const u8) Error {
+    // For the log (not the message a script sees, which is the one
+    // browsers give): the member, the window as the viewer stands to it,
+    // how the script reached it, and where it was read.
+    const viewer = p.realmDocument();
+    var how: []const u8 = "a window reference";
+    for (p.xo.items) |e| if (e.viewer == viewer and e.target == target) {
+        how = e.how;
+    };
+    const rel: []const u8 = if (target == 0) "the top window" else if (viewer < p.docs.items.len and p.parentDoc(viewer) == target) "its parent" else if (p.parentDoc(target) == viewer) "a frame of its own" else "another frame";
+    var site_buf: [300]u8 = undefined;
+    var site: []const u8 = "";
+    // The page's own code that read it: the innermost frame that is not
+    // the engine's prelude (the cross-origin proxy's trap is).
+    // When the engine's own code made the read for the page (a prelude
+    // function under the trap), that is said too.
+    var fi = vm.frames.items.len;
+    var skipped: usize = 0;
+    var engine_buf: [300]u8 = undefined;
+    var engine_site: []const u8 = "";
+    while (fi > 0) {
+        fi -= 1;
+        const f = vm.frames.items[fi];
+        const src = f.code.data.source orelse continue;
+        if (std.mem.indexOf(u8, src.name, "prelude") != null) {
+            skipped += 1;
+            if (skipped == 2) engine_site = Page.siteText(f.code, f.code.data.posOf(f.pc), &engine_buf) orelse "";
+            continue;
+        }
+        site = Page.siteText(f.code, f.code.data.posOf(f.pc), &site_buf) orelse "";
+        break;
+    }
+    const detail = std.fmt.bufPrint(&p.xo_detail, "the read was '{s}' of {s} (document {d}, cross-origin); the Window was reached as: {s}{s}{s}{s}", .{ what, rel, target, how, site, if (engine_site.len > 0) "; through the engine's own code" else "", engine_site }) catch "";
+    p.xo_detail_len = detail.len;
     var b: [400]u8 = undefined;
     const msg = std.fmt.bufPrint(&b, "Blocked a frame with origin \"{s}\" from accessing a cross-origin frame ({s} of a window of \"{s}\").", .{ p.originOf(p.realmDocument()), what, p.originOf(target) }) catch "Blocked a frame from accessing a cross-origin frame.";
     return throwDom(vm, .SecurityError, msg);
@@ -12212,8 +12281,14 @@ fn xoGet(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     for (safe) |s| if (std.mem.eql(u8, s, name)) {
         if (has) return Value.true_;
         if (std.mem.eql(u8, name, "window") or std.mem.eql(u8, name, "self") or std.mem.eql(u8, name, "frames")) return proxy;
-        if (std.mem.eql(u8, name, "top")) return p.windowFor(viewer, 0);
-        if (std.mem.eql(u8, name, "parent")) return p.windowFor(viewer, p.parentDoc(target));
+        if (std.mem.eql(u8, name, "top")) {
+            p.xo_how = "top (of another cross-origin window)";
+            return p.windowFor(viewer, 0);
+        }
+        if (std.mem.eql(u8, name, "parent")) {
+            p.xo_how = "parent (of another cross-origin window)";
+            return p.windowFor(viewer, p.parentDoc(target));
+        }
         if (std.mem.eql(u8, name, "opener")) return Value.null_;
         if (std.mem.eql(u8, name, "closed")) return Value.false_;
         if (std.mem.eql(u8, name, "length")) return Value.fromInt(@intCast(p.childCount(target)));
@@ -12230,6 +12305,7 @@ fn xoGet(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     if (name.len > 0 and name.len < 6 and std.ascii.isDigit(name[0])) if (std.fmt.parseInt(u32, name, 10)) |k| {
         const c = p.childFrame(target, k) orelse return if (has) Value.false_ else Value.undefined_;
         if (has) return Value.true_;
+        p.xo_how = "a frame index of another cross-origin window";
         return p.windowFor(viewer, c);
     } else |_| {};
     if (std.mem.eql(u8, name, "then")) return if (has) Value.false_ else Value.undefined_;
@@ -17519,6 +17595,69 @@ test "script: a frame removed tears its realm down, and frames made and removed 
     try std.testing.expectEqual(@as(u32, 30), tp.page.frames_torn);
     try std.testing.expect(live[2] <= live[0] + (64 << 10));
     try std.testing.expect(live[1] <= live[0] + (64 << 10));
+}
+
+test "script: a cross-origin frame's own window is its own, and a refused read of the parent's is a catchable SecurityError that the log names" {
+    // The widget's frame threw "Blocked a frame … (document of a window
+    // of <the page>)" at its start on the board (2026-12-19). Every way
+    // a frame's script reaches its own window must be its own (no
+    // throw); every read of the parent's document must be a DOMException
+    // of the frame's realm, named SecurityError, code 18, caught where
+    // the script catches it; and an uncaught one says which member, of
+    // which window, reached how.
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  var f = document.createElement('iframe');
+        \\  f.src = 'http://other.test:9090/w/anchor.html';
+        \\  document.body.appendChild(f);
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.host.frame_doc =
+        \\<html><body><script id="s">
+        \\  var ok = [], bad = [];
+        \\  var own = function (n, f) { try { var v = f(); if (v && v.nodeType === 9 && v === document) ok.push(n); else bad.push(n + ':' + v); } catch (e) { bad.push(n + ' threw ' + e.name); } };
+        \\  own('document', function () { return document; });
+        \\  own('window', function () { return window.document; });
+        \\  own('self', function () { return self.document; });
+        \\  own('globalThis', function () { return globalThis.document; });
+        \\  own('window.window', function () { return window.window.document; });
+        \\  own('frames', function () { return frames.document; });
+        \\  own('defaultView', function () { return document.defaultView.document; });
+        \\  own('ownerDocument', function () { return document.body.ownerDocument.defaultView.document; });
+        \\  own('currentScript', function () { return document.currentScript.ownerDocument; });
+        \\  own('this', function () { return this.document; });
+        \\  own('sloppy this', (function () { return function () { return (function () { return this; })().document; }; })());
+        \\  own('event.view', function () { var v; var e = new UIEvent('x', { view: window }); return e.view.document; });
+        \\  own('location', function () { return location.href.indexOf('other.test') > 0 ? document : null; });
+        \\  var safe = [];
+        \\  try { safe.push(parent.length, parent.frames === parent, top === parent, window.parent !== window, typeof parent.postMessage, window.opener); } catch (e) { bad.push('safe threw ' + e.name); }
+        \\  var xo = [];
+        \\  var catchIt = function (n, f) { try { f(); xo.push(n + ':read'); } catch (e) { xo.push(n + ':' + e.name + ':' + e.code + ':' + (e instanceof DOMException) + ':' + (e instanceof Error)); } };
+        \\  catchIt('parent.document', function () { return parent.document; });
+        \\  catchIt('top.document', function () { return top.document; });
+        \\  catchIt('typeof', function () { return typeof parent.document; });
+        \\  catchIt('in', function () { return 'document' in parent; });
+        \\  catchIt('href', function () { return !!parent.location.href; });
+        \\  parent.postMessage({ ok: ok.join(','), bad: bad.join(','), safe: safe.join(','), xo: xo.join(' ') }, '*');
+        \\  top.document;
+        \\</script></body></html>
+    ;
+    try tp.evalOk("window.got = []; window.addEventListener('message', function (e) { got.push(JSON.stringify(e.data)); })");
+    tp.page.runScripts();
+    var t: f64 = 0;
+    while (t < 100) : (t += 10) _ = tp.page.runDue(t);
+    try tp.evalOk("console.log('got:', got.join(' '))");
+    const out = tp.host.lines.items;
+    const want = [_][]const u8{
+        "got: {\"ok\":\"document,window,self,globalThis,window.window,frames,defaultView,ownerDocument,currentScript,this,sloppy this,event.view,location\",\"bad\":\"\",\"safe\":\"1,true,true,true,function,\",",
+        "\"xo\":\"parent.document:SecurityError:18:true:true top.document:SecurityError:18:true:true typeof:SecurityError:18:true:true in:SecurityError:18:true:true href:SecurityError:18:true:true\"}",
+        "the read was 'document' of the top window (document 0, cross-origin); the Window was reached as: top",
+    };
+    for (want) |w| if (std.mem.indexOf(u8, out, w) == null) {
+        std.debug.print("missing {s} in:\n{s}\n", .{ w, out });
+        return error.TestUnexpectedResult;
+    };
 }
 
 test "script: what a widget's frame reads at its start has the shapes browsers give" {
