@@ -26468,9 +26468,11 @@ function's own parse depends on what follows it.
 the page's `runSource` — the one place a script's text reaches the
 engine). A page's frames are realms of the page's one VM; a bundle the
 page and its frames each fetch was compiled once per realm. The key is
-a BLAKE3 digest of the text, its name and the compile's options, so
-texts that differ in a byte never share code and a script cannot
-arrange to be taken for another. A hit returns a *copy* of the code
+a BLAKE3 digest of the text and the compile's options — not its URL: a
+widget on the board fetches its 861 KB bundle again every 20 seconds,
+perhaps under a cache-busting URL — so texts that differ in a byte never
+share code and a script cannot arrange to be taken for another (a
+copy's stacks name the first compile's URL). A hit returns a *copy* of the code
 (`cloneCode`, breadth first by a work list, every code whole if it
 fails part way). What in a code is realm-bound was checked: its
 bytecode, constants and scopes are the VM's — atoms and numbers; a
@@ -26487,7 +26489,8 @@ copy does not compile them again either. Bounded: scripts of 4 KB or
 more, 16 of them and 8 MB of their text, the least recently used out;
 an entry keeps its code alive (a heap root). A copy of TodoMVC React's
 237 KB bundle takes 0.11 ms (its digest included) against an 8 ms
-compile. On the heavy load the frames' realms run the page's prelude
+compile (Angular's 250 KB 0.33 ms, 1 MB of 29,250 small functions 2.3
+ms — a stub record each — no parse in any). On the heavy load the frames' realms run the page's prelude
 scripts again: two hits of five scripts over 4 KB. Sharing one code
 between realms — the caches and template objects in per-realm tables —
 and a cache across page domains are ROADMAP's.
