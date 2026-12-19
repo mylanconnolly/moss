@@ -88,6 +88,30 @@ pub const Host = struct {
     /// with `out.refused` saying why. `origin` is the page's for a
     /// cross-origin request (the host does the CORS check), else empty.
     request: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, abs_url: []const u8, post: bool, body: []const u8, origin: []const u8, out: *Response) bool = null,
+    /// A script's request started without waiting (`fetch`,
+    /// XMLHttpRequest, `navigator.sendBeacon`): the id its arrivals come
+    /// back under (`Page.netDeliver`), or null when the host cannot (the
+    /// request is then made whole through `request`). `keepalive`: it
+    /// outlives the document; `detached`: nobody takes the answer.
+    /// `headers`: the script's own, "name: value" lines (the host keeps
+    /// what a page may set: `netqueue.pageHeaders`).
+    start: ?*const fn (ctx: *anyopaque, abs_url: []const u8, post: bool, body: []const u8, origin: []const u8, headers: []const u8, keepalive: bool, detached: bool) ?u32 = null,
+    /// The script lets request `id` go (an abort).
+    abort: ?*const fn (ctx: *anyopaque, id: u32) void = null,
+    /// Request `id` to its end now, its arrivals delivered meanwhile
+    /// (`netDeliver` with `nested`): a synchronous XMLHttpRequest.
+    wait: ?*const fn (ctx: *anyopaque, id: u32) void = null,
+    /// What became of request `id`'s answer, for the host's line: "read:
+    /// text" (how the body was read), "threw: …" (the script it went to
+    /// threw), "json: …" (it did not parse).
+    note: ?*const fn (ctx: *anyopaque, id: u32, what: []const u8) void = null,
+    /// Start fetching a subresource the page will ask `fetch` for soon
+    /// (a script a script inserted, a module an import names), at a
+    /// `netqueue.Priority`: the host's requests go side by side.
+    prefetch: ?*const fn (ctx: *anyopaque, abs_url: []const u8, prio: u3) void = null,
+    /// Whether `fetch(abs_url)` would return now, without waiting on the
+    /// network: false while what was started early for it is on its way.
+    ready: ?*const fn (ctx: *anyopaque, abs_url: []const u8) bool = null,
     /// `localStorage`, kept by the host per origin under a quota.
     storage: ?*const fn (ctx: *anyopaque, op: StorageOp, key: []const u8, value: []const u8, buf: []u8) StorageResult = null,
     /// The user-agent stylesheet, parsed: what `getComputedStyle` runs
@@ -138,6 +162,7 @@ pub const Task = enum {
     observers,
     intersection_callback,
     idle_callback,
+    network,
 
     pub fn text(t: Task) []const u8 {
         return switch (t) {
@@ -152,6 +177,7 @@ pub const Task = enum {
             .observers => "a resize observer's callback",
             .intersection_callback => "an intersection observer's callback",
             .idle_callback => "an idle callback",
+            .network => "a network answer",
         };
     }
 };
@@ -809,7 +835,7 @@ pub const interfaces = [_]Iface{
         .{ .name = "setRequestHeader", .len = 2, .f = noopNative },
         .{ .name = "overrideMimeType", .len = 1, .f = noopNative },
         .{ .name = "send", .f = xhrSend },
-        .{ .name = "abort", .f = noopNative },
+        .{ .name = "abort", .f = xhrAbort },
         .{ .name = "getResponseHeader", .len = 1, .f = xhrGetResponseHeader },
         .{ .name = "getAllResponseHeaders", .f = xhrGetAllResponseHeaders },
     } },
@@ -1162,6 +1188,8 @@ pub const Page = struct {
     /// inserted): the embedder must read the sheets again, which costs
     /// a parse it should not pay for every other mutation.
     sheets_dirty: bool = false,
+    /// A synchronous XMLHttpRequest was said in the log (once a page).
+    sync_xhr_said: bool = false,
     ready_state: ReadyState = .loading,
     /// The page's own document's load after its parser-blocking scripts
     /// (`beginScripts`), as tasks the embedder runs one at a time
@@ -1324,6 +1352,8 @@ pub const Page = struct {
             try p.watched.append(a, at);
         }
         vm.host_load = hostLoad;
+        vm.host_prefetch = hostPrefetch;
+        vm.host_ready = hostImportReady;
         vm.host_import_meta = hostImportMeta;
         if (host.clock != null) {
             const m = p.setup_ms;
@@ -1880,6 +1910,10 @@ pub const Page = struct {
         _ = try vm.defineNative(g, "prompt", 0, promptNative);
         _ = try vm.defineNative(g, "getComputedStyle", 1, getComputedStyle);
         _ = try vm.defineNative(g, "__fetch", 3, fetchNative);
+        _ = try vm.defineNative(g, "__netStart", 5, netStartNative);
+        _ = try vm.defineNative(g, "__netAbort", 1, netAbortNative);
+        _ = try vm.defineNative(g, "__netWait", 1, netWaitNative);
+        _ = try vm.defineNative(g, "__netNote", 2, netNoteNative);
         // History's members are its prototype's (HTML §7.4.2), as a
         // browser has them: a navigation polyfill reads `state`'s
         // accessor off `History.prototype` to keep the original while it
@@ -2892,9 +2926,74 @@ pub const Page = struct {
         p.doc.node(id).flags.script_started = true;
         if (has_src or isModuleScript(p, id)) {
             p.pending_scripts.append(p.a, .{ .doc = p.cur, .id = id }) catch {};
+            // Its fetch starts now, beside the others a loader inserts
+            // (HTML §4.12.1.1 "prepare the script element" step 31: the
+            // fetch begins when the element is prepared; the script runs
+            // when its turn and its bytes have both come).
+            p.prefetchSrc(id, 2);
             return;
         }
         ceEnqueue(p, .{ .doc = p.cur, .id = id, .def = 0, .kind = .run_script });
+    }
+
+    /// A script element's `src`, resolved: null for none, or one that is
+    /// not fetched (a `data:` or `blob:` URL is its own text).
+    fn scriptSrcAbs(p: *Page, id: NodeId, sa: std.mem.Allocator) ?[]const u8 {
+        const src = p.doc.getAttr(id, "src") orelse return null;
+        const base = url.parse(sa, p.url, null) catch null;
+        const u = url.parse(sa, src, if (base) |*b| b else null) catch return null;
+        const abs = u.href(sa) catch return null;
+        if (std.ascii.startsWithIgnoreCase(abs, "data:") or std.ascii.startsWithIgnoreCase(abs, "blob:")) return null;
+        return abs;
+    }
+
+    /// Start script `id`'s `src` fetching (`Host.prefetch`) at `prio`.
+    fn prefetchSrc(p: *Page, id: NodeId, prio: u3) void {
+        const pf = p.host.prefetch orelse return;
+        var scratch = std.heap.ArenaAllocator.init(p.a);
+        defer scratch.deinit();
+        const abs = p.scriptSrcAbs(id, scratch.allocator()) orelse return;
+        pf(p.host.ctx, abs, prio);
+    }
+
+    /// Whether script `id` could run now without waiting on the network.
+    fn scriptReady(p: *Page, id: NodeId) bool {
+        const ready = p.host.ready orelse return true;
+        if (id >= p.doc.nodes.len or p.doc.get(id).kind != .element) return true;
+        var scratch = std.heap.ArenaAllocator.init(p.a);
+        defer scratch.deinit();
+        const abs = p.scriptSrcAbs(id, scratch.allocator()) orelse return true;
+        return ready(p.host.ctx, abs);
+    }
+
+    /// Whether the first inserted script waiting may run: inserted
+    /// scripts run in the order they were inserted here (a loader that
+    /// inserts its bundles one after another counts on it), each once
+    /// its bytes are in; their fetches went out side by side.
+    fn pendingScriptReady(p: *Page) bool {
+        if (p.pending_scripts.items.len == 0) return false;
+        const item = p.pending_scripts.items[0];
+        if (item.doc >= p.docs.items.len) return true;
+        const was = p.cur;
+        defer p.switchTo(was);
+        p.switchTo(item.doc);
+        return p.scriptReady(item.id);
+    }
+
+    /// Whether the next task of the document's load could run without
+    /// waiting on the network (a deferred, async or module script whose
+    /// bytes are not in yet waits; input and other tasks go on).
+    pub fn loadTaskReady(p: *Page) bool {
+        if (p.load_stage != .scripts or p.load_pos >= p.load_list.items.len) return true;
+        const was = p.cur;
+        defer p.switchTo(was);
+        p.switchTo(0);
+        return p.scriptReady(p.load_list.items[p.load_pos]);
+    }
+
+    /// Whether an `import()` left waiting (`Vm.host_ready`) may go on.
+    fn importsDue(p: *Page) bool {
+        return p.vm.pending_imports.items.len > 0 and js.module.importsReady(p.vm);
     }
 
     /// An inserted script's turn: run, then `load` (a `src` one) or
@@ -4218,9 +4317,10 @@ pub const Page = struct {
         p.task = .script;
         var ran = p.runResizeSteps();
         ran = p.runScrollSteps(now_ms) or ran;
-        // Scripts a script inserted, in order.
+        // Scripts a script inserted, in order, each once its bytes are in.
         while (p.pending_scripts.items.len > 0) {
             if (ran and p.pastDeadline(deadline)) return ran;
+            if (!p.pendingScriptReady()) break;
             const item = p.pending_scripts.orderedRemove(0);
             ran = true;
             p.last_task_name = "an inserted script";
@@ -4229,6 +4329,14 @@ pub const Page = struct {
             if (item.id >= p.doc.nodes.len or p.doc.get(item.id).kind != .element) continue;
             p.runInsertedScript(item.id);
             p.resetDoc();
+        }
+        // The `import()`s whose modules are in, each a task.
+        if (p.importsDue() and !(ran and p.pastDeadline(deadline))) {
+            ran = true;
+            p.last_task_name = "an import";
+            p.resetDoc();
+            js.module.retryImports(p.vm) catch {};
+            p.runJobs();
         }
         // Frames and pictures inserted since: loaded, then their `load`.
         while (p.pending_loads.items.len > 0) {
@@ -4312,6 +4420,62 @@ pub const Page = struct {
     /// reaches `deadline` (the embedder's: no input waiting, no task due
     /// before it, at most 50 ms on), each seeing the time left. A
     /// callback asked for inside it waits for the next one.
+    /// What came of a script's request started without waiting
+    /// (`Host.start`): the prelude's `__netDeliver` hears it and moves
+    /// the request on — a `fetch` resolves with the head (Fetch §5.6
+    /// step 12's "process response"), its body's stream takes each chunk
+    /// (Fetch §4.6 "process response body" chunk by chunk), an
+    /// XMLHttpRequest's states and progress events fire (XHR §3.6.6).
+    /// A task of its own (HTML §8.1.7.2's networking task source), with
+    /// its microtask checkpoint, unless `nested`: a synchronous request's
+    /// arrivals, inside the script that waits for them.
+    pub fn netDeliver(p: *Page, id: u32, d: NetDelivery, nested: bool) void {
+        const vm = p.vm;
+        const task_was = p.task;
+        defer p.task = task_was;
+        if (!nested) {
+            p.resetDoc();
+            p.task = .network;
+        }
+        const f = vm.get(vm.global, .{ .atom = vm.atom("__netDeliver") catch return }, vm.global.asValue()) catch return;
+        if (!vm.isCallable(f)) return;
+        const mark = vm.heap.tempMark();
+        defer vm.heap.tempRelease(mark);
+        var args: [5]Value = @splat(Value.undefined_);
+        args[0] = Value.fromInt(@intCast(id));
+        switch (d) {
+            .head => |h| {
+                args[1] = Value.fromInt(0);
+                args[2] = Value.fromInt(h.status);
+                args[3] = vm.str(h.url) catch return;
+                vm.heap.tempPush(args[3].asCell());
+                args[4] = Value.fromBool(h.redirected);
+                const ct = vm.str(h.ct) catch return;
+                vm.heap.tempPush(ct.asCell());
+                var all: [6]Value = undefined;
+                @memcpy(all[0..5], &args);
+                all[5] = ct;
+                _ = vm.callRooted(f, vm.global.asValue(), &all) catch |e| p.reportError(e, "a network answer");
+            },
+            .chunk => |bytes| {
+                args[1] = Value.fromInt(1);
+                const s = vm.strings.fromLatin1(bytes) catch return;
+                args[2] = Value.fromCell(s.cell());
+                vm.heap.tempPush(args[2].asCell());
+                _ = vm.callRooted(f, vm.global.asValue(), args[0..3]) catch |e| p.reportError(e, "a network answer");
+            },
+            .end => |why| {
+                args[1] = Value.fromInt(2);
+                if (why) |w| {
+                    args[2] = vm.str(w) catch return;
+                    vm.heap.tempPush(args[2].asCell());
+                } else args[2] = Value.null_;
+                _ = vm.callRooted(f, vm.global.asValue(), args[0..3]) catch |e| p.reportError(e, "a network answer");
+            },
+        }
+        if (!nested) p.runJobs();
+    }
+
     pub fn runIdle(p: *Page, deadline: f64) void {
         if (!p.idle_wanted) return;
         p.idle_wanted = false;
@@ -4346,7 +4510,7 @@ pub const Page = struct {
 
     /// When the next timer is due, or null with none pending.
     pub fn nextDue(p: *Page) ?f64 {
-        if (p.pending_loads.items.len > 0 or p.pending_scripts.items.len > 0 or p.posted.items.len > 0) return p.now();
+        if (p.pending_loads.items.len > 0 or p.pendingScriptReady() or p.importsDue() or p.posted.items.len > 0) return p.now();
         if (p.scroll_owed or p.resize_owed or p.scrolled_elements.items.len > 0) return p.now();
         var best: ?f64 = p.scrollend_at;
         for (p.timers.items) |t| if (best == null or t.when < best.?) {
@@ -9168,6 +9332,43 @@ fn hostLoad(vm: *Vm, referrer: ?[]const u8, specifier_in: []const u8) Error!?js.
     return .{ .name = try vm.meta.dupe(u8, abs), .source = @constCast(text), .release = hostLoadRelease };
 }
 
+/// The URL a module specifier names, as `hostLoad` resolves it; null for
+/// one that is not fetched (`data:`, `blob:`, a bare name).
+fn moduleUrl(p: *Page, referrer: ?[]const u8, specifier_in: []const u8, sa: std.mem.Allocator) ?[]const u8 {
+    const specifier = p.mapImport(specifier_in, sa) catch return null;
+    if (std.ascii.startsWithIgnoreCase(specifier, "data:") or std.ascii.startsWithIgnoreCase(specifier, "blob:")) return null;
+    const relative = std.mem.startsWith(u8, specifier, "./") or std.mem.startsWith(u8, specifier, "../") or std.mem.startsWith(u8, specifier, "/");
+    const absolute = std.mem.indexOf(u8, specifier, "://") != null;
+    if (!relative and !absolute) return null;
+    const base = (if (referrer) |r| url.parse(sa, r, null) catch null else null) orelse (url.parse(sa, p.url, null) catch null);
+    const u = url.parse(sa, specifier, if (base) |*b| b else null) catch return null;
+    return u.serialize(sa, true) catch null;
+}
+
+/// A module's imports start fetching before the loader asks for the
+/// first (`Vm.host_prefetch`).
+fn hostPrefetch(vm: *Vm, referrer: ?[]const u8, specifier: []const u8) void {
+    const p = pageOf(vm);
+    const pf = p.host.prefetch orelse return;
+    var scratch = std.heap.ArenaAllocator.init(p.a);
+    defer scratch.deinit();
+    const abs = moduleUrl(p, referrer, specifier, scratch.allocator()) orelse return;
+    pf(p.host.ctx, abs, 1);
+}
+
+/// `import()` of a module whose file is not in yet waits for it rather
+/// than the script that asked (`Vm.host_ready`): its fetch starts here.
+fn hostImportReady(vm: *Vm, referrer: ?[]const u8, specifier: []const u8) bool {
+    const p = pageOf(vm);
+    const ready = p.host.ready orelse return true;
+    var scratch = std.heap.ArenaAllocator.init(p.a);
+    defer scratch.deinit();
+    const abs = moduleUrl(p, referrer, specifier, scratch.allocator()) orelse return true;
+    if (p.vm.modules.contains(abs)) return true;
+    if (p.host.prefetch) |pf| pf(p.host.ctx, abs, 2);
+    return ready(p.host.ctx, abs);
+}
+
 fn hostLoadRelease(vm: *Vm, source: []u8) void {
     const p = pageOf(vm);
     if (p.host.release) |rel| rel(p.host.ctx, source);
@@ -10969,6 +11170,74 @@ fn fetchNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     if (!doRequest(p, req, sc.a(), &out)) return vm.throwTypeErrorFmt("Failed to fetch: {s}", .{out.refused});
     return responseRecord(vm, req.url, &out);
 }
+
+/// `__netStart(url, method, body, flags)`: a script's request started
+/// without waiting (Fetch §4.1 "main fetch" runs in parallel with the
+/// script; here, at the page's host): its id, or -1 when the host makes
+/// requests whole (the caller then goes through `__fetch`). `flags` bit
+/// 0 `keepalive`, bit 1 a beacon (no answer taken).
+fn netStartNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const start = p.host.start orelse return Value.fromInt(-1);
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const req = switch (try readRequest(vm, arg(args, 0), arg(args, 1), arg(args, 2), sc.a())) {
+        .ok => |r| r,
+        .bad => |why| return vm.throwTypeError(why),
+    };
+    const f = arg(args, 3);
+    const flags: i32 = if (f.isNumber()) @intFromFloat(f.asNumber()) else 0;
+    const headers = if (arg(args, 4).isString()) try strArg(vm, arg(args, 4), sc.a()) else "";
+    const id = start(p.host.ctx, req.url, req.post, req.body, req.origin, headers, flags & 1 != 0, flags & 2 != 0) orelse return Value.fromInt(-1);
+    return Value.fromInt(@intCast(id));
+}
+
+fn netIdArg(v: Value) ?u32 {
+    if (!v.isNumber()) return null;
+    const n = v.asNumber();
+    if (!(n >= 0 and n < 1 << 24)) return null;
+    return @intFromFloat(n);
+}
+
+fn netAbortNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = netIdArg(arg(args, 0)) orelse return Value.undefined_;
+    if (p.host.abort) |f| f(p.host.ctx, id);
+    return Value.undefined_;
+}
+
+/// A synchronous XMLHttpRequest's wait (XHR §3.5.6 step 12): the page
+/// takes this request alone, to its end, inside the script. Deprecated,
+/// and said once a page.
+fn netWaitNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = netIdArg(arg(args, 0)) orelse return Value.undefined_;
+    if (!p.sync_xhr_said) {
+        p.sync_xhr_said = true;
+        p.log(.warn, "script: the page used a synchronous XMLHttpRequest: the page waits for its answer, input too");
+    }
+    if (p.host.wait) |f| f(p.host.ctx, id);
+    return Value.undefined_;
+}
+
+fn netNoteNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = netIdArg(arg(args, 0)) orelse return Value.undefined_;
+    const f = p.host.note orelse return Value.undefined_;
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const what = try strArg(vm, arg(args, 1), sc.a());
+    f(p.host.ctx, id, what);
+    return Value.undefined_;
+}
+
+/// What the host delivers of a script's request (`Page.netDeliver`).
+pub const NetDelivery = union(enum) {
+    head: struct { status: u16, url: []const u8, ct: []const u8, redirected: bool },
+    chunk: []const u8,
+    /// The end: null when the body is all in, else why it failed.
+    end: ?[]const u8,
+};
 
 // ------------------------------------------------------- CSSStyleSheet
 
@@ -12864,6 +13133,8 @@ fn xhrOpen(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     try vm.defineValue(o, "__url", try vm.str(r.url), .hidden);
     try vm.defineValue(o, "__origin", try vm.str(r.origin), .hidden);
     try vm.defineValue(o, "__ctype", try vm.str(""), .hidden);
+    // `open(method, url, async)`: async unless the third says otherwise.
+    try vm.defineValue(o, "__async", Value.fromBool(args.len < 3 or vm.toBoolean(args[2])), .hidden);
     try xhrReset(vm, o, 1);
     try xhrHandler(vm, o, "onreadystatechange", "readystatechange");
     return Value.undefined_;
@@ -12886,6 +13157,18 @@ fn xhrSend(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const method_v = try vm.get(o, .{ .atom = try vm.atom("__method") }, this);
     const url_v = try vm.get(o, .{ .atom = try vm.atom("__url") }, this);
     if (!url_v.isString()) return throwDom(vm, .InvalidStateError, "send() before open()");
+    // Without waiting when the host can (`__xhrSend`, the prelude's: the
+    // states and events as the answer comes); a synchronous one there
+    // too, taking its own request alone. Else whole, as below.
+    if (p.host.start != null) {
+        const xs = try vm.get(vm.global, .{ .atom = try vm.atom("__xhrSend") }, vm.global.asValue());
+        if (vm.isCallable(xs)) {
+            const async_v = try vm.get(o, .{ .atom = try vm.atom("__async") }, this);
+            const sync = async_v.isBool() and !async_v.asBool();
+            const went = try vm.call(xs, vm.global.asValue(), &.{ this, method_v, url_v, arg(args, 0), Value.fromBool(sync) });
+            if (went.isBool() and went.asBool()) return Value.undefined_;
+        }
+    }
     const origin_v = try vm.get(o, .{ .atom = try vm.atom("__origin") }, this);
     const req: Request = .{ .url = try strArg(vm, url_v, sc.a()), .post = std.ascii.eqlIgnoreCase(try strArg(vm, method_v, sc.a()), "POST"), .body = if (arg(args, 0).isNullish()) "" else try strArg(vm, arg(args, 0), sc.a()), .origin = if (origin_v.isString()) try strArg(vm, origin_v, sc.a()) else "" };
     var out: Response = .{};
@@ -12920,6 +13203,15 @@ fn xhrSend(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
         try xhrHandler(vm, o, "onerror", "error");
     }
     try xhrHandler(vm, o, "onloadend", "loadend");
+    return Value.undefined_;
+}
+
+/// `abort()`: a request on its way is let go, with its `abort` events
+/// (the prelude's `__xhrAbort`); one made whole is over already.
+fn xhrAbort(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    _ = try thisXhr(vm, this);
+    const xa = try vm.get(vm.global, .{ .atom = try vm.atom("__xhrAbort") }, vm.global.asValue());
+    if (vm.isCallable(xa)) _ = try vm.call(xa, vm.global.asValue(), &.{this});
     return Value.undefined_;
 }
 
@@ -12964,6 +13256,43 @@ const TestHost = struct {
     /// the cascade over them, as the page's layout would.
     doc: ?*dom.Document = null,
     ua: ?*const stylelib.Sheet = null,
+    /// Requests a script started without waiting (`start`), by id, as
+    /// "METHOD url body"; the test delivers their answers itself
+    /// (`Page.netDeliver`). What was aborted, and the notes.
+    started: std.ArrayList(u8) = .empty,
+    n_started: u32 = 0,
+    aborted: std.ArrayList(u8) = .empty,
+    notes: std.ArrayList(u8) = .empty,
+    mpage: ?*Page = null,
+    fn start(ctx: *anyopaque, abs_url: []const u8, post: bool, body_text: []const u8, _: []const u8, headers: []const u8, keepalive: bool, detached: bool) ?u32 {
+        const h: *TestHost = @ptrCast(@alignCast(ctx));
+        const line = std.fmt.allocPrint(h.a, "{d}:{s} {s} {s}{s}{s}{s}{s};", .{ h.n_started, if (post) "POST" else "GET", abs_url, body_text, if (keepalive) " keepalive" else "", if (detached) " beacon" else "", if (headers.len > 0) " | " else "", headers }) catch return null;
+        defer h.a.free(line);
+        h.started.appendSlice(h.a, line) catch return null;
+        h.n_started += 1;
+        return h.n_started - 1;
+    }
+    fn abortReq(ctx: *anyopaque, id: u32) void {
+        const h: *TestHost = @ptrCast(@alignCast(ctx));
+        const line = std.fmt.allocPrint(h.a, "{d};", .{id}) catch return;
+        defer h.a.free(line);
+        h.aborted.appendSlice(h.a, line) catch {};
+    }
+    fn noteReq(ctx: *anyopaque, id: u32, what: []const u8) void {
+        const h: *TestHost = @ptrCast(@alignCast(ctx));
+        const line = std.fmt.allocPrint(h.a, "{d}:{s};", .{ id, what }) catch return;
+        defer h.a.free(line);
+        h.notes.appendSlice(h.a, line) catch {};
+    }
+    /// A synchronous request: its whole answer, delivered inside the wait.
+    fn waitReq(ctx: *anyopaque, id: u32) void {
+        const h: *TestHost = @ptrCast(@alignCast(ctx));
+        const p = h.mpage orelse return;
+        p.netDeliver(id, .{ .head = .{ .status = 200, .url = "http://example.test:8080/sync", .ct = "text/plain", .redirected = false } }, true);
+        p.netDeliver(id, .{ .chunk = "sync " }, true);
+        p.netDeliver(id, .{ .chunk = "body" }, true);
+        p.netDeliver(id, .{ .end = null }, true);
+    }
     fn serveFile(h: *TestHost, abs_url: []const u8) ?[]const u8 {
         const dir = h.dir orelse return null;
         const path_end = std.mem.indexOfAny(u8, abs_url, "?#") orelse abs_url.len;
@@ -13256,6 +13585,9 @@ const TestPage = struct {
         tp.host.store.deinit(ta);
         for (tp.host.served.items) |t| ta.free(t);
         tp.host.served.deinit(ta);
+        tp.host.started.deinit(ta);
+        tp.host.aborted.deinit(ta);
+        tp.host.notes.deinit(ta);
         ta.destroy(tp.host);
         tp.arena.deinit();
         ta.destroy(tp);
@@ -13589,6 +13921,100 @@ test "script: fetch and XMLHttpRequest go through the host, same-origin only" {
         \\log:cors:cors from http://example.test:8080 end:1,4 f1:true:200:http://example.test:8080/api/data.json:application/json f2:false:404:Not Found json:7 post:POST http://example.test:8080/post a=1 refused:Failed to fetch: policy text:no such page xcors:true xhr:200:GET http://example.test:8080/thing?q=1 :text/plain; charset=utf-8:true yjson:7 zerr:true:0
         \\
     , tp.host.lines.items[last..]);
+}
+
+test "script: fetch resolves with the head, its body streams, XHR moves through its states, a beacon waits for nothing" {
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  var out = [];
+        \\  // A fetch resolves when the head comes, before its body.
+        \\  fetch('/feed?after=7').then(function (r) { out.push('head:' + r.status + ':' + r.headers.get('content-type') + ':' + r.redirected); return r.text(); }).then(function (t) { out.push('text:' + t); });
+        \\  // A body read as a stream: a chunk as each arrives; its request's
+        \\  // headers go with it.
+        \\  fetch('/stream', { headers: { Accept: 'text/vnd.x.partial+html, text/html;q=0.9', 'X-Retry': 'attempt=0' } }).then(function (r) { var rd = r.body.getReader(); var pump = function () { return rd.read().then(function (x) { if (x.done) { out.push('stream:done'); return; } out.push('chunk:' + x.value.length); return pump(); }); }; return pump(); });
+        \\  // Aborted on its way: rejected with the signal's reason.
+        \\  var ac = new AbortController();
+        \\  fetch('/slow', { signal: ac.signal }).catch(function (e) { out.push('aborted:' + e.name); });
+        \\  // JSON that is not: the note says so; the consumer that throws too.
+        \\  fetch('/part', { keepalive: true }).then(function (r) { return r.json(); }).catch(function (e) { out.push('json:' + e.name); });
+        \\  fetch('/boom').then(function (r) { throw new Error('consumer'); }).catch(function () {});
+        \\  var x = new XMLHttpRequest(), states = [];
+        \\  x.onreadystatechange = function () { states.push(x.readyState); };
+        \\  x.onprogress = function (e) { states.push('p' + e.loaded); };
+        \\  x.onload = function () { out.push('xhr:' + x.status + ':' + x.responseText + ':' + states.join(',')); };
+        \\  x.open('GET', '/x'); x.setRequestHeader('Accept', 'application/json'); x.send();
+        \\  var s = new XMLHttpRequest(); s.open('GET', '/sync', false); s.send(); out.push('sync:' + s.readyState + ':' + s.responseText);
+        \\  out.push('beacon:' + navigator.sendBeacon('/b', 'k=v'));
+        \\  window.done = function () { console.log(out.join(' ')); };
+        \\  ac.abort();
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.host.mpage = &tp.page;
+    tp.page.host.start = TestHost.start;
+    tp.page.host.abort = TestHost.abortReq;
+    tp.page.host.note = TestHost.noteReq;
+    tp.page.host.wait = TestHost.waitReq;
+    tp.page.runScripts();
+    try std.testing.expectEqualStrings("0:GET http://example.test:8080/feed?after=7 ;1:GET http://example.test:8080/stream  | accept: text/vnd.x.partial+html, text/html;q=0.9\r\nx-retry: attempt=0;2:GET http://example.test:8080/slow ;3:GET http://example.test:8080/part  keepalive;4:GET http://example.test:8080/boom ;5:GET http://example.test:8080/x  | accept: application/json;6:GET http://example.test:8080/sync ;7:POST http://example.test:8080/b k=v beacon;", tp.host.started.items);
+    try std.testing.expectEqualStrings("2;", tp.host.aborted.items);
+    const p = &tp.page;
+    p.netDeliver(0, .{ .head = .{ .status = 200, .url = "http://example.test:8080/feed?after=7", .ct = "text/html", .redirected = false } }, false);
+    p.netDeliver(1, .{ .head = .{ .status = 200, .url = "http://example.test:8080/stream", .ct = "application/octet-stream", .redirected = false } }, false);
+    p.netDeliver(1, .{ .chunk = "abc" }, false);
+    p.netDeliver(0, .{ .chunk = "<faceplate-partial " }, false);
+    p.netDeliver(1, .{ .chunk = "de" }, false);
+    p.netDeliver(0, .{ .chunk = "loading=lazy>" }, false);
+    p.netDeliver(0, .{ .end = null }, false);
+    p.netDeliver(1, .{ .end = null }, false);
+    p.netDeliver(3, .{ .head = .{ .status = 200, .url = "http://example.test:8080/part", .ct = "text/html", .redirected = true } }, false);
+    p.netDeliver(3, .{ .chunk = "<div>" }, false);
+    p.netDeliver(3, .{ .end = null }, false);
+    p.netDeliver(4, .{ .head = .{ .status = 500, .url = "http://example.test:8080/boom", .ct = "", .redirected = false } }, false);
+    p.netDeliver(4, .{ .end = null }, false);
+    p.netDeliver(5, .{ .head = .{ .status = 200, .url = "http://example.test:8080/x", .ct = "text/plain", .redirected = false } }, false);
+    p.netDeliver(5, .{ .chunk = "hi" }, false);
+    p.netDeliver(5, .{ .end = null }, false);
+    try tp.evalOk("done()");
+    const last = std.mem.lastIndexOf(u8, tp.host.lines.items, "log:").?;
+    try std.testing.expectEqualStrings(
+        \\log:sync:4:sync body beacon:true aborted:AbortError head:200:text/html:false chunk:3 chunk:2 text:<faceplate-partial loading=lazy> stream:done json:SyntaxError xhr:200:hi:1,2,3,p2,4
+        \\
+    , tp.host.lines.items[last..]);
+    // How each body was read, and what went wrong with two of them.
+    try std.testing.expect(std.mem.indexOf(u8, tp.host.notes.items, "6:read:text (synchronous);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tp.host.notes.items, "0:read:text;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tp.host.notes.items, "1:read:a stream;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tp.host.notes.items, "3:json: the body (text/html, 5 bytes) is not JSON") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tp.host.notes.items, "4:threw: consumer;") != null);
+}
+
+test "script: a feed part's reply as a site's partial renders it: shadow roots in it stay templates, a redirect changes nothing" {
+    // The partial parses its reply in a template's innerHTML, serializes
+    // it and inserts it (HTML §8.5's fragment parsing: a declarative
+    // shadow root is attached only where the caller allows it —
+    // `setHTMLUnsafe`, `parseHTMLUnsafe` — never by innerHTML or
+    // insertAdjacentHTML), whatever its response's `redirected`.
+    const tp = try TestPage.open(
+        \\<body><div id=feed><i id=part></i></div><script>
+        \\  var out = [];
+        \\  var t = document.createElement('template');
+        \\  t.innerHTML = '<div class=post><template shadowrootmode="open"><p>inside</p></template>a post</div>';
+        \\  var d = t.content.firstElementChild;
+        \\  out.push('inner:' + (d.shadowRoot === null) + ':' + d.firstElementChild.tagName);
+        \\  var text = new XMLSerializer().serializeToString(t.content).replace(/xmlns="[^"]*html[^"]*"/g, '');
+        \\  document.getElementById('part').insertAdjacentHTML('afterend', text);
+        \\  var post = document.querySelector('#feed .post');
+        \\  out.push('adjacent:' + (post.shadowRoot === null) + ':' + post.firstElementChild.tagName + ':' + post.textContent);
+        \\  var u = document.createElement('div'); u.setHTMLUnsafe('<div><template shadowrootmode="open"><p>x</p></template></div>');
+        \\  out.push('unsafe:' + (u.firstElementChild.shadowRoot !== null));
+        \\  console.log(out.join(' '));
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    const last = std.mem.lastIndexOf(u8, tp.host.lines.items, "log:").?;
+    try std.testing.expectEqualStrings("log:inner:true:TEMPLATE adjacent:true:TEMPLATE:a post unsafe:true\n", tp.host.lines.items[last..]);
 }
 
 test "script: document.write into a document a script made opens it, parses at once and runs nothing" {

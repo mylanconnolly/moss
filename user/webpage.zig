@@ -14,6 +14,7 @@ const shared = @import("shared");
 const mosslib = @import("mosslib");
 const usys = @import("usys.zig");
 const textkeys = @import("textkeys.zig");
+const pagenet = @import("pagenet.zig");
 const web = mosslib.web;
 const font = mosslib.font;
 const ui = mosslib.ui;
@@ -665,12 +666,99 @@ fn scriptComputedPseudo(_: *anyopaque, id: dom.NodeId, pe: u8, name: []const u8,
     return web.style.pseudoPropertyText(styles, id, @enumFromInt(pe), name, buf);
 }
 
+// ------------------------------------------- requests that do not block
+
+/// The page's requests at its host that it does not wait for (`pagenet`):
+/// a script's own, and the subresources started early.
+var net_page: pagenet.Net = .{ .cb = .{ .call = call, .data = netData, .alloc = arena, .deliver = netDeliver, .log = netLog } };
+var net_reqs: [pagenet.max_reqs]pagenet.Req = undefined;
+/// A synchronous XMLHttpRequest's arrivals come inside its script.
+var net_nested = false;
+
+fn netData() []u8 {
+    return data[0..data_len];
+}
+
+fn netLog(text: []const u8) void {
+    _ = usys.log(glog, text);
+}
+
+fn netDeliver(js_id: u32, d: pagenet.Delivery) void {
+    if (!scripts_up) return;
+    const sd: script.NetDelivery = switch (d) {
+        .head => |h| .{ .head = .{ .status = h.status, .url = h.url, .ct = h.ct, .redirected = h.redirected } },
+        .chunk => |c| .{ .chunk = c },
+        .end => |e| .{ .end = e },
+    };
+    scripts.netDeliver(js_id, sd, net_nested);
+}
+
+/// The host's news (`fetches`, in answer to `poll` or `next`): each
+/// request it names taken once, a script's delivered as a task; then
+/// what a delivery asked for (a timer, a navigation).
+fn netNews(mask: u64) void {
+    const t0 = usys.nowMs();
+    net_page.pump(mask);
+    if (!scripts_up) return;
+    const ms = usys.nowMs() - t0;
+    if (ms > 0) noteTask("network answers", ms);
+    maybeReclaim();
+    scheduleWake();
+    runPendingNavigation();
+}
+
+/// A subresource the page will ask for soon: its fetch starts now, at
+/// `prio`, beside the others (a `whole` request found by its URL when
+/// `fetchResourceInto` asks). Nothing for a URL started already, one
+/// that is not fetched (`data:`), or a host that makes requests whole.
+fn prefetch(url_text: []const u8, prio: web.netqueue.Priority, image: bool) void {
+    if (!std.ascii.startsWithIgnoreCase(url_text, "http:") and !std.ascii.startsWithIgnoreCase(url_text, "https:")) return;
+    if (net_page.findWhole(url_text) != null) return;
+    _ = net_page.start(url_text, false, "", "", "", .whole, prio, 4 << 20, image);
+}
+
+fn scriptPrefetch(_: *anyopaque, abs_url: []const u8, prio: u3) void {
+    prefetch(abs_url, std.enums.fromInt(web.netqueue.Priority, prio) orelse .rest, false);
+}
+
+/// Whether `fetchResource(abs_url)` would not wait on the network: true
+/// unless what was started early for it is still on its way.
+fn scriptReady(_: *anyopaque, abs_url: []const u8) bool {
+    const h = net_page.findWhole(abs_url) orelse return true;
+    return net_page.ended(h);
+}
+
+fn scriptStart(_: *anyopaque, url_text: []const u8, post: bool, body: []const u8, origin: []const u8, headers: []const u8, keepalive: bool, detached: bool) ?u32 {
+    costs.requests += 1;
+    const h = net_page.start(url_text, post, body, origin, headers, if (detached) .detached else .stream, if (detached) .rest else .fetch, 0, false) orelse return null;
+    if (net_page.get(h)) |r| r.keepalive = keepalive;
+    return h;
+}
+
+fn scriptAbort(_: *anyopaque, id: u32) void {
+    net_page.drop(id, false);
+}
+
+fn scriptWait(_: *anyopaque, id: u32) void {
+    const t = usys.cycles();
+    defer costs.request_us += usSince(t);
+    net_nested = true;
+    defer net_nested = false;
+    net_page.waitStream(id);
+}
+
+fn scriptNote(_: *anyopaque, id: u32, what: []const u8) void {
+    if (std.mem.startsWith(u8, what, "read:")) net_page.note(id, what[5..]) else net_page.sayAbout(id, what);
+}
+
 /// A script's request: the resource whole through the host's broker,
 /// any status (a 404 is an answer, not a refusal), capped at 4 MB.
 fn scriptRequest(_: *anyopaque, a: std.mem.Allocator, url_text: []const u8, post: bool, body: []const u8, origin: []const u8, out: *script.Response) bool {
     const t = usys.cycles();
+    const t_ms = usys.nowMs();
     costs.requests += 1;
     defer costs.request_us += usSince(t);
+    defer sayWholeRequest(url_text, post, out, t_ms);
     switch (openUrlFrom(url_text, post, body, origin)) {
         .ok => |st| out.status = @intCast(@min(st, 999)),
         .refused => |code| {
@@ -712,6 +800,18 @@ fn scriptRequest(_: *anyopaque, a: std.mem.Allocator, url_text: []const u8, post
             },
         }
     }
+}
+
+/// The fetch line for a script's request made whole (a host that serves
+/// no request without waiting): the same words as `pagenet.Net.say`.
+fn sayWholeRequest(url_text: []const u8, post: bool, out: *const script.Response, t0: u64) void {
+    var line: [400]u8 = undefined;
+    const u = pagenet.urlNoQuery(url_text);
+    const text = if (out.refused.len > 0)
+        std.fmt.bufPrint(&line, "webpage: fetch {s} {s} failed: {s} in {d} ms (made whole: the page waited)", .{ if (post) "POST" else "GET", u, out.refused, usys.nowMs() -| t0 }) catch "webpage: fetch failed"
+    else
+        std.fmt.bufPrint(&line, "webpage: fetch {s} {s} \u{2192} {d} {s} {d} KB in {d} ms (made whole: the page waited)", .{ if (post) "POST" else "GET", u, out.status, mimeOf(out.content_type), (out.body.len + 1023) / 1024, usys.nowMs() -| t0 }) catch "webpage: fetch";
+    _ = usys.log(glog, text);
 }
 
 /// A script's navigation is taken once the script is done: a page
@@ -905,7 +1005,7 @@ fn runScripts(doc: *dom.Document) void {
     // The bindings cascade a frame's document themselves (the page lays
     // out only its own): they need the user-agent sheet, parsed once.
     _ = uaSheet(env());
-    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .element_scroll_x = scriptElementScrollX, .scroll_size = scriptScrollSize, .boxes = scriptBoxes, .request = scriptRequest, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .focused = scriptFocused, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock }) catch {
+    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .element_scroll_x = scriptElementScrollX, .scroll_size = scriptScrollSize, .boxes = scriptBoxes, .request = scriptRequest, .start = scriptStart, .abort = scriptAbort, .wait = scriptWait, .note = scriptNote, .prefetch = scriptPrefetch, .ready = scriptReady, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .focused = scriptFocused, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock }) catch {
         _ = usys.warn(glog, "webpage: the bindings did not fit");
         return;
     };
@@ -1793,14 +1893,45 @@ fn fetchResource(url_text: []const u8, max: usize) ?[]u8 {
     return fetchResourceInto(arena(), url_text, max);
 }
 
+/// Set around a fetch that must not wait for a resource started early
+/// and still on its way (a load's picture pass, which decodes what is in
+/// and comes back for the rest): `fetch_pending` says it was so.
+var fetch_no_wait = false;
+var fetch_pending = false;
+
 /// A resource through the host, whole, into `a` (up to `max` bytes); a
-/// `data:` URL is decoded here, with no host involved.
+/// `data:` URL is decoded here, with no host involved. One started early
+/// (`prefetch`) is taken when it is in, waited for (it alone) when not.
 fn fetchResourceInto(a: std.mem.Allocator, url_text: []const u8, max: usize) ?[]u8 {
     if (web.url.decodeData(a, url_text) catch null) |d| {
         if (d.bytes.len > max) return null;
         res_type_len = @min(d.mime.len, res_type.len);
         @memcpy(res_type[0..res_type_len], d.mime[0..res_type_len]);
         return @constCast(d.bytes);
+    }
+    if (net_page.findWhole(url_text)) |h| {
+        if (fetch_no_wait and !net_page.ended(h)) {
+            fetch_pending = true;
+            return null;
+        }
+        switch (net_page.waitWhole(h)) {
+            .got => |w| {
+                defer net_page.done(h);
+                res_type_len = @min(w.ct.len, res_type.len);
+                @memcpy(res_type[0..res_type_len], w.ct[0..res_type_len]);
+                res_url_len = @min(w.url.len, res_url.len);
+                @memcpy(res_url[0..res_url_len], w.url[0..res_url_len]);
+                if (w.status >= 400 or w.body.len > max) {
+                    arena().free(w.body);
+                    return null;
+                }
+                if (a.ptr == arena().ptr and a.vtable == arena().vtable) return w.body;
+                defer arena().free(w.body);
+                return a.dupe(u8, w.body) catch null;
+            },
+            .failed => return null,
+            .not_started => {},
+        }
     }
     switch (openUrl(url_text, false, "")) {
         .ok => |st| if (st >= 400) {
@@ -1961,6 +2092,10 @@ var fetch_ms: u64 = 0;
 
 /// Everything of the old page goes.
 fn fresh() void {
+    // Its requests at the host first (their records are in the document
+    // heap): a script's `keepalive` ones go on there, unread.
+    net_page.dropAll();
+    pic_wait_mark = null;
     // In the document heap, which goes now.
     kept_snap = null;
     stopScripts();
@@ -2022,6 +2157,7 @@ fn present(markup: []const u8, failure: u64) void {
     page.doc = doc;
     page.base = web.url.parse(a, page.url(), null) catch null;
     eventText(.url, page.url());
+    if (failure == 0) preload(doc);
     // Scripts run before the first layout, as the parser would have run
     // them: what they build is what is laid out.
     phase = "running its scripts";
@@ -2154,17 +2290,36 @@ fn continueLoad(act: web.eventloop.Action) void {
         },
         .pictures => {
             phase = "loading its pictures";
+            // The load's passes take the pictures that are in and come
+            // back for the rest as they arrive (`picturesMayGo`).
+            fetch_no_wait = true;
+            pics_pending = false;
+            defer fetch_no_wait = false;
+            const completions = net_page.completions;
             if (ld.pictures_in_view) {
-                ld.pictures_in_view = loadPicturesBy(std.math.maxInt(usize), .in_view, deadline);
+                ld.pictures_in_view = loadPicturesBy(std.math.maxInt(usize), .in_view, deadline) or pics_pending;
             } else {
-                ld.pictures_near = loadPicturesBy(std.math.maxInt(usize), .near, deadline);
+                ld.pictures_near = loadPicturesBy(std.math.maxInt(usize), .near, deadline) or pics_pending;
             }
+            pic_wait_mark = if (pics_pending and !pics_progressed) completions else null;
             ld.t_pictures += usys.nowMs() - t0;
         },
         else => {},
     }
     noteTask(if (act == .fonts) "web fonts" else "pictures", usys.nowMs() - t0);
     finishLoadIfDone();
+}
+
+/// The picture pass skipped pictures still on their way (`fetch_pending`)
+/// and decoded none: it waits for the next request to end (`completions`
+/// past this mark) before it walks the boxes again.
+var pic_wait_mark: ?u64 = null;
+var pics_pending = false;
+var pics_progressed = false;
+
+fn picturesMayGo() bool {
+    const m = pic_wait_mark orelse return true;
+    return m != net_page.completions;
 }
 
 /// A task or a slice ran for `ms`: the longest is the load's worst wait
@@ -2228,6 +2383,20 @@ noinline fn loadFontFaces() void {
     page.fonts_loaded = true;
     const base = &(page.base orelse return);
     var loaded: usize = 0;
+    // Every face starts at once, then each is taken in turn (`prefetch`):
+    // a page's six faces cost the slowest one's time, not their sum.
+    {
+        var started: usize = 0;
+        for (page.sheets) |sheet| for (sheet.font_faces) |ff| {
+            if (started == max_web_faces) break;
+            var ubuf: [8 << 10]u8 = undefined;
+            var ufba = std.heap.FixedBufferAllocator.init(&ubuf);
+            const face_base: web.url.Url = if (ff.base) |b| (web.url.parse(ufba.allocator(), b, null) catch base.*) else base.*;
+            const u = web.url.resolve(ufba.allocator(), ff.src, &face_base) catch continue;
+            prefetch(u.href(ufba.allocator()) catch continue, .blocking, false);
+            started += 1;
+        };
+    }
     for (page.sheets) |sheet| for (sheet.font_faces) |ff| {
         if (loaded == max_web_faces) return;
         // A face declared by a fetched sheet resolves against that sheet.
@@ -2319,10 +2488,107 @@ fn collectSheets(doc: *dom.Document) []const web.style.Sheet {
     // restyles could start from it (a whole restyle follows).
     if (reg_hi - lay_heap.top < 8 << 20) resetLayout();
     parse_mark = reg_hi;
+    prefetchSheets(doc);
     const kept = sk.collect(layoutArena(), doc, env(), uaSheet(env()), sheetLoader(), .none, sources_changed, backToParseMark) catch outOfMemory();
     sayKept(sources_changed);
     backToParseMark();
     return kept;
+}
+
+/// The linked sheets not read yet start at once (a script inserted
+/// several), before the cascade reads them one after another.
+fn prefetchSheets(doc: *dom.Document) void {
+    const base = &(page.base orelse return);
+    var w = doc.walk(dom.document_id);
+    while (w.next()) |id| {
+        if (!isStylesheetLink(doc, id)) continue;
+        const href = doc.getAttr(id, "href") orelse continue;
+        var ubuf: [8 << 10]u8 = undefined;
+        var ufba = std.heap.FixedBufferAllocator.init(&ubuf);
+        const u = web.url.resolve(ufba.allocator(), href, base) catch continue;
+        const abs = u.href(ufba.allocator()) catch continue;
+        var cached = false;
+        for (sheet_cache[0..n_sheet_cache]) |c| if (std.mem.eql(u8, c.url, abs)) {
+            cached = true;
+        };
+        if (!cached) prefetch(abs, .blocking, false);
+    }
+}
+
+fn isStylesheetLink(doc: *const dom.Document, id: dom.NodeId) bool {
+    if (!doc.isHtml(id, "link")) return false;
+    const rel = doc.getAttr(id, "rel") orelse return false;
+    var it = std.mem.tokenizeAny(u8, rel, " \t\r\n\x0c");
+    while (it.next()) |t| if (std.ascii.eqlIgnoreCase(t, "stylesheet")) return true;
+    return false;
+}
+
+/// The preload scanner, as this page can have one (HTML §13.2.2's
+/// "speculative HTML parsing" lets a browser fetch ahead while a
+/// parser-blocking script holds the parser). Here the document is parsed
+/// whole before any script runs (`present`), so there is no unparsed
+/// rest to scan ahead in; the equivalent is to start, the moment the
+/// parse is done and before the first script runs, every subresource
+/// the parsed document names, most urgent first: the sheets and the
+/// parser-blocking scripts (they block the first paint), then the
+/// deferred, async and module scripts and the `preload`s, then the first
+/// pictures. A parser-blocking script then waits for its own bytes only,
+/// the others coming meanwhile. What scripts insert later starts as they
+/// insert it (`Host.prefetch`).
+fn preload(doc: *dom.Document) void {
+    const base = &(page.base orelse return);
+    const max_pictures_early = 12;
+    var pictures: usize = 0;
+    for (0..3) |pass| {
+        var w = doc.walk(dom.document_id);
+        while (w.next()) |id| {
+            const n = doc.get(id);
+            if (n.kind != .element) continue;
+            var href: ?[]const u8 = null;
+            var prio: web.netqueue.Priority = .rest;
+            var image = false;
+            var module = false;
+            if (isStylesheetLink(doc, id)) {
+                if (pass != 0) continue;
+                href = doc.getAttr(id, "href");
+                prio = .blocking;
+            } else if (doc.isHtml(id, "link")) {
+                if (pass != 1) continue;
+                const rel = doc.getAttr(id, "rel") orelse continue;
+                if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, rel, " "), "preload") and !std.ascii.eqlIgnoreCase(std.mem.trim(u8, rel, " "), "modulepreload")) continue;
+                const as = doc.getAttr(id, "as") orelse "";
+                if (std.ascii.eqlIgnoreCase(as, "image")) image = true else if (!std.ascii.eqlIgnoreCase(as, "script") and !std.ascii.eqlIgnoreCase(as, "style") and !std.ascii.eqlIgnoreCase(as, "font") and !std.ascii.eqlIgnoreCase(rel, "modulepreload")) continue;
+                href = doc.getAttr(id, "href");
+                prio = if (image) .picture_near else .fetch;
+            } else if (doc.isHtml(id, "script")) {
+                if (!scripting) continue;
+                const src = doc.getAttr(id, "src") orelse continue;
+                if (doc.getAttr(id, "nomodule") != null) continue;
+                const ty = std.mem.trim(u8, doc.getAttr(id, "type") orelse "", " \t\r\n");
+                module = std.ascii.eqlIgnoreCase(ty, "module");
+                if (!module and ty.len > 0 and std.ascii.indexOfIgnoreCase(ty, "javascript") == null and std.ascii.indexOfIgnoreCase(ty, "ecmascript") == null) continue;
+                const blocking = !module and doc.getAttr(id, "async") == null and doc.getAttr(id, "defer") == null;
+                if (pass != @as(usize, if (blocking) 0 else 1)) continue;
+                href = src;
+                prio = if (blocking) .blocking else .fetch;
+            } else if (doc.isHtml(id, "img")) {
+                if (pass != 2 or pictures == max_pictures_early) continue;
+                const src = doc.getAttr(id, "src") orelse continue;
+                if (doc.getAttr(id, "loading")) |l| if (std.ascii.eqlIgnoreCase(l, "lazy")) continue;
+                href = src;
+                prio = .picture_near;
+                image = true;
+                pictures += 1;
+            } else continue;
+            const h = href orelse continue;
+            var ubuf: [8 << 10]u8 = undefined;
+            var ufba = std.heap.FixedBufferAllocator.init(&ubuf);
+            const u = web.url.resolve(ufba.allocator(), h, base) catch continue;
+            // A module is fetched by its URL without its fragment.
+            const abs = (if (module) u.serialize(ufba.allocator(), true) else u.href(ufba.allocator())) catch continue;
+            prefetch(abs, prio, image);
+        }
+    }
 }
 
 /// The subtrees the changes the last reading of the sheets took put keys
@@ -2512,6 +2778,7 @@ fn loadPicturesBy(budget: usize, pass: PicturePass, deadline: ?u64) bool {
     var fetched: usize = 0;
     var more = false;
     var rounds: usize = 0;
+    pics_progressed = false;
     while (rounds < 3) : (rounds += 1) {
         const l = page.layout orelse return false;
         const doc = page.doc orelse return false;
@@ -2519,6 +2786,9 @@ fn loadPicturesBy(budget: usize, pass: PicturePass, deadline: ?u64) bool {
         const vhf: f64 = @floatFromInt(vh);
         const top = page.scroll_y - vhf;
         const bottom = page.scroll_y + 3 * vhf;
+        // Every picture of the pass not in yet starts now, nearest the
+        // view first (`prefetch`); the decodes below take each in turn.
+        if (rounds == 0) prefetchPictures(l, doc, base, pass, top, bottom);
         // First what is near the view and what is in it, before any
         // load: no load lets go of a picture this pass will want.
         pstore.begin();
@@ -2619,6 +2889,45 @@ fn loadPicturesBy(budget: usize, pass: PicturePass, deadline: ?u64) bool {
     return more;
 }
 
+/// The pictures a pass will take, started side by side: those in the
+/// view at `picture_view`, the rest at `picture_near` (the host's order,
+/// `netqueue`), at most `max_started` a pass.
+fn prefetchPictures(l: *const web.layout.Layout, doc: *const dom.Document, base: *const web.url.Url, pass: PicturePass, top: f64, bottom: f64) void {
+    const max_started = 24;
+    var started: usize = 0;
+    const vhf: f64 = @floatFromInt(vh);
+    for (0..2) |round| {
+        for (0..l.boxes.len) |bi| {
+            if (started == max_started) return;
+            const b = l.boxes.get(bi);
+            if (b.kind == .text or b.y + b.h < top or b.y > bottom) continue;
+            const in_view = b.y + b.h > page.scroll_y and b.y < page.scroll_y + vhf;
+            if (pass == .in_view and !in_view) continue;
+            if (pass == .near and in_view) continue;
+            // The view's first, then the rest.
+            if ((round == 0) != in_view) continue;
+            const prio: web.netqueue.Priority = if (in_view) .picture_view else .picture_near;
+            var ubuf: [8 << 10]u8 = undefined;
+            var ufba = std.heap.FixedBufferAllocator.init(&ubuf);
+            if (b.style.background_image == .url and findBackground(b.style.background_image.url, b.style.background_base) == null) {
+                if (backgroundHref(ufba.allocator(), b.style.background_image.url, b.style.background_base)) |href| {
+                    prefetch(href, prio, true);
+                    started += 1;
+                }
+                ufba.reset();
+            }
+            const node = b.node orelse continue;
+            const is_object = doc.isHtml(node, "object");
+            if (!doc.isHtml(node, "img") and !is_object) continue;
+            if (pictureOf(node)) |p| if (pstore.pics[p.pic].file != null or pstore.pics[p.pic].state == .failed or !pstore.wanted(p.pic)) continue;
+            const src = doc.getAttr(node, if (is_object) "data" else "src") orelse continue;
+            const u = web.url.resolve(ufba.allocator(), src, base) catch continue;
+            prefetch(u.href(ufba.allocator()) catch continue, prio, true);
+            started += 1;
+        }
+    }
+}
+
 /// A picture arrived for `node`: the next damage paint paints its box.
 fn pictureArrived(node: dom.NodeId) void {
     picture_shown = true;
@@ -2647,7 +2956,16 @@ fn decodeImage(i: usize, doc: *const dom.Document, node: dom.NodeId, base: *cons
     const u = web.url.resolve(scratch, src, base) catch return failed(i, first);
     const href = u.href(scratch) catch return failed(i, first);
     const kept_file = p.file;
-    const bytes = kept_file orelse (fetchPicture(scratch, href, 2 << 20) orelse return failed(i, first));
+    fetch_pending = false;
+    const bytes = kept_file orelse (fetchPicture(scratch, href, 2 << 20) orelse {
+        // Still on its way: the pass comes back for it.
+        if (fetch_pending) {
+            pics_pending = true;
+            return false;
+        }
+        return failed(i, first);
+    });
+    pics_progressed = true;
     // The size it is drawn at, its first time too when its box has one
     // before the picture is known (`width` and `height`, a CSS size).
     const d = decodePicture(scratch, bytes, href, p.drawn) orelse return failed(i, first);
@@ -2732,10 +3050,17 @@ fn loadBackground(url_text: []const u8, base_text: ?[]const u8, full: bool) bool
     const i = pstore.add(.background) orelse return false;
     slot.pic = i;
     pstore.see(i, .{ 0, 0 }, false);
+    fetch_pending = false;
     const bytes = fetchPicture(scratch, href, 2 << 20) orelse {
+        // Still on its way: the pass comes back for it.
+        if (fetch_pending) {
+            pics_pending = true;
+            return false;
+        }
         pstore.pics[i].state = .failed;
         return false;
     };
+    pics_progressed = true;
     const d = decodePicture(scratch, bytes, href, .{ 0, 0 }) orelse {
         pstore.pics[i].state = .failed;
         return false;
@@ -2754,7 +3079,12 @@ fn reloadBackground(bg: *Background, full: bool) bool {
     if (full and !pstore.pics[i].in_view) return false;
     const scratch = pictureScratch();
     const kept_file = pstore.pics[i].file;
-    const bytes = kept_file orelse (fetchPicture(scratch, bg.href, 2 << 20) orelse return false);
+    fetch_pending = false;
+    const bytes = kept_file orelse (fetchPicture(scratch, bg.href, 2 << 20) orelse {
+        if (fetch_pending) pics_pending = true;
+        return false;
+    });
+    pics_progressed = true;
     const d = decodePicture(scratch, bytes, bg.href, .{ 0, 0 }) orelse return false;
     if (!keepPixels(i, d, bg.href)) return false;
     if (kept_file == null) pstore.keepFile(i, bytes);
@@ -5213,12 +5543,15 @@ fn loopWork() web.eventloop.Work {
     if (scripts_up and !load_tasks) if (scripts.nextTaskDue()) |d| {
         due = d <= scripts.now();
     };
+    // A load task whose script is still on its way waits for it (the
+    // host's news wakes the loop), input and frames going on meanwhile.
+    const pics = picturesMayGo();
     return .{
         .fonts = ld.active and ld.fonts,
-        .pictures_in_view = ld.active and ld.pictures_in_view,
-        .load_tasks = load_tasks,
+        .pictures_in_view = ld.active and ld.pictures_in_view and pics,
+        .load_tasks = load_tasks and scripts.loadTaskReady(),
         .tasks_due = due,
-        .pictures_near = ld.active and ld.pictures_near,
+        .pictures_near = ld.active and ld.pictures_near and pics,
         .render_owed = (scripts_up and scripts.dirty) or paint_owed,
         .idle_wanted = scripts_up and !load_tasks and scripts.idle_wanted and now >= idle_not_before,
         .frames = scripts_up and !load_tasks and scripts.framesWanted(),
@@ -5228,10 +5561,14 @@ fn loopWork() web.eventloop.Work {
 
 fn serve() noreturn {
     while (true) {
+        // Requests waiting for room at the host, and ends decided here.
+        if (net_page.waitingHere()) net_page.kick();
+        net_page.pumpLocal();
+        net_page.sweep();
         const w = loopWork();
         // The page answers input at once from here: its load's scripts
         // have run, and no task is due.
-        if (ld.interactive_ms == null and page.doc != null and !w.load_tasks and !w.tasks_due) {
+        if (ld.interactive_ms == null and page.doc != null and !(scripts_up and scripts.loadTasksLeft()) and !w.tasks_due) {
             ld.interactive_ms = usys.nowMs() -| load_t0;
             if (ld.failure == 0) {
                 var line: [160]u8 = undefined;
@@ -5243,12 +5580,24 @@ fn serve() noreturn {
             .poll => {
                 const cmd = call(.poll);
                 loop.polledQueue(cmd != .none);
-                if (cmd != .none) serveCommand(cmd);
+                switch (cmd) {
+                    .none => {},
+                    // No command waits, and answers came: taken, then the
+                    // host is asked again.
+                    .fetches => |f| netNews(f.mask),
+                    else => serveCommand(cmd),
+                }
             },
             .wait => {
+                // A request that waits here for room at the host has no
+                // news to wake the page: a tick will look again.
+                if (net_page.waitingHere()) event(.wake, 20, 0);
                 const cmd = call(.next);
                 loop.waited();
-                serveCommand(cmd);
+                switch (cmd) {
+                    .fetches => |f| netNews(f.mask),
+                    else => serveCommand(cmd),
+                }
             },
             .render => {
                 const t0 = usys.nowMs();
@@ -5430,6 +5779,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
     // The shaper's scratch and run cache, mapped when a page first needs
     // them (a page whose text needs no shaping never does).
     page_fonts.shaper_block = usys.lifeBlock;
+    net_page.init(&net_reqs);
     attach();
     _ = usys.log(glog, "webpage: up");
     // The user-agent sheet parsed now, while nothing is typed yet: it

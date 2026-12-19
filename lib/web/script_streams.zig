@@ -1524,6 +1524,18 @@ pub const source =
     \\      RBSCClose(s.controller);
     \\      return s.o;
     \\    },
+    \\    // A byte stream the network feeds as a response's body arrives
+    \\    // (Fetch §4.6's "process response body", chunk by chunk).
+    \\    fromSource: function () {
+    \\      var s = CreateReadableByteStream(noop, function () { return resolved(undefined); }, function () { return resolved(undefined); });
+    \\      var open = true;
+    \\      return {
+    \\        stream: s.o,
+    \\        enqueue: function (u8) { if (open && u8.length) try { RBSCEnqueue(s.controller, u8); } catch (e) { open = false; } },
+    \\        close: function () { if (open) { open = false; try { RBSCClose(s.controller); } catch (e) {} } },
+    \\        error: function (e) { if (open) { open = false; try { RBSCError(s.controller, e); } catch (x) {} } }
+    \\      };
+    \\    },
     \\    readAll: function (stream) {
     \\      try {
     \\        var s = rec(stream, 'RS');

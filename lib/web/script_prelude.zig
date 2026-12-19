@@ -165,9 +165,11 @@ pub const source =
     \\  // once: `text()`, `json()`, `arrayBuffer()`, `bytes()`, `blob()` and
     \\  // `formData()` read it whole; `body` is a ReadableStream of its bytes
     \\  // (made on first ask, from the streams chunk), and once a script has
-    \\  // that stream the other readers read through it. The network's body
-    \\  // arrives whole underneath (the page's channel carries a resource at
-    \\  // a time); the stream gives it as one chunk.
+    \\  // that stream the other readers read through it. A body from the
+    \\  // network (`NB`) arrives a chunk at a time after the head: the
+    \\  // whole-body readers resolve at its end, its stream takes each chunk
+    \\  // as it comes (Fetch §4.6 "process response body"). A host that makes
+    \\  // requests whole gives it at once (`__fetch`), as one chunk.
     \\  if (miss('Headers')) {
     \\    var H = function Headers(init) { this._m = []; if (init instanceof H) init._m.forEach(function (e) { this.append(e[0], e[1]); }, this); else if (init && typeof init[Symbol.iterator] === 'function') { for (var e of init) { e = Array.from(e); if (e.length !== 2) throw new TypeError("Failed to construct 'Headers': Invalid value"); this.append(e[0], e[1]); } } else if (init && typeof init === 'object') for (var k in init) this.append(k, init[k]); };
     \\    H.prototype = { constructor: H, append: function (k, v) { k = String(k).toLowerCase(); v = String(v).trim(); for (var i = 0; i < this._m.length; i++) if (this._m[i][0] === k) { this._m[i][1] += ', ' + v; return; } this._m.push([k, v]); }, set: function (k, v) { this['delete'](k); this._m.push([String(k).toLowerCase(), String(v).trim()]); }, get: function (k) { k = String(k).toLowerCase(); for (var i = 0; i < this._m.length; i++) if (this._m[i][0] === k) return this._m[i][1]; return null; }, has: function (k) { return this.get(k) !== null; }, 'delete': function (k) { k = String(k).toLowerCase(); this._m = this._m.filter(function (e) { return e[0] !== k; }); }, forEach: function (f, t) { this._m.slice().sort(function (a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0; }).forEach(function (e) { f.call(t, e[1], e[0], this); }, this); }, keys: function () { return this._s().map(function (e) { return e[0]; })[Symbol.iterator](); }, values: function () { return this._s().map(function (e) { return e[1]; })[Symbol.iterator](); }, entries: function () { return this._s().map(function (e) { return [e[0], e[1]]; })[Symbol.iterator](); }, getSetCookie: function () { return []; }, _s: function () { return this._m.slice().sort(function (a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0; }); } };
@@ -178,8 +180,18 @@ pub const source =
     \\    var enc = function (s) { return new g.TextEncoder().encode(s); };
     \\    var isStream = function (b) { return b && typeof g.ReadableStream === 'function' && b instanceof g.ReadableStream; };
     \\    // A body's bytes, read now from anything but a stream.
+    \\    // A network body: chunks as they come (binary strings), its end, and
+    \\    // who waits for it; `id` is the request's, for the host's line.
+    \\    var NB = function (id) { this.id = id; this.parts = []; this.done = false; this.err = null; this.waits = []; this.ctl = null; };
+    \\    NB.prototype.push = function (bin) { if (this.ctl) this.ctl.enqueue(__u8(bin)); else this.parts.push(bin); };
+    \\    NB.prototype.close = function () { this.done = true; if (this.ctl) this.ctl.close(); this.flush(); };
+    \\    NB.prototype.fail = function (e) { if (this.done) return; this.done = true; this.err = e; if (this.ctl) this.ctl.error(e); this.flush(); };
+    \\    NB.prototype.flush = function () { var w = this.waits; this.waits = []; for (var i = 0; i < w.length; i++) w[i](); };
+    \\    NB.prototype.whole = function (how) { var self = this; __netNote(this.id, 'read:' + how); return new Promise(function (res, rej) { var f = function () { if (self.err) rej(self.err); else res(self.parts.join('')); }; if (self.done) f(); else self.waits.push(f); }); };
+    \\    NB.prototype.stream = function () { __netNote(this.id, 'read:a stream'); var h = lazy(0).fromSource(); for (var i = 0; i < this.parts.length; i++) h.enqueue(__u8(this.parts[i])); this.parts = []; if (this.done) { if (this.err) h.error(this.err); else h.close(); } else this.ctl = h; return h.stream; };
     \\    var bytesNow = function (b) {
     \\      if (b === null) return new Uint8Array(0);
+    \\      if (b.nb !== undefined) throw new TypeError('the body is still arriving');
     \\      if (b.bin !== undefined) return __u8(b.bin);
     \\      if (typeof b === 'string') return enc(b);
     \\      if (b instanceof ArrayBuffer) return new Uint8Array(b.slice(0));
@@ -207,11 +219,12 @@ pub const source =
     \\      if (isStream(s.b) && lazy(0).isLocked(s.b)) return Promise.reject(new TypeError('body stream is locked'));
     \\      s.used = true;
     \\      if (isStream(s.b)) return lazy(0).readAll(s.b);
+    \\      if (s.b !== null && s.b.nb !== undefined) return s.b.nb.whole('bytes').then(function (bin) { return __u8(bin); });
     \\      try { return Promise.resolve(bytesNow(s.b)); } catch (e) { return Promise.reject(e); }
     \\    };
     \\    var Body = {
-    \\      text: function text() { var s = B(this); if (!used(s) && s.b !== null && !isStream(s.b) && (typeof s.b === 'string' || s.b.bin !== undefined)) { s.used = true; return Promise.resolve(typeof s.b === 'string' ? s.b : __utf8(s.b.bin)); } return consume(this).then(function (u) { return __utf8(u); }); },
-    \\      json: function json() { return this.text().then(function (t) { return JSON.parse(t); }); },
+    \\      text: function text() { var s = B(this); if (!used(s) && s.b !== null && !isStream(s.b) && (typeof s.b === 'string' || s.b.bin !== undefined)) { s.used = true; return Promise.resolve(typeof s.b === 'string' ? s.b : __utf8(s.b.bin)); } if (!used(s) && s.b !== null && s.b.nb !== undefined) { s.used = true; return s.b.nb.whole('text').then(function (bin) { return __utf8(bin); }); } return consume(this).then(function (u) { return __utf8(u); }); },
+    \\      json: function json() { var s = B(this), nb = s.b !== null && s.b.nb !== undefined ? s.b.nb : null, ct = this.headers.get('content-type') || ''; if (nb && !used(s)) { s.used = true; return nb.whole('json').then(function (bin) { try { return JSON.parse(__utf8(bin)); } catch (e) { __netNote(nb.id, 'json: the body (' + (ct || 'no type') + ', ' + bin.length + ' bytes) is not JSON: ' + e.message); throw e; } }); } return this.text().then(function (t) { return JSON.parse(t); }); },
     \\      arrayBuffer: function arrayBuffer() { return consume(this).then(function (u) { return u.buffer.byteLength === u.byteLength ? u.buffer : u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength); }); },
     \\      bytes: function bytes() { return consume(this); },
     \\      blob: function blob() { var t = this.headers.get('content-type') || ''; return this.text().then(function (x) { return new g.Blob([x], { type: t }); }); },
@@ -219,10 +232,10 @@ pub const source =
     \\    };
     \\    var bodyProps = function (P) {
     \\      Object.keys(Body).forEach(function (k) { def(P, k, Body[k]); });
-    \\      Object.defineProperty(P, 'body', { configurable: true, enumerable: true, get: function () { var s = B(this); if (s.b === null) return null; if (!isStream(s.b)) { var u = s.used ? new Uint8Array(0) : bytesNow(s.b); s.b = lazy(0).fromBytes(u); if (s.used) lazy(0).readAll(s.b).catch(function () {}); } return s.b; } });
+    \\      Object.defineProperty(P, 'body', { configurable: true, enumerable: true, get: function () { var s = B(this); if (s.b === null) return null; if (!isStream(s.b)) { if (s.b.nb !== undefined && !s.used) { s.b = s.b.nb.stream(); return s.b; } var u = s.used || s.b.nb !== undefined ? new Uint8Array(0) : bytesNow(s.b); s.b = lazy(0).fromBytes(u); if (s.used) lazy(0).readAll(s.b).catch(function () {}); } return s.b; } });
     \\      Object.defineProperty(P, 'bodyUsed', { configurable: true, enumerable: true, get: function () { return used(B(this)); } });
     \\    };
-    \\    var tee = function (s) { if (!isStream(s.b)) return s.b; var two = s.b.tee(); s.b = two[0]; return two[1]; };
+    \\    var tee = function (s) { if (s.b !== null && s.b.nb !== undefined) s.b = s.b.nb.stream(); if (!isStream(s.b)) return s.b; var two = s.b.tee(); s.b = two[0]; return two[1]; };
     \\    var Rq = function Request(input, init) {
     \\      if (!(this instanceof Rq)) throw new TypeError("Failed to construct 'Request': Please use the 'new' operator");
     \\      init = init || {};
@@ -262,10 +275,23 @@ pub const source =
     \\    Rs.redirect = function (u, s) { s = s === undefined ? 302 : s; if ([301, 302, 303, 307, 308].indexOf(s) < 0) throw new RangeError('Invalid status code'); var r = new Rs(null, { status: s }); r.headers.set('location', new g.URL(String(u), location.href).href); return r; };
     \\    def(g, 'Response', Rs);
     \\    var abortReason = function (sig) { return sig.reason !== undefined ? sig.reason : new DOMException('signal is aborted without reason', 'AbortError'); };
-    \\    // fetch (Fetch §5.6): the request goes out through the page host now
-    \\    // (`__fetch`); a signal aborted before then rejects with its reason.
+    \\    // The page host's answers to the requests a script started without
+    \\    // waiting, by id: a head, a chunk, the end (`Page.netDeliver`).
+    \\    var sinks = {};
+    \\    var hdrLines = function (m) { return m.map(function (e) { return e[0] + ': ' + e[1]; }).join('\r\n'); };
+    \\    def(g, '__netDeliver', function (id, k, a, b, c, d) { var s = sinks[id]; if (!s) return; if (k === 0) s.head(a, b, c, d); else if (k === 1) s.chunk(a); else { delete sinks[id]; s.end(a); } });
+    \\    // A consumer of a fetch's response that throws (`then`'s callback)
+    \\    // is said in the host's line for the request: a page that swallows
+    \\    // the rejection otherwise leaves no trace of it.
+    \\    var watchThen = function (pr, id) { var then = pr.then; def(pr, 'then', function (f, r) { return then.call(this, typeof f === 'function' ? function (v) { try { return f(v); } catch (e) { __netNote(id, 'threw: ' + (e && e.message !== undefined ? e.message : String(e))); throw e; } } : f, r); }); return pr; };
+    \\    // fetch (Fetch §5.6): the request goes out through the page host
+    \\    // without waiting (`__netStart`): the promise resolves with the
+    \\    // head, the body follows (`NB`); a signal aborts it while it is on
+    \\    // its way (Fetch §5.6 step 11, "abort the fetch() call"). A host that
+    \\    // makes requests whole: at once, through `__fetch`.
     \\    def(g, 'fetch', function fetch(input, init) {
-    \\      return new Promise(function (resolve, reject) {
+    \\      var id = -1;
+    \\      var pr = new Promise(function (resolve, reject) {
     \\        var rq = new Rq(input, init);
     \\        if (rq.signal && rq.signal.aborted) { reject(abortReason(rq.signal)); return; }
     \\        var s = B(rq), body;
@@ -273,6 +299,26 @@ pub const source =
     \\        else if (typeof s.b === 'string') body = s.b;
     \\        else if (isStream(s.b)) { reject(new TypeError('fetch: a stream as a request body is not sent from this page')); return; }
     \\        else body = __utf8(bytesNow(s.b));
+    \\        var nb = null, over = false;
+    \\        // The script's own headers go with it (an `Accept` a server
+    \\        // chooses its answer's type by); the host keeps what a page may set.
+    \\        id = __netStart(rq.url, rq.method, body, rq.keepalive ? 1 : 0, hdrLines(rq.headers._m));
+    \\        if (id >= 0) {
+    \\          sinks[id] = {
+    \\            head: function (st, url, redirected, type) {
+    \\              var res = Object.create(Rs.prototype);
+    \\              res.status = st; res.ok = st >= 200 && st < 300; res.statusText = ''; res.headers = new H(type ? { 'content-type': type } : undefined);
+    \\              res.type = 'basic'; res.url = url; res.redirected = redirected;
+    \\              nb = new NB(id);
+    \\              bodies.set(res, { b: rq.method === 'HEAD' || st === 204 || st === 304 ? null : { nb: nb }, used: false });
+    \\              resolve(res);
+    \\            },
+    \\            chunk: function (bin) { if (nb) nb.push(bin); },
+    \\            end: function (err) { over = true; if (!err) { if (nb) nb.close(); return; } var e = new TypeError('Failed to fetch: ' + err); if (nb) nb.fail(e); else reject(e); }
+    \\          };
+    \\          if (rq.signal) rq.signal.addEventListener('abort', function () { if (over) return; over = true; delete sinks[id]; __netAbort(id); var r = abortReason(rq.signal); if (nb) nb.fail(r); else reject(r); });
+    \\          return;
+    \\        }
     \\        var r = __fetch(rq.url, rq.method, body);
     \\        var res = Object.create(Rs.prototype);
     \\        res.status = r.status; res.ok = r.status >= 200 && r.status < 300; res.statusText = r.statusText; res.headers = new H(r.type ? { 'content-type': r.type } : undefined);
@@ -283,6 +329,60 @@ pub const source =
     \\        // reason (the request itself went out at once; its body is here).
     \\        __postTask(function () { if (rq.signal && rq.signal.aborted) reject(abortReason(rq.signal)); else resolve(res); });
     \\      });
+    \\      return id >= 0 ? watchThen(pr, id) : pr;
+    \\    });
+    \\    // XMLHttpRequest's send when the request goes out without waiting
+    \\    // (XHR §3.5.6): readyState 2 with the head, 3 and `progress` as the
+    \\    // body comes, 4 and `load` at its end; a synchronous one takes its
+    \\    // request alone, inside the script, before send returns. False: the
+    \\    // host makes requests whole (the native goes on as before).
+    \\    var xset = function (x, k, v, en) { try { Object.defineProperty(x, k, { value: v, writable: true, configurable: true, enumerable: en !== false }); } catch (e) {} };
+    \\    var xfire = function (x, t, loaded, total) { var e = new Event(t); if (loaded !== undefined) { e.loaded = loaded; e.total = total; e.lengthComputable = total > 0; } x.dispatchEvent(e); };
+    \\    var stText = { 200: 'OK', 201: 'Created', 204: 'No Content', 301: 'Moved Permanently', 302: 'Found', 304: 'Not Modified', 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 500: 'Internal Server Error' };
+    \\    def(g, '__xhrSend', function (x, method, url, body, sync) {
+    \\      var id = __netStart(url, method, body === null || body === undefined ? undefined : String(body), 0, hdrLines(x.__h || []));
+    \\      if (id < 0) return false;
+    \\      var parts = [], n = 0;
+    \\      xset(x, '__netId', id, false);
+    \\      if (!sync) xfire(x, 'loadstart', 0, 0);
+    \\      sinks[id] = {
+    \\        head: function (status, rurl, redirected, type) { xset(x, 'status', status); xset(x, 'statusText', stText[status] || ''); xset(x, 'responseURL', rurl); xset(x, '__ctype', type, false); xset(x, 'readyState', 2); xfire(x, 'readystatechange'); },
+    \\        chunk: function (bin) { parts.push(bin); n += bin.length; var rt = x.responseType || ''; if ((rt === '' || rt === 'text') && n <= (1 << 20)) xset(x, 'responseText', __utf8(parts.join(''))); xset(x, 'readyState', 3); xfire(x, 'readystatechange'); if (!sync) xfire(x, 'progress', n, 0); },
+    \\        end: function (err) {
+    \\          xset(x, '__netId', -1, false);
+    \\          if (err) { xset(x, 'readyState', 4); xset(x, 'status', 0); xset(x, 'statusText', ''); xfire(x, 'readystatechange'); xfire(x, 'error', 0, 0); xfire(x, 'loadend', 0, 0); return; }
+    \\          var bin = parts.join(''), text = __utf8(bin), rt = x.responseType || '', resp = text;
+    \\          xset(x, 'responseText', rt === '' || rt === 'text' ? text : '');
+    \\          if (rt === 'json') { try { resp = JSON.parse(text); } catch (e) { resp = null; __netNote(id, 'json: the body (' + (x.__ctype || 'no type') + ', ' + bin.length + ' bytes) is not JSON: ' + e.message); } }
+    \\          else if (rt === 'arraybuffer') resp = __u8(bin).buffer;
+    \\          else if (rt === 'blob' && g.Blob) resp = new g.Blob([text], { type: x.__ctype || '' });
+    \\          xset(x, 'response', resp);
+    \\          __netNote(id, 'read:' + (rt || 'text') + (sync ? ' (synchronous)' : ''));
+    \\          xset(x, 'readyState', 4); xfire(x, 'readystatechange'); xfire(x, 'load', n, n); xfire(x, 'loadend', n, n);
+    \\        }
+    \\      };
+    \\      if (sync) __netWait(id);
+    \\      return true;
+    \\    });
+    \\    // setRequestHeader (XHR §3.5.2): kept for send; a name given twice
+    \\    // joins its values.
+    \\    if (g.XMLHttpRequest) def(g.XMLHttpRequest.prototype, 'setRequestHeader', function setRequestHeader(k, v) { k = String(k).toLowerCase(); v = String(v).trim(); var hs = this.__h || []; for (var i = 0; i < hs.length; i++) if (hs[i][0] === k) { hs[i][1] += ', ' + v; return; } hs.push([k, v]); xset(this, '__h', hs, false); });
+    \\    def(g, '__xhrAbort', function (x) {
+    \\      var id = x.__netId;
+    \\      if (typeof id !== 'number' || id < 0) return;
+    \\      delete sinks[id]; __netAbort(id); xset(x, '__netId', -1, false);
+    \\      xset(x, 'readyState', 4); xfire(x, 'readystatechange'); xfire(x, 'abort', 0, 0); xfire(x, 'loadend', 0, 0);
+    \\      xset(x, 'readyState', 0); xset(x, 'status', 0); xset(x, 'statusText', '');
+    \\    });
+    \\    // navigator.sendBeacon (Beacon §3.2): a POST that goes out without
+    \\    // waiting and whose answer nobody takes; false when it cannot be
+    \\    // queued (more than 64 KB, a URL a page cannot request, a host that
+    \\    // makes requests whole: it would block the page).
+    \\    def(g, '__sendBeacon', function (url, data) {
+    \\      var x = extract(data), body;
+    \\      if (x.b === null) body = undefined; else if (typeof x.b === 'string') body = x.b; else if (isStream(x.b)) return false; else body = __utf8(bytesNow(x.b));
+    \\      if (body !== undefined && body.length > 65536) return false;
+    \\      try { return __netStart(new g.URL(String(url), location.href).href, 'POST', body, 2) >= 0; } catch (e) { return false; }
     \\    });
     \\  }
     \\  if (miss('AbortController')) {
@@ -516,7 +616,7 @@ pub const source =
     \\  nd('vendor', ''); nd('vendorSub', ''); nd('product', 'Gecko'); nd('productSub', '20100101'); nd('appName', 'Netscape'); nd('appVersion', '5.0 (moss)'); nd('appCodeName', 'Mozilla');
     \\  nd('hardwareConcurrency', 1); nd('maxTouchPoints', 0); nd('doNotTrack', null); nd('deviceMemory', 1); nd('pdfViewerEnabled', false); nd('webdriver', false);
     \\  nd('plugins', { length: 0, item: function () { return null; }, namedItem: function () { return null; }, refresh: function () {} }); nd('mimeTypes', { length: 0, item: function () { return null; }, namedItem: function () { return null; } });
-    \\  nd('sendBeacon', function () { return true; });
+    \\  nd('sendBeacon', function sendBeacon(url, data) { return typeof g.__sendBeacon === 'function' ? g.__sendBeacon(url, data) : false; });
     \\  nd('javaEnabled', function () { return false; });
     \\  nd('vibrate', function () { return false; });
     \\  nd('permissions', { query: function () { return Promise.resolve({ state: 'denied', onchange: null, addEventListener: function () {} }); } });

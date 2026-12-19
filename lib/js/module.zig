@@ -290,6 +290,12 @@ fn loadTree(vm: *Vm, m: *Module) Error!void {
 fn loadTreeSeen(vm: *Vm, m: *Module, seen: *std.ArrayList(*Module)) Error!void {
     for (seen.items) |x| if (x == m) return;
     try seen.append(vm.meta, m);
+    // Every import this module names starts now, before the first is
+    // waited for (HTML §8.1.5.4 "fetch the descendants of a module
+    // script" fetches them in parallel).
+    if (vm.host_prefetch) |pf| for (m.requests.items, 0..) |spec, i| {
+        if (m.resolved.items[i] == null) pf(vm, m.name, spec);
+    };
     for (m.requests.items, 0..) |spec, i| {
         if (m.resolved.items[i] == null) {
             const host = vm.host_load orelse return vm.throwSyntaxError("no module loader");
@@ -745,6 +751,18 @@ pub fn importMeta(vm: *Vm, code: *bytecode.CodeData) Error!Value {
 pub fn dynamicImport(vm: *Vm, code: *bytecode.CodeData, specifier: Value, options: Value) Error!Value {
     const cap = try promise.newCapability(vm, vm.intrinsics.promise_ctor.asValue());
     const referrer: ?[]const u8 = if (code.module) |mp| @as(*Module, @ptrCast(@alignCast(mp))).name else if (code.source) |src| src.name else null;
+    // One the host would wait for waits here instead, its promise
+    // pending (HTML §8.1.5.5: the import's fetch goes on in parallel; the
+    // script that asked goes on): `retryImports` takes it on.
+    if (vm.host_ready) |ready| later: {
+        if (!specifier.isString()) break :later;
+        const spec = vm.utf8(asString(specifier), vm.meta) catch break :later;
+        defer vm.meta.free(spec);
+        if (ready(vm, referrer, spec)) break :later;
+        const ref_copy: ?[]u8 = if (referrer) |r| try vm.meta.dupe(u8, r) else null;
+        try vm.pending_imports.append(vm.meta, .{ .referrer = ref_copy, .specifier = specifier, .options = options, .cap = cap });
+        return cap.promise;
+    }
     dynamicImportInner(vm, referrer, specifier, options, cap) catch |e| switch (e) {
         error.Exception => {
             const ex = vm.exception;
@@ -796,6 +814,54 @@ fn dynamicImportInner(vm: *Vm, referrer: ?[]const u8, specifier: Value, options:
     // Resolve with the namespace once evaluation settles.
     const on_f = try vm.newNative("", 1, importFulfilled, Value.fromInt(@intCast(m.index)));
     _ = try promise.performThen(vm, p, on_f.asValue(), cap.reject, cap);
+}
+
+/// An `import()` the host would have waited for (`Vm.host_ready`).
+pub const PendingImport = struct { referrer: ?[]u8, specifier: Value, options: Value, cap: promise.Capability };
+
+/// Whether one of the imports left waiting may go on now.
+pub fn importsReady(vm: *Vm) bool {
+    const ready = vm.host_ready orelse return vm.pending_imports.items.len > 0;
+    for (vm.pending_imports.items) |pi| {
+        const spec = vm.utf8(asString(pi.specifier), vm.meta) catch return true;
+        defer vm.meta.free(spec);
+        if (ready(vm, pi.referrer, spec)) return true;
+    }
+    return false;
+}
+
+/// The imports left waiting whose modules are in: loaded, linked and
+/// evaluated now, their promises settled as `import()` would have.
+pub fn retryImports(vm: *Vm) Error!void {
+    var k: usize = 0;
+    while (k < vm.pending_imports.items.len) {
+        const pi = vm.pending_imports.items[k];
+        if (vm.host_ready) |ready| {
+            const spec = vm.utf8(asString(pi.specifier), vm.meta) catch return error.OutOfMemory;
+            defer vm.meta.free(spec);
+            if (!ready(vm, pi.referrer, spec)) {
+                k += 1;
+                continue;
+            }
+        }
+        _ = vm.pending_imports.orderedRemove(k);
+        const mark = vm.heap.tempMark();
+        defer vm.heap.tempRelease(mark);
+        if (pi.cap.promise.isCell()) vm.heap.tempPush(pi.cap.promise.asCell());
+        if (pi.cap.resolve.isCell()) vm.heap.tempPush(pi.cap.resolve.asCell());
+        if (pi.cap.reject.isCell()) vm.heap.tempPush(pi.cap.reject.asCell());
+        if (pi.specifier.isCell()) vm.heap.tempPush(pi.specifier.asCell());
+        if (pi.options.isCell()) vm.heap.tempPush(pi.options.asCell());
+        defer if (pi.referrer) |r| vm.meta.free(r);
+        dynamicImportInner(vm, pi.referrer, pi.specifier, pi.options, pi.cap) catch |e| switch (e) {
+            error.Exception => {
+                const ex = vm.exception;
+                vm.exception = Value.undefined_;
+                _ = try vm.call(pi.cap.reject, Value.undefined_, &.{ex});
+            },
+            else => return e,
+        };
+    }
 }
 
 fn importFulfilled(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {

@@ -341,6 +341,16 @@ pub const Vm = struct {
     /// Module records by canonical name, and the host's loader.
     modules: std.StringArrayHashMapUnmanaged(*module.Module) = .empty,
     host_load: ?module.HostLoad = null,
+    /// The host may start fetching what a module imports before the
+    /// loader asks for each in turn (`module.loadTree`): its siblings go
+    /// side by side. Null: each is fetched when asked for.
+    host_prefetch: ?*const fn (vm: *Vm, referrer: ?[]const u8, specifier: []const u8) void = null,
+    /// Whether `import(specifier)` would load without waiting on the
+    /// network (the host starts what it would wait for). Null: always.
+    /// One that would wait is left in `pending_imports` and its promise
+    /// returned; the host calls `module.retryImports` as answers come.
+    host_ready: ?*const fn (vm: *Vm, referrer: ?[]const u8, specifier: []const u8) bool = null,
+    pending_imports: std.ArrayList(module.PendingImport) = .empty,
     host_import_meta: ?*const fn (vm: *Vm, name: []const u8, meta: *Object) Error!void = null,
     /// The host's clock for `Date.now` (milliseconds since the epoch);
     /// without one every date is the epoch.
@@ -659,6 +669,13 @@ pub const Vm = struct {
             for (j.args[0..j.argc]) |a| m.markValue(a);
         }
         for (vm.modules.values()) |mod| mod.trace(m);
+        for (vm.pending_imports.items) |pi| {
+            m.markValue(pi.specifier);
+            m.markValue(pi.options);
+            m.markValue(pi.cap.promise);
+            m.markValue(pi.cap.resolve);
+            m.markValue(pi.cap.reject);
+        }
         if (vm.embedder_roots) |r| r.trace(r.ctx, m);
     }
 
