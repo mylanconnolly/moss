@@ -231,7 +231,7 @@ pub const Parser = struct {
         return p.tok.kind == k;
     }
 
-    fn atWord(p: *const Parser, w: []const u8) bool {
+    inline fn atWord(p: *const Parser, comptime w: []const u8) bool {
         return p.tok.isWord(w);
     }
 
@@ -241,7 +241,7 @@ pub const Parser = struct {
         return true;
     }
 
-    fn eatWord(p: *Parser, w: []const u8) Error!bool {
+    fn eatWord(p: *Parser, comptime w: []const u8) Error!bool {
         if (!p.atWord(w)) return false;
         try p.advance();
         return true;
@@ -252,7 +252,7 @@ pub const Parser = struct {
         try p.advance();
     }
 
-    fn expectWord(p: *Parser, w: []const u8, what: []const u8) Error!void {
+    fn expectWord(p: *Parser, comptime w: []const u8, what: []const u8) Error!void {
         if (!p.atWord(w)) return p.fail(what, p.tok.start);
         try p.advance();
     }
@@ -274,14 +274,19 @@ pub const Parser = struct {
 
     // ------------------------------------------------------ keywords
 
-    const reserved = [_][]const u8{ "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with" };
-    const strict_reserved = [_][]const u8{ "implements", "interface", "let", "package", "private", "protected", "public", "static", "yield" };
+    // The reserved words, strict mode's and the contextual ones are
+    // `lexer.Keyword`, classified as the identifier is scanned.
 
     fn isReservedWord(p: *const Parser, name: []const u8) bool {
-        for (reserved) |r| if (std.mem.eql(u8, r, name)) return true;
-        if (p.strict) for (strict_reserved) |r| if (std.mem.eql(u8, r, name)) return true;
-        if (std.mem.eql(u8, name, "yield") and p.in_generator) return true;
-        if (std.mem.eql(u8, name, "await") and (p.await_expr or p.module or p.in_static_block)) return true;
+        return p.isReservedKw(lexer.keywordOf(name));
+    }
+
+    /// `isReservedWord` of a word already classified (a token's `kw`).
+    fn isReservedKw(p: *const Parser, k: lexer.Keyword) bool {
+        if (k.isReserved()) return true;
+        if (p.strict and k.isStrictReserved()) return true;
+        if (k == .yield and p.in_generator) return true;
+        if (k == .@"await" and (p.await_expr or p.module or p.in_static_block)) return true;
         return false;
     }
 
@@ -293,12 +298,10 @@ pub const Parser = struct {
         if (p.tok.escaped) {
             // An escaped spelling of a reserved word is an error, never
             // an identifier and never a keyword.
-            if (p.isReservedWord(name) or std.mem.eql(u8, name, "yield") or std.mem.eql(u8, name, "await") or std.mem.eql(u8, name, "let") or std.mem.eql(u8, name, "static")) {
-                if (p.isReservedWord(name)) return p.fail("keyword must not contain escapes", p.tok.start);
-            }
+            if (p.isReservedWord(name)) return p.fail("keyword must not contain escapes", p.tok.start);
             return name;
         }
-        if (p.isReservedWord(name)) return null;
+        if (p.isReservedKw(p.tok.kw)) return null;
         return name;
     }
 
@@ -312,11 +315,13 @@ pub const Parser = struct {
     }
 
     fn checkBindingName(p: *Parser, name: []const u8, pos: u32) Error!void {
-        if (p.strict and (std.mem.eql(u8, name, "eval") or std.mem.eql(u8, name, "arguments"))) return p.fail("'eval' and 'arguments' cannot be bound in strict code", pos);
-        if (p.strict) for (strict_reserved) |r| if (std.mem.eql(u8, r, name)) return p.fail("reserved word cannot be bound in strict code", pos);
-        if (std.mem.eql(u8, name, "let") and p.strict) return p.fail("'let' cannot be bound in strict code", pos);
-        if (std.mem.eql(u8, name, "yield") and (p.strict or p.in_generator)) return p.fail("'yield' cannot be bound here", pos);
-        if (std.mem.eql(u8, name, "await") and (p.await_expr or p.module or p.in_static_block)) return p.fail("'await' cannot be bound here", pos);
+        const k = lexer.keywordOf(name);
+        if (k == .none) return;
+        if (p.strict and (k == .eval or k == .arguments)) return p.fail("'eval' and 'arguments' cannot be bound in strict code", pos);
+        if (p.strict and k.isStrictReserved()) return p.fail("reserved word cannot be bound in strict code", pos);
+        if (k == .let and p.strict) return p.fail("'let' cannot be bound in strict code", pos);
+        if (k == .yield and (p.strict or p.in_generator)) return p.fail("'yield' cannot be bound here", pos);
+        if (k == .@"await" and (p.await_expr or p.module or p.in_static_block)) return p.fail("'await' cannot be bound here", pos);
     }
 
     // -------------------------------------------------------- scopes
@@ -555,45 +560,48 @@ pub const Parser = struct {
             .identifier => {},
             else => return p.parseExpressionStatement(),
         }
-        const w = p.tok.text;
         if (p.tok.escaped) {
             // An escaped spelling is never a keyword; it may still label.
             const next = try p.peek();
             if (next.kind == .colon and (try p.identifierReference()) != null) return p.parseLabeled();
             return p.parseExpressionStatement();
         }
-        if (std.mem.eql(u8, w, "var")) return p.parseVarStatement();
-        if (std.mem.eql(u8, w, "if")) return p.parseIf();
-        if (std.mem.eql(u8, w, "for")) return p.parseFor();
-        if (std.mem.eql(u8, w, "while")) return p.parseWhile();
-        if (std.mem.eql(u8, w, "do")) return p.parseDoWhile();
-        if (std.mem.eql(u8, w, "return")) return p.parseReturn();
-        if (std.mem.eql(u8, w, "break")) return p.parseBreakContinue(true);
-        if (std.mem.eql(u8, w, "continue")) return p.parseBreakContinue(false);
-        if (std.mem.eql(u8, w, "throw")) return p.parseThrow();
-        if (std.mem.eql(u8, w, "try")) return p.parseTry();
-        if (std.mem.eql(u8, w, "switch")) return p.parseSwitch();
-        if (std.mem.eql(u8, w, "with")) return p.parseWith();
-        if (std.mem.eql(u8, w, "debugger")) {
-            try p.advance();
-            try p.consumeSemicolon();
-            return p.node(pos, .debugger);
+        const kw = p.tok.kw;
+        switch (kw) {
+            .@"var" => return p.parseVarStatement(),
+            .@"if" => return p.parseIf(),
+            .@"for" => return p.parseFor(),
+            .@"while" => return p.parseWhile(),
+            .do => return p.parseDoWhile(),
+            .@"return" => return p.parseReturn(),
+            .@"break" => return p.parseBreakContinue(true),
+            .@"continue" => return p.parseBreakContinue(false),
+            .throw => return p.parseThrow(),
+            .@"try" => return p.parseTry(),
+            .@"switch" => return p.parseSwitch(),
+            .with => return p.parseWith(),
+            .debugger => {
+                try p.advance();
+                try p.consumeSemicolon();
+                return p.node(pos, .debugger);
+            },
+            .function => return p.fail("a function declaration is not a statement here", pos),
+            .class => return p.fail("a class declaration is not a statement here", pos),
+            .@"const" => return p.fail("a lexical declaration is not a statement here", pos),
+            .let => {
+                const next = try p.peek();
+                if (next.kind == .lbracket and !next.newline_before) return p.fail("a lexical declaration is not a statement here", pos);
+                if (p.strict) return p.fail("'let' is reserved in strict code", pos);
+            },
+            .import => {
+                const next = try p.peek();
+                if (next.kind != .lparen and next.kind != .dot) return p.fail("an import declaration is only at a module's top level", pos);
+            },
+            .@"export" => return p.fail("an export declaration is only at a module's top level", pos),
+            else => {},
         }
-        if (std.mem.eql(u8, w, "function")) return p.fail("a function declaration is not a statement here", pos);
-        if (std.mem.eql(u8, w, "class")) return p.fail("a class declaration is not a statement here", pos);
-        if (std.mem.eql(u8, w, "const")) return p.fail("a lexical declaration is not a statement here", pos);
-        if (std.mem.eql(u8, w, "let")) {
-            const next = try p.peek();
-            if (next.kind == .lbracket and !next.newline_before) return p.fail("a lexical declaration is not a statement here", pos);
-            if (p.strict) return p.fail("'let' is reserved in strict code", pos);
-        }
-        if (std.mem.eql(u8, w, "import")) {
-            const next = try p.peek();
-            if (next.kind != .lparen and next.kind != .dot) return p.fail("an import declaration is only at a module's top level", pos);
-        }
-        if (std.mem.eql(u8, w, "export")) return p.fail("an export declaration is only at a module's top level", pos);
         // A label?
-        if (!p.isReservedWord(w) or std.mem.eql(u8, w, "yield") or std.mem.eql(u8, w, "await")) {
+        if (!p.isReservedKw(kw) or kw == .yield or kw == .@"await") {
             const next = try p.peek();
             if (next.kind == .colon and (try p.identifierReference()) != null) return p.parseLabeled();
         }
@@ -2506,31 +2514,34 @@ pub const Parser = struct {
         }
         const w = t.text;
         if (!t.escaped) {
-            if (std.mem.eql(u8, w, "function")) return p.parseFunctionExpression();
-            if (std.mem.eql(u8, w, "async")) {
-                const next = try p.peek();
-                if (next.isWord("function") and !next.newline_before) return p.parseFunctionExpression();
-            }
-            if (std.mem.eql(u8, w, "class")) return p.parseClassExpression();
-            if (std.mem.eql(u8, w, "this")) {
-                try p.advance();
-                return p.node(pos, .this);
-            }
-            if (std.mem.eql(u8, w, "null")) {
-                try p.advance();
-                return p.node(pos, .null_lit);
-            }
-            if (std.mem.eql(u8, w, "true") or std.mem.eql(u8, w, "false")) {
-                try p.advance();
-                return p.node(pos, .{ .bool_lit = w[0] == 't' });
+            switch (t.kw) {
+                .function => return p.parseFunctionExpression(),
+                .@"async" => {
+                    const next = try p.peek();
+                    if (next.isWord("function") and !next.newline_before) return p.parseFunctionExpression();
+                },
+                .class => return p.parseClassExpression(),
+                .this => {
+                    try p.advance();
+                    return p.node(pos, .this);
+                },
+                .null => {
+                    try p.advance();
+                    return p.node(pos, .null_lit);
+                },
+                .true, .false => {
+                    try p.advance();
+                    return p.node(pos, .{ .bool_lit = t.kw == .true });
+                },
+                else => {},
             }
         } else {
-            for (reserved) |r| if (std.mem.eql(u8, r, w)) return p.fail("keyword must not contain escapes", pos);
+            if (lexer.keywordOf(w).isReserved()) return p.fail("keyword must not contain escapes", pos);
         }
         const name = (try p.identifierReference()) orelse return p.fail("unexpected keyword", pos);
         if (p.no_arguments and std.mem.eql(u8, name, "arguments")) return p.fail("'arguments' in a class field initializer or static block", pos);
-        if (std.mem.eql(u8, name, "await")) p.await_count += 1;
-        if (p.strict and !t.escaped) for (strict_reserved) |r| if (std.mem.eql(u8, r, name)) return p.fail("reserved word in strict code", pos);
+        if (t.kw == .@"await" or (t.escaped and std.mem.eql(u8, name, "await"))) p.await_count += 1;
+        if (p.strict and t.kw.isStrictReserved()) return p.fail("reserved word in strict code", pos);
         try p.advance();
         return p.node(pos, .{ .identifier = name });
     }
@@ -2704,9 +2715,9 @@ pub const Parser = struct {
                     const st = shorthand orelse return p.fail("expected ':'", p.tok.start);
                     const name = st.text;
                     if (st.escaped) {
-                        for (reserved) |r| if (std.mem.eql(u8, r, name)) return p.fail("keyword must not contain escapes", kpos);
-                    } else if (p.isReservedWord(name)) return p.fail("keyword cannot be a shorthand property", kpos);
-                    if (p.strict) for (strict_reserved) |r| if (std.mem.eql(u8, r, name)) return p.fail("reserved word in strict code", kpos);
+                        if (lexer.keywordOf(name).isReserved()) return p.fail("keyword must not contain escapes", kpos);
+                    } else if (p.isReservedKw(st.kw)) return p.fail("keyword cannot be a shorthand property", kpos);
+                    if (p.strict and lexer.keywordOf(name).isStrictReserved()) return p.fail("reserved word in strict code", kpos);
                     if (std.mem.eql(u8, name, "await") and (p.await_expr or p.module)) return p.fail("'await' here", kpos);
                     if (p.no_arguments and std.mem.eql(u8, name, "arguments")) return p.fail("'arguments' in a class field initializer", kpos);
                     const id = try p.node(kpos, .{ .identifier = name });

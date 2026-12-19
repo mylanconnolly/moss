@@ -86,8 +86,123 @@ pub const Kind = enum {
     arrow,
 };
 
+/// The words the parser asks about — reserved words, strict mode's,
+/// and the contextual ones — told apart once, as the identifier is
+/// scanned (`keywordOf`), so the parser compares a byte where it
+/// compared strings: an identifier was checked against the 36 reserved
+/// words one `mem.eql` at a time, an eighth of a parse on minified code
+/// (the native profiler, 2026-12-18).
+pub const Keyword = enum(u8) {
+    none,
+    // Reserved words (§12.7.2).
+    @"break",
+    case,
+    @"catch",
+    class,
+    @"const",
+    @"continue",
+    debugger,
+    default,
+    delete,
+    do,
+    @"else",
+    @"enum",
+    @"export",
+    extends,
+    false,
+    finally,
+    @"for",
+    function,
+    @"if",
+    import,
+    in,
+    instanceof,
+    new,
+    null,
+    @"return",
+    super,
+    @"switch",
+    this,
+    throw,
+    true,
+    @"try",
+    typeof,
+    @"var",
+    void,
+    @"while",
+    with,
+    // Reserved in strict code.
+    implements,
+    interface,
+    let,
+    package,
+    private,
+    protected,
+    public,
+    static,
+    yield,
+    // Contextual: identifiers the grammar gives a meaning somewhere.
+    @"await",
+    @"async",
+    get,
+    set,
+    of,
+    from,
+    as,
+    target,
+    meta,
+    eval,
+    arguments,
+    constructor,
+    prototype,
+    assert,
+    type,
+
+    pub const first_strict: Keyword = .implements;
+    pub const first_contextual: Keyword = .@"await";
+
+    /// A reserved word in every context (`break` … `with`).
+    pub fn isReserved(k: Keyword) bool {
+        return k != .none and @intFromEnum(k) < @intFromEnum(first_strict);
+    }
+    /// Reserved in strict code only (`implements` … `yield`).
+    pub fn isStrictReserved(k: Keyword) bool {
+        return @intFromEnum(k) >= @intFromEnum(first_strict) and @intFromEnum(k) < @intFromEnum(first_contextual);
+    }
+};
+
+/// The keyword an identifier's text spells, or `.none`: by its length,
+/// then the few words of that length (each a compare of known length).
+pub fn keywordOf(text: []const u8) Keyword {
+    if (text.len < 2 or text.len > 11 or text[0] < 'a' or text[0] > 'z') return .none;
+    switch (text.len) {
+        inline 2...11 => |n| {
+            const words = comptime wordsOfLen(n);
+            const t: *const [n]u8 = text[0..n];
+            inline for (words) |w| {
+                if (std.mem.eql(u8, t, w)) return @field(Keyword, w);
+            }
+            return .none;
+        },
+        else => return .none,
+    }
+}
+
+fn wordsOfLen(comptime n: usize) []const []const u8 {
+    comptime {
+        var out: []const []const u8 = &.{};
+        for (@typeInfo(Keyword).@"enum".fields) |f| {
+            if (f.name.len == n) out = out ++ [_][]const u8{f.name};
+        }
+        return out;
+    }
+}
+
 pub const Token = struct {
     kind: Kind,
+    /// An identifier without escapes that spells a word of `Keyword`
+    /// (`.none` for every other token, and for an escaped spelling).
+    kw: Keyword = .none,
     /// Byte offsets into the source, [start, end).
     start: u32,
     end: u32,
@@ -114,8 +229,10 @@ pub const Token = struct {
         return t.kind == kind;
     }
     /// An identifier token spelling `word` without escapes: how the
-    /// parser recognises keywords and contextual keywords.
-    pub fn isWord(t: Token, word: []const u8) bool {
+    /// parser recognises keywords and contextual keywords — a byte
+    /// compare when the word is one of `Keyword`'s.
+    pub inline fn isWord(t: Token, comptime word: []const u8) bool {
+        if (comptime @hasField(Keyword, word)) return t.kw == @field(Keyword, word);
         return t.kind == .identifier and !t.escaped and std.mem.eql(u8, t.text, word);
     }
 };
@@ -342,6 +459,7 @@ pub const Lexer = struct {
                 if (l.pos >= l.src.len or !(try l.identifierStartAt(l.pos))) return l.fail("a private name needs an identifier", start);
                 var t = try l.scanIdentifier();
                 t.kind = .private_name;
+                t.kw = .none;
                 t.start = start;
                 // The text keeps the '#': a private name never collides
                 // with an identifier in any table keyed by name.
@@ -373,6 +491,19 @@ pub const Lexer = struct {
     /// slice of the source.
     fn scanIdentifier(l: *Lexer) Error!Token {
         const start = l.pos;
+        // The common case: ASCII letters, digits, `$` and `_` to a byte
+        // that is none of them and not the start of an escape or of a
+        // non-ASCII character (the caller has checked the first byte
+        // starts an identifier).
+        {
+            var i = start;
+            while (i < l.src.len and char_class[l.src[i]] & id_part != 0) i += 1;
+            if (i > start and (i == l.src.len or (l.src[i] < 0x80 and l.src[i] != '\\'))) {
+                l.pos = i;
+                const text = l.src[start..i];
+                return .{ .kind = .identifier, .start = start, .end = i, .text = text, .kw = keywordOf(text) };
+            }
+        }
         var cooked: ?std.ArrayList(u8) = null;
         var first = true;
         while (l.pos < l.src.len) {
@@ -405,7 +536,8 @@ pub const Lexer = struct {
             l.pos += len;
             first = false;
         }
-        return .{ .kind = .identifier, .start = start, .end = l.pos, .text = if (cooked) |ck| ck.items else l.src[start..l.pos], .escaped = cooked != null };
+        const text = if (cooked) |ck| ck.items else l.src[start..l.pos];
+        return .{ .kind = .identifier, .start = start, .end = l.pos, .text = text, .escaped = cooked != null, .kw = if (cooked != null) .none else keywordOf(text) };
     }
 
     /// After `\u`: `XXXX` or `{X...}`.
@@ -815,6 +947,21 @@ pub const Lexer = struct {
 
 // ---------------------------------------------------------- characters
 
+/// ASCII bytes by what they may be in an identifier (`id_start`: `$`,
+/// `_`, letters; `id_part`: those and digits). Bytes from 0x80 are
+/// neither: the slow path decodes them.
+const id_start: u8 = 1;
+const id_part: u8 = 2;
+const char_class: [256]u8 = blk: {
+    var t: [256]u8 = @splat(0);
+    for (0..128) |c| {
+        const ch: u8 = @intCast(c);
+        if ((ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch == '$' or ch == '_') t[c] = id_start | id_part;
+        if (ch >= '0' and ch <= '9') t[c] = id_part;
+    }
+    break :blk t;
+};
+
 const Decoded = struct { cp: u21, len: u32 };
 
 fn decode(src: []const u8, at: u32) ?Decoded {
@@ -992,6 +1139,32 @@ test "lexer: identifiers with escapes, private names, unicode letters, and the n
     try std.testing.expect(ts[4].isWord("w") and ts[4].newline_before);
     try std.testing.expectEqual(Kind.eof, ts[5].kind);
     try std.testing.expectError(error.SyntaxError, tokens(a, "\\u0031x"));
+}
+
+test "lexer: keywords are classified as they are scanned, escapes never" {
+    const reserved = [_][]const u8{ "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with" };
+    const strict_reserved = [_][]const u8{ "implements", "interface", "let", "package", "private", "protected", "public", "static", "yield" };
+    for (reserved) |w| try std.testing.expect(keywordOf(w).isReserved() and !keywordOf(w).isStrictReserved());
+    for (strict_reserved) |w| try std.testing.expect(keywordOf(w).isStrictReserved() and !keywordOf(w).isReserved());
+    for ([_][]const u8{ "await", "async", "of", "get", "set", "arguments", "eval" }) |w| {
+        const k = keywordOf(w);
+        try std.testing.expect(k != .none and !k.isReserved() and !k.isStrictReserved());
+    }
+    for ([_][]const u8{ "", "a", "If", "iff", "functions", "_if", "$", "constructors", "x1" }) |w| try std.testing.expectEqual(Keyword.none, keywordOf(w));
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ts = try tokens(arena.allocator(), "if \\u0069f #if ifx _if instanceof yield\\u0061");
+    try std.testing.expectEqual(Keyword.@"if", ts[0].kw);
+    try std.testing.expect(ts[0].isWord("if"));
+    try std.testing.expectEqual(Keyword.none, ts[1].kw); // escaped: never a keyword
+    try std.testing.expect(!ts[1].isWord("if"));
+    try std.testing.expectEqual(Kind.private_name, ts[2].kind);
+    try std.testing.expectEqual(Keyword.none, ts[2].kw);
+    try std.testing.expectEqual(Keyword.none, ts[3].kw);
+    try std.testing.expectEqual(Keyword.none, ts[4].kw);
+    try std.testing.expectEqual(Keyword.instanceof, ts[5].kw);
+    try std.testing.expectEqual(Keyword.none, ts[6].kw);
+    try std.testing.expectEqualStrings("yielda", ts[6].text);
 }
 
 test "lexer: a hashbang line is skipped and 2028/2029 are line terminators" {
