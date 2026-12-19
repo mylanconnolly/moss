@@ -889,6 +889,7 @@ fn scrollsLikeWhole(src: []const u8, steps: []const f64, double: bool, w: usize,
     for (steps) |dy| {
         const ny = @min(max_y, @max(0, y + dy));
         const dst: usize = if (double) shown ^ 1 else shown;
+        if (opts.surfaces) |sf| sf.newStep();
         const res = try scrollTo(r.l, &pins, .{ .dst = bufs[dst].ptr, .src = bufs[shown].ptr, .w = r.w, .h = r.h }, y, ny, opts);
         if (!res.whole and res.pixels > 0) t.banded += 1;
         if (ny != y) t.steps += 1;
@@ -896,12 +897,19 @@ fn scrollsLikeWhole(src: []const u8, steps: []const f64, double: bool, w: usize,
         t.kept += res.kept;
         shown = dst;
         y = ny;
-        // The reference paints every box (no inks).
+        // The reference paints every box (no inks), from nothing kept.
         var plain = opts;
         plain.ink = null;
+        plain.surfaces = null;
         _ = try paintWhole(r.l, .{ .dst = want.ptr, .src = want.ptr, .w = r.w, .h = r.h }, y, plain);
         for (bufs[shown], want, 0..) |g, wv, i| if (g != wv) {
-            std.debug.print("scroll to {d}: first difference at ({d}, {d}): {x:0>6} vs {x:0>6}\n", .{ y, i % r.w, i / r.w, g & 0xffffff, wv & 0xffffff });
+            var n: usize = 0;
+            var bb: [4]usize = .{ r.w, r.h, 0, 0 };
+            for (bufs[shown], want, 0..) |g2, w2, j| if (g2 != w2) {
+                n += 1;
+                bb = .{ @min(bb[0], j % r.w), @min(bb[1], j / r.w), @max(bb[2], j % r.w), @max(bb[3], j / r.w) };
+            };
+            std.debug.print("scroll to {d} (from a step of {d}): first difference at ({d}, {d}): {x:0>6} vs {x:0>6}; {d} px differ in ({d}, {d})-({d}, {d})\n", .{ y, dy, i % r.w, i / r.w, g & 0xffffff, wv & 0xffffff, n, bb[0], bb[1], bb[2], bb[3] });
             return error.TestExpectedEqual;
         };
     }
@@ -955,6 +963,38 @@ const pinned_page =
     \\<div style="height:90px;background:#c00"></div><div style="height:90px;background:#0c0"></div>
     \\</div></div></body>
 ;
+
+/// A feed of what makes layers: blurred pictures in rounded boxes that
+/// clip, translucent groups, a clip path, a turned box, rounded borders.
+const layered_page =
+    \\<!DOCTYPE html><body style="margin:0;background:#f4f4f4">
+    \\<div style="position:fixed;top:0;left:0;right:0;height:14px;background:rgba(255,255,255,.8)"></div>
+++ ("<div style=\"margin:6px;border-radius:9px;overflow:hidden;position:relative;height:70px;border:2px solid #345\">" ++
+    "<div style=\"position:absolute;left:0;top:0;width:100%;height:100%;background:linear-gradient(90deg,#c33,#3c3,#33c);filter:blur(20px)\"></div>" ++
+    "<div style=\"position:relative;margin:8px;height:30px;background:#fff;opacity:.6;border-radius:6px\"><b>a</b></div></div>\n") ** 5 ++
+    \\<div style="margin:6px;height:40px;background:#08f;clip-path:circle(30%)"></div>
+    \\<div style="margin:6px;height:40px;width:60px;background:#f80;transform:rotate(7deg)"></div>
+    \\<div style="margin:6px;height:50px;background:#9a9;filter:blur(3px) brightness(1.2)"></div>
+    \\<div style="height:120px;background:linear-gradient(#fff,#000)"></div>
+    \\</body>
+;
+
+test "scroll: layers kept between steps (whole, reduced, let go) equal whole paints" {
+    // A region with room for one blurred surface whole and a few reduced:
+    // some are kept whole, some reduced, some made again after another
+    // pushed them out — every step equal to a whole paint from nothing.
+    // The scratch is the testing allocator: every block a paint takes is
+    // checked given back (the page resets its scratch each paint).
+    const region = try std.testing.allocator.alloc(u32, 60_000);
+    defer std.testing.allocator.free(region);
+    var sf: paint.Surfaces = .{ .region = region };
+    const steps = [_]f64{ 9, 13, 7, 30, 11, 5, -6, -21, 17, 40, 3, 60, -33, 12, 9, 80, -70, 25, 25, 25, -90, 41, 13 };
+    _ = try scrollsLikeWhole(layered_page, &steps, true, 160, 240, .{ .scratch = std.testing.allocator, .surfaces = &sf });
+    try std.testing.expect(sf.made > sf.made_reduced and sf.made_reduced > 0 and sf.hits > 0);
+    // And with the same buffer for both frames.
+    sf.drop();
+    _ = try scrollsLikeWhole(layered_page, &steps, false, 160, 240, .{ .scratch = std.testing.allocator, .surfaces = &sf });
+}
 
 test "scroll: a step past half the view moves the rows that stay; a sticky column under a fixed header keeps the rest of itself" {
     const steps = [_]f64{ 130, 130, 130, 5, -130, 130 };

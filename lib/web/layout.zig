@@ -196,6 +196,21 @@ pub const FixedFonts = struct {
         return .{ .ascent = @round(font.size * 0.8), .descent = @round(font.size * 0.2) };
     }
 
+    /// A glyph's cell, cut by the canvas's top and left edges as a face's
+    /// glyph is. Until 2026-12-19 a cell starting above or left of the
+    /// canvas was skipped whole, so a band painted into a layer that
+    /// starts inside a line (the layer's own canvas) lost the line's
+    /// glyphs that a whole paint drew — a difference the test font made
+    /// and the faces do not.
+    fn cell(canvas: *const ui.Canvas, x: f64, y: f64, w: f64, h: f64, color: u32) void {
+        const x0 = @max(0, x);
+        const y0 = @max(0, y);
+        const x1 = x + w;
+        const y1 = y + h;
+        if (x1 <= x0 or y1 <= y0) return;
+        canvas.fillRect(@intFromFloat(x0), @intFromFloat(y0), @intFromFloat(x1 - x0), @intFromFloat(y1 - y0), color);
+    }
+
     fn drw(_: *anyopaque, canvas: *const ui.Canvas, font: Font, x: f64, baseline: f64, text: []const u8, color: u32) void {
         // Cells are solid: half opaque or more draws.
         if (font.alpha < 128) return;
@@ -216,12 +231,11 @@ pub const FixedFonts = struct {
                 // Exact squares, no inset: the glyph is the box.
                 const y0: f64 = if (cp == 'p') baseline else top;
                 const gh: f64 = if (cp == 'p') h - asc else if (cp == 0xc9) asc else h;
-                if (px < 0 or y0 < 0) continue;
-                canvas.fillRect(@intFromFloat(@round(px)), @intFromFloat(@round(y0)), @intFromFloat(cw), @intFromFloat(gh), color);
+                cell(canvas, @round(px), @round(y0), cw, gh, color);
                 continue;
             }
-            if (px < 0 or top < 0 or cw < 3 or h < 3) continue;
-            canvas.fillRect(@intFromFloat(@round(px + 1)), @intFromFloat(@round(top + 1)), @intFromFloat(cw - 2), @intFromFloat(h - 2), color);
+            if (cw < 3 or h < 3) continue;
+            cell(canvas, @round(px + 1), @round(top + 1), cw - 2, h - 2, color);
         }
     }
 

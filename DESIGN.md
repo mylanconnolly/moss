@@ -27425,6 +27425,102 @@ step 29 ms; the saved page 9.3 ms (pinned 2.1, sides 2.3, rounded 1.6,
 layers 0.8, fills 0.6, gather 0.3, walk 0.2). At the board's 3x the
 `effects` fixture predicts 45-87 ms: the order of what the board said.
 
+*No display list, for now: the decision and why.* The standard answer to
+a slow repaint is a retained display list (paint commands with bounds,
+in paint order, built once per layout and replayed per rect). Measured,
+it would buy little here: what it saves is the walk — entering boxes,
+culling, gathering each unit's positioned boxes, setting clips — and
+with the inks (`cull`) cutting the walk short that is 1-2% of a step
+(the walk 55-230 us, gathering 30-600 us, of 4.6-15 ms) on both
+workloads. Every millisecond that matters is raster: layers drawn twice
+and composited, blurs, pictures resampled, rounded edges, rows moved.
+A display list would also be a second structure to keep valid under
+incremental layout (64 bytes or so a command, 10-20k commands on the
+feed: about 1 MB of the layout region, rebuilt per relayout) with its
+own equality check. So the retained structure built is a raster one —
+the kept surfaces, extended below — and the display list waits for a
+measurement that names the walk (it is the next step if one does:
+`WEBSHOT_SCROLLBENCH` prints the walk and gathering every run).
+
+**Layers.** A layer is a box with opacity below 1, a transform, a clip
+path, a filter or a backdrop filter (`layout.isLayerBox`); rounded
+`overflow` clips and rounded pictures are not layers (their corners are
+saved and mixed back, `roundClipBegin`). What a layer costs, and what
+was done:
+- *Its surfaces were filled twice.* `Allocator.alloc` in a safe build
+  fills every byte with 0xAA, then the layer cleared each surface to its
+  ground: the surfaces, the corner saves and the backdrop copy are taken
+  raw now (`allocPx`), and so are the blur's working buffers (its
+  vertical pass's whole-surface second buffer among them).
+- *The composite was the general one for every layer*: each pixel
+  mapped through the inverse transform, a clip-path test, a `blend` call
+  with its own clip checks. A layer that is moved and not turned or
+  scaled (opacity, filters, clip paths, translations: all of them on the
+  feed) composites row by row (`compositeRows`): the layer row and the
+  clip's columns found once a row, an opaque pixel of a layer at full
+  opacity written as it is and a clear one skipped. The per-pixel
+  arithmetic is the general loop's written out, so the two agree to the
+  bit.
+- *Kept surfaces thrashed.* A filtered layer is kept whole between
+  scroll steps (`Surfaces`, 4 MB lent from the picture scratch); one
+  that did not fit let *every* surface go, and the band and the tile's
+  two sides want three or four blurred cards a step where two fit, so
+  each was made again every step. Now the region packs what this step or
+  the one before used and lets go only the rest (`room`), and a surface
+  that does not fit beside those is not made (its part is painted, as
+  for any surface not kept). The page and webshot call `newStep`.
+- *A lone blur is kept reduced.* A blur past 8 px of deviation already
+  works on a copy reduced k times (k² fewer pixels) and stretches it
+  back; a surface that does not fit whole is now kept as that reduced,
+  blurred copy (`filter.Reduced`: the blur stopped before its stretch),
+  and a composite stretches the rows it reads (`Reduced.rows`, the
+  stretch's own arithmetic, so the same pixels). A 24 px blur over a
+  1,444x424 card is 2.4 MB whole and 150 KB reduced: every blurred card
+  in the tile fits. Whole is still preferred when it fits (a composite
+  from it is a read; from a reduced one 2-3 ns a pixel of stretch).
+- The stretch's column taps are worked out once per column, not once
+  per pixel.
+Checked: `scroll: layers kept between steps (whole, reduced, let go)
+equal whole paints` scrolls a feed of blurred, translucent, clip-path
+and turned boxes through 23 steps with a region that holds one surface
+whole and others reduced, both frame buffers and one, each step against
+a whole paint with nothing kept; the scratch is the testing allocator,
+so every block a paint takes is checked given back.
+
+*Rounded rings.* A rounded border is a ring (`roundRect` with a hole):
+every pixel of the box went through two `roundCover`s to find the
+hole's middle covers it whole. A ring's row through the hole's middle
+now skips the columns the hole covers whole (inside its edges, clear of
+its corners' bands): rounded 2.6 -> 1.8 ms a step on the saved feed.
+
+*What the test font hid.* The new test failed on main before any of
+this: a band painted into a layer whose canvas starts inside a line of
+text lost the line's glyphs. The test face (`layout.FixedFonts`) skipped
+a cell that started above or left of the canvas; the faces cut it. It
+cuts it now.
+
+*Measured* (host, ReleaseSafe, alternating runs against the commit
+before): the `effects` fixture's 100 px step 13.7-14.1 -> 9.4 ms, its
+300 px step 26.2-26.3 -> 13.1-13.9 ms; the saved feed 9.1 -> 8.2-8.4
+ms (100 px) and 7.9-8.2 -> 7.2-7.4 ms (300 px); the plain fixture
+unchanged (4.6 ms). Every step equal to a whole paint on all three.
+
+*The `-Dweb-check` drill.* The `browser` rows under `-Dweb-check` never
+finished loading the pinned fixture's `?load` variant, on main too:
+each incremental restyle was checked against a cascade and a layout
+from scratch (600 ms under TCG), the fixture changes every 300 ms, and
+the page fell behind for good (309 checks, all agreeing, then the
+drill's timeout). A check is now skipped while three times what the
+last one took has not passed (`checkAgainstFresh`; said as `N skipped
+while the last one's time ran`): a quiet page still has every change
+checked, a busy one at intervals, and the checks take at most a quarter
+of its time. Both rows pass with the switch on.
+
+*The paint lists.* `paintContent` gathered each unit's positioned boxes
+into a list in the layout's arena and never gave it back: every paint
+grew the arena. It is given back (last in, first out: the arenas take
+back their latest block).
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

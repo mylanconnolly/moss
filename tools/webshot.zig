@@ -372,7 +372,10 @@ var paint_notes: web.paint.Notes = .{};
 /// else they are dropped first.
 fn paintOptsWith(keep: bool) web.paint.Options {
     if (paint_scratch == null) {
-        const region = gpa.alloc(u8, scratch_bytes) catch return .{};
+        // WEBSHOT_KEPT_MB: the kept surfaces' room, for an experiment
+        // (the page's is `web.budget.kept_surfaces`).
+        const kept: usize = if (std.c.getenv("WEBSHOT_KEPT_MB")) |z| (std.fmt.parseInt(usize, std.mem.span(z), 10) catch 4) << 20 else web.budget.kept_surfaces;
+        const region = gpa.alloc(u8, scratch_bytes - web.budget.kept_surfaces + kept) catch return .{};
         const split = scratch_bytes - web.budget.kept_surfaces;
         paint_scratch = std.heap.FixedBufferAllocator.init(region[0..split]);
         surfaces.region = @alignCast(std.mem.bytesAsSlice(u32, region[split..]));
@@ -1322,6 +1325,7 @@ fn scrollBenchN(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, v
     while (i < n and y < max_y) : (i += 1) {
         const ny = @min(max_y, y + step);
         const dst = shown ^ 1;
+        surfaces.newStep();
         const t = Clock.awake.now(io);
         var opts = paintOptsWith(true);
         opts.ink = inks;
@@ -1336,12 +1340,14 @@ fn scrollBenchN(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, v
         web.scroll.layersOf(l, &pins, vw, vh, m, ny, &nb, vw, arows);
         var lopts = paintOptsWith(true);
         lopts.ink = inks;
+        lopts.profile = &sprof;
         if (built.state == .valid and (try web.scroll.moveLayers(l, &built, atlas[shown].ptr, &nb, y, ny, atlas[dst].ptr, vw, arows, ground, lopts)) != null) {
             built = nb;
         } else {
             built = nb;
             lopts = paintOptsWith(true);
             lopts.ink = inks;
+            lopts.profile = &sprof;
             try web.scroll.paintLayers(l, &built, bufs[dst].ptr + m * vw, vw, vh, ny, atlas[dst].ptr, vw, arows, ground, lopts);
         }
         pin_px += built.painted;
@@ -1354,6 +1360,7 @@ fn scrollBenchN(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, v
         var sopts = paintOptsWith(true);
         sopts.ink = inks;
         sopts.skip = built.skip();
+        sopts.profile = &sprof;
         side_px += try o.step(l, bufs[dst].ptr, bufs[shown].ptr, vw, vh, y, ny, ground, sopts);
         side_px += try o.fillSide(l, bufs[dst].ptr, vw, vh, ny, extent, ground, sopts, ny > y);
         ssp.end();
@@ -1384,7 +1391,7 @@ fn scrollBenchN(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, v
     const ni: i64 = @intCast(i);
     std.debug.print("webshot: perf: a {d}-step scroll of {d} px steps: {d} us a step (the band {d}, pinned layers {d} for {d} px, the sides {d} for {d} px), {d} px painted and {d} moved a step of {d}; {d} steps differ from a whole paint\n", .{ i, step, @divTrunc(total_us, ni), @divTrunc(band_us, ni), @divTrunc(pin_us, ni), pin_px / i, @divTrunc(side_us, ni), side_px / i, painted / i, moved / i, vw * vh, differ });
     const named: i64 = @intCast(sprof.total() / 1000);
-    std.debug.print("webshot: perf: its paint a step, us: {s}; the walk {d}\n", .{ describeProfile(&sprof, i, 1000), @divTrunc(@max(0, total_us - named), ni) });
+    std.debug.print("webshot: perf: its paint a step, us: {s}; the walk {d}; kept surfaces so far: {d} made, {d} composited\n", .{ describeProfile(&sprof, i, 1000), @divTrunc(@max(0, total_us - named), ni), surfaces.made, surfaces.hits });
 }
 
 /// Scrolling while the page is busy: the window moves the page's tile

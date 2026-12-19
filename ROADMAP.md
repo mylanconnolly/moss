@@ -3363,8 +3363,12 @@ not fix, each verified by reading:
   pills could not be measured here (the saved page has none of them)
   and wait for a saved post page. The `browser` rows under `-Dweb-check`
   time out on the `?load` fixture's "load done" (every one of 309
-  restyle checks agreed; without the check both rows pass): whether that
-  predates this pass was not run down.
+  restyle checks agreed; without the check both rows pass): ~~whether that
+  predates this pass was not run down~~ (2026-12-19: it predates it — each
+  check is a cascade and a layout from scratch, 600 ms under TCG, and the
+  fixture changes every 300 ms, so the page fell behind for good; a check
+  now waits three times what the last one took: DESIGN, "The page's own
+  paint, named and cut").
   Left: a text field's default width is `size` × 0.5 em, about 40 %
   narrower than Chrome's (the font's average character width); page CSS that styles an
   inline SVG's insides (`.icon path { fill: … }`) does not reach the
@@ -3372,6 +3376,25 @@ not fix, each verified by reading:
   the reftest harness draws no inline SVG, so icon fixes are tested in
   `lib/svg.zig` and by `tools/testdata/web/svg-icons.html` against
   Chrome.
+- **The page's own paint and forced layouts, what is left (2026-12-19;
+  DESIGN, "The page's own paint, named and cut").** Ranked by what a
+  step of the `effects` fixture and the saved feed spend now (host): (1)
+  a layer is still painted twice (over black and over white) to find its
+  alpha — the canvas has no alpha channel; a layer whose content is one
+  opaque picture or fill could be painted once, and an opacity over a
+  single paint item could be alpha on that item, with no surface at all;
+  (2) a translucent pixel's composite is three float divisions (the
+  arithmetic is kept bit for bit with the general loop; an integer form
+  would change pixels by a level and needs its own check against the
+  reftests); (3) pictures are still resampled each paint (step 3 of the
+  round: keep a picture at the size it is drawn); (4) the tile's sides
+  repaint the same layers the band did (a step's three walks share
+  nothing); (5) kept surfaces are lent 4 MB of the picture scratch —
+  whole surfaces of large blurred cards still do not all fit, the
+  reduced ones do. The walk itself (1-2% of a step) does not yet ask for
+  a display list (the decision is in DESIGN). The board's next scroll
+  lines (`that scroll's step, us: …`) say how much of its 44-72 ms of
+  "the walk and the rest" was the commit.
 - **Reddit's gallery, what is left (2026-12-18; DESIGN, "Reddit's
   gallery: clips, stacking, filters and scrollers").** Built: the clip
   of absolute boxes by the overflow boxes above their containing block,

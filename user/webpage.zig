@@ -3464,9 +3464,27 @@ fn restyleFor(recollect: bool, show_in: Show, inc: ?Inc) void {
 /// layout arena below what is there (given back after); the first node
 /// or box that differs is logged with both values.
 const web_check = @import("webopts").check;
-var check_stats: struct { compared: u64 = 0, mismatched: u64 = 0 } = .{};
+var check_stats: struct { compared: u64 = 0, mismatched: u64 = 0, skipped: u64 = 0, next_ms: u64 = 0 } = .{};
 
+/// A check costs a cascade and a layout from scratch — 600 ms a time
+/// under TCG on the browser drill's loaded page — so a page that changes
+/// faster than that (a card every 300 ms, a timer task every 250) fell
+/// behind for good and never finished loading under `-Dweb-check`
+/// (2026-12-19). A check is skipped (and counted) until three times what
+/// the last one took has passed: the checks take at most a quarter of
+/// the page's time, every change on a quiet page is still checked, and a
+/// busy page is checked at intervals.
 fn checkAgainstFresh(doc: *dom.Document) void {
+    const now = usys.nowMs();
+    if (now < check_stats.next_ms) {
+        check_stats.skipped += 1;
+        return;
+    }
+    defer check_stats.next_ms = usys.nowMs() + 3 * (usys.nowMs() -| now);
+    checkNow(doc);
+}
+
+fn checkNow(doc: *dom.Document) void {
     const base = page.base_styles orelse return;
     const l = page.layout orelse return;
     if (anim.running()) return; // the layout's values are not the cascade's
@@ -3493,7 +3511,7 @@ fn checkAgainstFresh(doc: *dom.Document) void {
         check_stats.mismatched += 1;
         _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: INCREMENTAL MISMATCH: {s}", .{d}) catch "webpage: INCREMENTAL MISMATCH");
     }
-    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: restyle check: {d} compared with a cascade and layout from scratch, {d} mismatched; {d} layouts made from the one before ({d} laid out whole for want of room, {d} out of memory partway)", .{ check_stats.compared, check_stats.mismatched, inc_layout.made, inc_layout.no_room, inc_layout.oom }) catch "webpage: restyle check");
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: restyle check: {d} compared with a cascade and layout from scratch, {d} mismatched, {d} skipped while the last one's time ran; {d} layouts made from the one before ({d} laid out whole for want of room, {d} out of memory partway)", .{ check_stats.compared, check_stats.mismatched, check_stats.skipped, inc_layout.made, inc_layout.no_room, inc_layout.oom }) catch "webpage: restyle check");
 }
 
 /// A restyle of what `inc` changed (`web.invalidate`, `style.restyle`)
@@ -4412,6 +4430,9 @@ fn scrollBy(dy: f64) void {
     // sticky box was and is (lib/web/scroll.zig).
     const t0 = usys.nowMs();
     web.fonts.rasterized = 0;
+    // What the steps before used of the kept surfaces may make room for
+    // what this one wants (`paint.Surfaces.room`).
+    kept_surfaces.newStep();
     const frame: web.scroll.Frame = .{ .dst = paintTarget(), .src = shownBuffer(), .w = vw, .h = vh };
     var visits: usize = 0;
     var opts = paintOptsWith(true);
@@ -4437,6 +4458,7 @@ fn scrollBy(dy: f64) void {
         var oopts = paintOptsWith(true);
         oopts.visits = null;
         oopts.skip = pinned.skip();
+        oopts.profile = &step_prof;
         const ssp = web.paint.Profile.begin(&step_prof, .sides);
         defer ssp.end();
         scroll_stats.over_px += overdraw.step(l, tileOf(paintTarget()), tileOf(shownBuffer()), vw, vh, before, page.scroll_y, pageGround(), oopts) catch outOfMemory();

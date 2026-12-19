@@ -258,13 +258,18 @@ pub const Surfaces = struct {
     /// Composites from a kept surface, and surfaces made, since start.
     hits: u64 = 0,
     made: u64 = 0,
+    /// Of those made, kept reduced (`filter.Reduced`).
+    made_reduced: u64 = 0,
     /// Elements whose surfaces were wanted and not kept since the last
     /// change (the next want makes them whole).
     missed: [max_entries]NodeId = undefined,
     n_missed: usize = 0,
+    /// The step being painted (`newStep`); an entry's `used` is the
+    /// last step that composited from it.
+    epoch: u32 = 0,
 
-    pub const max_entries = 8;
-    const Entry = struct { node: NodeId, key: u64, x: f64, y: f64, w: usize, h: usize, px: []u32 };
+    pub const max_entries = 16;
+    const Entry = struct { node: NodeId, key: u64, x: f64, y: f64, w: usize, h: usize, px: []u32, at: usize = 0, used: u32 = 0, reduced: ?filter.Reduced = null };
 
     pub fn drop(s: *Surfaces) void {
         s.n = 0;
@@ -272,8 +277,17 @@ pub const Surfaces = struct {
         s.n_missed = 0;
     }
 
-    fn find(s: *const Surfaces, node: NodeId, key: u64) ?*const Entry {
-        for (s.entries[0..s.n]) |*e| if (e.node == node and e.key == key) return e;
+    /// A new scroll step (or frame): what the steps before used may be
+    /// let go for what this one wants (`room`).
+    pub fn newStep(s: *Surfaces) void {
+        s.epoch +%= 1;
+    }
+
+    fn find(s: *Surfaces, node: NodeId, key: u64) ?*const Entry {
+        for (s.entries[0..s.n]) |*e| if (e.node == node and e.key == key) {
+            e.used = s.epoch;
+            return e;
+        };
         return null;
     }
 
@@ -286,11 +300,47 @@ pub const Surfaces = struct {
         return false;
     }
 
-    /// Room for a surface of `len` pixels, everything kept before let go
-    /// when it does not fit beside it; null when it cannot fit at all.
-    fn take(s: *Surfaces, len: usize) ?[]u32 {
-        if (len > s.region.len) return null;
-        if (s.top + len > s.region.len or s.n == max_entries) s.drop();
+    /// Whether a surface of `len` pixels can be kept now: beside what is
+    /// kept, else once what neither this step nor the one before used is
+    /// let go and the rest packed to the region's start. What they used
+    /// stays: a surface that does not fit beside it is not made (its part
+    /// is painted, as for a surface not kept). Until 2026-12-19 one that
+    /// did not fit let *everything* go, and a scroll across a feed of
+    /// blurred pictures — the band and the tile's two sides wanting three
+    /// or four surfaces where two fit — made each whole again every step.
+    fn room(s: *Surfaces, len: usize) bool {
+        if (len > s.region.len) return false;
+        if (s.n < max_entries and s.top + len <= s.region.len) return true;
+        // Those kept, in the order they lie, moved down (sixteen at most:
+        // an insertion sort, with no cache for a safe build to fill).
+        std.sort.insertion(Entry, s.entries[0..s.n], {}, struct {
+            fn lt(_: void, a: Entry, b: Entry) bool {
+                return a.at < b.at;
+            }
+        }.lt);
+        var kept: usize = 0;
+        var top: usize = 0;
+        for (s.entries[0..s.n]) |e| {
+            // Used this step or the one before: a step wants the band's
+            // surfaces before the sides', so a side's from the last step is
+            // still wanted later in this one.
+            if (s.epoch -% e.used > 1) continue;
+            var moved = e;
+            if (e.at != top) std.mem.copyForwards(u32, s.region[top .. top + e.px.len], e.px);
+            moved.at = top;
+            moved.px = s.region[top .. top + e.px.len];
+            if (moved.reduced) |*r| r.small.px = moved.px;
+            s.entries[kept] = moved;
+            kept += 1;
+            top += e.px.len;
+        }
+        s.n = kept;
+        s.top = top;
+        return s.n < max_entries and s.top + len <= s.region.len;
+    }
+
+    /// The room `room` said there is.
+    fn take(s: *Surfaces, len: usize) []u32 {
         const out = s.region[s.top .. s.top + len];
         s.top += len;
         return out;
@@ -301,6 +351,21 @@ pub const Surfaces = struct {
 /// black and over white, 8 MB) and a third for a filter's passes fit the
 /// paint's scratch beside nested layers.
 pub const layer_max_pixels: usize = 1 << 20;
+
+/// Pixels from the paint's scratch for a buffer the caller fills whole
+/// at once (a layer's surface cleared to its ground, a saved corner, a
+/// backdrop copied): taken raw, since `Allocator.alloc` in a safe build
+/// first fills every byte with 0xAA — a second pass over a megapixel
+/// surface that was then cleared anyway.
+fn allocPx(a: std.mem.Allocator, n: usize) ?[]u32 {
+    const bytes = a.rawAlloc(n * @sizeOf(u32), .of(u32), @returnAddress()) orelse return null;
+    const ptr: [*]u32 = @ptrCast(@alignCast(bytes));
+    return ptr[0..n];
+}
+
+fn freePx(a: std.mem.Allocator, s: []u32) void {
+    a.rawFree(std.mem.sliceAsBytes(s), .of(u32), @returnAddress());
+}
 
 /// What a paint left undone: filters painted without their effect (no
 /// scratch for the layer, or a layer past `layer_max_pixels`), and the
@@ -779,7 +844,7 @@ const Painter = struct {
         // A filtered layer is kept whole between paints when the host
         // keeps surfaces: rendered over all its reach once, composited
         // band by band after (`Surfaces`).
-        var keep: ?struct { node: NodeId, key: u64 } = null;
+        var keep: ?struct { node: NodeId, key: u64, len: usize, reduced: bool, part: [2]f64 } = null;
         if (filtering) if (p.opts.surfaces) |sf| if (b.node) |node| {
             const fx0 = @floor(src[0]);
             const fy0 = @floor(src[1]);
@@ -791,7 +856,23 @@ const Painter = struct {
                 if (sf.find(node, key)) |e| {
                     sf.hits += 1;
                     p.backdrop(b);
-                    return p.composite(b, inv, .{ cx0, cy0, cx1, cy1 }, e.px, null, e.w, e.h, e.x, e.y - p.scroll);
+                    if (e.reduced) |r| {
+                        // Kept reduced (a lone blur): the rows the part
+                        // wanted reads, stretched as the whole would be.
+                        const top = e.y - p.scroll;
+                        const r0: usize = @intFromFloat(std.math.clamp(@floor(sy0 - top), 0, @as(f64, @floatFromInt(r.h))));
+                        const r1: usize = @intFromFloat(std.math.clamp(@ceil(sy1 - top), 0, @as(f64, @floatFromInt(r.h))));
+                        if (r1 <= r0) return;
+                        const band = allocPx(scratch, (r1 - r0) * r.w) orelse return p.plainFallback(id, (r1 - r0) * r.w);
+                        defer freePx(scratch, band);
+                        {
+                            const fsp = p.timed(.filters);
+                            defer fsp.end();
+                            r.rows(scratch, r0, r1, band) catch return;
+                        }
+                        return p.composite(b, inv, .{ cx0, cy0, cx1, cy1 }, band, null, r.w, r.h, e.x, top, r0);
+                    }
+                    return p.composite(b, inv, .{ cx0, cy0, cx1, cy1 }, e.px, null, e.w, e.h, e.x, e.y - p.scroll, 0);
                 }
                 // Made whole the second time it is wanted with nothing
                 // else changed (a scroll across it, which will want the
@@ -799,12 +880,22 @@ const Painter = struct {
                 // most of it; a single repaint (a hover, a caret) paints
                 // only its part.
                 const wanted = (sx1 - sx0) * (sy1 - sy0);
-                if (sf.missedBefore(node) or wanted * 2 >= fw * fh) {
+                // A lone blur that reduces is kept reduced (`filter.Reduced`:
+                // a k²th of the pixels), and stretched per composite.
+                // Whole when it fits (a composite from it is a read); reduced
+                // when only that fits (a composite stretches the rows it
+                // reads: 2-3 ns a pixel).
+                const want = sf.missedBefore(node) or wanted * 2 >= fw * fh;
+                var red = filter.reducedSize(fl, @intFromFloat(fw), @intFromFloat(fh));
+                if (want and sf.room(len)) red = null;
+                const klen = if (red) |rs| rs[0] * rs[1] else len;
+                if (want and sf.room(klen)) {
+                    const part: [2]f64 = .{ sy0, sy1 };
                     sx0 = fx0;
                     sy0 = fy0;
                     sx1 = fx0 + fw;
                     sy1 = fy0 + fh;
-                    keep = .{ .node = node, .key = key };
+                    keep = .{ .node = node, .key = key, .len = klen, .reduced = red != null, .part = part };
                 }
             }
         };
@@ -828,10 +919,10 @@ const Painter = struct {
             pr.layer_n += 1;
             pr.layer_px += lw * lh;
         }
-        const black = scratch.alloc(u32, lw * lh) catch return p.plainFallback(id, lw * lh);
-        defer scratch.free(black);
-        var white: ?[]u32 = scratch.alloc(u32, lw * lh) catch return p.plainFallback(id, lw * lh);
-        defer if (white) |wh| scratch.free(wh);
+        const black = allocPx(scratch, lw * lh) orelse return p.plainFallback(id, lw * lh);
+        defer freePx(scratch, black);
+        var white: ?[]u32 = allocPx(scratch, lw * lh) orelse return p.plainFallback(id, lw * lh);
+        defer if (white) |wh| freePx(scratch, wh);
         for ([_][]u32{ black, white.? }, [_]u32{ 0x000000, 0xffffff }) |buf, bg| {
             const lc = Canvas.init(buf.ptr, lw, lh);
             lc.fillAll(bg);
@@ -846,8 +937,34 @@ const Painter = struct {
             // Premultiplied (the render over black is the colour times
             // its alpha), the white surface given back, the functions run.
             for (black, white.?) |*bl, wh| bl.* = premultiplied(bl.*, wh);
-            scratch.free(white.?);
+            freePx(scratch, white.?);
             white = null;
+            // Kept reduced: the blur stops before its stretch, the small
+            // surface is kept, and this paint composites the rows it
+            // wants from it as a hit would.
+            if (keep) |k| if (k.reduced) if (p.opts.surfaces) |sf| if (sf.room(k.len)) {
+                const kept = sf.take(k.len);
+                const r = blk: {
+                    const fsp = p.timed(.filters);
+                    defer fsp.end();
+                    break :blk filter.blurReduced(scratch, .{ .px = black, .w = lw, .h = lh }, fl, .transparent, kept) catch {
+                        sf.top -= k.len;
+                        if (p.opts.notes) |n| n.filters_dropped += 1;
+                        return;
+                    };
+                };
+                sf.entries[sf.n] = .{ .node = k.node, .key = k.key, .x = sx0, .y = sy0 + p.scroll, .w = lw, .h = lh, .px = kept, .at = sf.top - kept.len, .used = sf.epoch, .reduced = r };
+                sf.n += 1;
+                sf.made += 1;
+                sf.made_reduced += 1;
+                p.backdrop(b);
+                // The rows of the part this paint wants (as a hit finds them).
+                const r0: usize = @intFromFloat(std.math.clamp(@floor(k.part[0] - sy0), 0, @as(f64, @floatFromInt(lh))));
+                const r1: usize = @intFromFloat(std.math.clamp(@ceil(k.part[1] - sy0), 0, @as(f64, @floatFromInt(lh))));
+                if (r1 <= r0) return;
+                r.rows(scratch, r0, r1, black[0 .. (r1 - r0) * lw]) catch return;
+                return p.composite(b, inv, .{ cx0, cy0, cx1, cy1 }, black[0 .. (r1 - r0) * lw], null, lw, lh, sx0, sy0, r0);
+            };
             {
                 const fsp = p.timed(.filters);
                 defer fsp.end();
@@ -855,15 +972,16 @@ const Painter = struct {
                     if (p.opts.notes) |n| n.filters_dropped += 1;
                 };
             }
-            if (keep) |k| if (p.opts.surfaces) |sf| if (sf.take(lw * lh)) |kept| {
+            if (keep) |k| if (!k.reduced) if (p.opts.surfaces) |sf| if (lw * lh == k.len and sf.room(k.len)) {
+                const kept = sf.take(lw * lh);
                 @memcpy(kept, black);
-                sf.entries[sf.n] = .{ .node = k.node, .key = k.key, .x = sx0, .y = sy0 + p.scroll, .w = lw, .h = lh, .px = kept };
+                sf.entries[sf.n] = .{ .node = k.node, .key = k.key, .x = sx0, .y = sy0 + p.scroll, .w = lw, .h = lh, .px = kept, .at = sf.top - kept.len, .used = sf.epoch };
                 sf.n += 1;
                 sf.made += 1;
             };
         }
         p.backdrop(b);
-        return p.composite(b, inv, .{ cx0, cy0, cx1, cy1 }, black, white, lw, lh, sx0, sy0);
+        return p.composite(b, inv, .{ cx0, cy0, cx1, cy1 }, black, white, lw, lh, sx0, sy0, 0);
     }
 
     /// What a kept surface is a rendering of: the element's box, its
@@ -882,11 +1000,18 @@ const Painter = struct {
     /// `ox`, `oy` in painter space), there sampled at the nearest pixel,
     /// cut by the clip shape, scaled by the opacity. The layer is a
     /// premultiplied surface, or (with `white`) the pair of renders.
-    fn composite(p: *Painter, b: *const Box, inv: Affine, d: [4]f64, black: []const u32, white: ?[]const u32, lw: usize, lh: usize, ox: f64, oy: f64) void {
+    fn composite(p: *Painter, b: *const Box, inv: Affine, d: [4]f64, black: []const u32, white: ?[]const u32, lw: usize, lh: usize, ox: f64, oy: f64, row0: usize) void {
         const opacity = b.style.opacity;
         const clipped = b.style.clip_path != .none;
         const sx0 = ox;
         const sy0 = oy;
+        // No turn or scale (the common case: an opacity, a filter, a
+        // translation): each row maps to one layer row, the clip's rows
+        // and columns are found once, and the pixels are read and
+        // written in place — the same arithmetic per pixel as the
+        // general loop below, so the two agree to the bit.
+        if (inv[0] == 1 and inv[1] == 0 and inv[2] == 0 and inv[3] == 1 and p.canvas.offset_y == 0)
+            return p.compositeRows(b, d, black, white, lw, lh, sx0, sy0, inv[4], inv[5], opacity, row0, clipped);
         var y = d[1];
         while (y < d[3]) : (y += 1) {
             var x = d[0];
@@ -896,7 +1021,9 @@ const Painter = struct {
                 const v = s[1] - sy0;
                 if (u < 0 or v < 0 or u >= @as(f64, @floatFromInt(lw)) or v >= @as(f64, @floatFromInt(lh))) continue;
                 if (clipped and !clipInside(b, s[0], s[1] + p.scroll)) continue;
-                const i = @as(usize, @intFromFloat(v)) * lw + @as(usize, @intFromFloat(u));
+                const vi: usize = @intFromFloat(v);
+                if (vi < row0 or vi - row0 >= black.len / lw) continue;
+                const i = (vi - row0) * lw + @as(usize, @intFromFloat(u));
                 const bl = black[i];
                 const a = if (white) |wh| blk: {
                     var diff: u32 = 0;
@@ -911,6 +1038,90 @@ const Painter = struct {
                 }
                 const cov = @min(1, a * opacity);
                 p.canvas.blend(@intFromFloat(x - p.dx), @intFromFloat(y), fg, @intFromFloat(@round(cov * 255)));
+            }
+        }
+    }
+
+    /// `composite` for a layer moved but not turned or scaled (and not
+    /// cut by a clip path): row by row, the layer's row and the clip's
+    /// columns found once a row. The per-pixel arithmetic is the general
+    /// loop's, written out (`s = x + 0.5 + tx` is what the identity's
+    /// `apply` computes), so both make the same pixels.
+    fn compositeRows(p: *Painter, b: *const Box, d: [4]f64, black: []const u32, white: ?[]const u32, lw: usize, lh: usize, sx0: f64, sy0: f64, tx: f64, ty: f64, opacity: f64, row0: usize, clipped: bool) void {
+        const c = p.canvas;
+        const lwf: f64 = @floatFromInt(lw);
+        const lhf: f64 = @floatFromInt(lh);
+        const cx0 = c.clip_x0;
+        const cx1 = @min(c.clip_x1, c.w);
+        const cy0 = c.clip_y0;
+        const cy1 = @min(c.clip_y1, c.h);
+        const opaque_layer = opacity >= 1;
+        var y = d[1];
+        while (y < d[3]) : (y += 1) {
+            const v = ((y + 0.5) + ty) - sy0;
+            if (v < 0 or v >= lhf) continue;
+            if (y < 0) continue;
+            const cy: usize = @intFromFloat(y);
+            if (cy < cy0 or cy >= cy1) continue;
+            const vi: usize = @intFromFloat(v);
+            if (vi < row0 or vi - row0 >= black.len / lw) continue;
+            const lrow = (vi - row0) * lw;
+            const crow = c.px + cy * c.w;
+            var x = d[0];
+            while (x < d[2]) : (x += 1) {
+                const s0 = (x + 0.5) + tx;
+                const u = s0 - sx0;
+                if (u < 0 or u >= lwf) continue;
+                if (clipped and !clipInside(b, s0, ((y + 0.5) + ty) + p.scroll)) continue;
+                const xc = x - p.dx;
+                if (xc < 0) continue;
+                const cx: usize = @intFromFloat(xc);
+                if (cx < cx0 or cx >= cx1) continue;
+                const i = lrow + @as(usize, @intFromFloat(u));
+                const bl = black[i];
+                // An opaque pixel of a layer at full opacity: the colour
+                // itself (what the arithmetic below makes of a = 1: c / 1
+                // rounds to c, coverage 255 writes it), and a clear one of
+                // a premultiplied surface nothing.
+                if (white) |wh| {
+                    if (opaque_layer and wh[i] == bl) {
+                        crow[cx] = bl & 0xffffff;
+                        continue;
+                    }
+                } else {
+                    const a8 = bl >> 24;
+                    if (a8 == 0) continue;
+                    if (opaque_layer and a8 == 255) {
+                        crow[cx] = bl & 0xffffff;
+                        continue;
+                    }
+                }
+                const a = if (white) |wh| blk: {
+                    var diff: u32 = 0;
+                    inline for (.{ 0, 8, 16 }) |shf| diff += ((wh[i] >> shf) & 0xff) -| ((bl >> shf) & 0xff);
+                    break :blk 1 - @as(f64, @floatFromInt(diff)) / (3 * 255);
+                } else @as(f64, @floatFromInt(bl >> 24)) / 255;
+                if (a <= 0.002) continue;
+                var fg: u32 = 0;
+                inline for (.{ 0, 8, 16 }) |shf| {
+                    const ch = @as(f64, @floatFromInt((bl >> shf) & 0xff)) / a;
+                    fg |= @as(u32, @intFromFloat(@min(255, @round(ch)))) << shf;
+                }
+                const cov: u32 = @intFromFloat(@round(@min(1, a * opacity) * 255));
+                if (cov == 0) continue;
+                const at = &crow[cx];
+                if (cov >= 255) {
+                    at.* = fg;
+                    continue;
+                }
+                const dst = at.*;
+                var out: u32 = 0;
+                inline for (.{ 0, 8, 16 }) |shf| {
+                    const f = (fg >> shf) & 0xff;
+                    const dd = (dst >> shf) & 0xff;
+                    out |= (((f * cov + dd * (255 - cov)) / 255) & 0xff) << shf;
+                }
+                at.* = out;
             }
         }
     }
@@ -957,11 +1168,11 @@ const Painter = struct {
             }
             return;
         }
-        const surf = scratch.alloc(u32, w * h) catch {
+        const surf = allocPx(scratch, w * h) orelse {
             if (p.opts.notes) |n| n.filters_dropped += 1;
             return;
         };
-        defer scratch.free(surf);
+        defer freePx(scratch, surf);
         const c = p.canvas;
         for (0..h) |r| for (0..w) |k| {
             surf[r * w + k] = 0xff000000 | (c.px[(y0 + r) * c.w + x0 + k] & 0xffffff);
@@ -1145,7 +1356,12 @@ const Painter = struct {
         const saved_dx = p.dx;
         defer p.dx = saved_dx;
         p.dx += b.scroll_left;
+        // Given back after (last in, first out: the layout's arenas take
+        // back their latest block). Until 2026-12-19 it never was, and
+        // every paint left each unit's list in the layout's arena — on
+        // the page, a scroll's worth of steps grew it for nothing.
         var layer: std.ArrayList(Layered) = .empty;
+        defer layer.deinit(p.l.a);
         const gsp = p.timed(.gather);
         try p.collectLayer(id, &layer);
         // An absolutely positioned box no clip holds paints in the
@@ -1281,7 +1497,7 @@ const Painter = struct {
             total += (sv.rects[k][2] - sv.rects[k][0]) * (sv.rects[k][3] - sv.rects[k][1]);
         }
         if (total == 0) return null;
-        sv.pix = scratch.alloc(u32, total) catch return null;
+        sv.pix = allocPx(scratch, total) orelse return null;
         var i: usize = 0;
         for (sv.rects) |rc| for (rc[1]..rc[3]) |py| for (rc[0]..rc[2]) |px_| {
             sv.pix[i] = c.px[py * c.w + px_];
@@ -1307,7 +1523,7 @@ const Painter = struct {
             }
             at.* = mixWords(before, at.*, cov);
         };
-        if (p.opts.scratch) |scratch| scratch.free(sv.pix);
+        if (p.opts.scratch) |scratch| freePx(scratch, sv.pix);
     }
 
     /// The relatively positioned and sticky block-level boxes of a
@@ -1857,8 +2073,29 @@ const Painter = struct {
                 }
                 continue;
             }
+            // A ring's row through the hole's middle: where the hole
+            // covers a pixel whole (inside its edges, clear of its
+            // corners' bands) the ring covers none of it — those columns
+            // are skipped, not each worked out to a coverage of 0 (a
+            // bordered card's every pixel went through two `roundCover`s,
+            // most of a scroll step's "rounded" on the saved feed).
+            var skip0: f64 = 0;
+            var skip1: f64 = 0;
+            if (hole) |ho| {
+                const hx = ho[0] - p.dx;
+                const hy = ho[1] - p.scroll;
+                const hcy = sy + 0.5;
+                if (hcy - hy + 0.5 >= 1 and hy + ho[3] - hcy + 0.5 >= 1 and hcy >= hy + @max(ho[4], ho[5]) and hcy <= hy + ho[3] - @max(ho[6], ho[7])) {
+                    skip0 = @ceil(hx + 0.5);
+                    skip1 = @floor(hx + ho[2] - 0.5);
+                }
+            }
             var sx = x0;
             while (sx < x1) : (sx += 1) {
+                if (sx >= skip0 and sx < skip1) {
+                    sx = skip1 - 1;
+                    continue;
+                }
                 var cov = roundCover(x - p.dx, y - p.scroll, w, h, r, sx, sy);
                 if (hole) |ho| if (cov > 0) {
                     cov -= roundCover(ho[0] - p.dx, ho[1] - p.scroll, ho[2], ho[3], .{ ho[4], ho[5], ho[6], ho[7] }, sx, sy);
@@ -2212,8 +2449,7 @@ const Painter = struct {
         // A scaled picture's columns: their taps and weights, the same
         // arithmetic per pixel as before, worked out once per column.
         const Col = PicCol;
-        var cols_buf: [2048]Col = undefined;
-        const cols: ?[]Col = if (!exact and xx1 - xx0 <= cols_buf.len) cols_buf[0 .. xx1 - xx0] else null;
+        const cols: ?[]Col = if (!exact and xx1 - xx0 <= pic_cols.len) pic_cols[0 .. xx1 - xx0] else null;
         if (cols) |cs| for (cs, xx0..) |*c, xx| {
             c.* = colOf(bm, sx, fx, bwf, xx);
         };
@@ -2278,6 +2514,13 @@ const Painter = struct {
     /// A scaled picture's column `xx`: its two taps and the weight of the
     /// right one, in 1/256ths.
     const PicCol = struct { x_0: u32, x_1: u32, ax: u32 };
+    /// The column table of the picture being drawn: a container-level
+    /// buffer, not a local — a safe build fills a local `undefined`
+    /// array with 0xAA on every call, 24 KB for each picture a band
+    /// crossed. `bitmap` fills the prefix it uses before reading it and
+    /// does not nest (a paint is single-threaded: the page domain's and
+    /// the host tools').
+    var pic_cols: [2048]PicCol = undefined;
     fn colOf(bm: layout.Bitmap, sx: f64, fx: f64, bwf: f64, xx: usize) PicCol {
         const u = std.math.clamp(sx + (@as(f64, @floatFromInt(xx)) + 0.5) * fx - 0.5, 0, bwf);
         const x_0: u32 = @intFromFloat(@floor(u));

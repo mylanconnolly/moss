@@ -249,28 +249,79 @@ pub fn blur(scratch: std.mem.Allocator, s: Surface, sd: f64, edge: Edge) Error!v
     const rest = @sqrt(@max(0, sd * sd - box_sd * box_sd)) / kf;
     const rw = (s.w + k - 1) / k;
     const rh = (s.h + k - 1) / k;
-    const small = try scratch.alloc(u32, rw * rh);
-    defer scratch.free(small);
+    const small = try rawSlice(u32, scratch, rw * rh);
+    defer rawFree(u32, scratch, small);
     reduce(s, .{ .px = small, .w = rw, .h = rh }, k, edge);
     try blurExact(scratch, .{ .px = small, .w = rw, .h = rh }, rest, edge);
-    stretch(.{ .px = small, .w = rw, .h = rh }, s, k);
+    const cols = try rawSlice(StretchCol, scratch, s.w);
+    defer rawFree(StretchCol, scratch, cols);
+    stretch(.{ .px = small, .w = rw, .h = rh }, s, k, cols);
+}
+
+/// A blur that works on a reduced copy, stopped before the stretch:
+/// what `blur` would stretch back to `s`'s size (`Reduced.rows` gives any
+/// rows of that, the same pixels `blur` makes there). Null when the blur
+/// does not reduce (`list` is not one blur, or its deviation is small).
+/// The reduced surface is `out`'s, at most `s`'s pixels over k².
+pub const Reduced = struct {
+    small: Surface,
+    k: usize,
+    /// The full surface's size.
+    w: usize,
+    h: usize,
+
+    /// Rows [y0, y1) of the stretched surface into `out` (w wide), with
+    /// the column table from `scratch`.
+    pub fn rows(r: Reduced, scratch: std.mem.Allocator, y0: usize, y1: usize, out: []u32) Error!void {
+        const cols = try rawSlice(StretchCol, scratch, r.w);
+        defer rawFree(StretchCol, scratch, cols);
+        stretchRows(r.small, .{ .px = out, .w = r.w, .h = y1 - y0 }, r.k, cols, y0);
+    }
+};
+
+/// The reduced size of a single reducing blur over a `w`×`h` surface
+/// (null: `fns` is not that).
+pub fn reducedSize(fns: []const style.FilterFn, w: usize, h: usize) ?[3]usize {
+    if (fns.len != 1) return null;
+    const sd = switch (fns[0]) {
+        .blur => |v| v,
+        else => return null,
+    };
+    if (sd <= 0) return null;
+    const k = reduction(sd);
+    if (k == 1) return null;
+    return .{ (w + k - 1) / k, (h + k - 1) / k, k };
+}
+
+/// `s` reduced and blurred into `out` (`reducedSize` pixels), as `blur`
+/// does before it stretches.
+pub fn blurReduced(scratch: std.mem.Allocator, s: Surface, fns: []const style.FilterFn, edge: Edge, out: []u32) Error!Reduced {
+    const sd = fns[0].blur;
+    const k = reduction(sd);
+    const kf: f64 = @floatFromInt(k);
+    const box_sd = kf / @sqrt(12.0);
+    const rest = @sqrt(@max(0, sd * sd - box_sd * box_sd)) / kf;
+    const small: Surface = .{ .px = out, .w = (s.w + k - 1) / k, .h = (s.h + k - 1) / k };
+    reduce(s, small, k, edge);
+    try blurExact(scratch, small, rest, edge);
+    return .{ .small = small, .k = k, .w = s.w, .h = s.h };
 }
 
 fn blurExact(scratch: std.mem.Allocator, s: Surface, sd: f64, edge: Edge) Error!void {
     const bx = boxes(sd);
     if (bx[2][1] - bx[2][0] == 0) return;
-    const row = try scratch.alloc(u32, @max(s.w, s.h));
-    defer scratch.free(row);
+    const row = try rawSlice(u32, scratch, @max(s.w, s.h));
+    defer rawFree(u32, scratch, row);
     for (0..s.h) |y| {
         const line = s.px[y * s.w .. (y + 1) * s.w];
         for (bx) |b| boxLine(line, row[0..s.w], b, edge);
     }
     // Down the columns: every column at once, a row at a time, into a
     // second surface and back (the passes ping-pong).
-    const tmp = try scratch.alloc(u32, s.w * s.h);
-    defer scratch.free(tmp);
-    const sums = try scratch.alloc(V4, s.w);
-    defer scratch.free(sums);
+    const tmp = try rawSlice(u32, scratch, s.w * s.h);
+    defer rawFree(u32, scratch, tmp);
+    const sums = try rawSlice(V4, scratch, s.w);
+    defer rawFree(V4, scratch, sums);
     var src = s.px;
     var dst = tmp;
     for (bx) |b| {
@@ -395,25 +446,54 @@ fn reduce(s: Surface, small: Surface, k: usize, edge: Edge) void {
 }
 
 /// `s` as `small` stretched k times, bilinearly between block centres.
-fn stretch(small: Surface, s: Surface, k: usize) void {
+/// A column's taps and weight depend on x alone: worked out once per
+/// column into `cols` (the arithmetic per pixel as before, hoisted),
+/// not once per pixel.
+fn stretch(small: Surface, s: Surface, k: usize, cols: []StretchCol) void {
+    stretchRows(small, s, k, cols, 0);
+}
+
+/// `s` as the rows [first, first + s.h) of `small` stretched k times to
+/// the full size (`stretch` is all of them).
+fn stretchRows(small: Surface, s: Surface, k: usize, cols: []StretchCol, first: usize) void {
     const kf: f64 = @floatFromInt(k);
     const mw: f64 = @floatFromInt(small.w - 1);
     const mh: f64 = @floatFromInt(small.h - 1);
-    for (0..s.h) |y| {
+    for (cols[0..s.w], 0..) |*c, x| {
+        const fx = std.math.clamp((@as(f64, @floatFromInt(x)) + 0.5) / kf - 0.5, 0, mw);
+        const x0: usize = @intFromFloat(@floor(fx));
+        c.* = .{ .x0 = @intCast(x0), .x1 = @intCast(@min(small.w - 1, x0 + 1)), .t = @intFromFloat(@round((fx - @floor(fx)) * 256)) };
+    }
+    for (0..s.h) |yr| {
+        const y = first + yr;
         const fy = std.math.clamp((@as(f64, @floatFromInt(y)) + 0.5) / kf - 0.5, 0, mh);
         const y0: usize = @intFromFloat(@floor(fy));
         const y1 = @min(small.h - 1, y0 + 1);
         const ty: u32 = @intFromFloat(@round((fy - @floor(fy)) * 256));
-        for (0..s.w) |x| {
-            const fx = std.math.clamp((@as(f64, @floatFromInt(x)) + 0.5) / kf - 0.5, 0, mw);
-            const x0: usize = @intFromFloat(@floor(fx));
-            const x1 = @min(small.w - 1, x0 + 1);
-            const tx: u32 = @intFromFloat(@round((fx - @floor(fx)) * 256));
-            const a = lerp(small.px[y0 * small.w + x0], small.px[y0 * small.w + x1], tx);
-            const b = lerp(small.px[y1 * small.w + x0], small.px[y1 * small.w + x1], tx);
-            s.px[y * s.w + x] = lerp(a, b, ty);
+        const r0 = small.px[y0 * small.w ..][0..small.w];
+        const r1 = small.px[y1 * small.w ..][0..small.w];
+        const out = s.px[yr * s.w ..][0..s.w];
+        for (out, cols[0..s.w]) |*o, c| {
+            const a = lerp(r0[c.x0], r0[c.x1], c.t);
+            const b = lerp(r1[c.x0], r1[c.x1], c.t);
+            o.* = lerp(a, b, ty);
         }
     }
+}
+
+const StretchCol = struct { x0: u32, x1: u32, t: u32 };
+
+/// Working memory a pass writes whole before it reads it: taken raw, as
+/// `Allocator.alloc` in a safe build fills every byte with 0xAA first (a
+/// pass over a blurred layer's whole surface for nothing).
+fn rawSlice(comptime T: type, a: std.mem.Allocator, n: usize) Error![]T {
+    const bytes = a.rawAlloc(n * @sizeOf(T), .of(T), @returnAddress()) orelse return error.OutOfMemory;
+    const ptr: [*]T = @ptrCast(@alignCast(bytes));
+    return ptr[0..n];
+}
+
+fn rawFree(comptime T: type, a: std.mem.Allocator, v: []T) void {
+    a.rawFree(std.mem.sliceAsBytes(v), .of(T), @returnAddress());
 }
 
 fn lerp(a: u32, b: u32, t: u32) u32 {
