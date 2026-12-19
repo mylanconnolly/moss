@@ -41,6 +41,11 @@ pub var rasterized: usize = 0;
 /// heap full): each is every glyph on the screen rasterized again.
 pub var dropped: usize = 0;
 
+/// Whether each web face is a real bold (declared 600 or heavier): read
+/// where runs are measured and drawn, which have the face's index and no
+/// `FaceFonts`. One page's faces at a time, as the indices are.
+var web_bold: [max_web]bool = @splat(false);
+
 pub const FaceFonts = struct {
     /// Sans first, mono second, then the fallbacks; null where absent.
     system: [max_system]?font.Font = @splat(null),
@@ -92,8 +97,11 @@ pub const FaceFonts = struct {
     shaper_block: ?*const fn (len: usize) ?[]u8 = null,
     shaper: shape.Shaper = undefined,
     shaper_state: enum { unasked, ready, refused } = .unasked,
+    /// The style `chosen` is matching a web face for (`webIndex`).
+    want_weight: u16 = 400,
+    want_italic: bool = false,
 
-    pub const WebFace = struct { name: [64]u8, name_len: usize, face: font.Font, used: bool = false };
+    pub const WebFace = struct { name: [64]u8, name_len: usize, face: font.Font, used: bool = false, weight: [2]u16 = .{ 400, 400 }, italic: bool = false };
     const Entry = struct { key: u64, glyph: font.Glyph };
     const cache_slots = 4096;
     const cache_fill = cache_slots * 3 / 4;
@@ -138,12 +146,21 @@ pub const FaceFonts = struct {
 
     /// Add a fetched face under its family name.
     pub fn addWebFace(self: *FaceFonts, family: []const u8, face: font.Font) bool {
+        return self.addWebFaceAs(family, face, .{ 400, 400 }, false);
+    }
+
+    /// Add a fetched face with its `@font-face` weight range and style:
+    /// a family's faces are told apart by them (`webIndex`).
+    pub fn addWebFaceAs(self: *FaceFonts, family: []const u8, face: font.Font, weight: [2]u16, italic: bool) bool {
         if (self.n_web == max_web) return false;
         const w = &self.web[self.n_web];
         w.name_len = @min(family.len, w.name.len);
         @memcpy(w.name[0..w.name_len], family[0..w.name_len]);
         w.face = face;
         w.used = false;
+        w.weight = weight;
+        w.italic = italic;
+        web_bold[self.n_web] = weight[0] >= 600;
         self.n_web += 1;
         return true;
     }
@@ -229,17 +246,40 @@ pub const FaceFonts = struct {
         return if (self.family_faces[i] != null) family_base + @as(u8, @intCast(i)) else null;
     }
 
-    /// A face index that is a real bold face: no emboldening for it.
+    /// A face index that is a real bold face: no emboldening for it (a
+    /// named family's bold, or a web face declared 600 or heavier).
     fn realBold(idx: u8) bool {
-        if (idx < family_base or idx >= web_base) return false;
+        if (idx >= web_base) return web_bold[idx - web_base];
+        if (idx < family_base) return false;
         return families.Face.at(idx - family_base).?.style.isBold();
     }
 
+    /// The family's web face that best fits the weight and style asked
+    /// for (`want_weight`, `want_italic`, set by `chosen`), by CSS Fonts
+    /// 4 §5.2's order: the style first, then a weight in the face's
+    /// range, else the nearest on the side §5.2 prefers (lighter below
+    /// 400, heavier above 500, up to 500 then lighter in between).
     fn webIndex(self: *FaceFonts, name: []const u8) ?usize {
+        var best: ?usize = null;
+        var best_score: u32 = std.math.maxInt(u32);
+        const want = self.want_weight;
         for (self.web[0..self.n_web], 0..) |*w, i| {
-            if (std.ascii.eqlIgnoreCase(w.name[0..w.name_len], name)) return i;
+            if (!std.ascii.eqlIgnoreCase(w.name[0..w.name_len], name)) continue;
+            var score: u32 = if (w.italic == self.want_italic) 0 else 100000;
+            const lo = w.weight[0];
+            const hi = w.weight[1];
+            if (want < lo or want > hi) {
+                const lighter = want > hi;
+                const dist: u32 = if (lighter) want - hi else lo - want;
+                const preferred = if (want < 400) lighter else if (want > 500) !lighter else (!lighter and lo <= 500);
+                score += if (preferred) dist else 10000 + dist;
+            }
+            if (score < best_score) {
+                best_score = score;
+                best = i;
+            }
         }
-        return null;
+        return best;
     }
 
     fn firstSystem(self: *FaceFonts) u8 {
@@ -255,6 +295,8 @@ pub const FaceFonts = struct {
     /// the system faces.
     fn chosen(self: *FaceFonts, f: layout.Font) u8 {
         const st = families.Style.of(f.weight, f.italic);
+        self.want_weight = @max(1, @min(1000, f.weight));
+        self.want_italic = f.italic;
         var skip: [families.Family.count]bool = @splat(false);
         while (true) {
             switch (families.resolve(f.families, self, webIndex, skip)) {
@@ -770,6 +812,45 @@ test "fonts: Arial, Times New Roman, Courier New, Calibri and Cambria set in the
         }
     }
     try std.testing.expectEqual(@as(u32, 0), ff.missing.distinct);
+}
+
+test "fonts: a web family's faces are told apart by weight and style, and a declared bold is not emboldened" {
+    const heap = try std.testing.allocator.alloc(u8, 2 << 20);
+    defer std.testing.allocator.free(heap);
+    const ff = try testFaces(heap);
+    defer std.testing.allocator.destroy(ff);
+    const fs = ff.fonts();
+    // Three faces of one family (the repo's own faces stand in): a
+    // regular, a bold declared 600-800, an italic.
+    const reg = ff.familyFace(.arimo, .regular).?;
+    const bold = ff.familyFace(.arimo, .bold).?;
+    const ital = ff.familyFace(.arimo, .italic).?;
+    try std.testing.expect(ff.addWebFaceAs("Site Sans", ff.faceAt(reg).*, .{ 400, 400 }, false));
+    try std.testing.expect(ff.addWebFaceAs("Site Sans", ff.faceAt(bold).*, .{ 600, 800 }, false));
+    try std.testing.expect(ff.addWebFaceAs("Site Sans", ff.faceAt(ital).*, .{ 400, 400 }, true));
+    const fams = [_][]const u8{"Site Sans"};
+    const web0 = FaceFonts.web_base;
+    const cases = [_]struct { w: u16, i: bool, want: u8 }{
+        .{ .w = 400, .i = false, .want = web0 },
+        .{ .w = 300, .i = false, .want = web0 }, // lighter first: none, then the nearest heavier
+        .{ .w = 700, .i = false, .want = web0 + 1 },
+        .{ .w = 900, .i = false, .want = web0 + 1 }, // heavier first: none, then the nearest lighter
+        .{ .w = 500, .i = false, .want = web0 }, // up to 500, then lighter
+        .{ .w = 400, .i = true, .want = web0 + 2 },
+        .{ .w = 700, .i = true, .want = web0 + 2 }, // the style before the weight
+    };
+    for (cases) |c| {
+        const f: layout.Font = .{ .size = 16, .weight = c.w, .italic = c.i, .families = &fams };
+        try std.testing.expectEqual(c.want, ff.chosen(f));
+    }
+    // The declared bold is drawn as it is: its own advances.
+    const text = "Bold words";
+    const f7: layout.Font = .{ .size = 16, .weight = 700, .families = &fams };
+    try std.testing.expectApproxEqAbs(hmtxWidth(ff.faceAt(web0 + 1), text, 16), fs.advance(f7, text), 0.001);
+    // The regular at 700 would be synthesized: wider than its own.
+    ff.forgetWebFaces();
+    try std.testing.expect(ff.addWebFaceAs("Site Sans", ff.faceAt(reg).*, .{ 400, 400 }, false));
+    try std.testing.expect(fs.advance(f7, text) > hmtxWidth(ff.faceAt(web0), text, 16) + 1);
 }
 
 test "fonts: Arial at 16 px measures with Arimo's metrics" {

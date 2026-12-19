@@ -2541,6 +2541,7 @@ noinline fn loadFontFaces() void {
         var started: usize = 0;
         for (page.sheets) |sheet| for (sheet.font_faces) |ff| {
             if (started == max_web_faces) break;
+            if (!ff.latin) continue; // a subset this page's Latin never uses
             var ubuf: [8 << 10]u8 = undefined;
             var ufba = std.heap.FixedBufferAllocator.init(&ubuf);
             const face_base: web.url.Url = if (ff.base) |b| (web.url.parse(ufba.allocator(), b, null) catch base.*) else base.*;
@@ -2551,6 +2552,7 @@ noinline fn loadFontFaces() void {
     }
     for (page.sheets) |sheet| for (sheet.font_faces) |ff| {
         if (loaded == max_web_faces) return;
+        if (!ff.latin) continue;
         // A face declared by a fetched sheet resolves against that sheet.
         const face_base: web.url.Url = if (ff.base) |b| (web.url.parse(arena(), b, null) catch base.*) else base.*;
         const u = web.url.resolve(arena(), ff.src, &face_base) catch continue;
@@ -2571,7 +2573,7 @@ noinline fn loadFontFaces() void {
             logLine("webpage: font-face unreadable: ", ff.family);
             continue;
         };
-        if (page_fonts.addWebFace(ff.family, face)) {
+        if (page_fonts.addWebFaceAs(ff.family, face, ff.weight, ff.italic)) {
             loaded += 1;
             logLine("webpage: font-face loaded: ", ff.family);
         }

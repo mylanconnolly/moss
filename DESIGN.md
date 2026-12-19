@@ -27146,6 +27146,39 @@ asks for PNG, JPEG and GIF first, and nothing here shows a WebP
 arriving; if the Pi's log says `image not decoded (Unsupported)` on an
 avatar, that is the next thing to build.
 
+**The fonts: no web font to load.** The photo's text was heavier and
+narrower in moss, and the brief guessed a web font that moss did not
+use. There is none: the site's design-system sheet (the saved front
+page's own, the post page's too) declares no `@font-face`, its script
+bundles name none and load none through `FontFace`, and its text is set
+in a system-font stack: Apple's system names first, then Windows' and
+Android's, Helvetica Neue, Arial, `sans-serif`. Firefox on a Mac takes the
+first name, the system's San Francisco, with a real semibold; moss,
+like Chrome on Linux, passes over the Apple and Windows names and lands
+on Arial's stand-in Arimo (`families.zig`, the decision of
+"Named families: Arial is Arimo"), whose 600 is its bold. The "bold"
+look is Arimo Bold standing in for a 600 a Mac draws in a lighter
+semibold. That is a decision, not a fault, and it is not changed here
+(mapping `-apple-system` to the system face, IBM Plex Sans, would follow
+Safari rather than Chrome on Linux: a ROADMAP question for the owner).
+The web font path itself — `@font-face`, WOFF (zlib) and WOFF2 (Brotli
+with its RFC dictionary, the glyf/loca transform) decoded in the page
+domain since 2026-09 — was checked for what a site that does ship one
+needs, and three gaps were closed: a family's faces were not told apart
+(the first face declared served every weight and style), so an `@font-face`
+now carries its weight range, style and whether its `unicode-range`
+reaches Basic Latin, `FaceFonts.webIndex` picks by CSS Fonts 4 §5.2's
+order (style, then a weight in the range, else the nearest on the side
+the rule prefers), and a face declared 600 or heavier is not emboldened
+again; and a family split by `unicode-range` (Latin, Cyrillic,
+Vietnamese, each a file) spent the page's eight web-face slots on
+subsets its Latin text never uses — a subset without Basic Latin is not
+fetched. Not built: variable-font instancing (`fvar`/`gvar`/`HVAR`: a
+variable face draws its default instance, bold synthesized above 600),
+`font-variation-settings`, WOFF2's transformed `hmtx` (refused, as
+before), `local()` sources, and the Font Loading API beyond its stub
+(`document.fonts.ready` resolved, `check` true).
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

@@ -777,17 +777,81 @@ pub const Rule = struct {
 
 pub const unlayered: u8 = 255;
 
-/// An `@font-face` rule: the family it declares and the first `src`
-/// URL (a `local()` source is skipped), for a page to fetch and add
-/// to its faces. Weight and style are not matched yet: the first face
-/// declared for a family serves every variant.
+/// An `@font-face` rule: the family it declares, the first `src` URL
+/// (a `local()` source is skipped), for a page to fetch and add to its
+/// faces, and the descriptors a face is matched by (CSS Fonts 4 §4):
+/// its weight range, whether it is italic, and whether its
+/// `unicode-range` reaches Basic Latin.
 pub const FontFace = struct {
     family: []const u8,
     src: []const u8,
     /// The URL of the sheet that declared it, when the sheet was
     /// fetched: `src` resolves against it, not the page.
     base: ?[]const u8 = null,
+    weight: [2]u16 = .{ 400, 400 },
+    italic: bool = false,
+    /// Its `unicode-range` holds U+0061 (or it has none): a face split
+    /// out for Cyrillic or Vietnamese does not, and a page's Latin text
+    /// never uses it, so it is not fetched.
+    latin: bool = true,
 };
+
+/// A `unicode-range` descriptor's text as the tokens spell it (the
+/// sheet is tokenized without unicode-range tokens: `U+0-7F` is an
+/// ident, numbers and a dimension), reassembled and read: whether a
+/// range holds `cp`. Malformed ranges are dropped (§4.5).
+fn rangesHold(value: []const css.Value, cp: u32) bool {
+    var buf: [512]u8 = undefined;
+    var n: usize = 0;
+    const put = struct {
+        fn f(b: *[512]u8, len: *usize, s: []const u8) void {
+            const k = @min(s.len, b.len - len.*);
+            @memcpy(b[len.*..][0..k], s[0..k]);
+            len.* += k;
+        }
+    }.f;
+    for (value) |v| {
+        if (v != .token) continue;
+        switch (v.token) {
+            .ident => |s| put(&buf, &n, s),
+            .number => |x| put(&buf, &n, x.repr),
+            .dimension => |d| {
+                put(&buf, &n, d.num.repr);
+                put(&buf, &n, d.unit);
+            },
+            .delim => |c| put(&buf, &n, &.{c}),
+            .unicode_range => |r| if (cp >= r.start and cp <= r.end) return true,
+            .comma, .whitespace => put(&buf, &n, ","),
+            else => {},
+        }
+    }
+    var it = std.mem.tokenizeScalar(u8, buf[0..n], ',');
+    while (it.next()) |r| {
+        if (r.len < 3 or (r[0] != 'u' and r[0] != 'U') or r[1] != '+') continue;
+        const body = r[2..];
+        var lo: u32 = 0;
+        var hi: u32 = 0;
+        if (std.mem.indexOfScalar(u8, body, '-')) |dash| {
+            lo = std.fmt.parseInt(u32, body[0..dash], 16) catch continue;
+            hi = std.fmt.parseInt(u32, body[dash + 1 ..], 16) catch continue;
+        } else if (std.mem.indexOfScalar(u8, body, '?')) |q| {
+            var lo_s: [8]u8 = undefined;
+            var hi_s: [8]u8 = undefined;
+            if (body.len > 8) continue;
+            for (body, 0..) |c, i| {
+                lo_s[i] = if (i >= q) '0' else c;
+                hi_s[i] = if (i >= q) 'F' else c;
+            }
+            lo = std.fmt.parseInt(u32, lo_s[0..body.len], 16) catch continue;
+            hi = std.fmt.parseInt(u32, hi_s[0..body.len], 16) catch continue;
+        } else {
+            lo = std.fmt.parseInt(u32, body, 16) catch continue;
+            hi = lo;
+        }
+        if (cp >= lo and cp <= hi) return true;
+    }
+    return false;
+}
 
 pub const Sheet = struct {
     origin: Origin,
@@ -1342,10 +1406,36 @@ fn fontFaceOf(a: std.mem.Allocator, block: []const css.Value, scratch: *css.Scra
 fn fontFaceOfItems(items: []const css.Item) Error!?FontFace {
     var family: ?[]const u8 = null;
     var src: ?[]const u8 = null;
+    var face: FontFace = .{ .family = "", .src = "" };
     for (items) |item| {
         if (item != .declaration) continue;
         const d = item.declaration;
-        if (std.ascii.eqlIgnoreCase(d.name, "font-family")) {
+        if (std.ascii.eqlIgnoreCase(d.name, "font-weight")) {
+            // `normal`, `bold`, a number, or a range of two (a variable
+            // font's axis).
+            var got: [2]u16 = undefined;
+            var k: usize = 0;
+            for (d.value) |v| {
+                if (v != .token or k == 2) continue;
+                const w: ?u16 = switch (v.token) {
+                    .number => |x| if (x.value >= 1 and x.value <= 1000) @intFromFloat(x.value) else null,
+                    .ident => |s| if (std.ascii.eqlIgnoreCase(s, "bold")) 700 else if (std.ascii.eqlIgnoreCase(s, "normal")) 400 else null,
+                    else => null,
+                };
+                if (w) |x| {
+                    got[k] = x;
+                    k += 1;
+                }
+            }
+            if (k == 1) face.weight = .{ got[0], got[0] };
+            if (k == 2) face.weight = .{ @min(got[0], got[1]), @max(got[0], got[1]) };
+        } else if (std.ascii.eqlIgnoreCase(d.name, "font-style")) {
+            for (d.value) |v| if (v == .token and v.token == .ident) {
+                face.italic = std.ascii.eqlIgnoreCase(v.token.ident, "italic") or std.ascii.eqlIgnoreCase(v.token.ident, "oblique");
+            };
+        } else if (std.ascii.eqlIgnoreCase(d.name, "unicode-range")) {
+            face.latin = rangesHold(d.value, 'a');
+        } else if (std.ascii.eqlIgnoreCase(d.name, "font-family")) {
             for (d.value) |v| {
                 if (v == .token and v.token == .string) family = v.token.string;
                 if (v == .token and v.token == .ident and family == null) family = v.token.ident;
@@ -1361,7 +1451,9 @@ fn fontFaceOfItems(items: []const css.Item) Error!?FontFace {
         }
     }
     if (family == null or src == null) return null;
-    return .{ .family = family.?, .src = src.? };
+    face.family = family.?;
+    face.src = src.?;
+    return face;
 }
 
 /// A layer's index by its full name, registered on first mention.
@@ -6454,6 +6546,27 @@ test "style: a quoted family followed by more families is a list" {
         seen += 1;
     };
     try std.testing.expectEqual(@as(usize, 3), seen);
+}
+
+test "style: @font-face weight ranges, style and unicode-range are read" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sheet = try parseSheet(a,
+        \\@font-face { font-family: S; src: url(a.woff2); font-weight: 300 700; font-style: normal; unicode-range: U+0000-00FF, U+0131, U+2000-206F }
+        \\@font-face { font-family: S; src: url(b.woff2); font-weight: bold; font-style: italic; unicode-range: U+0400-045F, U+0490-0491 }
+        \\@font-face { font-family: S; src: url(c.woff2); unicode-range: U+00?? }
+        \\@font-face { font-family: S; src: url(d.woff2); unicode-range: u+1e00-1eff }
+    , .author, .{ .width = 800, .height = 600 });
+    const f = sheet.font_faces;
+    try std.testing.expectEqual(@as(usize, 4), f.len);
+    try std.testing.expectEqual([2]u16{ 300, 700 }, f[0].weight);
+    try std.testing.expect(!f[0].italic and f[0].latin);
+    try std.testing.expectEqual([2]u16{ 700, 700 }, f[1].weight);
+    try std.testing.expect(f[1].italic and !f[1].latin);
+    try std.testing.expectEqual([2]u16{ 400, 400 }, f[2].weight);
+    try std.testing.expect(f[2].latin);
+    try std.testing.expect(!f[3].latin);
 }
 
 test "style: @font-face rules are collected with their family and first url" {

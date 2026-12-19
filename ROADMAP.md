@@ -3322,7 +3322,18 @@ not fix, each verified by reading:
   drawn square~~ (`border-radius` trims a picture; CMYK JPEG, which
   crashed the page domain, and EXIF orientation: done). Left: WebP (lossy
   and lossless) is not decoded — build it when a page's log shows one
-  arriving despite the `Accept` header; an APNG shows its first frame.
+  arriving despite the `Accept` header; an APNG shows its first frame. The
+  fonts differ because the site has no web font: its stack starts with
+  `-apple-system`, San Francisco on the owner's Mac, and lands on Arimo
+  here as in Chrome on Linux (Arimo's 600 is its bold, a Mac's is a
+  lighter semibold). Whether `-apple-system`/`BlinkMacSystemFont`
+  should mean the system face (IBM Plex Sans, as Safari would) is the
+  owner's call. ~~A web family's faces not told apart, and
+  `unicode-range` subsets fetched for nothing~~ (done). Left for web
+  fonts: variable-font instancing (`fvar`/`gvar`/`avar`/`HVAR`,
+  `font-variation-settings`), WOFF2's transformed `hmtx`, `local()`
+  sources, a code point outside the Latin subset fetching its own
+  subset, and the Font Loading API past its stub.
   Left: a text field's default width is `size` × 0.5 em, about 40 %
   narrower than Chrome's (the font's average character width); page CSS that styles an
   inline SVG's insides (`.icon path { fill: … }`) does not reach the

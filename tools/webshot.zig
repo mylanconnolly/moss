@@ -524,6 +524,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     // Web fonts, as the page loads them.
     for (sheets) |sheet| for (sheet.font_faces) |ff| {
+        if (!ff.latin) continue;
         const href = resolve(ff.src, ff.base) orelse continue;
         const f = fetch(href) orelse continue;
         var out_len: usize = f.body.len;
@@ -534,7 +535,7 @@ pub fn main(init: std.process.Init) !u8 {
             continue;
         };
         const face = font.Font.parse(sfnt) catch continue;
-        if (faces.addWebFace(ff.family, face)) std.debug.print("webshot: font-face {s}\n", .{ff.family});
+        if (faces.addWebFaceAs(ff.family, face, ff.weight, ff.italic)) std.debug.print("webshot: font-face {s} {d}-{d}{s}\n", .{ ff.family, ff.weight[0], ff.weight[1], if (ff.italic) " italic" else "" });
     };
 
     const images: web.layout.Images = .{ .ctx = @ptrCast(&dummy), .vtable = &images_vtable };
