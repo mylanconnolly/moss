@@ -115,7 +115,7 @@ export fn umain(log_handle: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: 
         usys.exit(130);
     };
 
-    const ram_pages: u64 = if (moss_guest) 32768 else 2048; // 128M / 8M
+    const ram_pages: u64 = if (moss_guest) 49152 else 2048; // 192M / 8M (128M until the boot archive outgrew it, 2026-12-19: "boot archive: out of frames")
     const c = usys.vmCreate(hyp_h, ram_pages, if (moss_guest) g_vcpus else 1);
     if (c.err != .ok) {
         var wb: [64]u8 = undefined;

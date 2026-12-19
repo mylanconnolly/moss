@@ -6,7 +6,7 @@ const shared = @import("shared");
 
 pub const max_vms = 4;
 pub const ram_ipa: u64 = 0x4000_0000;
-pub const max_ram_pages = 32768;
+pub const max_ram_pages = 65536;
 pub const max_vm_devices = 4;
 pub const max_vcpus = 4;
 

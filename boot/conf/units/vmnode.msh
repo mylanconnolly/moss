@@ -13,7 +13,7 @@
 {
   image:  vmm
   arg:    2
-  budget: { kobj: 8mb, user: 160mb }
+  budget: { kobj: 8mb, user: 224mb }
   grant:  [log, bootfs, hypervisor]
   give: [
     { tag: device, device: rng, index: 1 }

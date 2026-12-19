@@ -2018,7 +2018,7 @@ fn spawnVmm(which: u64) *domain.Domain {
         .grant_hypervisor = true,
         .auto_reap = true,
         .kobj_limit = 8 << 20,
-        .user_limit = 192 << 20,
+        .user_limit = 256 << 20,
     }) catch |e| std.debug.panic("spawn vmm: {t}", .{e});
     if (which == 2) {
         bootGiveDeviceNth(ch, .rng, 1);

@@ -6,7 +6,7 @@
 # with three workers alive, and `run mshrun` refused for room).
 {
   image:     shell
-  budget:    { user: 64mb }
+  budget:    { user: 96mb }
   grant:     [log, spawner]
   profiles:  [system]
   essential: true
