@@ -61,6 +61,7 @@ pub const eventloop = @import("web/eventloop.zig");
 pub const netqueue = @import("web/netqueue.zig");
 pub const sitestore = @import("web/sitestore.zig");
 pub const cookies = @import("web/cookies.zig");
+pub const framing = @import("web/framing.zig");
 
 test {
     _ = url;
@@ -68,6 +69,7 @@ test {
     _ = netqueue;
     _ = sitestore;
     _ = cookies;
+    _ = framing;
     _ = keys;
     _ = invalidate;
     _ = sorted;
