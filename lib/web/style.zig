@@ -6068,7 +6068,7 @@ pub const ua_sheet =
     \\dialog:not([open]) { display: none }
     \\dialog { position: absolute; left: 0; right: 0; margin: auto; border: solid; padding: 1em; background-color: #ffffff; color: #000000 }
     \\details:not([open]) > :not(summary:first-of-type) { display: none }
-    \\textarea { white-space: pre-wrap }
+    \\textarea { white-space: pre-wrap; font-family: monospace }
     \\center { text-align: -webkit-center }
     \\iframe { border: 2px inset }
     \\br { display: inline }

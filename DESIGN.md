@@ -27032,6 +27032,23 @@ elements. The fetched WPT trees hold no SVG path tests (`wpt-th` has
 dom, html, shadow-dom and custom-elements only), so the sheet against
 Chrome is the conformance check.
 
+**A search field's placeholder off its middle.** The post page's search
+field is a `flex: 1` input after a community chip in a 40 px pill. A
+form control was sized like a picture when a flex line set its width:
+`replacedSizeAtWidth` scaled its height by its default size's ratio, so
+a 368 px field was 47 px tall, the pill grew around it and the
+placeholder, centred in the field, sat off the pill's middle. Only a
+picture (`img`, `video`, `canvas`, `svg`, `embed`, `object`) has a
+ratio now. A control's line is its `line-height` when one is given (a
+24 px line made a 30 px field in Chrome and 20 px here), a textarea is
+`rows` lines (2) of `cols` characters (20) and monospace, as HTML's
+rendering section has it. The saved front page has no such chip, so the
+reduction (a flex row, a chip, inputs by height, `line-height`, padding
+and a shadow tree) is the evidence; with these, its fields agree with
+Chrome to the pixel in height. A text field's default width is still
+`size` × 0.5 em (Chrome's is the font's average character width, about
+40 % wider: 139 against 205 px for `size=20`).
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

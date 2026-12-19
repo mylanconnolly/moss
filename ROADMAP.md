@@ -3304,7 +3304,11 @@ not fix, each verified by reading:
   the owner's photos, Firefox beside moss on the Pi. ~~Icons the wrong
   shape~~ (an SVG element's attribute names were lowercased by
   `setAttribute`; a closepath's continuation; stroke caps and joins; a
-  sprite's `<use>` across `<svg>`s: done). Left: page CSS that styles an
+  sprite's `<use>` across `<svg>`s: done); ~~a search field's
+  placeholder off its middle~~ (a form control along a flex line was
+  scaled by a ratio; `line-height` and textarea `rows`/`cols`: done).
+  Left: a text field's default width is `size` × 0.5 em, about 40 %
+  narrower than Chrome's (the font's average character width); page CSS that styles an
   inline SVG's insides (`.icon path { fill: … }`) does not reach the
   renderer, which sees the markup and the `<svg>`'s own colour and fill;
   the reftest harness draws no inline SVG, so icon fixes are tested in

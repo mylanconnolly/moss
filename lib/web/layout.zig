@@ -4825,20 +4825,30 @@ fn replacedSize(l: *const Layout, id: BoxId, cb_w: f64) [2]f64 {
         };
         return out;
     }
-    if (std.mem.eql(u8, name, "textarea")) return .{ w orelse em * 20, h orelse em * 1.2 * 3 };
-    if (std.mem.eql(u8, name, "select")) return .{ w orelse em * 8, h orelse em * 1.25 };
+    // A control's line: its `line-height` when one is given (a site's
+    // 24 px search field), else the 1.25 em it has always had.
+    const line_h: f64 = if (st.line_height == .normal) em * 1.25 else st.lineHeightPx();
+    if (std.mem.eql(u8, name, "textarea")) {
+        // `rows` lines (2) of `cols` characters (20), HTML §4.10.11.
+        const rows = attrNumber(doc, node, "rows") orelse 2;
+        const cols = attrNumber(doc, node, "cols") orelse 20;
+        const ch = l.fonts.advance(fontOf(st), "0");
+        const tl: f64 = if (st.line_height == .normal) em * 1.2 else st.lineHeightPx();
+        return .{ w orelse (if (ch > 0) ch else em * 0.5) * @max(1, cols), h orelse tl * @max(1, rows) };
+    }
+    if (std.mem.eql(u8, name, "select")) return .{ w orelse em * 8, h orelse line_h };
     // input: by type.
     const t = doc.getAttr(node, "type") orelse "text";
     if (std.ascii.eqlIgnoreCase(t, "checkbox") or std.ascii.eqlIgnoreCase(t, "radio")) return .{ w orelse 13 * style.px_scale, h orelse 13 * style.px_scale };
     if (std.ascii.eqlIgnoreCase(t, "submit") or std.ascii.eqlIgnoreCase(t, "button") or std.ascii.eqlIgnoreCase(t, "reset")) {
         const font = fontOf(st);
         const label = doc.getAttr(node, "value") orelse "Submit";
-        return .{ w orelse l.fonts.advance(font, label), h orelse em * 1.25 };
+        return .{ w orelse l.fonts.advance(font, label), h orelse line_h };
     }
     if (std.ascii.eqlIgnoreCase(t, "hidden")) return .{ 0, 0 };
     // A text field: `size` characters wide (20 by default).
     const chars = attrNumber(doc, node, "size") orelse 20;
-    return .{ w orelse em * 0.5 * @max(1, chars), h orelse em * 1.25 };
+    return .{ w orelse em * 0.5 * @max(1, chars), h orelse line_h };
 }
 
 /// A `transform`'s translation, applied as layout's last word on a box
@@ -4861,7 +4871,18 @@ fn replacedSizeAtWidth(l: *const Layout, id: BoxId, cb_w: f64, content_w: f64) f
     const size = replacedSize(l, id, cb_w);
     const st = l.get(id).style;
     if (st.height != .auto or size[0] <= 0 or size[1] <= 0) return size[1];
+    // Only a picture has a ratio: a form control stretched along a flex
+    // line keeps its height (a `flex: 1` search field was as tall as its
+    // width over 8).
+    if (!hasNaturalRatio(l, id)) return size[1];
     return content_w * size[1] / size[0];
+}
+
+fn hasNaturalRatio(l: *const Layout, id: BoxId) bool {
+    const node = l.get(id).node orelse return false;
+    const name = l.doc.get(node).name;
+    for ([_][]const u8{ "img", "video", "canvas", "svg", "embed", "object" }) |n| if (std.mem.eql(u8, name, n)) return true;
+    return false;
 }
 
 /// What a replaced element's size reads besides its style
@@ -4869,7 +4890,7 @@ fn replacedSizeAtWidth(l: *const Layout, id: BoxId, cb_w: f64, content_w: f64) f
 /// type, label and size, and the picture the host has for it.
 fn replacedKey(l: *const Layout, node: NodeId) u64 {
     var h = std.hash.Wyhash.init(2);
-    for ([_][]const u8{ "width", "height", "viewBox", "type", "value", "size" }) |name| {
+    for ([_][]const u8{ "width", "height", "viewBox", "type", "value", "size", "rows", "cols" }) |name| {
         if (l.doc.getAttr(node, name)) |v| {
             h.update(name);
             h.update(v);
@@ -8175,6 +8196,25 @@ test "layout: quirks mode resets tables and drops the strut from text-less roots
     const standard = try layoutText(a, try std.mem.concat(a, u8, &.{ "<!DOCTYPE html>", src }), 400);
     const cs = boxOf(standard, standard.doc, "#c");
     try std.testing.expect(cs.h > 30);
+}
+
+// A site's search field (2026-12-19): `flex: 1` in a 40 px pill after a
+// chip, its line 24 px. Its height followed its width as a picture's
+// does (368 wide: 47 tall), so the pill grew and the placeholder sat
+// off its middle; and its `line-height` was not its line.
+test "layout: a text field along a flex line keeps its line's height, not a ratio" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0;font-size:14px'><div style='display:flex;align-items:center;padding:8px;width:384px;box-sizing:border-box'><span style='width:40px;flex:none'>c</span><input id=i style='flex:1;border:0;padding:1px 2px;line-height:24px'></div><div style='display:flex'><input id=s style='flex:1;border:0;padding:0;font:14px sans-serif'></div><textarea id=t style='font:10px monospace;line-height:12px;border:0;padding:0'></textarea>", 400);
+    const doc = l.doc;
+    const i = boxOf(l, doc, "#i");
+    try std.testing.expectEqual(@as(f64, 328), i.w);
+    try std.testing.expectEqual(@as(f64, 26), i.h);
+    // Stretched along a row of its own: its own line, not 368 / 8.
+    try std.testing.expect(boxOf(l, doc, "#s").h < 20);
+    // A textarea is two rows by default.
+    try std.testing.expectEqual(@as(f64, 24), boxOf(l, doc, "#t").h);
 }
 
 test "layout: an inline svg with only a viewBox fills its container's width" {
