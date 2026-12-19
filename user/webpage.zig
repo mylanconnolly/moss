@@ -699,7 +699,7 @@ fn netLog(text: []const u8) void {
 fn netDeliver(js_id: u32, d: pagenet.Delivery) void {
     if (!scripts_up) return;
     const sd: script.NetDelivery = switch (d) {
-        .head => |h| .{ .head = .{ .status = h.status, .url = h.url, .ct = h.ct, .redirected = h.redirected, .headers = h.headers } },
+        .head => |h| .{ .head = .{ .status = h.status, .url = h.url, .ct = h.ct, .redirected = h.redirected, .headers = h.headers, .@"opaque" = h.@"opaque" } },
         .chunk => |c| .{ .chunk = c },
         .end => |e| .{ .end = e },
     };
@@ -744,9 +744,11 @@ fn scriptReady(_: *anyopaque, abs_url: []const u8) bool {
     return net_page.ended(h);
 }
 
-fn scriptStart(_: *anyopaque, url_text: []const u8, post: bool, body: []const u8, origin: []const u8, headers: []const u8, keepalive: bool, detached: bool, creds: script.Creds) ?u32 {
+fn scriptStart(_: *anyopaque, url_text: []const u8, post: bool, body: []const u8, origin: []const u8, headers: []const u8, keepalive: bool, detached: bool, creds: script.Creds, no_cors: bool) ?u32 {
     costs.requests += 1;
     net_page.next_req = reqNow();
+    net_page.next_no_cors = no_cors;
+    defer net_page.next_no_cors = false;
     const h = net_page.start(url_text, post, body, origin, headers, if (detached) .detached else .stream, if (detached) .rest else .fetch, 0, false, @intFromEnum(creds)) orelse return null;
     if (net_page.get(h)) |r| r.keepalive = keepalive;
     return h;

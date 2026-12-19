@@ -86,6 +86,9 @@ pub const Slot = struct {
     /// (`netqueue.exposedHeaders`): "name: value" lines.
     hdrs: [nq.exposed_max]u8 = undefined,
     hdrs_len: usize = 0,
+    /// A cross-origin answer to a no-cors request: the page hears only
+    /// that it came (`wire.taken_opaque`).
+    @"opaque": bool = false,
     redirected: bool = false,
     head: bool = false,
     head_sent: bool = false,
@@ -121,8 +124,47 @@ const Worker = struct {
     stack: [stack_bytes]u8 align(16),
 };
 
+/// A preflight's answer kept (Fetch §4.8's CORS-preflight cache): by a
+/// hash of the page's origin, the URL, the credentials mode, the method
+/// and the header names, until `until` ms.
+const PreflightKept = struct { key: u64 = 0, until: u64 = 0 };
+const preflight_kept = 16;
+
+fn preflightKey(origin: []const u8, url: []const u8, creds: u64, post: bool, names: []const u8) u64 {
+    var hh = std.hash.Wyhash.init(0x5f);
+    hh.update(origin);
+    hh.update("\x00");
+    hh.update(url);
+    hh.update("\x00");
+    hh.update(names);
+    hh.update(&.{ @intCast(creds & 0xff), @intFromBool(post) });
+    return hh.final();
+}
+
+/// Holding the table's lock.
+fn preflightCached(fx: *Fetches, key: u64) bool {
+    const now = usys.nowMs();
+    for (&fx.preflights) |*e| if (e.key == key and e.until > now) return true;
+    return false;
+}
+
+/// Holding the table's lock: the oldest entry makes room.
+fn preflightKeep(fx: *Fetches, key: u64, max_age_s: u32) void {
+    if (max_age_s == 0) return;
+    var at: usize = 0;
+    for (fx.preflights, 0..) |e, k| {
+        if (e.key == key) {
+            at = k;
+            break;
+        }
+        if (e.until < fx.preflights[at].until) at = k;
+    }
+    fx.preflights[at] = .{ .key = key, .until = usys.nowMs() + @as(u64, max_age_s) * 1000 };
+}
+
 pub const Fetches = struct {
     host: *Host,
+    preflights: [preflight_kept]PreflightKept,
     lock: webhost.Lock,
     entries: [nq.max_slots]nq.Entry,
     slots: [nq.max_slots]Slot,
@@ -165,6 +207,7 @@ pub fn ensure(h: *Host) ?*Fetches {
     fx.host = h;
     fx.lock = .{};
     fx.entries = @splat(.{});
+    fx.preflights = @splat(.{});
     for (&fx.slots, 0..) |*s, i| {
         s.gen = 0;
         s.ring = .{ .buf = &fx.rings[i] };
@@ -311,20 +354,59 @@ fn run(w: *Worker, i: usize) void {
         takeKept(w, s);
         s.client.image = s.image;
         var work: webhost.Work = .{ .net = &w.net, .url_buf = &w.url_buf, .scratch = &w.scratch, .plain_buf = &w.plain_buf, .up_buf = &w.up_buf };
-        // What of the script's headers a page may set (a cross-origin
-        // request: only the safelisted, there being no preflight here).
+        // What of the script's headers a page may set (Fetch §2.2.2's
+        // forbidden names go whatever the origin).
         var page_hdrs: [16]nq.Header = undefined;
         var extra: [16]http.Header = undefined;
         // Cross-origin by the host's record of the page, not the page's.
         var ob: [1024]u8 = undefined;
         const jar = s.client.jar;
         const cross = if (jar) |*j| j.cors and !std.mem.eql(u8, Host.originOf(s.url[0..s.url_len], &ob) orelse "null", if (j.origin_len == 0) "null" else j.originText()) else s.origin_len > 0;
-        const nh = nq.pageHeaders(s.headers[0..s.headers_len], cross, &page_hdrs);
+        const no_cors = if (jar) |*j| j.no_cors else false;
+        var nh = nq.pageHeaders(s.headers[0..s.headers_len], false, &page_hdrs);
+        var out: Host.OpenOut = .{ .refused = .protocol };
+        var refused_early = false;
+        if (cross and no_cors) {
+            // No CORS, so no headers but the safelisted (Fetch §5.4's
+            // Request constructor: "no-cors" keeps only those).
+            nh = nq.pageHeaders(s.headers[0..s.headers_len], true, &page_hdrs);
+        } else if (cross and jar != null) {
+            // A cross-origin request with a header that is not
+            // safelisted asks the server first (Fetch §4.8): an OPTIONS
+            // with no cookies, its answer kept `Access-Control-Max-Age`
+            // seconds for the same page origin, URL, credentials and
+            // header names.
+            var nb: [512]u8 = undefined;
+            const names = nq.preflightNames(page_hdrs[0..nh], &nb);
+            if (names.len > 0) {
+                const j = &jar.?;
+                const key = preflightKey(j.originText(), s.url[0..s.url_len], j.creds, s.post, names);
+                fx.lock.acquire();
+                const cached = preflightCached(fx, key);
+                fx.lock.release();
+                if (!cached) {
+                    s.client.preflight = names;
+                    const pre = h.openWith(&work, &s.client, s.url[0..s.url_len], s.post, "", s.origin[0..s.origin_len], &.{}, tag);
+                    s.client.jar = jar;
+                    switch (pre) {
+                        .refused => |code| {
+                            out = .{ .refused = code };
+                            refused_early = true;
+                        },
+                        .opened => {
+                            fx.lock.acquire();
+                            preflightKeep(fx, key, s.client.preflight_max_age);
+                            fx.lock.release();
+                        },
+                    }
+                }
+            }
+        }
         for (page_hdrs[0..nh], extra[0..nh]) |ph, *x| x.* = .{ .name = ph.name, .value = ph.value };
-        var out = h.openWith(&work, &s.client, s.url[0..s.url_len], s.post, s.body[0..s.body_len], s.origin[0..s.origin_len], extra[0..nh], tag);
+        if (!refused_early) out = h.openWith(&work, &s.client, s.url[0..s.url_len], s.post, s.body[0..s.body_len], s.origin[0..s.origin_len], extra[0..nh], tag);
         // The network service out of sockets (they are the system's):
         // the pool's idle ones go, and the open is tried once more.
-        if (out == .refused and out.refused == .connect) {
+        if (!refused_early and out == .refused and out.refused == .connect) {
             fx.lock.acquire();
             const freed = drainPool(fx, &w.net);
             fx.lock.release();
@@ -353,6 +435,7 @@ fn run(w: *Worker, i: usize) void {
                 s.ct_len = @min(op.ct.len, s.ct.len);
                 @memcpy(s.ct[0..s.ct_len], op.ct[0..s.ct_len]);
                 s.status = @intCast(@min(op.status, 999));
+                s.@"opaque" = op.@"opaque";
                 // What of the head the page's script may read: the host's
                 // decision, by its own record of the document's origin.
                 var hs: [64]nq.Header = undefined;
@@ -360,6 +443,15 @@ fn run(w: *Worker, i: usize) void {
                 for (op.headers[0..nh2], hs[0..nh2]) |x, *y| y.* = .{ .name = x.name, .value = x.value };
                 s.hdrs_len = nq.exposedHeaders(hs[0..nh2], op.cross, op.creds, &s.hdrs);
                 s.head = true;
+                if (op.@"opaque") {
+                    // Opaque to the page: nothing of the answer is kept or
+                    // read past its head (the request has been made).
+                    s.hdrs_len = 0;
+                    s.ct_len = 0;
+                    dropConnsOn(s, &w.net);
+                    s.end = .done;
+                    fx.entries[i].state = .done;
+                }
             },
         }
         if (s.detached and s.end != .more) freeLocked(fx, i);
@@ -598,6 +690,7 @@ pub fn start(h: *Host, pg: u8, off_word: u64, len: u64, flags: u64) void {
     s.status = 0;
     s.ct_len = 0;
     s.hdrs_len = 0;
+    s.@"opaque" = false;
     s.redirected = false;
     s.head = false;
     s.head_sent = false;
@@ -659,7 +752,7 @@ fn replyTake(fx: *Fetches, h: *Host, pg: u8, i: usize, max: u64, token: u64) voi
     var at: usize = 0;
     var hdr_len: usize = 0;
     if (s.head and !s.head_sent) {
-        const ul = @min(s.url_len, @min(limit, 0xffff));
+        const ul = if (s.@"opaque") 0 else @min(s.url_len, @min(limit, 0xffff));
         @memcpy(d[0..ul], s.url[0..ul]);
         const cl = @min(s.ct_len, limit - ul);
         @memcpy(d[ul .. ul + cl], s.ct[0..cl]);
@@ -685,7 +778,7 @@ fn replyTake(fx: *Fetches, h: *Host, pg: u8, i: usize, max: u64, token: u64) voi
         fx.entries[i].state = .resumable;
         wakeOne(fx);
     }
-    _ = usys.replyTypedTo(wire.HostResp, h.chan, .{ .taken = .{ .len = n, .info = t.pack(), .status = @as(u64, s.status) | (@as(u64, hdr_len) << 16) } }, 0, token);
+    _ = usys.replyTypedTo(wire.HostResp, h.chan, .{ .taken = .{ .len = n, .info = t.pack(), .status = if (s.@"opaque") wire.taken_opaque else @as(u64, s.status) | (@as(u64, hdr_len) << 16) } }, 0, token);
 }
 
 /// `fetch_drop`: holding the host's lock.

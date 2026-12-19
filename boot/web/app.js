@@ -36,8 +36,27 @@ fetch('/about.html').then(function (r) { return r.text(); }).then(function (t) {
 });
 // Another origin (the TLS fixture, a different port): allowed where the
 // answer says so, refused where it does not.
-fetch('https://www.moss.test:8443/cors.json').then(function (r) { return r.json(); }).then(function (j) { document.body.setAttribute('data-cors-ok', j.cors); });
-fetch('https://www.moss.test:8443/about.html').catch(function () { document.body.setAttribute('data-cors', 'refused'); });
+// One after another: the drill's TLS fixture and the system's sockets
+// take a few connections at a time (side by side they ran out:
+// `no_space`).
+var cross = 'https://www.moss.test:8443/';
+var mark = function (k, v) { document.body.setAttribute(k, v); };
+var step = function (p, ok, bad) { return p.then(ok, bad).catch(function () {}); };
+// A timer pending until the last answer is in: a headless render settles
+// while a page has timers, not while it has requests.
+var waiting = setInterval(function () {}, 50);
+step(fetch(cross + 'cors.json').then(function (r) { return r.json(); }), function (j) { mark('data-cors-ok', j.cors); })
+  .then(function () { return step(fetch(cross + 'about.html'), function () {}, function () { mark('data-cors', 'refused'); }); })
+  // What a cross-origin answer lets a script read of its headers (the
+  // host decides: the safelisted and the exposed); a request with a
+  // header that is not safelisted goes after a preflight the server
+  // allows, and is refused where the server answers no preflight; a
+  // no-cors request goes and comes back opaque.
+  .then(function () { return step(fetch(cross + 'cors.json'), function (r) { mark('data-exposed', r.headers.has('x-moss-exposed') + '/' + r.headers.has('x-moss-hidden') + '/' + r.headers.get('content-type')); }); })
+  .then(function () { return step(fetch(cross + 'cors.json', { headers: { 'X-Moss': '1' } }).then(function (r) { return r.json(); }), function (j) { mark('data-preflight', j.cors); }, function (e) { mark('data-preflight', 'refused: ' + e.message); }); })
+  .then(function () { return step(fetch(cross + 'about.html', { headers: { 'X-Moss': '1' } }), function () { mark('data-preflight-no', 'allowed'); }, function () { mark('data-preflight-no', 'refused'); }); })
+  .then(function () { return step(fetch(cross + 'about.html', { method: 'POST', body: 'k=v', mode: 'no-cors' }), function (r) { mark('data-nocors', r.type + '/' + r.status); }, function (e) { mark('data-nocors', 'rejected: ' + e.message); }); })
+  .then(function () { clearInterval(waiting); });
 // Storage: the host keeps localStorage per origin across the pages it
 // serves; sessionStorage is this document's.
 var visits = Number(localStorage.getItem('visits') || '0') + 1;

@@ -3051,8 +3051,18 @@ not fix, each verified by reading:
      that makes requests whole); ~~`Set-Cookie`
      is not kept (there is no cookie jar at the host)~~ (the host's jar
      keeps it since 2026-12-19: "Site storage and the cookie jar",
-     below); a cross-origin request keeps only the safelisted headers,
-     as there is no preflight.
+     below); ~~a cross-origin request keeps only the safelisted headers,
+     as there is no preflight~~ (2026-12-19: the host preflights, and
+     `mode: "no-cors"` and beacons get opaque answers; DESIGN, "Whose
+     request, and what CORS lets through"). Still missing: methods
+     other than GET and POST (so no method preflight), a no-cors
+     image's or classic script's opaque *use* across origins is the
+     subresource path's, not CORS-checked to begin with, and a
+     redirected CORS request is not re-checked against a preflight
+     cache entry per hop. The board's next run should show the
+     widget's POST either allowed (it was no-cors: `→ opaque`) or still
+     refused for a real CORS reason, with the host's preflight line if
+     it carried a custom header.
   7. *Fairness is by turns, not by bytes*: a page holds at most four
      connections and twelve requests, so two greedy pages can hold the
      host's six connections between them.

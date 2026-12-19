@@ -414,3 +414,131 @@ test "a page's request headers: what it may set, and nothing smuggled" {
     try std.testing.expectEqualStrings("accept", out[0].name);
     try std.testing.expectEqualStrings("content-type", out[1].name);
 }
+
+/// Whether request header `h` is CORS-safelisted (Fetch §2.2.2
+/// "CORS-safelisted request-header"): its name one of four, its value
+/// within 128 bytes and free of the unsafe bytes, and a `Content-Type`
+/// one of the three a form can send.
+pub fn safelistedRequestHeader(h: Header) bool {
+    if (h.value.len > 128) return false;
+    if (std.ascii.eqlIgnoreCase(h.name, "accept")) {
+        for (h.value) |c| if (corsUnsafeByte(c)) return false;
+        return true;
+    }
+    if (std.ascii.eqlIgnoreCase(h.name, "accept-language") or std.ascii.eqlIgnoreCase(h.name, "content-language")) {
+        for (h.value) |c| if (!(std.ascii.isAlphanumeric(c) or c == ' ' or c == '*' or c == ',' or c == '-' or c == '.' or c == ';' or c == '=')) return false;
+        return true;
+    }
+    if (std.ascii.eqlIgnoreCase(h.name, "content-type")) {
+        for (h.value) |c| if (corsUnsafeByte(c)) return false;
+        const essence = std.mem.trim(u8, if (std.mem.indexOfScalar(u8, h.value, ';')) |i| h.value[0..i] else h.value, " \t");
+        return std.ascii.eqlIgnoreCase(essence, "application/x-www-form-urlencoded") or std.ascii.eqlIgnoreCase(essence, "multipart/form-data") or std.ascii.eqlIgnoreCase(essence, "text/plain");
+    }
+    return false;
+}
+
+/// Fetch §2.2.2 "CORS-unsafe request-header byte".
+fn corsUnsafeByte(c: u8) bool {
+    return (c < 0x20 and c != '\t') or c == '"' or c == '(' or c == ')' or c == ':' or c == '<' or c == '>' or c == '?' or c == '@' or c == '[' or c == '\\' or c == ']' or c == '{' or c == '}' or c == 0x7f;
+}
+
+/// The names a cross-origin request must ask the server about first
+/// (Fetch §4.1 main fetch step 12's "CORS-preflight flag"; §4.8): those
+/// of its headers that are not safelisted, lowercased, sorted, joined by
+/// ","; empty when the request needs no preflight (its method, GET or
+/// POST, is always a CORS-safelisted one here). Into `out`.
+pub fn preflightNames(hs: []const Header, out: []u8) []const u8 {
+    var names: [16][]const u8 = undefined;
+    var n: usize = 0;
+    for (hs) |h| {
+        if (safelistedRequestHeader(h) or n == names.len) continue;
+        names[n] = h.name;
+        n += 1;
+    }
+    std.mem.sort([]const u8, names[0..n], {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            var i: usize = 0;
+            while (i < a.len and i < b.len) : (i += 1) {
+                const x = std.ascii.toLower(a[i]);
+                const y = std.ascii.toLower(b[i]);
+                if (x != y) return x < y;
+            }
+            return a.len < b.len;
+        }
+    }.lt);
+    var at: usize = 0;
+    for (names[0..n], 0..) |nm, k| {
+        const need = nm.len + @intFromBool(k > 0);
+        if (at + need > out.len) break;
+        if (k > 0) {
+            out[at] = ',';
+            at += 1;
+        }
+        for (nm, out[at .. at + nm.len]) |c, *o| o.* = std.ascii.toLower(c);
+        at += nm.len;
+    }
+    return out[0..at];
+}
+
+/// What a preflight's answer allows (Fetch §4.8 "CORS-preflight fetch"
+/// steps 7: an ok status, the CORS check, then the methods and headers
+/// lists): whether the request may go, and how long the answer may be
+/// kept (`Access-Control-Max-Age`, 5 s when absent, 2 hours at most).
+pub const PreflightVerdict = struct { ok: bool, max_age_s: u32 = 5, why: []const u8 = "" };
+
+pub fn preflightAllows(status: u16, hs: []const Header, origin: []const u8, with_creds: bool, post: bool, names: []const u8) PreflightVerdict {
+    if (status < 200 or status > 299) return .{ .ok = false, .why = "the preflight's status is not ok" };
+    var acao: []const u8 = "";
+    var acac: []const u8 = "";
+    var acah: []const u8 = "";
+    var max_age: u32 = 5;
+    for (hs) |h| {
+        const v = std.mem.trim(u8, h.value, " \t");
+        if (std.ascii.eqlIgnoreCase(h.name, "access-control-allow-origin")) acao = v;
+        if (std.ascii.eqlIgnoreCase(h.name, "access-control-allow-credentials")) acac = v;
+        if (std.ascii.eqlIgnoreCase(h.name, "access-control-allow-headers")) acah = v;
+        if (std.ascii.eqlIgnoreCase(h.name, "access-control-max-age")) max_age = @min(std.fmt.parseInt(u32, v, 10) catch 5, 7200);
+    }
+    // The CORS check (Fetch §4.9).
+    if (!(std.mem.eql(u8, acao, origin) or (std.mem.eql(u8, acao, "*") and !with_creds))) return .{ .ok = false, .why = "Access-Control-Allow-Origin does not name the page's origin" };
+    if (with_creds and !std.mem.eql(u8, acac, "true")) return .{ .ok = false, .why = "credentials asked and not allowed" };
+    // GET and POST are CORS-safelisted methods: always allowed; a
+    // method list asks nothing more of them.
+    _ = post;
+    var it = std.mem.tokenizeScalar(u8, names, ',');
+    each: while (it.next()) |want| {
+        var al = std.mem.tokenizeAny(u8, acah, ", \t");
+        while (al.next()) |have| {
+            if (std.ascii.eqlIgnoreCase(have, want) or (std.mem.eql(u8, have, "*") and !with_creds)) continue :each;
+        }
+        return .{ .ok = false, .why = "Access-Control-Allow-Headers does not list a header the request has" };
+    }
+    return .{ .ok = true, .max_age_s = max_age };
+}
+
+test "a cross-origin request's preflight: what needs one, and what its answer allows" {
+    var buf: [256]u8 = undefined;
+    const simple = [_]Header{ .{ .name = "accept", .value = "text/html" }, .{ .name = "content-type", .value = "text/plain;charset=UTF-8" } };
+    try std.testing.expectEqualStrings("", preflightNames(&simple, &buf));
+    const json = [_]Header{ .{ .name = "X-Retry", .value = "1" }, .{ .name = "content-type", .value = "application/json" }, .{ .name = "accept", .value = "*/*" } };
+    try std.testing.expectEqualStrings("content-type,x-retry", preflightNames(&json, &buf));
+    // An unsafe byte in a safelisted header's value makes it unsafe.
+    const odd = [_]Header{.{ .name = "accept", .value = "a(b)" }};
+    try std.testing.expectEqualStrings("accept", preflightNames(&odd, &buf));
+    const ans = [_]Header{ .{ .name = "Access-Control-Allow-Origin", .value = "http://a.test" }, .{ .name = "Access-Control-Allow-Headers", .value = "Content-Type, X-Retry" }, .{ .name = "Access-Control-Max-Age", .value = "600" } };
+    const v = preflightAllows(204, &ans, "http://a.test", false, true, "content-type,x-retry");
+    try std.testing.expect(v.ok);
+    try std.testing.expectEqual(@as(u32, 600), v.max_age_s);
+    try std.testing.expect(!preflightAllows(204, &ans, "http://a.test", false, true, "content-type,x-other").ok);
+    try std.testing.expect(!preflightAllows(204, &ans, "http://b.test", false, true, "content-type").ok);
+    try std.testing.expect(!preflightAllows(500, &ans, "http://a.test", false, true, "content-type").ok);
+    // Credentials: the origin named exactly, and allowed; no wildcard.
+    const star = [_]Header{ .{ .name = "Access-Control-Allow-Origin", .value = "*" }, .{ .name = "Access-Control-Allow-Headers", .value = "*" } };
+    try std.testing.expect(preflightAllows(200, &star, "http://a.test", false, false, "x-retry").ok);
+    try std.testing.expect(!preflightAllows(200, &star, "http://a.test", true, false, "x-retry").ok);
+    const creds = [_]Header{ .{ .name = "Access-Control-Allow-Origin", .value = "http://a.test" }, .{ .name = "Access-Control-Allow-Credentials", .value = "true" }, .{ .name = "Access-Control-Allow-Headers", .value = "x-retry" } };
+    try std.testing.expect(preflightAllows(200, &creds, "http://a.test", true, false, "x-retry").ok);
+    // The cache bound.
+    const long = [_]Header{ .{ .name = "Access-Control-Allow-Origin", .value = "*" }, .{ .name = "Access-Control-Max-Age", .value = "86400" } };
+    try std.testing.expectEqual(@as(u32, 7200), preflightAllows(200, &long, "http://a.test", false, false, "").max_age_s);
+}

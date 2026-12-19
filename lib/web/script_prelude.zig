@@ -285,7 +285,7 @@ pub const source =
     \\    // safelisted and exposed ones. The type alone from a host that
     \\    // sends none.
     \\    var respHeaders = function (type, lines) { var h = new H(); if (lines) lines.split('\r\n').forEach(function (l) { var i = l.indexOf(':'); if (i > 0) h.append(l.slice(0, i), l.slice(i + 1)); }); if (type && !h.has('content-type')) h.append('content-type', type); return h; };
-    \\    def(g, '__netDeliver', function (id, k, a, b, c, d, e) { var s = sinks[id]; if (!s) return; if (k === 0) s.head(a, b, c, d, e); else if (k === 1) s.chunk(a); else { delete sinks[id]; s.end(a); } });
+    \\    def(g, '__netDeliver', function (id, k, a, b, c, d, e, f) { var s = sinks[id]; if (!s) return; if (k === 0) s.head(a, b, c, d, e, f); else if (k === 1) s.chunk(a); else { delete sinks[id]; s.end(a); } });
     \\    // A consumer of a fetch's response that throws (`then`'s callback)
     \\    // is said in the host's line for the request: a page that swallows
     \\    // the rejection otherwise leaves no trace of it.
@@ -308,11 +308,14 @@ pub const source =
     \\        var nb = null, over = false;
     \\        // The script's own headers go with it (an `Accept` a server
     \\        // chooses its answer's type by); the host keeps what a page may set.
-    \\        id = __netStart(rq.url, rq.method, body, (rq.keepalive ? 1 : 0) | (rq.credentials === 'omit' ? 4 : rq.credentials === 'include' ? 8 : 0), hdrLines(rq.headers._m));
+    \\        id = __netStart(rq.url, rq.method, body, (rq.keepalive ? 1 : 0) | (rq.credentials === 'omit' ? 4 : rq.credentials === 'include' ? 8 : 0) | (rq.mode === 'no-cors' ? 16 : 0), hdrLines(rq.headers._m));
     \\        if (id >= 0) {
     \\          sinks[id] = {
-    \\            head: function (st, url, redirected, type, lines) {
+    \\            head: function (st, url, redirected, type, lines, opaque) {
     \\              var res = Object.create(Rs.prototype);
+    \\              // An opaque answer (a no-cors request's cross-origin one,
+    \\              // Fetch §3.1.4): it came, and nothing more is known.
+    \\              if (opaque) { res.status = 0; res.ok = false; res.statusText = ''; res.headers = new H(); res.type = 'opaque'; res.url = ''; res.redirected = false; bodies.set(res, { b: null, used: false }); resolve(res); return; }
     \\              res.status = st; res.ok = st >= 200 && st < 300; res.statusText = stText[st] || ''; res.headers = respHeaders(type, lines);
     \\              res.type = 'basic'; res.url = url; res.redirected = redirected;
     \\              nb = new NB(id);

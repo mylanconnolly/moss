@@ -27,6 +27,7 @@ const webfetch = @import("webfetch.zig");
 const webstore = @import("webstore.zig");
 const http = mosslib.http;
 const web = mosslib.web;
+const nq = mosslib.web.netqueue;
 const wire = shared.web;
 const Net = netcmds.Net;
 
@@ -671,6 +672,14 @@ pub const Client = struct {
     csp: [2048]u8 = undefined,
     csp_len: usize = 0,
     resp_policy: ?web.framing.Policy = null,
+    /// The next open is the CORS preflight (Fetch §4.8) of a script's
+    /// cross-origin request: an `OPTIONS` asking for these header names
+    /// ("a,b", lowercased; may be empty), without cookies or the script's
+    /// headers; its answer is judged by `netqueue.preflightAllows` and
+    /// the connection closed. Cleared by the open it is for; how long the
+    /// answer may be kept is left in `preflight_max_age`.
+    preflight: ?[]const u8 = null,
+    preflight_max_age: u32 = 0,
 
     pub fn fallbackHost(c: *const Client) []const u8 {
         return c.fallback[0..c.fallback_len];
@@ -718,6 +727,9 @@ pub const JarReq = struct {
     image: bool = false,
     policy: web.framing.Policy = .default,
     creds: u64 = wire.creds_include,
+    /// A script's `mode: "no-cors"` request, or a beacon: a cross-origin
+    /// answer is not held to CORS and goes to the page opaque.
+    no_cors: bool = false,
 
     pub fn topUrl(j: *const JarReq) []const u8 {
         return j.top[0..j.top_len];
@@ -3009,7 +3021,9 @@ pub const Host = struct {
     /// whether the host judged it cross-origin for a page's script and
     /// with credentials, for what of it the script may read
     /// (`netqueue.exposedHeaders`).
-    pub const OpenOut = union(enum) { refused: wire.RefuseCode, opened: struct { status: u64, url: []const u8, ct: []const u8, headers: []const http.Header = &.{}, cross: bool = false, creds: bool = false } };
+    /// `opaque`: a cross-origin answer to a no-cors request, which the
+    /// page may know only happened (Fetch §3.1.4).
+    pub const OpenOut = union(enum) { refused: wire.RefuseCode, opened: struct { status: u64, url: []const u8, ct: []const u8, headers: []const http.Header = &.{}, cross: bool = false, creds: bool = false, @"opaque": bool = false } };
     pub const ReadOut = struct { len: usize, end: wire.ChunkEnd };
 
     /// Open `url_in` for `c` (a GET, or a POST of `body_in`): redirects
@@ -3045,6 +3059,11 @@ pub const Host = struct {
         const jr: ?JarReq = c.jar;
         c.jar = null;
         const cors = if (jr) |j| j.cors else false;
+        const no_cors = if (jr) |j| j.no_cors else false;
+        // A preflight's OPTIONS (Fetch §4.8): no body, no cookies, none
+        // of the script's headers; never followed through a redirect.
+        const pf: ?[]const u8 = c.preflight;
+        c.preflight = null;
         // HTTPS first applies to a navigation (a look) that is a GET of
         // the page's own: never a form's POST (it must not be sent
         // twice), never a script's request or a subresource.
@@ -3100,7 +3119,8 @@ pub const Host = struct {
         @memcpy(w.url_buf[0..url_in.len], url_in);
         var url: []const u8 = w.url_buf[0..url_in.len];
         var post = post_in;
-        var body: []const u8 = body_in;
+        var body: []const u8 = if (pf != null) "" else body_in;
+        const extra_hdrs: []const http.Header = if (pf != null) &.{} else extra;
         var fba = std.heap.FixedBufferAllocator.init(w.scratch);
         var hops: usize = 0;
         // HTTPS first: this hop is the https try of the http URL in
@@ -3200,7 +3220,7 @@ pub const Host = struct {
             // setting keeps from them).
             var cookie_buf: [8192]u8 = undefined;
             var jar_ctx: ?webstore.RequestCtx = null;
-            if (jr) |*j| if (webstore.ensure(h)) |_| {
+            if (jr) |*j| if (pf == null) if (webstore.ensure(h)) |_| {
                 jar_ctx = .{ .url = url, .top = j.topUrl(), .nav = j.nav, .user = j.user, .chain_same = chain_same, .post = post, .creds = if (cors) j.creds else wire.creds_include, .origin = if (cors) (if (j.origin_len == 0) "null" else j.originText()) else "" };
             };
             const cookie: []const u8 = if (jar_ctx) |jc| webstore.cookieHeader(h.sites.?, jc, &cookie_buf) else "";
@@ -3214,16 +3234,24 @@ pub const Host = struct {
             };
             // The script's headers, its Accept and Content-Type over the
             // broker's (a redirected POST goes on as a GET: no type).
-            for (if (post) &headers_post else &headers_get) |d| {
-                if (own.has(extra, d.name)) continue;
-                all[n_hdrs] = d;
+            for (if (post and pf == null) &headers_post else &headers_get) |d| {
+                if (own.has(extra_hdrs, d.name)) continue;
+                all[n_hdrs] = if (pf != null and std.ascii.eqlIgnoreCase(d.name, "accept")) .{ .name = "Accept", .value = "*/*" } else d;
                 n_hdrs += 1;
             }
             if (send_origin.len > 0) {
                 all[n_hdrs] = .{ .name = "Origin", .value = send_origin };
                 n_hdrs += 1;
             }
-            for (extra) |x| {
+            if (pf) |names| {
+                all[n_hdrs] = .{ .name = "Access-Control-Request-Method", .value = if (post) "POST" else "GET" };
+                n_hdrs += 1;
+                if (names.len > 0) {
+                    all[n_hdrs] = .{ .name = "Access-Control-Request-Headers", .value = names };
+                    n_hdrs += 1;
+                }
+            }
+            for (extra_hdrs) |x| {
                 if (n_hdrs == all.len - 1) break;
                 if (!post and std.ascii.eqlIgnoreCase(x.name, "content-type")) continue;
                 all[n_hdrs] = x;
@@ -3258,7 +3286,7 @@ pub const Host = struct {
                         .font => "font",
                     };
                     all[n_hdrs] = .{ .name = "Sec-Fetch-Site", .value = if (user_nav) "none" else fetch_site.word() };
-                    all[n_hdrs + 1] = .{ .name = "Sec-Fetch-Mode", .value = if (navigating) "navigate" else if (j.cors) "cors" else "no-cors" };
+                    all[n_hdrs + 1] = .{ .name = "Sec-Fetch-Mode", .value = if (navigating) "navigate" else if (j.cors and !j.no_cors) "cors" else "no-cors" };
                     all[n_hdrs + 2] = .{ .name = "Sec-Fetch-Dest", .value = dest };
                     n_hdrs += 3;
                     if (user_nav) {
@@ -3268,7 +3296,7 @@ pub const Host = struct {
                 }
             }
             const hdrs: []const http.Header = all[0..n_hdrs];
-            http.formatRequest(a, &req, if (post) "POST" else "GET", target.path, host_text, hdrs, body, true) catch {
+            http.formatRequest(a, &req, if (pf != null) "OPTIONS" else if (post) "POST" else "GET", target.path, host_text, hdrs, body, true) catch {
                 logf(h.log, "webhost: {s}: {s}: the request does not fit the scratch ({d} of {d} used at hop {d})", .{ tag, url, fba.end_index, w.scratch.len, hops });
                 return .{ .refused = .memory };
             };
@@ -3389,6 +3417,24 @@ pub const Host = struct {
                 };
                 webstore.takeSetCookies(h.sites.?, jc, lines[0..nl]);
             }
+            // A preflight's answer (Fetch §4.8 step 7): judged here, its
+            // connection let go; a redirect fails it (step 7's "ok
+            // status" is 2xx).
+            if (pf) |names| {
+                conn.close(w.net);
+                var hs: [64]nq.Header = undefined;
+                const nh = @min(head.headers.len, hs.len);
+                for (head.headers[0..nh], hs[0..nh]) |x, *y| y.* = .{ .name = x.name, .value = x.value };
+                const with_creds_pf = if (jr) |*j| j.creds == wire.creds_include else false;
+                const v = nq.preflightAllows(head.status, hs[0..nh], send_origin, with_creds_pf, post, names);
+                if (!v.ok) {
+                    logf(h.log, "webhost: {s}: {s}: preflight refused for {s}: {s} (asked for {s} with headers \"{s}\"; answered {d})", .{ tag, url, send_origin, v.why, if (post) "POST" else "GET", names, head.status });
+                    return .{ .refused = .policy };
+                }
+                c.preflight_max_age = v.max_age_s;
+                logf(h.log, "webhost: {s}: {s}: preflight allowed headers \"{s}\" for {s}, kept {d} s", .{ tag, url, names, send_origin, v.max_age_s });
+                return .{ .opened = .{ .status = head.status, .url = url, .ct = "" } };
+            }
             if (head.status >= 300 and head.status < 400) if (http.headerValue(head.headers, "location")) |loc| {
                 // A redirect's body is left unread: the connection goes.
                 conn.close(w.net);
@@ -3444,7 +3490,10 @@ pub const Host = struct {
             }
             // CORS (Fetch §4.9, the CORS check): the host's decision,
             // since it alone knows the page's origin and sees the head.
-            if (cross) {
+            // A no-cors request's cross-origin answer is not held to it:
+            // it goes to the page opaque (Fetch §4.3 step 4's no-cors
+            // case; `opaque` below).
+            if (cross and !no_cors) {
                 const allow = http.headerValue(head.headers, "access-control-allow-origin") orelse "";
                 const trimmed = std.mem.trim(u8, allow, " \t");
                 const with_creds = if (jr) |*j| cors and j.creds == wire.creds_include else false;
@@ -3521,7 +3570,7 @@ pub const Host = struct {
             // A connection already closed delivers only what is in hand.
             if (closed and res.framing == .none) res.done = rest.len == 0;
             if (closed and res.framing == .chunked) res.done = rest.len == 0;
-            return .{ .opened = .{ .status = head.status, .url = url, .ct = http.headerValue(head.headers, "content-type") orelse "", .headers = head.headers, .cross = cross, .creds = if (jr) |*j| cors and j.creds == wire.creds_include else false } };
+            return .{ .opened = .{ .status = head.status, .url = url, .ct = http.headerValue(head.headers, "content-type") orelse "", .headers = head.headers, .cross = cross, .creds = if (jr) |*j| cors and j.creds == wire.creds_include else false, .@"opaque" = cross and no_cors } };
         }
     }
 
@@ -3624,6 +3673,7 @@ pub const Host = struct {
             p.nav_user = false;
         }
         j.cors = !j.nav and (flags & wire.open_cors != 0 or legacy_cors);
+        j.no_cors = j.cors and (flags & wire.open_no_cors != 0 or flags & wire.fetch_detached != 0);
         j.creds = switch ((flags >> wire.open_creds_shift) & 3) {
             wire.creds_omit => wire.creds_omit,
             wire.creds_include => wire.creds_include,

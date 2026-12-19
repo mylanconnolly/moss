@@ -103,7 +103,7 @@ pub const Host = struct {
     /// outlives the document; `detached`: nobody takes the answer.
     /// `headers`: the script's own, "name: value" lines (the host keeps
     /// what a page may set: `netqueue.pageHeaders`).
-    start: ?*const fn (ctx: *anyopaque, abs_url: []const u8, post: bool, body: []const u8, origin: []const u8, headers: []const u8, keepalive: bool, detached: bool, creds: Creds) ?u32 = null,
+    start: ?*const fn (ctx: *anyopaque, abs_url: []const u8, post: bool, body: []const u8, origin: []const u8, headers: []const u8, keepalive: bool, detached: bool, creds: Creds, no_cors: bool) ?u32 = null,
     /// The script lets request `id` go (an abort).
     abort: ?*const fn (ctx: *anyopaque, id: u32) void = null,
     /// Request `id` to its end now, its arrivals delivered meanwhile
@@ -5272,10 +5272,11 @@ pub const Page = struct {
                 vm.heap.tempPush(ct.asCell());
                 const hs = vm.str(h.headers) catch return;
                 vm.heap.tempPush(hs.asCell());
-                var all: [7]Value = undefined;
+                var all: [8]Value = undefined;
                 @memcpy(all[0..5], &args);
                 all[5] = ct;
                 all[6] = hs;
+                all[7] = Value.fromBool(h.@"opaque");
                 _ = vm.callRooted(f, vm.global.asValue(), &all) catch |e| p.reportError(e, "a network answer");
             },
             .chunk => |bytes| {
@@ -12463,7 +12464,8 @@ fn netStartNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value 
     // Bits 2 and 3: `credentials: 'omit'` and `'include'` (or an XHR's
     // `withCredentials`).
     const creds: Creds = if (flags & 4 != 0) .omit else if (flags & 8 != 0) .include else .same_origin;
-    const id = start(p.host.ctx, req.url, req.post, req.body, req.origin, headers, flags & 1 != 0, flags & 2 != 0, creds) orelse return Value.fromInt(-1);
+    // Bit 4: `mode: "no-cors"` (a cross-origin answer comes opaque).
+    const id = start(p.host.ctx, req.url, req.post, req.body, req.origin, headers, flags & 1 != 0, flags & 2 != 0, creds, flags & 16 != 0) orelse return Value.fromInt(-1);
     // Its answer goes to the realm that asked (a frame's `fetch` is the
     // frame's: HTML §8.1.3.4's relevant settings object of the `fetch`
     // called), not to whichever realm the loop happens to be in. A
@@ -12515,7 +12517,7 @@ fn netNoteNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
 pub const NetDelivery = union(enum) {
     /// `headers`: the answer's headers the host lets the script read,
     /// "name: value" lines (`netqueue.exposedHeaders`).
-    head: struct { status: u16, url: []const u8, ct: []const u8, redirected: bool, headers: []const u8 = "" },
+    head: struct { status: u16, url: []const u8, ct: []const u8, redirected: bool, headers: []const u8 = "", @"opaque": bool = false },
     chunk: []const u8,
     /// The end: null when the body is all in, else why it failed.
     end: ?[]const u8,
@@ -14694,6 +14696,9 @@ const TestHost = struct {
     /// "METHOD url body"; the test delivers their answers itself
     /// (`Page.netDeliver`). What was aborted, and the notes.
     started: std.ArrayList(u8) = .empty,
+    /// Each started request's document slot (`Page.requestDoc`), and
+    /// "n" when it is no-cors.
+    start_docs: std.ArrayList(u8) = .empty,
     n_started: u32 = 0,
     aborted: std.ArrayList(u8) = .empty,
     notes: std.ArrayList(u8) = .empty,
@@ -14704,8 +14709,13 @@ const TestHost = struct {
     frame_doc: ?[]const u8 = null,
     /// The frame slot each storage operation was asked for.
     storage_docs: std.ArrayList(u8) = .empty,
-    fn start(ctx: *anyopaque, abs_url: []const u8, post: bool, body_text: []const u8, _: []const u8, headers: []const u8, keepalive: bool, detached: bool, _: Creds) ?u32 {
+    fn start(ctx: *anyopaque, abs_url: []const u8, post: bool, body_text: []const u8, _: []const u8, headers: []const u8, keepalive: bool, detached: bool, _: Creds, no_cors: bool) ?u32 {
         const h: *TestHost = @ptrCast(@alignCast(ctx));
+        // The document the request is for, as the host would be told.
+        if (h.mpage) |mp| {
+            var db: [8]u8 = undefined;
+            h.start_docs.appendSlice(h.a, std.fmt.bufPrint(&db, "{d}{s};", .{ mp.requestDoc(), if (no_cors) "n" else "" }) catch "") catch {};
+        }
         const line = std.fmt.allocPrint(h.a, "{d}:{s} {s} {s}{s}{s}{s}{s};", .{ h.n_started, if (post) "POST" else "GET", abs_url, body_text, if (keepalive) " keepalive" else "", if (detached) " beacon" else "", if (headers.len > 0) " | " else "", headers }) catch return null;
         defer h.a.free(line);
         h.started.appendSlice(h.a, line) catch return null;
@@ -15073,6 +15083,7 @@ const TestPage = struct {
         for (tp.host.served.items) |t| ta.free(t);
         tp.host.served.deinit(ta);
         tp.host.started.deinit(ta);
+        tp.host.start_docs.deinit(ta);
         tp.host.aborted.deinit(ta);
         tp.host.notes.deinit(ta);
         tp.host.frames_asked.deinit(ta);
@@ -15714,6 +15725,54 @@ test "script: a site's partial loader through its fetch wrapper: released by a r
     try std.testing.expectEqualStrings("out: events:basic:true:false loaded:619552:608 frame:ok\n", tp.host.lines.items[last..]);
     // The feed's body was read as text: its line says so.
     try std.testing.expect(std.mem.indexOf(u8, tp.host.notes.items, "2:read:text;") != null);
+}
+
+test "script: each document's requests are its own at the host, and a no-cors answer is opaque" {
+    // The board (2026-12-19): a POST to a widget's origin was judged by
+    // the host against the page's origin. Every way a script starts a
+    // request is attributed to the realm that called it — the page's 0,
+    // the cross-origin frame's 1 — and `mode: "no-cors"` and a beacon
+    // go as no-cors, whose cross-origin answer the page gets opaque.
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  var out = [];
+        \\  var f = document.createElement('iframe');
+        \\  f.src = 'http://other.test:9090/w/anchor.html';
+        \\  document.body.appendChild(f);
+        \\  fetch('/p1');
+        \\  var x = new XMLHttpRequest(); x.open('POST', '/p2'); x.send('a');
+        \\  navigator.sendBeacon('/p3', 'b');
+        \\  fetch('http://other.test:9090/w/clr', { method: 'POST', body: 'c', mode: 'no-cors' }).then(function (r) { out.push('opaque:' + r.type + ':' + r.status + ':' + r.ok + ':' + JSON.stringify(r.url) + ':' + [...r.headers].length + ':' + (r.body === null)); });
+        \\  window.done = function () { console.log('out:', out.join(' ')); };
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.host.page = &tp.page;
+    tp.host.mpage = &tp.page;
+    tp.page.host.start = TestHost.start;
+    tp.page.host.abort = TestHost.abortReq;
+    tp.page.host.note = TestHost.noteReq;
+    tp.host.frame_doc =
+        \\<html><body><script>
+        \\  fetch('/w/f1', { method: 'POST', body: 'd' });
+        \\  var x = new XMLHttpRequest(); x.open('POST', '/w/f2'); x.send('e');
+        \\  navigator.sendBeacon('/w/f3', 'f');
+        \\  fetch('/w/f4', { mode: 'no-cors' });
+        \\</script></body></html>
+    ;
+    tp.page.runScripts();
+    var t: f64 = 0;
+    while (t < 100) : (t += 10) _ = tp.page.runDue(t);
+    // The page's four, then the frame's four (slot 1), each as the host
+    // would hear of it; beacons and no-cors marked.
+    try std.testing.expectEqualStrings("0;0;0;0n;1;1;1;1n;", tp.host.start_docs.items);
+    try std.testing.expect(std.mem.indexOf(u8, tp.host.started.items, "2:POST http://example.test:8080/p3 b beacon;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tp.host.started.items, "6:POST http://other.test:9090/w/f3 f beacon;") != null);
+    tp.page.netDeliver(3, .{ .head = .{ .status = 0, .url = "", .ct = "", .redirected = false, .@"opaque" = true } }, false);
+    tp.page.netDeliver(3, .{ .end = null }, false);
+    try tp.evalOk("done()");
+    const last = std.mem.lastIndexOf(u8, tp.host.lines.items, "out:").?;
+    try std.testing.expectEqualStrings("out: opaque:opaque:0:false:\"\":0:true\n", tp.host.lines.items[last..]);
 }
 
 test "script: an anchor parses URLs (the hyperlink element utils), and a probe for Node's globals is no fault" {

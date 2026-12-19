@@ -549,6 +549,13 @@ pub const open_cors: u64 = 1 << 3;
 /// Bits 4-5: the request's credentials mode (Fetch §2.2.5):
 /// `creds_same_origin` (the default), `creds_omit`, `creds_include`.
 pub const open_creds_shift: u6 = 4;
+/// Bit 6: a script's request in `mode: "no-cors"` (Fetch §2.2.5), or a
+/// beacon: a cross-origin answer is not held to CORS, and reaches the
+/// page opaque (`taken_opaque`): no status, URL, headers or body.
+pub const open_no_cors: u64 = 1 << 6;
+/// `taken`'s `status` bit 32: the answer is opaque to the page (a
+/// cross-origin no-cors one, Fetch §3.1.4's "opaque filtered response").
+pub const taken_opaque: u64 = 1 << 32;
 pub const creds_same_origin: u64 = 0;
 pub const creds_omit: u64 = 1;
 pub const creds_include: u64 = 2;

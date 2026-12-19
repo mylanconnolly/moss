@@ -38,7 +38,9 @@ pub const held_max = 16 << 20;
 pub const Delivery = union(enum) {
     /// `headers`: what of the answer's head the host lets the script
     /// read ("name: value" lines, CRLF after each).
-    head: struct { status: u16, url: []const u8, ct: []const u8, redirected: bool, headers: []const u8 = "" },
+    /// `opaque`: a cross-origin answer to a no-cors request (the host
+    /// sends nothing of it: `wire.taken_opaque`).
+    head: struct { status: u16, url: []const u8, ct: []const u8, redirected: bool, headers: []const u8 = "", @"opaque": bool = false },
     chunk: []const u8,
     /// The end: null when the body is all in, else why it failed.
     end: ?[]const u8,
@@ -74,6 +76,10 @@ pub const Req = struct {
     js: u32 = 0,
     /// A script's `keepalive` request: it outlives the document.
     keepalive: bool = false,
+    /// A script's `mode: "no-cors"` request.
+    no_cors: bool = false,
+    /// Its answer came opaque.
+    @"opaque": bool = false,
     /// Let go by the page while the host had it (`keep`): what comes is
     /// thrown away here.
     head: bool = false,
@@ -112,6 +118,8 @@ pub const Net = struct {
     /// What the next `start` is for (the page sets it from the engine:
     /// the document a script runs in, a subresource's kind).
     next_req: wire.Req = .{},
+    /// The next `start` is a script's no-cors request.
+    next_no_cors: bool = false,
     /// Requests that ended: a count the loop compares (`ended_seen`).
     completions: u64 = 0,
     /// A local end (refused at start) waits to be delivered.
@@ -155,7 +163,8 @@ pub const Net = struct {
         const a = n.cb.alloc();
         const r = &n.reqs[i];
         const gen = r.gen +% 1;
-        r.* = .{ .used = true, .gen = gen, .kind = kind, .prio = prio, .image = image, .creds = creds, .post = post, .max = max, .t_start = usys.nowMs(), .req = n.next_req };
+        r.* = .{ .used = true, .gen = gen, .kind = kind, .prio = prio, .image = image, .creds = creds, .post = post, .max = max, .t_start = usys.nowMs(), .req = n.next_req, .no_cors = n.next_no_cors };
+        n.next_no_cors = false;
         r.url = a.dupe(u8, url) catch return n.freeing(i);
         r.body = a.dupe(u8, body) catch return n.freeing(i);
         r.origin = a.dupe(u8, origin) catch return n.freeing(i);
@@ -213,7 +222,7 @@ pub const Net = struct {
         // A script's request (not a subresource started early): the host
         // decides its same-origin or CORS, and its cookies by `creds`.
         const script_req: u64 = if (r.kind == .whole) 0 else wire.open_cors | (@as(u64, r.creds) << wire.open_creds_shift);
-        const flags: u64 = (if (r.post) @as(u64, 1) else 0) | script_req | (if (r.image) wire.open_image else 0) | (if (r.kind == .detached) wire.fetch_detached else 0) |
+        const flags: u64 = (if (r.post) @as(u64, 1) else 0) | script_req | (if (r.no_cors and r.kind != .whole) wire.open_no_cors else 0) | (if (r.image) wire.open_image else 0) | (if (r.kind == .detached) wire.fetch_detached else 0) |
             (@as(u64, r.body.len) << 8) | (@as(u64, r.origin.len) << 32) | (@as(u64, @intFromEnum(r.prio)) << 48) | (@as(u64, r.headers.len) << 52);
         switch (n.cb.call(.{ .fetch_start = .{ .off = r.req.put(0), .len = r.url.len, .flags = flags } })) {
             .started => |s| {
@@ -294,6 +303,7 @@ pub const Net = struct {
         if (info.head) {
             r.head = true;
             r.status = @intCast(@min(wire.takenStatus(t.status), 999));
+            r.@"opaque" = t.status & wire.taken_opaque != 0;
             r.redirected = info.redirected;
             // In the page's queue, then in the host's.
             r.queued_ms = (r.t_hosted -| r.t_start) + info.queued_ms;
@@ -315,7 +325,7 @@ pub const Net = struct {
             const gen = r.gen;
             const copy: ?[]u8 = if (len > 0) (a.dupe(u8, bytes) catch null) else null;
             defer if (copy) |c| a.free(c);
-            if (info.head) n.cb.deliver(r.js, .{ .head = .{ .status = r.status, .url = r.final_url, .ct = r.ct, .redirected = r.redirected, .headers = r.hdrs } });
+            if (info.head) n.cb.deliver(r.js, .{ .head = .{ .status = r.status, .url = r.final_url, .ct = r.ct, .redirected = r.redirected, .headers = r.hdrs, .@"opaque" = r.@"opaque" } });
             if (!r.used or r.gen != gen) return;
             if (copy) |c| n.cb.deliver(r.js, .{ .chunk = c });
             if (!r.used or r.gen != gen) return;
@@ -527,7 +537,9 @@ pub const Net = struct {
         var line: [400]u8 = undefined;
         var w: std.Io.Writer = .fixed(&line);
         w.print("webpage: fetch {s} {s}", .{ if (r.post) "POST" else "GET", urlNoQuery(if (r.final_url.len > 0) r.final_url else r.url) }) catch {};
-        if (r.end == .failed and !r.head) {
+        if (r.@"opaque") {
+            w.print(" \u{2192} opaque (no-cors: the host kept its answer from the page)", .{}) catch {};
+        } else if (r.end == .failed and !r.head) {
             w.print(" failed: {s}", .{@tagName(std.enums.fromInt(wire.RefuseCode, r.code) orelse .protocol)}) catch {};
         } else {
             const mime = std.mem.trim(u8, if (std.mem.indexOfScalar(u8, r.ct, ';')) |i| r.ct[0..i] else r.ct, " ");

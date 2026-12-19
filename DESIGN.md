@@ -26456,7 +26456,7 @@ way (the host lets the request go). A script's headers go with it: the
 host keeps what Fetch §2.2.2 lets a page set (no `Host`, `Cookie`,
 `Origin`, `Content-Length`, the connection's own, `Proxy-`/`Sec-`),
 nothing with a line break in it, and for a cross-origin request only
-the CORS-safelisted ones (this host sends no preflight). An
+the CORS-safelisted ones (2026-12-19: the rest after a preflight, "Whose request, and what CORS lets through"). An
 XMLHttpRequest goes through readyState 2 with the head, 3 and
 `progress` with each chunk, 4 with `load` and `loadend` (XHR §3.6.6);
 `setRequestHeader` is kept; `abort()` fires `abort`. A synchronous one
@@ -27283,6 +27283,62 @@ script asking where it runs: it is no longer logged as a fault (the
   the promise, not the one that reads the body.
 - Per-realm state needs per-request routing. "The current realm" is a
   property of the moment, not of the request.
+
+### Whose request, and what CORS lets through: no-cors and preflight (as built, 2026-12-19)
+
+The same board run had a widget's POST to its own origin judged by the
+host against the page's origin and refused for want of an
+`Access-Control-Allow-Origin`. Which document made it was the first
+question. Every path a script starts a request by was checked in a
+host test (`script: each document's requests are its own at the
+host…`): the page's `fetch`, `XMLHttpRequest`, `sendBeacon` and a
+no-cors `fetch`, and the same four from a cross-origin frame. Each is
+attributed to the realm whose function was called (the request's
+`wire.Req.doc` comes from `Page.requestDoc`, the running realm's
+document), so the frame's go as slot 1 and the page's as 0; no path
+dropped the slot. The request on the board was therefore the page's
+own — the widget's loader runs in the page too — and a browser would
+refuse it the same way *unless* it was made in `mode: "no-cors"` (or as
+a beacon, an image, a script), which the engine ignored: every script
+request was CORS. That, and the residual the last round left ("a
+cross-origin request keeps only the safelisted headers, as there is no
+preflight"), are what changed in what the host checks:
+
+- *no-cors* (Fetch §2.2.5, §3.1.4). `fetch(…, { mode: "no-cors" })` and
+  `navigator.sendBeacon` mark their request (`wire.open_no_cors`;
+  a beacon by `fetch_detached`). The host does not hold a cross-origin
+  answer to CORS; it sends only CORS-safelisted request headers, says
+  `Sec-Fetch-Mode: no-cors`, and gives the page nothing of the answer:
+  `fetch_take`'s head says `wire.taken_opaque` with no status, URL,
+  type, headers or body, and the connection is let go after the head.
+  The script's response is opaque — `type` "opaque", `status` 0, no
+  headers, a null body — and its promise resolves. A same-origin no-cors
+  answer is an ordinary one. The page's log line says `→ opaque
+  (no-cors: the host kept its answer from the page)`.
+- *Preflight* (Fetch §4.8). A cross-origin CORS request that carries a
+  header that is not CORS-safelisted (`netqueue.preflightNames`: the
+  four names, values within 128 bytes and free of the unsafe bytes, a
+  `Content-Type` of the three form types) is preceded by an `OPTIONS`
+  from the host, with `Access-Control-Request-Method` and
+  `-Headers`, the page's `Origin`, and no cookies or script headers.
+  The answer must be 2xx, pass the CORS check, and list every such
+  header in `Access-Control-Allow-Headers` (`*` only without
+  credentials) (`netqueue.preflightAllows`, host-tested); a redirect
+  fails it. An allowed answer is kept `Access-Control-Max-Age` seconds
+  (5 by default, two hours at most) in a 16-entry cache keyed by the
+  page's origin, the URL, the credentials mode, the method and the
+  header names; the request then goes with all the headers a page may
+  set. A refused preflight refuses the request (`policy`), and the
+  host's log says why. Methods are GET and POST here, both safelisted,
+  so a preflight is only ever for headers.
+
+The web drill's `app.html` checks all three against the TLS fixture on
+another port: the exposed header readable and the other not, a request
+with `X-Moss` allowed after the server's preflight and refused where the
+server answers none, and a no-cors POST resolved opaque. The capability
+picture is unchanged: the page states a mode, the host decides from its
+own record of the document whether the request is cross-origin and
+what of the answer the page may see.
 
 ## Distribution: the fabric
 

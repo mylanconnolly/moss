@@ -147,6 +147,10 @@ if ($body | map { $it.data-popped }) != ["null:/app.html:/app.html"] { (err "web
 if ($body | map { $it.data-submit }) != ["typed/post"] { (err "web-render app: the submit event: ${body}")? }
 if $app.url != "http://www.moss.test:8080/app.html" { (err "web-render app: url after history: ${app.url}")? }
 if ($body | map { $it.data-cors-ok }) != ["ok"] { (err "web-render app: a CORS-allowed answer was refused: ${body}")? }
+if ($body | map { $it.data-exposed }) != ["true/false/application/json"] { (err "web-render app: a cross-origin answer's headers: ${body}")? }
+if ($body | map { $it.data-preflight }) != ["ok"] { (err "web-render app: a preflighted request: ${body}")? }
+if ($body | map { $it.data-preflight-no }) != ["refused"] { (err "web-render app: a preflight the server did not allow: ${body}")? }
+if ($body | map { $it.data-nocors }) != ["opaque/0"] { (err "web-render app: a no-cors request: ${body}")? }
 if ($body | map { $it.data-visits }) != ["1/1/yes"] { (err "web-render app: storage: ${body}")? }
 if ($body | map { $it.data-sheets }) != ["1:.done"] { (err "web-render app: styleSheets: ${body}")? }
 # The same page again: the host kept its localStorage, the session store is new.

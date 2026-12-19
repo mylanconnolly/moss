@@ -18,7 +18,14 @@ def page [req] {
     # A search engine of the browser drill's own (a custom engine in
     # the browser's Settings): the words it was asked for, in the title.
     "/search" => { status: 200, headers: { content-type: "text/html; charset=utf-8" }, body: ("<!DOCTYPE html><title>moss fixture: search " + $req.query + "</title><h1>Results</h1><p>none</p>") }
-    "/cors.json" => { status: 200, headers: { content-type: "application/json", access-control-allow-origin: "*" }, body: "{\"cors\": \"ok\"}" }
+    # Another origin's answers for app.html (the web drill): CORS allowed,
+    # with one header exposed and one not; a preflight (an OPTIONS asking
+    # for a header that is not safelisted) allowed for X-Moss only, kept
+    # ten minutes.
+    "/cors.json" => (match $req.method {
+        "OPTIONS" => { status: 204, headers: { access-control-allow-origin: "*", access-control-allow-headers: "X-Moss", access-control-max-age: "600" }, body: "" }
+        _ => { status: 200, headers: { content-type: "application/json", access-control-allow-origin: "*", access-control-expose-headers: "x-moss-exposed", x-moss-exposed: "1", x-moss-hidden: "1" }, body: "{\"cors\": \"ok\"}" }
+      })
     _ => (match ($pages | find (fn [p] { $p.path == $req.path })) {
         nothing => { status: 404, body: "no such page" }
         $hit => { status: 200, body: { file: $hit.file } }
