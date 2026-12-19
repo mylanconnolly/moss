@@ -695,6 +695,38 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
         host.destroy(e);
     }
 
+    // 10. Requests that do not block the page (2026-12-18): the slow
+    // server answers every resource 200 ms late, a process a connection
+    // (tools/delay-responder.zig). A loader inserting ten bundles, each
+    // fetching three answers, is forty requests: one after another,
+    // eight seconds; side by side (six at a time to one server, as
+    // HTTP/1.1 browsers allow), about one and a half. The pictures page
+    // is eleven: 2.2 s one after another. The bounds are generous (a
+    // loaded host), and still well under the serial times.
+    {
+        const e = host.spawn(stage.handle, 800, 480) orelse fail("spawn refused for the slow pages", 200);
+        const t_pics = usys.nowMs();
+        loadPage(e, "http://10.0.2.100:9003/pics.html");
+        const pics_ms = usys.nowMs() - t_pics;
+        webhost.logf(glog, "webpagecli: slow: the pictures page (11 resources, 200 ms each) loaded in {d} ms", .{pics_ms});
+        demand(pics_ms < 1600, "the slow pictures page loaded one resource after another", 201);
+        const t1 = usys.nowMs();
+        loadPage(e, "http://10.0.2.100:9003/loader.html");
+        var n: usize = 0;
+        while (n < 20000 and !std.mem.startsWith(u8, host.page(e).titleText(), "moss fixture: loader done")) : (n += 1) {
+            switch (host.step()) {
+                .dead => fail("the loader page died", 202),
+                .failed, .idle => fail("the host stopped", 203),
+                else => {},
+            }
+        }
+        const loader_ms = usys.nowMs() - t1;
+        webhost.logf(glog, "webpagecli: slow: the loader page (10 bundles of 3 fetches, 200 ms each) done in {d} ms: \"{s}\"", .{ loader_ms, host.page(e).titleText() });
+        demand(std.mem.startsWith(u8, host.page(e).titleText(), "moss fixture: loader done"), "the loader never finished", 204);
+        demand(loader_ms < 5000, "the loader's bundles and fetches went one after another", 205);
+        host.destroy(e);
+    }
+
     _ = usys.log(glog, "webpagecli: page domains ok");
     host.deinit();
     usys.exit(0);

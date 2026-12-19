@@ -1007,9 +1007,11 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         }),
         // The web drill: the fixture servers and the script are all guests
         // on loopback, so a plain slirp NIC (for the device) and entropy for
-        // the TLS handshakes.
+        // the TLS handshakes; and the slow server, 200 ms an answer, one
+        // process a connection (tools/delay-responder.zig), at
+        // 10.0.2.100:9003.
         .web => try args.appendSlice(gpa, &.{
-            "-netdev", "user,id=n0",
+            "-netdev", "user,id=n0,guestfwd=tcp:10.0.2.100:9003-cmd:zig-out/bin/delay-responder",
             "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
             "-device", "virtio-rng-pci,disable-legacy=on,iommu_platform=on",
         }),

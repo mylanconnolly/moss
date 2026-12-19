@@ -953,6 +953,18 @@ pub fn build(b: *std.Build) void {
     });
     dot_responder.root_module.addImport("mosslib", host_lib_mod);
     b.installArtifact(dot_responder);
+    // The web drills' slow server (`tools/delay-responder.zig`): QEMU
+    // spawns it per connection, so requests side by side are answered
+    // side by side, each 200 ms late.
+    const delay_responder = b.addExecutable(.{
+        .name = "delay-responder",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/delay-responder.zig"),
+            .target = host_target,
+            .optimize = .Debug,
+        }),
+    });
+    b.installArtifact(delay_responder);
 
     // cldrgen: distill third_party/cldr projections into assets/locale/cldr.db.
     // Run offline (`zig build cldrgen`) to regenerate the vendored blob after a
@@ -2225,6 +2237,7 @@ pub fn build(b: *std.Build) void {
     // The dot row's QEMU starts zig-out/bin/dot-responder: installed by
     // the gate itself, so a fresh checkout's first `check` has it.
     run_check.step.dependOn(&b.addInstallArtifact(dot_responder, .{}).step);
+    run_check.step.dependOn(&b.addInstallArtifact(delay_responder, .{}).step);
     if (soak > 1) run_check.addArgs(&.{ "--repeat", b.fmt("{d}", .{soak}) });
     if (jobs > 0) run_check.addArgs(&.{ "--jobs", b.fmt("{d}", .{jobs}) });
     if (copies > 1) run_check.addArgs(&.{ "--copies", b.fmt("{d}", .{copies}) });
