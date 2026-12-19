@@ -177,10 +177,12 @@ pub fn keywordOf(text: []const u8) Keyword {
     if (text.len < 2 or text.len > 11 or text[0] < 'a' or text[0] > 'z') return .none;
     switch (text.len) {
         inline 2...11 => |n| {
+            // The text as one integer of its length, against each word's.
+            const W = std.meta.Int(.unsigned, n * 8);
             const words = comptime wordsOfLen(n);
-            const t: *const [n]u8 = text[0..n];
+            const v = std.mem.readInt(W, text[0..n], .little);
             inline for (words) |w| {
-                if (std.mem.eql(u8, t, w)) return @field(Keyword, w);
+                if (v == comptime std.mem.readInt(W, w[0..n], .little)) return @field(Keyword, w);
             }
             return .none;
         },

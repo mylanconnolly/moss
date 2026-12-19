@@ -216,16 +216,24 @@ pub const Parser = struct {
     }
 
     fn node(p: *Parser, pos: u32, data: Node.Data) Error!*Node {
-        const n = try p.a.create(Node);
+        const n = try p.make(Node);
         n.* = .{ .pos = pos, .data = data };
         return n;
     }
 
     /// One of the larger forms, in the arena beside its node.
     fn box(p: *Parser, v: anytype) Error!*@TypeOf(v) {
-        const b = try p.a.create(@TypeOf(v));
+        const b = try p.make(@TypeOf(v));
         b.* = v;
         return b;
+    }
+
+    /// Room for a `T` the caller writes whole at once: `rawAlloc`, since
+    /// `create` first fills it with 0xAA in a safe build — a call to
+    /// memset per node, minified code a node every three or four bytes.
+    fn make(p: *Parser, comptime T: type) Error!*T {
+        const bytes = p.a.rawAlloc(@sizeOf(T), .of(T), @returnAddress()) orelse return error.OutOfMemory;
+        return @ptrCast(@alignCast(bytes));
     }
 
     // ------------------------------------------------------- tokens
@@ -2015,8 +2023,12 @@ pub const Parser = struct {
     /// link's head is kept in `tails` and the nodes are built from the
     /// innermost out, so a chain a thousand links long costs no stack.
     fn parseAssignmentInner(p: *Parser, allow_in: bool) Error!*Node {
-        var tails: std.ArrayList(Tail) = .empty;
-        defer tails.deinit(p.a);
+        // Most expressions have no tail or a few: the list starts on the
+        // stack (an arena list per expression was a memset each at its
+        // free in a safe build).
+        var first: [4]Tail = undefined;
+        var tails: std.ArrayList(Tail) = .initBuffer(&first);
+        defer if (tails.items.ptr != &first) p.a.free(tails.allocatedSlice());
         var x = try p.assignmentLink(allow_in, &tails);
         while (x == null) x = try p.assignmentLink(allow_in, &tails);
         var n = x.?;
@@ -2034,6 +2046,18 @@ pub const Parser = struct {
             }
         }
         return n;
+    }
+
+    /// A tail onto the list `parseAssignmentInner` started on its stack:
+    /// past that buffer, into the arena (never `append`, which would ask
+    /// the arena to grow or free the stack buffer).
+    fn pushTail(p: *Parser, tails: *std.ArrayList(Tail), t: Tail) Error!void {
+        if (tails.items.len == tails.capacity) {
+            const bigger = try p.a.alloc(Tail, tails.capacity * 2);
+            @memcpy(bigger[0..tails.items.len], tails.items);
+            tails.* = .{ .items = bigger[0..tails.items.len], .capacity = bigger.len };
+        }
+        tails.appendAssumeCapacity(t);
     }
 
     /// One link of an assignment expression: the whole of what is left
@@ -2085,7 +2109,7 @@ pub const Parser = struct {
             // ConditionalExpression: the alternate is the next link.
             const then = try p.parseAssignment(true);
             try p.expect(.colon, "expected ':'");
-            try tails.append(p.a, .{ .pos = pos, .kind = .conditional, .a = left, .b = then });
+            try p.pushTail(tails, .{ .pos = pos, .kind = .conditional, .a = left, .b = then });
             return null;
         }
         if (isAssignOp(p.tok.kind)) |op| {
@@ -2095,7 +2119,7 @@ pub const Parser = struct {
                 break :blk left;
             };
             try p.advance();
-            try tails.append(p.a, .{ .pos = pos, .kind = .assign, .a = target, .op = op, .cover_before = cover_before });
+            try p.pushTail(tails, .{ .pos = pos, .kind = .assign, .a = target, .op = op, .cover_before = cover_before });
             return null;
         }
         return left;
