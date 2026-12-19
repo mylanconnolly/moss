@@ -114,7 +114,11 @@ pub const Loop = struct {
         // A frame, when due — or now, when nothing else would run first.
         if ((w.render_owed or w.frames) and l.frameDue(now)) return .render;
         if (w.render_owed and !w.busy()) return .render;
-        if (w.overdraw and !w.render_owed) return .overdraw;
+        // The tile's sides before any task: a frame owed but not due yet
+        // must not starve them (on a live site a timer or a picture damages
+        // a frame every turn, and the sides were never filled: the board,
+        // 2026-12-18, "0 fills").
+        if (w.overdraw) return .overdraw;
         if (w.fonts) return .fonts;
         if (w.pictures_in_view) return .pictures;
         if (w.load_tasks) return .load_task;
@@ -271,6 +275,8 @@ test "eventloop: a frame waits for its due time while tasks run, not when they a
     // The tile is painted before a task starts, after the frame.
     try std.testing.expectEqual(Action.overdraw, l.next(.{ .overdraw = true, .load_tasks = true }, 101));
     try std.testing.expectEqual(Action.render, l.next(.{ .overdraw = true, .render_owed = true, .load_tasks = true }, 300));
+    // A frame owed but not due does not keep the sides from being filled.
+    try std.testing.expectEqual(Action.overdraw, l.next(.{ .overdraw = true, .render_owed = true, .tasks_due = true }, 110));
     // Before the queue is looked at, nothing runs.
     l.polled = false;
     try std.testing.expectEqual(Action.poll, l.next(.{ .tasks_due = true }, 101));

@@ -1984,7 +1984,7 @@ pub const Host = struct {
                 const n = @min(@min(a, d.len) / wire.layer_bytes, nx.layers.len);
                 for (0..n) |i| {
                     const wl = wire.unpackLayer(d[i * wire.layer_bytes ..][0..wire.layer_bytes]);
-                    nx.layers[i] = .{ .x = wl.x, .y = wl.y, .w = wl.w, .h = wl.h, .lo = wl.lo, .hi = wl.hi, .still = wl.still };
+                    nx.layers[i] = .{ .x = wl.x, .y = wl.y, .w = wl.w, .h = wl.h, .lo = wl.lo, .hi = wl.hi, .kind = if (wl.in_place) .in_place else .alpha, .under_h = wl.under_h };
                 }
                 nx.n = n;
                 if (b >> 63 != 0) applyLayers(p, nx) else p.layers_next = nx;
@@ -2009,7 +2009,11 @@ pub const Host = struct {
         @memcpy(p.layers[0..nx.n], nx.layers[0..nx.n]);
         // Where their strips lie is the page's packing (`scroll.pack`),
         // worked out again where they are composed.
-        if (nx.state == .valid and p.lay_va == 0) p.layer_state = .smear;
+        // Layers with pieces in an atlas the window does not have are not
+        // the page's (opaque ones in place need none).
+        if (nx.state == .valid and p.lay_va == 0) for (p.layers[0..p.n_layers]) |ly| if (ly.pieces() > 0) {
+            p.layer_state = .smear;
+        };
     }
 
     /// The page's tile, and with it what of the window's scrolls it took:

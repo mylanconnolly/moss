@@ -152,6 +152,10 @@ pub const AsyncStats = struct {
     /// content over the whole view).
     composed: u64 = 0,
     held: u64 = 0,
+    /// Frames shown ahead of the page, and those of them with any row of
+    /// ground (past the tile's sides).
+    moved_frames: u64 = 0,
+    ground_frames: u64 = 0,
 };
 
 /// A page that has left the user's input waiting this long is shown as
@@ -775,6 +779,14 @@ pub fn blit(s: *Slot, ctx: *anyopaque, row: *const fn (ctx: *anyopaque, index: u
     // what the tile holds are the page's ground.
     const t_move = usys.cycles();
     var d: i64 = if (p.over > 0) @as(i64, @intFromFloat(@round(shownY(s, p)))) - @as(i64, @intCast(p.tile.y)) else 0;
+    // Pinned content: composed and held still when the page painted its
+    // layers for this frame; the frame where it is while they are owed or
+    // when pinned content covers the view; moved with everything when
+    // the page could not hold it apart.
+    if (d != 0 and (p.layer_state == .stale or p.layer_state == .still)) {
+        s.as.held += 1;
+        d = 0;
+    }
     if (d != 0) {
         // Where the tile holds none of what the window wants, the page's
         // latest frame is shown as it is, never the ground over the
@@ -783,16 +795,13 @@ pub fn blit(s: *Slot, ctx: *anyopaque, row: *const fn (ctx: *anyopaque, index: u
         const hi: i64 = @as(i64, s.h) + @as(i64, p.tile.below);
         const good = @max(0, @min(hi, @as(i64, s.h) + d) - @max(lo, d));
         const ground_rows: u64 = @intCast(@as(i64, s.h) - good);
+        s.as.moved_frames += 1;
+        if (ground_rows > 0) s.as.ground_frames += 1;
+        // Rows of ground shown (with layers composed or not); none when the
+        // page's frame is shown as it is.
+        if (good > 0) s.as.ground_px += ground_rows * s.w;
         if (ground_rows > 0) sayGround(s, p, d, ground_rows);
         if (good == 0) d = 0;
-    }
-    // Pinned content: composed and held still when the page painted its
-    // layers for this frame; the frame where it is while they are owed or
-    // when pinned content covers the view; moved with everything when
-    // the page could not hold it apart.
-    if (d != 0 and (p.layer_state == .stale or p.layer_state == .still)) {
-        s.as.held += 1;
-        d = 0;
     }
     if (d == 0) {
         for (0..s.h) |index| row(ctx, index, px[index * s.w .. index * s.w + s.w]);
@@ -805,7 +814,6 @@ pub fn blit(s: *Slot, ctx: *anyopaque, row: *const fn (ctx: *anyopaque, index: u
         const lo: i64 = -@as(i64, p.tile.above);
         const hi: i64 = hh + @as(i64, p.tile.below);
         const ground = groundRow(p.tile.ground, s.w);
-        var ground_rows: u64 = 0;
         for (0..s.h) |index| {
             const r = @as(i64, @intCast(index)) + d;
             if (r >= lo and r < hi) {
@@ -813,10 +821,8 @@ pub fn blit(s: *Slot, ctx: *anyopaque, row: *const fn (ctx: *anyopaque, index: u
                 row(ctx, index, tile[at .. at + s.w]);
             } else {
                 row(ctx, index, ground);
-                ground_rows += 1;
             }
         }
-        s.as.ground_px += ground_rows * s.w;
     }
     if (s.moved) {
         const us = (usys.cycles() -| t_move) / @max(usys.cycleHz() / 1_000_000, 1);
@@ -979,6 +985,9 @@ pub fn animating() bool {
 /// The widest view the window composes with pinned layers (the widest
 /// display); the row and the strips' places are on the stack.
 const max_compose_w = 1920;
+/// What a layer set that needs no atlas (opaque boxes held in place)
+/// composes from: nothing is read of it.
+var no_atlas: [1]u32 = .{0};
 
 /// The moved frame composed (`web.scroll.Compose`): the tile, what is
 /// under the pinned boxes where the frame's rows hold them, the layers
@@ -1000,7 +1009,7 @@ fn composeLayers(s: *Slot, p: *const webhost.Page, d: i64, ctx: *anyopaque, row:
         .s0 = @floatFromInt(p.tile.y),
         .S = @floatFromInt(@as(i64, @intCast(p.tile.y)) + d),
         .layers = ls,
-        .atlas = @ptrFromInt(p.atlasVa()),
+        .atlas = if (p.atlasVa() != 0) @ptrFromInt(p.atlasVa()) else &no_atlas,
         .aw = s.w,
         .origins = origins[0..n],
     };
@@ -1131,7 +1140,7 @@ fn sayAsync(s: *Slot) void {
     p.catch_worst = 0;
     host.lock.release();
     webhost.logf(log_h, "page {s}: the window scrolled {d} px in {d} steps without the page: the tile moved in {d} us a step (worst {d}); the page caught up {d} ms later (worst {d}, {d} steps)", .{ s.idText(), a.px, a.steps, if (a.moves > 0) a.move_us / a.moves else 0, a.worst_move_us, if (c[0] > 0) c[1] / c[0] else 0, c[2], c[0] });
-    webhost.logf(log_h, "page {s}: that scroll's window frames: {d} composed with pinned layers held, {d} held where the page had them; {d} px shown as ground; {d} asked of a wheel listener ({d} not answered); {d} over a scroller, left to the page", .{ s.idText(), a.composed, a.held, a.ground_px, a.asked, a.timed_out, a.to_page });
+    webhost.logf(log_h, "page {s}: that scroll's window frames: {d} composed with pinned layers held, {d} held where the page had them; {d} of {d} moved frames showed ground, {d} px; {d} asked of a wheel listener ({d} not answered); {d} over a scroller, left to the page", .{ s.idText(), a.composed, a.held, a.ground_frames, a.moved_frames, a.ground_px, a.asked, a.timed_out, a.to_page });
 }
 
 /// A page's own state for the app: the state the broker last reported.

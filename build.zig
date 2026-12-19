@@ -1094,6 +1094,7 @@ pub fn build(b: *std.Build) void {
         "web/visits.html",                   "web/long.html",
         "web/busy.html",                     "web/wheel.html",
         "web/hop.html",                      "web/glass.html",
+        "web/pinned.html",
         "web/entry.html",                    "web/landed.html",
         "web/keys.html",
         "web/components.html",               "web/components.js",
@@ -2013,7 +2014,26 @@ pub fn build(b: *std.Build) void {
             // (WEBSHOT_NOINC=1 for the numbers before).
             if (std.mem.indexOfScalar(u8, arg, '=')) |eq| prun.setEnvironmentVariable(arg[0..eq], arg[eq + 1 ..]);
         };
-        b.step("perf", "Time style and layout on the standing heavy page (tools/testdata/web/perf/heavy.html)").dependOn(&prun.step);
+        // And the pinned fixture (tools/testdata/web/perf/pinned.html): a
+        // translucent fixed header, two view-tall sticky columns, a feed
+        // of cards with pictures; translucent columns, then opaque ones.
+        // The page's scroll steps with the paint's profile, and the
+        // window's moves ahead of a busy page.
+        const pstep = b.step("perf", "Time style and layout on the standing heavy page (tools/testdata/web/perf/heavy.html), and scrolling on the pinned fixture");
+        pstep.dependOn(&prun.step);
+        for ([_][]const u8{ "", "opaque" }) |open_class| {
+            const r = b.addRunArtifact(wexe);
+            r.setEnvironmentVariable("WEBSHOT_SCRIPTS", "1");
+            r.setEnvironmentVariable("WEBSHOT_SCROLLBENCH", "1");
+            r.setEnvironmentVariable("WEBSHOT_VH", "902");
+            r.setEnvironmentVariable("WEBSHOT_ALLOW_HOSTS", "none.invalid");
+            if (open_class.len > 0) r.setEnvironmentVariable("WEBSHOT_OPEN", open_class);
+            r.addArg(b.fmt("file://{s}", .{b.pathFromRoot("tools/testdata/web/perf/pinned.html")}));
+            r.addArg(b.pathJoin(&.{ b.install_prefix, if (open_class.len > 0) "perf-pinned-opaque.ppm" else "perf-pinned.ppm" }));
+            r.addArgs(&.{ "1920", "902" });
+            r.step.dependOn(&prun.step);
+            pstep.dependOn(&r.step);
+        }
     }
 
     // test262: the JavaScript engine against the conformance suite at its

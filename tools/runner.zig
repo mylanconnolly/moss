@@ -2191,6 +2191,87 @@ fn countNearIn(a: Ppm, b: Ppm, rect: [4]u32, tol: u8) usize {
     return n;
 }
 
+/// The pinned page (boot/web/pinned.html: a translucent fixed header, two
+/// view-tall sticky columns with solid grounds, a feed of cards with
+/// pictures). Busy (`?busy`, a 3 s loop): a notch ahead of it, both
+/// columns are still where they were, the feed moved under the header, no
+/// row of ground (the notch is within the tile's sides), and the page's
+/// own frame when it catches up is what the window composed. Under a live
+/// site's load (`?load`: timer tasks and pictures arriving): a fling of
+/// thirty notches, and how many of the window's moved frames showed
+/// ground, said.
+fn browserPinned(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, field: [2]u32) !bool {
+    // Busy.
+    if (!clickScanout(q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the pinned page");
+    sleepMs(200);
+    if (!q.chord("meta_l", "a")) return false;
+    const done = countOccurrences(readLog(log_path), "page t2: load done") + 1;
+    const loops = countOccurrences(readLog(log_path), "page t2: title \"moss fixture: busy looping\"");
+    const dones = countOccurrences(readLog(log_path), "page t2: title \"moss fixture: busy done\"");
+    const lines = countOccurrences(readLog(log_path), "page t2: that scroll's window frames: ");
+    if (!q.typeText("http://www.moss.test:8080/pinned.html?busy") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "page t2: load done", done, "the pinned page never finished loading", spec, polls)) return false;
+    const r = pageRect(readLog(log_path), "t2") orelse return sfail(spec, log_path, "parse the pinned page's rect");
+    if (!moveScanout(q, r[0] + r[2] / 2, r[1] + r[3] / 2)) return false;
+    if (!try waitLogN(log_path, "page t2: title \"moss fixture: busy looping\"", loops + 1, "the pinned page's loop never started", spec, polls)) return false;
+    _ = q.screendump(check_dir ++ "/browser-pinned-0.ppm");
+    const s0 = readPpm(check_dir ++ "/browser-pinned-0.ppm") orelse return sfail(spec, log_path, "read the pinned screendump");
+    if (!q.sendButton("wheel-down", true) or !q.sendButton("wheel-down", false)) return false;
+    sleepMs(400);
+    _ = q.screendump(check_dir ++ "/browser-pinned-1.ppm");
+    const s1 = readPpm(check_dir ++ "/browser-pinned-1.ppm") orelse return sfail(spec, log_path, "read the pinned screendump");
+    if (countOccurrences(readLog(log_path), "page t2: title \"moss fixture: busy done\"") != dones) return sfail(spec, log_path, "the pinned page's loop was over before the window was photographed");
+    // The columns (their inner parts, below the header) did not move.
+    const left: [4]u32 = .{ r[0] + 4, r[1] + 100, 190, r[3] -| 110 };
+    const right: [4]u32 = .{ r[0] + r[2] - 194, r[1] + 100, 190, r[3] -| 110 };
+    const mid: [4]u32 = .{ r[0] + r[2] / 2 - 20, r[1] + 100, 40, r[3] -| 110 };
+    const lmoved = countNearIn(s0, s1, left, 4);
+    const rmoved = countNearIn(s0, s1, right, 4);
+    const fmoved = countDiffIn(s0, s1, mid);
+    std.debug.print("{s}: pinned: a notch ahead of the busy page: left column {d}, right column {d} of {d} px changed; the feed {d} of {d}\n", .{ spec.name, lmoved, rmoved, @as(usize, 190) * left[3], fmoved, @as(usize, 40) * mid[3] });
+    if (lmoved * 100 > @as(usize, 190) * left[3] or rmoved * 100 > @as(usize, 190) * right[3]) return sfail(spec, log_path, "a sticky column moved with the page while it was busy");
+    if (fmoved * 10 < @as(usize, 40) * mid[3]) return sfail(spec, log_path, "the feed did not move under the header while the page was busy");
+    if (!try waitLogN(log_path, "page t2: title \"moss fixture: busy done\"", dones + 1, "the pinned page's loop never ended", spec, polls)) return false;
+    if (!try waitLogN(log_path, "page t2: that scroll's window frames: ", lines + 1, "the window never said how it composed the pinned page", spec, polls)) return false;
+    {
+        const lg = readLog(log_path);
+        const at = std.mem.lastIndexOf(u8, lg, "page t2: that scroll's window frames: ").?;
+        const line = lg[at .. std.mem.indexOfScalarPos(u8, lg, at, '\n') orelse lg.len];
+        std.debug.print("{s}: pinned: {s}\n", .{ spec.name, line });
+        if ((numberBefore(line, " composed with pinned layers") orelse 0) == 0) return sfail(spec, log_path, "the window composed no frame of the pinned page with its layers held");
+        if ((numberBefore(line, " of ") orelse 1) != 0) return sfail(spec, log_path, "a notch within the tile's sides showed ground");
+    }
+    sleepMs(500);
+    _ = q.screendump(check_dir ++ "/browser-pinned-2.ppm");
+    const s2 = readPpm(check_dir ++ "/browser-pinned-2.ppm") orelse return sfail(spec, log_path, "read the pinned screendump");
+    const off = countNearIn(s1, s2, r, 4);
+    std.debug.print("{s}: pinned: the page's own frame after differs from what the window composed in {d} of {d} px\n", .{ spec.name, off, @as(usize, r[2]) * r[3] });
+    if (off * 100 > @as(usize, r[2]) * r[3]) return sfail(spec, log_path, "the pinned page's own frame is not what the window composed");
+
+    // A fling under a live site's load.
+    if (!clickScanout(q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the loaded pinned page");
+    sleepMs(200);
+    if (!q.chord("meta_l", "a")) return false;
+    const ldone = countOccurrences(readLog(log_path), "page t2: load done") + 1;
+    const lines2 = countOccurrences(readLog(log_path), "page t2: that scroll's window frames: ");
+    if (!q.typeText("http://www.moss.test:8080/pinned.html?load") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "page t2: load done", ldone, "the loaded pinned page never finished loading", spec, polls)) return false;
+    if (!moveScanout(q, r[0] + r[2] / 2, r[1] + r[3] / 2)) return false;
+    sleepMs(800);
+    for (0..30) |_| {
+        if (!q.sendButton("wheel-down", true) or !q.sendButton("wheel-down", false)) return false;
+        sleepMs(50);
+    }
+    if (!try waitLogN(log_path, "page t2: that scroll's window frames: ", lines2 + 1, "the window never said how the fling went", spec, polls)) return false;
+    {
+        const lg = readLog(log_path);
+        const at = std.mem.lastIndexOf(u8, lg, "page t2: that scroll's window frames: ").?;
+        const line = lg[at .. std.mem.indexOfScalarPos(u8, lg, at, '\n') orelse lg.len];
+        std.debug.print("{s}: pinned fling under load: {s}\n", .{ spec.name, line });
+    }
+    return true;
+}
+
 fn browserBusy(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, field: [2]u32) !bool {
     if (!try busyScroll(spec, log_path, polls, q, field, "busy", 1, true)) return false;
     if (!try busyScroll(spec, log_path, polls, q, field, "glass", 1, false)) return false;
@@ -2704,6 +2785,7 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     }
     if (!try browserScroll(spec, log_path, polls, &q, field)) return false;
     if (!try browserBusy(spec, log_path, polls, &q, field)) return false;
+    if (!try browserPinned(spec, log_path, polls, &q, field)) return false;
     // A page's localStorage reaches the disk, in the Browser's own
     // folder (its view is state/browser, nothing else of the home):
     // visits.html counts its visits there. Until 2026-12-13 the host was

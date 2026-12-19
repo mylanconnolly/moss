@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<!--
+  The browser drill's pinned page (written for moss): the perf fixture's
+  shape — a translucent fixed header, two view-tall sticky columns with
+  solid grounds, a feed of cards with pictures — with `?busy` (a 3 s loop
+  after the load) or `?load` (a heavy live site's load: a timer task of
+  200 ms every 250 ms, and a card with a picture arriving every 300 ms:
+  notches fold into steps longer than the tile's sides).
+-->
+<html><head><meta charset="utf-8"><title>moss fixture: pinned</title>
+<style>
+  body { margin: 0; background: #f6f7f8; font: 14px/1.4 sans-serif; color: #1a1a1b; }
+  header { position: fixed; top: 0; left: 0; right: 0; height: 56px; z-index: 10;
+    background: rgba(255, 255, 255, 0.82); border-bottom: 1px solid rgba(0, 0, 0, 0.1); display: flex; align-items: center; padding: 0 16px; }
+  header .logo { width: 32px; height: 32px; border-radius: 16px; background: #ff4500; margin-right: 12px; }
+  header input { flex: 1; max-width: 560px; height: 36px; border-radius: 18px; border: 1px solid #ccc; background: #f0f2f4; }
+  .page { display: flex; padding-top: 56px; }
+  .left { width: 272px; flex: none; }
+  .right { width: 316px; flex: none; }
+  .left .stick, .right .stick { position: sticky; top: 56px; height: calc(100vh - 56px); overflow: hidden;
+    background: rgba(255, 255, 255, 0.7); border-right: 1px solid #e5e5e5; }
+  .opaque .left .stick, .opaque .right .stick { background: #e8f0fe; }
+  .stick a { display: block; padding: 8px 16px; color: #1c1c1c; text-decoration: none; border-radius: 8px; margin: 2px 8px; }
+  .stick a:nth-child(3n) { background: #eef1f3; }
+  .feed { flex: 1; min-width: 0; padding: 12px 24px; }
+  .card { background: #fff; border-radius: 12px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12); margin: 0 0 16px; padding: 12px 16px; }
+  .card .meta { display: flex; align-items: center; gap: 8px; color: #576f76; font-size: 12px; }
+  .card .avatar { width: 24px; height: 24px; border-radius: 12px; background: linear-gradient(135deg, #0079d3, #24a0ed); }
+  .card h3 { font-size: 18px; margin: 8px 0; }
+  .card img { display: block; width: 100%; height: 280px; object-fit: cover; border-radius: 8px; }
+  .card .bar { display: flex; gap: 12px; margin-top: 8px; }
+  .card .bar span { padding: 4px 10px; border-radius: 14px; background: #eef1f3; font-size: 12px; }
+</style></head>
+<body>
+<header><div class="logo"></div><input placeholder="Search"></header>
+<div class="page" id="page">
+  <div class="left"><div class="stick" id="left"></div></div>
+  <div class="feed" id="feed"></div>
+  <div class="right"><div class="stick" id="right"></div></div>
+</div>
+<script data-img="img/">
+  // A picture base: the perf fixture's own path, or the browser's fixture
+  // server's when it is served from there.
+  var base = (document.currentScript && document.currentScript.getAttribute('data-img')) || '../../../../boot/web/img/';
+  document.body.className = 'opaque';
+  var pics = ['grad.jpg', 'prog.jpg', 'solid.png'];
+  function links(id, n) {
+    var el = document.getElementById(id);
+    for (var i = 0; i < n; i++) {
+      var a = document.createElement('a');
+      a.href = '#' + id + i;
+      a.textContent = (id === 'left' ? 'Community ' : 'Trending topic ') + i;
+      el.appendChild(a);
+    }
+  }
+  links('left', 40);
+  links('right', 30);
+  var feed = document.getElementById('feed');
+  for (var c = 0; c < 160; c++) {
+    var card = document.createElement('div');
+    card.className = 'card';
+    card.id = 'card-' + c;
+    var meta = document.createElement('div');
+    meta.className = 'meta';
+    var av = document.createElement('div');
+    av.className = 'avatar';
+    meta.appendChild(av);
+    for (var m = 0; m < 3; m++) {
+      var s = document.createElement('span');
+      s.textContent = ['r/topic' + (c % 17), 'Posted by u/someone' + c, (c % 23) + 'h ago'][m];
+      meta.appendChild(s);
+    }
+    card.appendChild(meta);
+    var h = document.createElement('h3');
+    h.textContent = 'A card in the feed, number ' + c + ', with a title long enough to wrap on a narrow view';
+    card.appendChild(h);
+    if (c % 2 === 0) {
+      var img = document.createElement('img');
+      img.src = base + pics[c % pics.length];
+      img.alt = '';
+      card.appendChild(img);
+    } else {
+      var p = document.createElement('p');
+      p.textContent = 'Some text of the card, a paragraph or two of it, as a post that is words rather than a picture has. '.repeat(3);
+      card.appendChild(p);
+    }
+    var bar = document.createElement('div');
+    bar.className = 'bar';
+    for (var b = 0; b < 4; b++) {
+      var sp = document.createElement('span');
+      sp.textContent = ['Vote', (c * 7) % 500 + ' comments', 'Share', 'Save'][b];
+      bar.appendChild(sp);
+    }
+    card.appendChild(bar);
+    feed.appendChild(card);
+  }
+  addEventListener('load', function () {
+    if (location.search.indexOf('busy') >= 0) setTimeout(function () {
+      document.title = 'moss fixture: busy looping';
+      var t = performance.now();
+      while (performance.now() - t < 3000) {}
+      document.title = 'moss fixture: busy done';
+    }, 400);
+    if (location.search.indexOf('load') >= 0) {
+      document.title = 'moss fixture: pinned loading';
+      var n = 0;
+      setInterval(function () { var t = performance.now(); while (performance.now() - t < 200) {} }, 250);
+      setInterval(function () {
+        var card = document.createElement('div');
+        card.className = 'card';
+        var img = document.createElement('img');
+        img.src = base + pics[n++ % pics.length];
+        card.appendChild(img);
+        feed.appendChild(card);
+      }, 300);
+    }
+  });
+</script>
+</body></html>

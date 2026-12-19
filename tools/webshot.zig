@@ -772,6 +772,14 @@ pub fn main(init: std.process.Init) !u8 {
         const total = sh.hits + sh.misses;
         std.debug.print("webshot: shaped runs: {d} from the cache, {d} shaped ({d}% hits), cache cleared {d}x, holding {d} runs\n", .{ sh.hits, sh.misses, if (total == 0) 0 else sh.hits * 100 / total, sh.clears - 1, sh.n_entries });
     }
+    // WEBSHOT_SCROLLBENCH=1: the page's scroll steps (with the paint's
+    // profile) and the window's moves ahead of a busy page, on the final
+    // layout with its pictures (`zig build perf`'s pinned fixture).
+    if (std.c.getenv("WEBSHOT_SCROLLBENCH") != null) {
+        scrollBenchN(l, &faces, vw, vh, 100, 20) catch |e| std.debug.print("webshot: perf: scroll bench: {s}\n", .{@errorName(e)});
+        scrollBenchN(l, &faces, vw, vh, 300, 10) catch {};
+        scrollBusyBench(l, vw, vh) catch |e| std.debug.print("webshot: perf: busy bench: {s}\n", .{@errorName(e)});
+    }
     // WEBSHOT_SCROLL=N: paint the viewport again scrolled to N, timed.
     if (std.c.getenv("WEBSHOT_SCROLL")) |sc| {
         const at = std.fmt.parseFloat(f64, std.mem.span(sc)) catch 0;
@@ -1166,6 +1174,23 @@ fn describeFallbacks(c: *const ScriptCtx) []const u8 {
     return w.buffered();
 }
 
+/// A paint profile in one line: each kind's time a step (`div` steps,
+/// `per_us` ticks a microsecond), its calls, the pictures' resampled
+/// pixels.
+fn describeProfile(pr: *const web.paint.Profile, div: usize, per_us: u64) []const u8 {
+    const S = struct {
+        var buf: [320]u8 = undefined;
+    };
+    var w: std.Io.Writer = .fixed(&S.buf);
+    const d: u64 = @max(1, div);
+    for (std.enums.values(web.paint.Profile.Cat)) |cat| {
+        const k = @intFromEnum(cat);
+        w.print("{s} {d} ({d}), ", .{ @tagName(cat), pr.ticks[k] / per_us / d, pr.calls[k] / d }) catch break;
+    }
+    w.print("pictures resampled {d} px", .{pr.scaled_px / d}) catch {};
+    return w.buffered();
+}
+
 fn clockNs() u64 {
     return @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
 }
@@ -1187,11 +1212,12 @@ fn scrollBenchN(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, v
     var moved: usize = 0;
     var differ: usize = 0;
     var i: usize = 0;
+    var sprof: web.paint.Profile = .{ .clock = clockNs };
     while (i < n and y < max_y) : (i += 1) {
         const ny = @min(max_y, y + step);
         const dst = shown ^ 1;
         const t = Clock.awake.now(io);
-        const r = try web.scroll.scrollTo(l, &pins, .{ .dst = bufs[dst].ptr, .src = bufs[shown].ptr, .w = vw, .h = vh }, y, ny, .{});
+        const r = try web.scroll.scrollTo(l, &pins, .{ .dst = bufs[dst].ptr, .src = bufs[shown].ptr, .w = vw, .h = vh }, y, ny, .{ .profile = &sprof });
         const us: i64 = @intCast(@divTrunc(t.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us));
         total_us += us;
         painted += r.pixels;
@@ -1208,6 +1234,7 @@ fn scrollBenchN(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, v
     }
     if (i == 0) return;
     std.debug.print("webshot: perf: a {d}-step scroll of {d} px steps: {d} us a step, {d} px painted and {d} moved a step of {d}; {d} steps differ from a whole paint\n", .{ i, step, @divTrunc(total_us, @as(i64, @intCast(i))), painted / i, moved / i, vw * vh, differ });
+    std.debug.print("webshot: perf: its paint a step, us: {s}\n", .{describeProfile(&sprof, i, 1000)});
 }
 
 /// Scrolling while the page is busy: the window moves the page's tile
@@ -1241,11 +1268,11 @@ fn scrollBusyBench(l: *web.layout.Layout, vw: usize, vh: usize) !void {
     // The frame's pinned layers, then the sides without them.
     var built: web.scroll.Built = .{};
     const t_lay = Clock.awake.now(io);
-    web.scroll.layersOf(l, &pins, vw, vh, m, 0, &built);
-    try web.scroll.paintLayers(l, &built, bufs[0].ptr + m * vw, vw, vh, 0, atlas[0].ptr, vw, arows, ground, .{});
+    web.scroll.layersOf(l, &pins, vw, vh, m, 0, &built, vw, arows);
+    try web.scroll.paintLayers(l, &built, bufs[0].ptr + m * vw, vw, vh, 0, atlas[0].ptr, vw, arows, ground, .{ .ink = pins.ink });
     const lay_us = us.since(t_lay);
     const t_fill0 = Clock.awake.now(io);
-    _ = try o.fill(l, bufs[0].ptr, vw, vh, 0, extent, ground, .{ .skip = built.skip() });
+    _ = try o.fill(l, bufs[0].ptr, vw, vh, 0, extent, ground, .{ .skip = built.skip(), .ink = pins.ink });
     const fill0_us = us.since(t_fill0);
     // The window: the viewport shown d rows on, composed with the layers
     // held (as `guipage.blit` does).
@@ -1264,12 +1291,12 @@ fn scrollBusyBench(l: *web.layout.Layout, vw: usize, vh: usize) !void {
     const step_us = us.since(t_step);
     const t_lstep = Clock.awake.now(io);
     var built2: web.scroll.Built = .{};
-    web.scroll.layersOf(l, &pins, vw, vh, m, @floatFromInt(d), &built2);
+    web.scroll.layersOf(l, &pins, vw, vh, m, @floatFromInt(d), &built2, vw, arows);
     // Moved from the frame's (as the page's step does), else afresh.
-    if ((try web.scroll.moveLayers(l, &built, atlas[0].ptr, &built2, 0, @floatFromInt(d), atlas[1].ptr, vw, arows, ground, .{})) == null)
-        try web.scroll.paintLayers(l, &built2, bufs[1].ptr + m * vw, vw, vh, @floatFromInt(d), atlas[1].ptr, vw, arows, ground, .{});
+    if ((try web.scroll.moveLayers(l, &built, atlas[0].ptr, &built2, 0, @floatFromInt(d), atlas[1].ptr, vw, arows, ground, .{ .ink = pins.ink })) == null)
+        try web.scroll.paintLayers(l, &built2, bufs[1].ptr + m * vw, vw, vh, @floatFromInt(d), atlas[1].ptr, vw, arows, ground, .{ .ink = pins.ink });
     const lstep_us = us.since(t_lstep);
-    const side_px = try o.step(l, bufs[1].ptr, bufs[0].ptr, vw, vh, 0, @floatFromInt(d), ground, .{ .skip = built2.skip() });
+    const side_px = try o.step(l, bufs[1].ptr, bufs[0].ptr, vw, vh, 0, @floatFromInt(d), ground, .{ .skip = built2.skip(), .ink = pins.ink });
     var differ: usize = 0;
     for (shown, bufs[1][m * vw .. (m + vh) * vw]) |a, b| {
         inline for (.{ 16, 8, 0 }) |sh| {

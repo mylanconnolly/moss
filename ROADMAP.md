@@ -2701,13 +2701,16 @@ not fix, each verified by reading:
   1. ~~*Fixed boxes move with the tile while the page is behind*~~
      (2026-12-18: pinned layers, held still and composed by the window;
      DESIGN, "Pinned content holds still while the window scrolls ahead
-     of the page"). What is left of it: a step's layers cost the page
-     2.6 ms on the heavy fixture (host), a frame's afresh 9 ms; a layer
-     set past the atlas (a translucent overlay over the whole view, a
-     sticky column taller than the atlas allows beside a header), a pin
-     painted under something, or one under an ancestor's effect moves
-     with the page, as before; a sticky box inside a scroll container is
-     content; a pin's part beyond the tile's sides is not held.
+     of the page"; 2026-12-19, box by box, opaque ones in place: DESIGN,
+     "Pinned columns that fit, and sides that are there"). What is left
+     of it: translucent view-tall columns beside a header cost ~1.2M px
+     of a 1.15M atlas at 1920x902, so one of them moves (said); a pin
+     painted under something, or one under an ancestor's effect, moves
+     with the page; a sticky box inside a scroll container is content;
+     a pin's part beyond the tile's sides is not held. Sides: under a
+     heavy load (200 ms tasks every 250 ms) 1-12% of a fling's moved
+     frames still show ground, where notches fold into a step longer
+     than the 149-row side.
   2. *What the board will say*: `page t2: the window scrolled … the page
      caught up C ms later` and `webpage: that scroll's tile: … fills
      painted P px in U us` — the cost of keeping the sides on the Pi

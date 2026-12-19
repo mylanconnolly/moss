@@ -1500,6 +1500,24 @@ pub const Overdraw = struct {
 
     /// Paint what is missing at `y` into `tile` (in place: the host shows
     /// none of those rows until told). Pixels painted.
+    /// One side only (`below`, or above): what a scroll step paints in the
+    /// direction it went, in the frame it makes, so the window always has
+    /// rows to move into that way. Pixels painted.
+    pub fn fillSide(o: *Overdraw, l: *const Layout, tile: [*]u32, w: usize, h: usize, y: f64, extent: f64, ground: u32, opts: paint.Options, below: bool) paint.Error!usize {
+        if (o.m == 0) return 0;
+        const n = o.need(y, extent, h);
+        if (below) {
+            if (o.below >= n[1]) return 0;
+            const px_n = try o.band(l, tile, w, h, y, o.m + h + o.below, o.m + h + n[1], ground, opts);
+            o.below = n[1];
+            return px_n;
+        }
+        if (o.above >= n[0]) return 0;
+        const px_n = try o.band(l, tile, w, h, y, o.m - n[0], o.m - o.above, ground, opts);
+        o.above = n[0];
+        return px_n;
+    }
+
     pub fn fill(o: *Overdraw, l: *const Layout, tile: [*]u32, w: usize, h: usize, y: f64, extent: f64, ground: u32, opts: paint.Options) paint.Error!usize {
         if (o.m == 0) return 0;
         const n = o.need(y, extent, h);
@@ -1646,24 +1664,31 @@ test "scroll: the tile's sides kept by steps equal sides painted afresh" {
 /// shelves this tall, left to right (`pack`): the window and the page
 /// find a strip by the same arithmetic, so nothing but the layers' sizes
 /// is said.
-pub const strip_rows: usize = 64;
+pub const strip_rows: usize = 32;
 pub const max_layers = 16;
 pub const max_strips = 512;
 
 /// A pinned layer of an asynchronous scroll's frame: a fixed box, or a
-/// sticky box whose scrollport is the viewport, painted alone with an
-/// alpha (its pixels over black, with 255 less the most any channel rose
-/// over white as the alpha in the top byte), and the scrolling content
-/// under it painted without any pinned box. `x`, `y`, `w`, `h` are where
-/// it is on the frame's viewport (rows from the viewport's top; a sticky
-/// box may stand into the tile's sides). The window, scrolled to `S`
-/// where the frame is at `s0`, draws it `-( (S - clamp(S, lo, hi)) -
-/// (s0 - clamp(s0, lo, hi)) )` rows from there: a fixed box never
-/// moves (an unbounded range), a sticky box moves until it sticks and
-/// after its container leaves, a box that only scrolls (lo = hi) moves
-/// with the page. `still`: its pixels are the frame's own over its rect
-/// (a backdrop filter, which the window cannot redo), held with their
-/// last backdrop and no under piece.
+/// sticky box whose scrollport is the viewport. `x`, `y`, `w`, `h` are
+/// where it is on the frame's viewport (rows from the viewport's top). The
+/// window, scrolled to `S` where the frame is at `s0`, draws it
+/// `-( (S - clamp(S, lo, hi)) - (s0 - clamp(s0, lo, hi)) )` rows from
+/// there: a fixed box never moves (an unbounded range), a sticky box
+/// moves until it sticks and after its container leaves, a box that only
+/// scrolls (lo = hi) moves with the page.
+///
+/// Two kinds:
+/// - `alpha`: the box painted alone with an alpha (its pixels over
+///   black, with 255 less the most any channel rose over white in the top
+///   byte), in the atlas, with what is under it beside: a translucent
+///   header.
+/// - `in_place`: the box is opaque over its whole rect (or has a backdrop
+///   filter, held with its last backdrop): its pixels are the frame's own,
+///   where they are, and the window copies them from the frame — no atlas
+///   at all. What is under it is kept only when something the window
+///   moves can come out from under it (`under`): not for a box as tall as
+///   the view (a side column: every row the window moves under it lands
+///   under it again), yes for a header.
 pub const Layer = struct {
     box: BoxId = 0,
     x: i32 = 0,
@@ -1672,10 +1697,42 @@ pub const Layer = struct {
     h: u32 = 0,
     lo: f64 = 0,
     hi: f64 = 0,
-    still: bool = false,
+    kind: Kind = .alpha,
+    /// The rows of what is under it that are kept, from its top: all of
+    /// them for a translucent box; for an opaque one only those the window
+    /// can bring out from under it — all of a header's (scrolling up
+    /// shows its rows below it), the top `m` of a box that reaches the
+    /// view's foot (scrolling down shows them under what is above it;
+    /// scrolling up, its own rows land on itself or below the view).
+    under_h: u32 = 0,
 
+    pub const Kind = enum(u1) { alpha, in_place };
+
+    /// Its pieces in the atlas: the pixels (alpha) and what is under it.
     pub fn pieces(ly: Layer) usize {
-        return if (ly.still) 1 else 2;
+        return @as(usize, @intFromBool(ly.kind == .alpha)) + @intFromBool(ly.under_h > 0);
+    }
+    pub fn pinPiece(ly: Layer) ?usize {
+        return if (ly.kind == .alpha) 0 else null;
+    }
+    pub fn underPiece(ly: Layer) ?usize {
+        if (ly.under_h == 0) return null;
+        return if (ly.kind == .alpha) 1 else 0;
+    }
+    /// A piece's rows: the pixels' are the layer's, the under piece's its
+    /// kept rows.
+    pub fn pieceRows(ly: Layer, piece: usize) usize {
+        if (ly.pinPiece()) |pp| if (pp == piece) return ly.h;
+        return ly.under_h;
+    }
+    fn strips(ly: Layer, piece: usize) usize {
+        return (ly.pieceRows(piece) + strip_rows - 1) / strip_rows;
+    }
+    /// The atlas it costs (for choosing what to hold).
+    pub fn atlasPixels(ly: Layer) usize {
+        var n: usize = 0;
+        for (0..ly.pieces()) |pc| n += ly.strips(pc) * strip_rows * ly.w;
+        return n;
     }
 
     /// Rows it stands from where the frame has it, the window at `S`.
@@ -1696,7 +1753,7 @@ pub const PinnedState = enum(u8) {
     /// window shows the frame where it is until they are.
     stale = 2,
     /// Pinned boxes that cannot be held apart (a turn, a box painted
-    /// over one, no room): the window moves everything, as before.
+    /// over one): the window moves everything, as before.
     smear = 3,
     /// Pinned content covers the viewport opaquely (a modal's scrim):
     /// nothing visible scrolls, and the window does not move.
@@ -1704,45 +1761,53 @@ pub const PinnedState = enum(u8) {
 };
 
 /// Where each strip of `layers`' pieces lies in a `w` x `rows` atlas, in
-/// order (each layer's pixels, then its under piece): `out` gets the
-/// strips' (x, y); null when they do not fit.
+/// order (each layer's pixels, then what is under it): each strip in the
+/// first shelf with room across for it, else a new shelf (so two side
+/// columns' strips share shelves); `out` gets the strips' (x, y); null
+/// when they do not fit.
 pub fn pack(layers: []const Layer, w: usize, rows: usize, out: [][2]u32) ?usize {
-    var cx: usize = 0;
-    var cy: usize = 0;
+    var used: [max_strips]u32 = undefined;
+    const n_shelves = rows / strip_rows;
+    var open: usize = 0;
     var n: usize = 0;
-    for (layers) |ly| for (0..ly.pieces()) |_| {
+    for (layers) |ly| for (0..ly.pieces()) |pc| {
         const pw: usize = ly.w;
         if (pw > w) return null;
         var k: usize = 0;
-        while (k * strip_rows < ly.h) : (k += 1) {
-            if (cx + pw > w) {
-                cx = 0;
-                cy += strip_rows;
+        while (k < ly.strips(pc)) : (k += 1) {
+            if (n == out.len) return null;
+            var shelf: usize = 0;
+            while (shelf < open and used[shelf] + pw > w) shelf += 1;
+            if (shelf == open) {
+                if (open == n_shelves or open == used.len) return null;
+                used[open] = 0;
+                open += 1;
             }
-            if (cy + strip_rows > rows or n == out.len) return null;
-            out[n] = .{ @intCast(cx), @intCast(cy) };
+            out[n] = .{ used[shelf], @intCast(shelf * strip_rows) };
+            used[shelf] += @intCast(pw);
             n += 1;
-            cx += pw;
         }
     };
     return n;
 }
 
-/// Where row `q` of piece `piece` (0 a layer's pixels, 1 its under) of
-/// layer `li` is in the atlas, by `origins` (`pack`).
+/// Where row `q` of piece `piece` of layer `li` is in the atlas, by
+/// `origins` (`pack`).
 pub fn stripRow(layers: []const Layer, origins: []const [2]u32, li: usize, piece: usize, q: usize) [2]usize {
     var first: usize = 0;
-    for (layers[0..li]) |ly| first += ly.pieces() * ((ly.h + strip_rows - 1) / strip_rows);
-    first += piece * ((layers[li].h + strip_rows - 1) / strip_rows);
+    for (layers[0..li]) |ly| for (0..ly.pieces()) |pc| {
+        first += ly.strips(pc);
+    };
+    for (0..piece) |pc| first += layers[li].strips(pc);
     const o = origins[first + q / strip_rows];
     return .{ o[0], o[1] + q % strip_rows };
 }
 
 /// Composes what the window shows of a frame scrolled to `S` (the frame
 /// is at `s0`): row `i` of the viewport, from the tile (`m` rows each
-/// side, `above` and `below` good), the under pieces where the frame's
-/// own rows hold a pinned box, and the layers over it where they stand
-/// at `S`.
+/// side, `above` and `below` good), what is under a pinned box where the
+/// frame's own rows hold one, the translucent layers blended where they
+/// stand, and the opaque ones copied from the frame where they stand.
 pub const Compose = struct {
     tile: [*]const u32,
     w: usize,
@@ -1768,23 +1833,33 @@ pub const Compose = struct {
         } else @memset(out[0..c.w], c.ground);
         // What is under each pinned box, where the frame's rows hold it.
         if (r >= 0 and r < hh) for (c.layers, 0..) |ly, li| {
-            if (ly.still or r < ly.y or r >= ly.y + @as(i64, ly.h)) continue;
+            const up = ly.underPiece() orelse continue;
+            if (r < ly.y or r >= ly.y + @as(i64, ly.under_h)) continue;
             const q: usize = @intCast(r - ly.y);
-            const at = stripRow(c.layers, c.origins, li, 1, q);
+            const at = stripRow(c.layers, c.origins, li, up, q);
             const x0: usize = @intCast(@max(0, ly.x));
             @memcpy(out[x0 .. x0 + ly.w], c.atlas[at[1] * c.aw + at[0] ..][0..ly.w]);
         };
-        // The layers where they stand.
-        for (c.layers, 0..) |ly, li| {
+        const ii: i64 = @intCast(i);
+        // The translucent layers where they stand, then the opaque ones
+        // (from the frame: where an opaque box and a translucent one over
+        // it both hold still, the frame's pixels are the two together).
+        for ([_]Layer.Kind{ .alpha, .in_place }) |kind| for (c.layers, 0..) |ly, li| {
+            if (ly.kind != kind) continue;
             const top = @as(i64, ly.y) + ly.shift(c.s0, c.S);
-            const ii: i64 = @intCast(i);
             if (ii < top or ii >= top + @as(i64, ly.h)) continue;
             const q: usize = @intCast(ii - top);
-            const at = stripRow(c.layers, c.origins, li, 0, q);
-            const src = c.atlas[at[1] * c.aw + at[0] ..][0..ly.w];
             const x0: usize = @intCast(@max(0, ly.x));
-            blendRow(out[x0 .. x0 + ly.w], src);
-        }
+            if (kind == .alpha) {
+                const at = stripRow(c.layers, c.origins, li, 0, q);
+                blendRow(out[x0 .. x0 + ly.w], c.atlas[at[1] * c.aw + at[0] ..][0..ly.w]);
+            } else {
+                const fr = @as(i64, ly.y) + @as(i64, @intCast(q));
+                if (fr < 0 or fr >= hh) continue;
+                const at: usize = (c.m + @as(usize, @intCast(fr))) * c.w + x0;
+                @memcpy(out[x0 .. x0 + ly.w], c.tile[at .. at + ly.w]);
+            }
+        };
     }
 };
 
@@ -1802,19 +1877,26 @@ pub fn blendRow(dst: []u32, src: []const u32) void {
         var o: u32 = 0;
         inline for (.{ 16, 8, 0 }) |sh| {
             const sc = (s >> sh) & 0xff;
-            const dc = (d.* >> sh) & 0xff;
-            o |= @as(u32, @min(255, sc + (dc * k + 127) / 255)) << sh;
+            const x = ((d.* >> sh) & 0xff) * k + 128;
+            // x / 255, rounded, without a division (exact for x < 65536).
+            o |= @as(u32, @min(255, sc + ((x + (x >> 8)) >> 8))) << sh;
         }
         d.* = o;
     }
 }
 
-/// The frame's pinned boxes as layers, painted into `atlas` (`aw` x
-/// `rows`), the frame's viewport rows `view` (`w` x `h`, at `s0`) the
-/// reference each layer is checked against: composed over what is under
-/// it, it must give the frame's own pixels (within a rounding), or the
-/// pinned content is not separable (something painted over it, an
-/// effect of an ancestor) and the window moves everything.
+/// What became of one pinned box (for the page's log line).
+pub const Fate = struct {
+    box: BoxId,
+    w: u32,
+    h: u32,
+    what: What,
+    why: []const u8 = "",
+    pub const What = enum { alpha, in_place, moves };
+};
+
+/// The frame's pinned layers, as built (`layersOf`, then `paintLayers`
+/// or `moveLayers`).
 pub const Built = struct {
     state: PinnedState = .none,
     n: usize = 0,
@@ -1824,20 +1906,41 @@ pub const Built = struct {
     why: []const u8 = "",
     painted: usize = 0,
     boxes: [max_layers]BoxId = undefined,
+    /// Every pinned box considered, and what became of it.
+    fates: [max_layers]Fate = undefined,
+    n_fates: usize = 0,
 
     pub fn slice(b: *const Built) []const Layer {
         return b.layers[0..b.n];
     }
-    /// The boxes the scrolling content is painted without.
+    /// The boxes the scrolling content is painted without (those held).
     pub fn skip(b: *const Built) []const BoxId {
         if (b.state != .valid and b.state != .stale) return &.{};
         return b.boxes[0..b.n];
     }
+    /// A word for what became of the pinned boxes, to log when it changes.
+    pub fn signature(b: *const Built) u64 {
+        var h: u64 = 0xcbf29ce484222325 ^ @as(u64, @intFromEnum(b.state));
+        for (b.fates[0..b.n_fates]) |f| {
+            h = (h ^ f.box) *% 0x100000001b3;
+            h = (h ^ @as(u64, @intFromEnum(f.what))) *% 0x100000001b3;
+        }
+        return h;
+    }
+    fn fate(b: *Built, f: Fate) void {
+        if (b.n_fates == b.fates.len) return;
+        b.fates[b.n_fates] = f;
+        b.n_fates += 1;
+    }
 };
 
-/// The layers a layout's pins make at `s0` (none past `max_layers`):
-/// where they are and how they hold, not yet painted.
-pub fn layersOf(l: *const Layout, pins: *const Pins, w: usize, h: usize, m: usize, s0: f64, out: *Built) void {
+/// The layers a layout's pins make at `s0`: where they are and how they
+/// hold, opaque ones in place, translucent ones in an atlas of `aw` x
+/// `arows` as far as it holds them — fixed boxes first, then the
+/// cheapest, so a header is held when two view-tall translucent columns
+/// are more than the atlas
+/// (those move with the page; each fate is kept for the log).
+pub fn layersOf(l: *const Layout, pins: *const Pins, w: usize, h: usize, m: usize, s0: f64, out: *Built, aw: usize, arows: usize) void {
     out.* = .{};
     if (pins.fixed.len + pins.sticky.len == 0) return;
     if (pins.whole) {
@@ -1848,8 +1951,10 @@ pub fn layersOf(l: *const Layout, pins: *const Pins, w: usize, h: usize, m: usiz
     const wf: f64 = @floatFromInt(w);
     const hf: f64 = @floatFromInt(h);
     const mf: f64 = @floatFromInt(m);
+    var cand: [max_layers]Layer = undefined;
+    var n_cand: usize = 0;
     // Sticky boxes first: a fixed header is over a sticky column (the
-    // check below says when the order is wrong).
+    // check in `paintLayers` says when the order is wrong).
     for ([_]bool{ false, true }) |fixed_pass| {
         const list = if (fixed_pass) pins.fixed else pins.sticky;
         for (list) |pin| {
@@ -1877,32 +1982,91 @@ pub fn layersOf(l: *const Layout, pins: *const Pins, w: usize, h: usize, m: usiz
             const left = @max(0, pin.tight.left);
             const right = @min(wf, pin.tight.right);
             if (right <= left or bottom <= top) continue;
+            const b = l.get(pin.box);
             // A fixed box over the whole viewport with an opaque ground
             // (a modal's scrim): nothing that scrolls shows.
-            if (fixed_pass) {
-                const st = l.get(pin.box).style;
-                const b = l.get(pin.box);
-                if (b.x <= 0 and b.y <= 0 and b.x + b.w >= wf and b.y + b.h >= hf and st.background_color.a >= 1 and st.opacity >= 1) {
-                    out.* = .{ .state = .still, .why = "pinned content covers the viewport" };
-                    return;
-                }
-            }
-            if (out.n == max_layers) {
-                out.state = .smear;
-                out.why = "more pinned boxes than layers";
+            if (fixed_pass and b.x <= 0 and b.y <= 0 and b.x + b.w >= wf and b.y + b.h >= hf and b.style.background_color.a >= 1 and b.style.opacity >= 1) {
+                out.* = .{ .state = .still, .why = "pinned content covers the viewport" };
                 return;
             }
             ly.x = @intFromFloat(@floor(left));
             ly.y = @intFromFloat(@floor(top));
             ly.w = @intFromFloat(@ceil(right) - @floor(left));
             ly.h = @intFromFloat(@ceil(bottom) - @floor(top));
-            ly.still = hasBackdrop(l, pin.box);
-            out.layers[out.n] = ly;
-            out.boxes[out.n] = pin.box;
-            out.n += 1;
+            // Its own pixels, where they are in the frame, when the frame
+            // has all of them: opaque (or filtering its backdrop) and
+            // inside the view's rows (a sticky box reaching past them has
+            // pixels the frame does not hold: it goes in the atlas).
+            const in_view = ly.y >= 0 and ly.y + @as(i32, @intCast(ly.h)) <= @as(i32, @intCast(h));
+            ly.under_h = ly.h;
+            if (in_view and (hasBackdrop(l, pin.box) or opaqueOver(l, pin.box, pin.tight))) {
+                ly.kind = .in_place;
+                const top_ = ly.y <= 1;
+                const foot = ly.y + @as(i32, @intCast(ly.h)) >= @as(i32, @intCast(h)) - 1;
+                ly.under_h = if (top_ and foot) 0 else if (foot) @intCast(@min(ly.h, m)) else ly.h;
+            }
+            if (n_cand == max_layers) {
+                out.fate(.{ .box = pin.box, .w = ly.w, .h = ly.h, .what = .moves, .why = "more pinned boxes than layers" });
+                continue;
+            }
+            cand[n_cand] = ly;
+            n_cand += 1;
         }
     }
-    if (out.n > 0) out.state = .stale;
+    // What the atlas holds, the cheapest first; the paint order kept.
+    var chosen: [max_layers]bool = @splat(false);
+    var order: [max_layers]usize = undefined;
+    for (0..n_cand) |k| order[k] = k;
+    std.mem.sort(usize, order[0..n_cand], cand[0..n_cand], struct {
+        // A fixed box first (a header's jump is the one seen), then the
+        // cheapest.
+        fn lt(cs: []Layer, a: usize, b: usize) bool {
+            const fa = cs[a].lo < -1e14;
+            const fb = cs[b].lo < -1e14;
+            if (fa != fb) return fa;
+            return cs[a].atlasPixels() < cs[b].atlasPixels();
+        }
+    }.lt);
+    var origins: [max_strips][2]u32 = undefined;
+    for (order[0..n_cand]) |k| {
+        chosen[k] = true;
+        var trial: [max_layers]Layer = undefined;
+        var nt: usize = 0;
+        for (0..n_cand) |j| if (chosen[j]) {
+            trial[nt] = cand[j];
+            nt += 1;
+        };
+        if (pack(trial[0..nt], aw, arows, &origins) == null) chosen[k] = false;
+    }
+    for (cand[0..n_cand], 0..) |ly, k| {
+        if (!chosen[k]) {
+            out.fate(.{ .box = ly.box, .w = ly.w, .h = ly.h, .what = .moves, .why = if (aw == 0) "no atlas" else "larger than what is left of the atlas" });
+            continue;
+        }
+        out.layers[out.n] = ly;
+        out.boxes[out.n] = ly.box;
+        out.n += 1;
+        out.fate(.{ .box = ly.box, .w = ly.w, .h = ly.h, .what = if (ly.kind == .alpha) .alpha else .in_place });
+    }
+    if (out.n > 0) out.state = .stale else if (n_cand > 0) {
+        out.state = .smear;
+        out.why = "no pinned box fits the atlas";
+    }
+}
+
+/// Whether a pinned box's own ground covers everything it paints,
+/// opaquely: an opaque background, no rounded corners, nothing that
+/// makes it see-through or moves its pixels, and nothing of it outside
+/// its border box. Then the frame holds exactly its pixels over its
+/// rect, and nothing under it ever shows.
+fn opaqueOver(l: *const Layout, id: BoxId, tight: Pins.Area) bool {
+    const b = l.get(id);
+    const st = b.style;
+    if (st.background_color.a < 1 or st.opacity < 1 or st.mask_image != .none or st.transform_fns.len > 0) return false;
+    for (st.border_radius) |r| if (r != .px or r.px != 0) return false;
+    if (layout.isLayerBox(b)) return false;
+    const slack = 0.5;
+    return tight.left >= b.x - slack and tight.top >= b.y - slack and tight.right <= b.x + b.w + slack and tight.bottom <= b.y + b.h + slack;
 }
 
 /// A sticky box whose scrollport is the viewport (one inside a scroll
@@ -1926,7 +2090,6 @@ fn stickyHold(l: *const Layout, id: BoxId) [2]f64 {
     if (cap <= 0) return .{ 0, 0 };
     var lo: f64 = -1e9;
     var hi: f64 = 1e9;
-    // The first offset where it leaves 0.
     var k: usize = 0;
     while (k < 80 and hi - lo > 0.25) : (k += 1) {
         const mid = (lo + hi) / 2;
@@ -1953,18 +2116,19 @@ fn hasBackdrop(l: *const Layout, id: BoxId) bool {
     return false;
 }
 
-/// Rows [q0, q1) of layer `li`'s under piece: the page without any
+/// Rows [q0, q1) of layer `li`'s under piece: the page without any held
 /// pinned box, beneath where the layer is on the frame at `s0`.
 fn paintUnder(l: *const Layout, built: *const Built, li: usize, q0: usize, q1: usize, s0: f64, atlas: [*]u32, aw: usize, rows: usize, ground: u32, opts: paint.Options) paint.Error!void {
     const ls = built.slice();
     const ly = ls[li];
+    const up = ly.underPiece() orelse return;
     var canvas = ui.Canvas.init(atlas, aw, rows);
     var q = (q0 / strip_rows) * strip_rows;
     while (q < q1) : (q += strip_rows) {
         const a = @max(q, q0);
-        const b = @min(@min(q + strip_rows, ly.h), q1);
+        const b = @min(@min(q + strip_rows, ly.under_h), q1);
         if (b <= a) continue;
-        const at = stripRow(ls, built.origins[0..built.n_origins], li, 1, q);
+        const at = stripRow(ls, built.origins[0..built.n_origins], li, up, q);
         canvas.clip_x0 = at[0];
         canvas.clip_x1 = at[0] + ly.w;
         canvas.clip_y0 = at[1] + (a - q);
@@ -1982,49 +2146,48 @@ fn paintUnder(l: *const Layout, built: *const Built, li: usize, q0: usize, q1: u
 
 /// The layers of a frame scrolled from `prev`'s (at `s_prev`, in
 /// `prev_atlas`) to `s_new`, the layout the same: when every layer is
-/// the same box at the same size and hold, its pixels are copied as they
-/// are and what is under it is moved by how far the content moved under
-/// it, only the rows that came in painted (a stuck header: the step's
-/// rows; a box that scrolls: nothing). Null when they differ (then
-/// `paintLayers` paints them afresh). Pixels painted.
+/// the same box at the same size, kind and hold, a translucent one's
+/// pixels are copied as they are and what is under each is moved by how
+/// far the content moved under it, only the rows that came in painted.
+/// Null when they differ (then `paintLayers` paints them afresh).
 pub fn moveLayers(l: *const Layout, prev: *const Built, prev_atlas: [*]const u32, built: *Built, s_prev: f64, s_new: f64, atlas: [*]u32, aw: usize, rows: usize, ground: u32, opts: paint.Options) paint.Error!?usize {
     if (prev.state != .valid or built.state != .stale or prev.n != built.n) return null;
     for (prev.slice(), built.slice()) |a, b| {
-        if (a.box != b.box or a.x != b.x or a.w != b.w or a.h != b.h or a.lo != b.lo or a.hi != b.hi or a.still or b.still) return null;
+        if (a.box != b.box or a.x != b.x or a.w != b.w or a.h != b.h or a.lo != b.lo or a.hi != b.hi or a.kind != b.kind or a.under_h != b.under_h) return null;
     }
     built.n_origins = pack(built.slice(), aw, rows, &built.origins) orelse return null;
     if (built.n_origins != prev.n_origins) return null;
     const ls = built.slice();
     var painted: usize = 0;
     for (ls, prev.slice(), 0..) |ly, old, li| {
-        // The pixels: the same box, painted the same.
-        var q: usize = 0;
-        while (q < ly.h) : (q += 1) {
-            const at = stripRow(ls, built.origins[0..built.n_origins], li, 0, q);
-            @memcpy(atlas[at[1] * aw + at[0] ..][0..ly.w], prev_atlas[at[1] * aw + at[0] ..][0..ly.w]);
+        if (ly.pinPiece()) |pp| {
+            var q: usize = 0;
+            while (q < ly.h) : (q += 1) {
+                const at = stripRow(ls, built.origins[0..built.n_origins], li, pp, q);
+                @memcpy(atlas[at[1] * aw + at[0] ..][0..ly.w], prev_atlas[at[1] * aw + at[0] ..][0..ly.w]);
+            }
         }
+        const up = ly.underPiece() orelse continue;
         // What is under it moved by k rows.
         const k: i64 = @as(i64, @intFromFloat(@round(s_new - s_prev))) + (@as(i64, ly.y) - @as(i64, old.y));
-        const hh: i64 = @intCast(ly.h);
+        const hh: i64 = @intCast(ly.under_h);
         var fresh0: i64 = 0;
         var fresh1: i64 = 0;
         if (@abs(k) >= hh) {
-            fresh0 = 0;
             fresh1 = hh;
         } else if (k > 0) {
             fresh0 = hh - k;
             fresh1 = hh;
         } else if (k < 0) {
-            fresh0 = 0;
             fresh1 = -k;
         }
-        q = 0;
-        while (q < ly.h) : (q += 1) {
+        var q: usize = 0;
+        while (q < ly.under_h) : (q += 1) {
             const qi: i64 = @intCast(q);
             if (qi >= fresh0 and qi < fresh1) continue;
             const from: usize = @intCast(qi + k);
-            const dst = stripRow(ls, built.origins[0..built.n_origins], li, 1, q);
-            const src = stripRow(ls, built.origins[0..built.n_origins], li, 1, from);
+            const dst = stripRow(ls, built.origins[0..built.n_origins], li, up, q);
+            const src = stripRow(ls, built.origins[0..built.n_origins], li, up, from);
             @memcpy(atlas[dst[1] * aw + dst[0] ..][0..ly.w], prev_atlas[src[1] * aw + src[0] ..][0..ly.w]);
         }
         if (fresh1 > fresh0) {
@@ -2056,27 +2219,18 @@ pub fn paintLayers(l: *const Layout, built: *Built, view: [*]const u32, w: usize
     var canvas = ui.Canvas.init(atlas, aw, rows);
     const ls = built.slice();
     for (ls, 0..) |ly, li| {
+        if (ly.kind == .in_place) {
+            if (ly.under_h > 0) {
+                try paintUnder(l, built, li, 0, ly.under_h, s0, atlas, aw, rows, ground, opts);
+                built.painted +|= @as(usize, ly.under_h) * ly.w;
+            }
+            continue;
+        }
         var q: usize = 0;
         while (q < ly.h) : (q += strip_rows) {
             const n_rows: usize = @min(strip_rows, ly.h - q);
             const pin_at = stripRow(ls, built.origins[0..n_or], li, 0, q);
-            if (ly.still) {
-                // The frame's own pixels (opaque, its last backdrop).
-                for (0..n_rows) |k| {
-                    const vr = @as(i64, ly.y) + @as(i64, @intCast(q + k));
-                    const dst = atlas[(pin_at[1] + k) * aw + pin_at[0] ..][0..ly.w];
-                    if (vr < 0 or vr >= @as(i64, @intCast(h))) {
-                        @memset(dst, 0xff000000 | ground);
-                        continue;
-                    }
-                    const src = view[@as(usize, @intCast(vr)) * w + @as(usize, @intCast(@max(0, ly.x))) ..][0..ly.w];
-                    for (dst, src) |*d, sp| d.* = 0xff000000 | (sp & 0xffffff);
-                }
-                continue;
-            }
             const und_at = stripRow(ls, built.origins[0..n_or], li, 1, q);
-            // The mapping of the layer's rows onto the strip: a viewport
-            // row v of the layer is strip row v - (ly.y + q).
             const strip = struct {
                 fn set(cv: *ui.Canvas, at: [2]usize, wd: usize, nr: usize) void {
                     cv.clip_x0 = at[0];
@@ -2113,32 +2267,26 @@ pub fn paintLayers(l: *const Layout, built: *Built, view: [*]const u32, w: usize
                     b.* = ((255 - rise) << 24) | (b.* & 0xffffff);
                 }
             }
-            // What is under it: the page without any pinned box.
-            strip.set(&canvas, und_at, ly.w, n_rows);
-            canvas.fillRect(und_at[0], und_at[1], ly.w, n_rows, ground);
-            var uo = opts;
-            uo.skip = built.boxes[0..built.n];
-            uo.dx = lx - @as(f64, @floatFromInt(und_at[0]));
-            uo.view_top = @as(f64, @floatFromInt(und_at[1])) - ly_top;
-            try paint.paintWith(l, &canvas, s0 + ly_top - @as(f64, @floatFromInt(und_at[1])), uo);
-            built.painted +|= 3 * n_rows * @as(usize, ly.w);
+            built.painted +|= 2 * n_rows * @as(usize, ly.w);
         }
+        try paintUnder(l, built, li, 0, ly.h, s0, atlas, aw, rows, ground, opts);
+        built.painted +|= @as(usize, ly.h) * ly.w;
     }
-    // Composed over what is under them, at the frame's own place, the
+    // Composed over what is under them, at the frame's own offset, the
     // layers must be the frame.
     var row: [4096]u32 = undefined;
-    const c: Compose = .{ .tile = view - 0, .w = w, .h = h, .m = 0, .above = 0, .below = 0, .ground = ground, .s0 = s0, .S = s0, .layers = ls, .atlas = atlas, .aw = aw, .origins = built.origins[0..n_or] };
-    var off: usize = 0;
-    var total: usize = 0;
-    for (ls) |ly| total += ly.w * ly.h;
     if (w > row.len) {
         built.state = .smear;
         built.why = "wider than a composed row";
         return;
     }
+    const c: Compose = .{ .tile = view, .w = w, .h = h, .m = 0, .above = 0, .below = 0, .ground = ground, .s0 = s0, .S = s0, .layers = ls, .atlas = atlas, .aw = aw, .origins = built.origins[0..n_or] };
+    var off: usize = 0;
+    var total: usize = 0;
+    for (ls) |ly| total += ly.w * ly.h;
     for (0..h) |i| {
         var touches = false;
-        for (ls) |ly| if (@as(i64, @intCast(i)) >= ly.y and @as(i64, @intCast(i)) < ly.y + @as(i64, ly.h)) {
+        for (ls) |ly| if (ly.kind == .alpha and @as(i64, @intCast(i)) >= ly.y and @as(i64, @intCast(i)) < ly.y + @as(i64, ly.h)) {
             touches = true;
         };
         if (!touches) continue;
@@ -2158,30 +2306,10 @@ pub fn paintLayers(l: *const Layout, built: *Built, view: [*]const u32, w: usize
         built.why = "composed, the pinned boxes are not the frame (painted over, or under an effect)";
         return;
     }
-    // Opaque over the whole viewport: nothing that scrolls shows.
-    const wi: i64 = @intCast(w);
-    const hi_: i64 = @intCast(h);
-    for (ls, 0..) |ly, li| {
-        if (ly.x > 0 or ly.y > 0 or @as(i64, ly.x) + ly.w < wi or @as(i64, ly.y) + ly.h < hi_) continue;
-        var opaque_all = true;
-        var rr: usize = 0;
-        while (rr < ly.h and opaque_all) : (rr += 1) {
-            const at = stripRow(ls, built.origins[0..n_or], li, 0, rr);
-            for (atlas[at[1] * aw + at[0] ..][0..ly.w]) |px| if (px >> 24 != 255) {
-                opaque_all = false;
-                break;
-            };
-        }
-        if (opaque_all) {
-            built.state = .still;
-            built.why = "pinned content covers the viewport";
-            return;
-        }
-    }
     built.state = .valid;
 }
 
-const LayerCase = struct { src: []const u8, s0: f64, S: f64, want: PinnedState, held: ?[4]i64 = null };
+const LayerCase = struct { src: []const u8, s0: f64, S: f64, want: PinnedState, held: ?[4]i64 = null, arows: usize = 480, in_place: ?usize = null, moves: ?usize = null, skip_check: bool = false };
 
 /// Lay out `src` at 200x120, paint the frame at `s0` with a tile of 50
 /// rows each way, build its layers, and compose what the window shows at
@@ -2198,7 +2326,8 @@ fn expectLayers(c: LayerCase) !void {
     const h = r.h;
     const ground: u32 = (paint.rootBackground(r.l) orelse 0xffffff) & 0xffffff;
     var built: Built = .{};
-    layersOf(r.l, &pins, w, h, m, c.s0, &built);
+    const arows: usize = c.arows;
+    layersOf(r.l, &pins, w, h, m, c.s0, &built, w, arows);
     const tile = try a.alloc(u32, w * (h + 2 * m));
     const view = tile.ptr + m * w;
     _ = try paintWhole(r.l, .{ .dst = view, .src = view, .w = w, .h = h, .ground = ground }, c.s0, .{});
@@ -2206,13 +2335,22 @@ fn expectLayers(c: LayerCase) !void {
     const plain = try a.alloc(u32, w * h);
     _ = try paintWhole(r.l, .{ .dst = plain.ptr, .src = plain.ptr, .w = w, .h = h, .ground = ground }, c.s0, .{});
     try std.testing.expectEqualSlices(u32, plain, view[0 .. w * h]);
-    const arows: usize = 480;
-    const atlas = try a.alloc(u32, w * arows);
+    const atlas = try a.alloc(u32, w * @max(1, arows));
     try paintLayers(r.l, &built, view, w, h, c.s0, atlas.ptr, w, arows, ground, .{});
     if (built.state != c.want) {
         std.debug.print("state {s} ({s}), wanted {s}\n", .{ @tagName(built.state), built.why, @tagName(c.want) });
         return error.TestUnexpectedResult;
     }
+    var n_in: usize = 0;
+    var n_moves: usize = 0;
+    for (built.fates[0..built.n_fates]) |f| switch (f.what) {
+        .in_place => n_in += 1,
+        .moves => n_moves += 1,
+        .alpha => {},
+    };
+    if (c.in_place) |want| try std.testing.expectEqual(want, n_in);
+    if (c.moves) |want| try std.testing.expectEqual(want, n_moves);
+    if (c.skip_check) return;
     var o: Overdraw = .{ .m = m };
     _ = try o.fill(r.l, tile.ptr, w, h, c.s0, r.l.height, ground, .{ .skip = built.skip() });
     const want = try a.alloc(u32, w * h);
@@ -2238,7 +2376,7 @@ fn expectLayers(c: LayerCase) !void {
             }
         }
     }
-    if (bad > 0) for (built.slice()) |ly| std.debug.print("layer box {d} at {d},{d} {d}x{d} hold {d}..{d} still {}\n", .{ ly.box, ly.x, ly.y, ly.w, ly.h, ly.lo, ly.hi, ly.still });
+    if (bad > 0) for (built.slice()) |ly| std.debug.print("layer box {d} at {d},{d} {d}x{d} hold {d}..{d} {s} under {d}\n", .{ ly.box, ly.x, ly.y, ly.w, ly.h, ly.lo, ly.hi, @tagName(ly.kind), ly.under_h });
     try std.testing.expectEqual(@as(usize, 0), bad);
 }
 
@@ -2250,9 +2388,54 @@ const bands_body =
     \\<div style="height:60px;background:#c00"></div><div style="height:60px;background:#0c0"></div>
 ;
 
-test "scroll: an opaque fixed header is held still while the window scrolls ahead" {
-    try expectLayers(.{ .src = "<!DOCTYPE html><body style='margin:0;background:#fff'><div style='position:fixed;top:0;left:0;right:0;height:20px;background:#123456'></div>" ++ bands_body, .s0 = 100, .S = 140, .want = .valid });
-    try expectLayers(.{ .src = "<!DOCTYPE html><body style='margin:0;background:#fff'><div style='position:fixed;top:0;left:0;right:0;height:20px;background:#123456'></div>" ++ bands_body, .s0 = 100, .S = 70, .want = .valid });
+test "scroll: an opaque fixed header is held still in place while the window scrolls ahead" {
+    // Opaque: its pixels are the frame's, copied where they stand; what
+    // is under it is kept (scrolling up brings rows out from under it).
+    try expectLayers(.{ .src = "<!DOCTYPE html><body style='margin:0;background:#fff'><div style='position:fixed;top:0;left:0;right:0;height:20px;background:#123456'></div>" ++ bands_body, .s0 = 100, .S = 140, .want = .valid, .in_place = 1 });
+    try expectLayers(.{ .src = "<!DOCTYPE html><body style='margin:0;background:#fff'><div style='position:fixed;top:0;left:0;right:0;height:20px;background:#123456'></div>" ++ bands_body, .s0 = 100, .S = 70, .want = .valid, .in_place = 1 });
+}
+
+const columns_page =
+    \\<!DOCTYPE html><body style='margin:0;background:#fff'>
+    \\<div style='position:fixed;top:0;left:0;right:0;height:14px;background:rgba(255,255,255,0.7);z-index:2'></div>
+    \\<div style='display:flex;padding-top:14px'>
+    \\<div style='width:40px;flex:none'><div style='position:sticky;top:14px;height:106px;background:GROUND'>a</div></div>
+    \\<div style='flex:1'>BANDS</div>
+    \\<div style='width:50px;flex:none'><div style='position:sticky;top:14px;height:106px;background:GROUND'>b</div></div>
+    \\</div></body>
+;
+
+fn columnsPage(comptime ground: []const u8) []const u8 {
+    return comptime blk: {
+        @setEvalBranchQuota(100_000);
+        var out: []const u8 = "";
+        var rest: []const u8 = columns_page;
+        while (std.mem.indexOf(u8, rest, "GROUND")) |i| {
+            out = out ++ rest[0..i] ++ ground;
+            rest = rest[i + 6 ..];
+        }
+        out = out ++ rest;
+        var out2: []const u8 = "";
+        rest = out;
+        const i = std.mem.indexOf(u8, rest, "BANDS").?;
+        out2 = rest[0..i] ++ bands_body ++ rest[i + 5 ..];
+        break :blk out2;
+    };
+}
+
+test "scroll: view-tall opaque sticky columns are held in place with no atlas, a translucent header over them" {
+    // The columns: opaque, as tall as the view, in place and with nothing
+    // under them kept; the header translucent, in the atlas.
+    try expectLayers(.{ .src = columnsPage("#ddeeff"), .s0 = 100, .S = 140, .want = .valid, .in_place = 2 });
+    try expectLayers(.{ .src = columnsPage("#ddeeff"), .s0 = 100, .S = 60, .want = .valid, .in_place = 2 });
+}
+
+test "scroll: translucent columns past the atlas move with the page, the header still held" {
+    // An atlas of 64 rows: the header (two 32-row strips) and nothing
+    // more; both columns move.
+    try expectLayers(.{ .src = columnsPage("rgba(220,230,250,0.8)"), .s0 = 100, .S = 140, .want = .valid, .arows = 64, .moves = 2, .skip_check = true });
+    // With room, all three are held and composed.
+    try expectLayers(.{ .src = columnsPage("rgba(220,230,250,0.8)"), .s0 = 100, .S = 140, .want = .valid });
 }
 
 test "scroll: a translucent fixed header is composed over what moves under it" {
@@ -2263,8 +2446,12 @@ test "scroll: a fixed header over a stuck sticky column" {
     try expectLayers(.{ .src = "<!DOCTYPE html><body style='margin:0;background:#fff'><div style='position:fixed;top:0;left:0;right:0;height:16px;background:rgba(18,52,86,0.8);z-index:2'></div><div style='display:flex;padding-top:16px'><div style='width:40px;flex:none'><div style='position:sticky;top:16px;height:60px;background:#00aa00'></div></div><div style='flex:1'>" ++ bands_body ++ "</div></div>", .s0 = 100, .S = 140, .want = .valid });
 }
 
-test "scroll: a translucent header over a translucent sticky column, with text" {
-    const src = "<!DOCTYPE html><body style='margin:0;background:#fff;font:16px sans-serif'><header style='position:fixed;top:0;left:0;right:0;height:40px;background:rgba(18,52,86,0.55);color:#fff;z-index:2'>a translucent fixed header</header><div style='display:flex;padding-top:40px'><div style='width:60px;flex:none'><div style='position:sticky;top:40px;height:70px;background:rgba(255,255,255,0.6)'>a sticky column</div></div><div style='flex:1'>" ++ bands_body ++ "</div></div>";
+test "scroll: a translucent header over a translucent sticky column" {
+    // No text: the tests' fixed-cell font draws no cell whose top is
+    // above the canvas, and a layer's strips cut lines anywhere (the real
+    // faces draw what of a glyph is in the strip; the browser drill's
+    // glass.html has text in both).
+    const src = "<!DOCTYPE html><body style='margin:0;background:#fff;font:16px sans-serif'><header style='position:fixed;top:0;left:0;right:0;height:40px;background:rgba(18,52,86,0.55);color:#fff;z-index:2'></header><div style='display:flex;padding-top:40px'><div style='width:60px;flex:none'><div style='position:sticky;top:40px;height:70px;background:rgba(255,255,255,0.6)'><div style='height:10px;margin:20px 8px;background:#246'></div></div></div><div style='flex:1'>" ++ bands_body ++ "</div></div>";
     try expectLayers(.{ .src = src, .s0 = 100, .S = 140, .want = .valid });
     try expectLayers(.{ .src = src, .s0 = 0, .S = 30, .want = .valid });
 }
@@ -2286,20 +2473,20 @@ test "scroll: a step's layers moved from the last frame's equal layers painted a
         var s0: f64 = 40;
         _ = try paintWhole(r.l, .{ .dst = view.ptr, .src = view.ptr, .w = w, .h = h }, s0, .{});
         var prev: Built = .{};
-        layersOf(r.l, &pins, w, h, 50, s0, &prev);
+        layersOf(r.l, &pins, w, h, 50, s0, &prev, w, arows);
         try paintLayers(r.l, &prev, view.ptr, w, h, s0, at0.ptr, w, arows, 0xffffff, .{});
         try std.testing.expectEqual(PinnedState.valid, prev.state);
         for ([_]f64{ 7, 30, -12, 45 }) |dy| {
             const s1 = s0 + dy;
             _ = try paintWhole(r.l, .{ .dst = view.ptr, .src = view.ptr, .w = w, .h = h }, s1, .{});
             var moved: Built = .{};
-            layersOf(r.l, &pins, w, h, 50, s1, &moved);
+            layersOf(r.l, &pins, w, h, 50, s1, &moved, w, arows);
             _ = (try moveLayers(r.l, &prev, at0.ptr, &moved, s0, s1, at1.ptr, w, arows, 0xffffff, .{})) orelse return error.TestUnexpectedResult;
             var fresh: Built = .{};
-            layersOf(r.l, &pins, w, h, 50, s1, &fresh);
+            layersOf(r.l, &pins, w, h, 50, s1, &fresh, w, arows);
             try paintLayers(r.l, &fresh, view.ptr, w, h, s1, at2.ptr, w, arows, 0xffffff, .{});
             try std.testing.expectEqual(PinnedState.valid, fresh.state);
-            for (fresh.slice(), 0..) |ly, li| for (0..2) |piece| for (0..ly.h) |q| {
+            for (fresh.slice(), 0..) |ly, li| for (0..ly.pieces()) |piece| for (0..ly.pieceRows(piece)) |q| {
                 const p0 = stripRow(fresh.slice(), fresh.origins[0..fresh.n_origins], li, piece, q);
                 try std.testing.expectEqualSlices(u32, at2[p0[1] * w + p0[0] ..][0..ly.w], at1[p0[1] * w + p0[0] ..][0..ly.w]);
             };

@@ -169,6 +169,52 @@ pub const Options = struct {
     /// Where the canvas's x = 0 is in the layout's x (a piece of a layer
     /// painted into a strip of an atlas).
     dx: f64 = 0,
+    /// Where the paint's time goes, by kind (null: not timed).
+    profile: ?*Profile = null,
+};
+
+/// A paint's time by kind of work, in the embedder's clock ticks: what a
+/// scroll step's paint spent on text, pictures, rounded shapes and clips,
+/// gradients, layers (a translucent, transformed, filtered or clipped
+/// box painted into its own buffer and composited: inclusive of what is
+/// painted in it), plain fills and borders. What the walk itself costs
+/// (culling, the lists it gathers, the boxes it enters) is the rest.
+pub const Profile = struct {
+    clock: *const fn () u64,
+    ticks: [cats]u64 = @splat(0),
+    calls: [cats]u32 = @splat(0),
+    /// Pixels a picture was resampled for (drawn at a size not its own).
+    scaled_px: u64 = 0,
+
+    pub const Cat = enum(u3) { text, pictures, rounded, gradients, layers, fills, borders };
+    pub const cats = 7;
+
+    pub fn add(a: *Profile, b: Profile) void {
+        for (0..cats) |k| {
+            a.ticks[k] += b.ticks[k];
+            a.calls[k] += b.calls[k];
+        }
+        a.scaled_px += b.scaled_px;
+    }
+    pub fn total(a: *const Profile) u64 {
+        var t: u64 = 0;
+        // Layers are inclusive: not added again.
+        for (a.ticks, 0..) |v, k| if (k != @intFromEnum(Cat.layers)) {
+            t += v;
+        };
+        return t;
+    }
+};
+
+const Span = struct {
+    prof: ?*Profile = null,
+    cat: Profile.Cat = .fills,
+    t0: u64 = 0,
+    fn end(sp: Span) void {
+        const pr = sp.prof orelse return;
+        pr.ticks[@intFromEnum(sp.cat)] += pr.clock() -% sp.t0;
+        pr.calls[@intFromEnum(sp.cat)] += 1;
+    }
 };
 
 /// Filtered surfaces kept from one paint to the next (a filter's output,
@@ -420,11 +466,18 @@ const Painter = struct {
         return @intFromFloat(@max(0, @round(v)));
     }
 
+    fn timed(p: *const Painter, cat: Profile.Cat) Span {
+        const pr = p.opts.profile orelse return .{};
+        return .{ .prof = pr, .cat = cat, .t0 = pr.clock() };
+    }
+
     /// A rectangle in document coordinates, clipped by the canvas.
     /// A solid rect, clamped to the canvas's clip: the page's background
     /// is one of these, and a band repaint that let it cover the whole
     /// viewport erased the rows a scroll had just moved (2026-09-24).
     fn fill(p: *const Painter, x: f64, y: f64, w: f64, h: f64, word: u32) void {
+        const sp_ = p.timed(.fills);
+        defer sp_.end();
         if (w <= 0 or h <= 0) return;
         // The rows and columns are the rect's own, rounded where it is,
         // and only then cut by the clip: a rect rounded after the cut
@@ -648,6 +701,8 @@ const Painter = struct {
     /// filter that is dropped that way is counted in `Options.notes`
     /// for the host to say once.
     fn paintLayered(p: *Painter, id: BoxId) Error!void {
+        const sp_ = p.timed(.layers);
+        defer sp_.end();
         const b = p.l.get(id);
         const scratch = p.opts.scratch orelse return p.plainFallback(id, 0);
         const sb = layout.paintBounds(p.l, id);
@@ -1111,6 +1166,8 @@ const Painter = struct {
     };
 
     fn roundClipBegin(p: *Painter, b: *const Box) ?CornerSave {
+        const sp_ = p.timed(.rounded);
+        defer sp_.end();
         if (b.kind == .root or !layout.clipsOverflow(b)) return null;
         // A clip on one axis only (`overflow-x: clip`) is not rounded.
         const axes = layout.clipAxes(b.style);
@@ -1170,6 +1227,8 @@ const Painter = struct {
     }
 
     fn roundClipEnd(p: *Painter, sv: CornerSave) void {
+        const sp_ = p.timed(.rounded);
+        defer sp_.end();
         const c = p.canvas;
         var i: usize = 0;
         for (sv.rects) |rc| for (rc[1]..rc[3]) |py| for (rc[0]..rc[2]) |px_| {
@@ -1495,6 +1554,8 @@ const Painter = struct {
     }
 
     fn borders(p: *const Painter, b: *const Box) void {
+        const sp_ = p.timed(.borders);
+        defer sp_.end();
         const st = b.style;
         for (0..4) |side| {
             const w = b.border[side];
@@ -1640,6 +1701,8 @@ const Painter = struct {
 
     /// Fill a rounded rect (minus `hole`, another, for a border ring).
     fn roundRect(p: *const Painter, x: f64, y: f64, w: f64, h: f64, r: [4]f64, hole: ?[8]f64, c: color.Color) void {
+        const sp_ = p.timed(.rounded);
+        defer sp_.end();
         if (w <= 0 or h <= 0 or c.a <= 0) return;
         const word = c.word();
         const alpha = c.a;
@@ -1648,8 +1711,43 @@ const Painter = struct {
         const y1 = cb.y1;
         const x0 = cb.x0;
         const x1 = cb.x1;
+        // Rows clear of every corner are the rect's sides and its middle:
+        // the middle is full coverage, so it is a run, not a pixel each
+        // through the corner arithmetic (a feed card's ground was 30 us
+        // of a 100 px step's band, 2026-12-18).
+        const lx = x - p.dx;
+        const ly = y - p.scroll;
+        const top_band = ly + @max(r[0], r[1]);
+        const bottom_band = ly + h - @max(r[2], r[3]);
+        const full_x0 = @ceil(lx + 0.5);
+        const full_x1 = @floor(lx + w - 0.5);
+        const cov_full: u32 = @intFromFloat(@round(alpha * 255));
         var sy = y0;
         while (sy < y1) : (sy += 1) {
+            const cy = sy + 0.5;
+            if (hole == null and cy - ly + 0.5 >= 1 and ly + h - cy + 0.5 >= 1 and cy >= top_band and cy <= bottom_band and full_x1 > full_x0 + 1) {
+                // Edges a pixel each; the run between at full coverage.
+                const run0 = @max(x0, full_x0);
+                const run1 = @min(x1, full_x1);
+                var sx = x0;
+                while (sx < x1) : (sx += 1) {
+                    if (sx >= run0 and sx < run1) {
+                        const ys: usize = @intFromFloat(sy);
+                        if (cov_full >= 255) {
+                            p.canvas.fillRect(@intFromFloat(run0), ys, @intFromFloat(run1 - run0), 1, word);
+                        } else {
+                            var xs = run0;
+                            while (xs < run1) : (xs += 1) p.canvas.blend(@intFromFloat(xs), ys, word, cov_full);
+                        }
+                        sx = run1 - 1;
+                        continue;
+                    }
+                    const cov = roundCover(lx, ly, w, h, r, sx, sy);
+                    if (cov <= 0) continue;
+                    p.canvas.blend(@intFromFloat(sx), @intFromFloat(sy), word, @intFromFloat(@round(@min(1, cov) * alpha * 255)));
+                }
+                continue;
+            }
             var sx = x0;
             while (sx < x1) : (sx += 1) {
                 var cov = roundCover(x - p.dx, y - p.scroll, w, h, r, sx, sy);
@@ -1665,6 +1763,8 @@ const Painter = struct {
     /// Borders around rounded corners: the ring between the border box
     /// and the padding box, one colour (the top's) all round.
     fn roundBorders(p: *const Painter, b: *const Box, r: [4]f64) void {
+        const sp_ = p.timed(.rounded);
+        defer sp_.end();
         const bw = b.border;
         if (bw[0] <= 0 and bw[1] <= 0 and bw[2] <= 0 and bw[3] <= 0) return;
         var side: usize = 0;
@@ -1865,6 +1965,8 @@ const Painter = struct {
     /// angle), stops interpolated in straight sRGB.
     /// A linear gradient over `area`, painted inside the box `b`.
     fn gradient(p: *const Painter, area: Area, b: *const Box, angle: f64, stops: []const style.Stop, repeating: bool) void {
+        const sp_ = p.timed(.gradients);
+        defer sp_.end();
         if (stops.len == 0 or area.w <= 0 or area.h <= 0) return;
         const rad = angle * std.math.pi / 180;
         const dx = @sin(rad);
@@ -1971,6 +2073,8 @@ const Painter = struct {
     /// The source rect (sx, sy, sw, sh) of a bitmap drawn into the
     /// screen rect (x, y, w, h), clipped by the canvas.
     fn bitmap(p: *const Painter, bm: layout.Bitmap, x: f64, y: f64, w: f64, h: f64, sx: f64, sy: f64, sw: f64, sh: f64) void {
+        const sp_ = p.timed(.pictures);
+        defer sp_.end();
         const dw: usize = px(w);
         const dh: usize = px(h);
         if (dw == 0 or dh == 0 or bm.w == 0 or bm.h == 0) return;
@@ -1980,58 +2084,95 @@ const Painter = struct {
         const fx = sw / @as(f64, @floatFromInt(dw));
         const fy = sh / @as(f64, @floatFromInt(dh));
         const cx0: i64 = @intCast(p.canvas.clip_x0);
-        const cx1: i64 = @intCast(p.canvas.clip_x1);
+        const cx1: i64 = @intCast(@min(p.canvas.w, p.canvas.clip_x1));
         const cy0: i64 = @intCast(p.canvas.clip_y0);
         const cy1: i64 = @intCast(@min(p.canvas.h, p.canvas.clip_y1));
-        var yy: usize = 0;
-        while (yy < dh) : (yy += 1) {
-            const ty = oy + @as(i64, @intCast(yy));
-            if (ty < cy0) continue;
-            if (ty >= cy1) break;
-            var xx: usize = 0;
-            while (xx < dw) : (xx += 1) {
-                const tx = ox + @as(i64, @intCast(xx));
-                if (tx < cx0) continue;
-                if (tx >= cx1) break;
-                var rgba: [4]f64 = undefined;
-                if (exact) {
-                    const ix: u32 = @intFromFloat(@min(@as(f64, @floatFromInt(bm.w - 1)), sx + @as(f64, @floatFromInt(xx))));
-                    const iy: u32 = @intFromFloat(@min(@as(f64, @floatFromInt(bm.h - 1)), sy + @as(f64, @floatFromInt(yy))));
+        // Only the rows and columns inside the clip are visited: a band
+        // across a picture walked all of its pixels to skip most of them
+        // (2026-12-18, the pinned fixture: 1.9 ms of a 100 px step).
+        const yy0: usize = @intCast(std.math.clamp(cy0 - oy, 0, @as(i64, @intCast(dh))));
+        const yy1: usize = @intCast(std.math.clamp(cy1 - oy, 0, @as(i64, @intCast(dh))));
+        const xx0: usize = @intCast(std.math.clamp(cx0 - ox, 0, @as(i64, @intCast(dw))));
+        const xx1: usize = @intCast(std.math.clamp(cx1 - ox, 0, @as(i64, @intCast(dw))));
+        if (yy1 <= yy0 or xx1 <= xx0) return;
+        if (!exact) if (p.opts.profile) |pr| {
+            pr.scaled_px += (yy1 - yy0) * (xx1 - xx0);
+        };
+        const bwf: f64 = @floatFromInt(bm.w - 1);
+        const bhf: f64 = @floatFromInt(bm.h - 1);
+        // A scaled picture's columns: their taps and weights, the same
+        // arithmetic per pixel as before, worked out once per column.
+        const Col = PicCol;
+        var cols_buf: [2048]Col = undefined;
+        const cols: ?[]Col = if (!exact and xx1 - xx0 <= cols_buf.len) cols_buf[0 .. xx1 - xx0] else null;
+        if (cols) |cs| for (cs, xx0..) |*c, xx| {
+            c.* = colOf(bm, sx, fx, bwf, xx);
+        };
+        var yy = yy0;
+        while (yy < yy1) : (yy += 1) {
+            const ty: usize = @intCast(oy + @as(i64, @intCast(yy)));
+            if (exact) {
+                const iy: u32 = @intFromFloat(@min(bhf, sy + @as(f64, @floatFromInt(yy))));
+                const row = p.canvas.px + ty * p.canvas.w;
+                var xx = xx0;
+                while (xx < xx1) : (xx += 1) {
+                    const tx: usize = @intCast(ox + @as(i64, @intCast(xx)));
+                    const ix: u32 = @intFromFloat(@min(bwf, sx + @as(f64, @floatFromInt(xx))));
                     const o = (@as(usize, iy) * bm.w + ix) * 4;
-                    for (0..4) |k| rgba[k] = @floatFromInt(bm.rgba[o + k]);
-                } else {
-                    // The sample point in source pixels, pixel centres at
-                    // .5; the four around it weighted by distance, colour
-                    // premultiplied so a transparent edge does not darken.
-                    const u = std.math.clamp(sx + (@as(f64, @floatFromInt(xx)) + 0.5) * fx - 0.5, 0, @as(f64, @floatFromInt(bm.w - 1)));
-                    const v = std.math.clamp(sy + (@as(f64, @floatFromInt(yy)) + 0.5) * fy - 0.5, 0, @as(f64, @floatFromInt(bm.h - 1)));
-                    const x_0: u32 = @intFromFloat(@floor(u));
-                    const y_0: u32 = @intFromFloat(@floor(v));
-                    const x_1 = @min(bm.w - 1, x_0 + 1);
-                    const y_1 = @min(bm.h - 1, y_0 + 1);
-                    const ax = u - @floor(u);
-                    const ay = v - @floor(v);
-                    rgba = .{ 0, 0, 0, 0 };
-                    const taps = [_]struct { x: u32, y: u32, wt: f64 }{
-                        .{ .x = x_0, .y = y_0, .wt = (1 - ax) * (1 - ay) },
-                        .{ .x = x_1, .y = y_0, .wt = ax * (1 - ay) },
-                        .{ .x = x_0, .y = y_1, .wt = (1 - ax) * ay },
-                        .{ .x = x_1, .y = y_1, .wt = ax * ay },
-                    };
-                    for (taps) |t| {
-                        const o = (@as(usize, t.y) * bm.w + t.x) * 4;
-                        const a: f64 = @floatFromInt(bm.rgba[o + 3]);
-                        for (0..3) |k| rgba[k] += @as(f64, @floatFromInt(bm.rgba[o + k])) * a * t.wt;
-                        rgba[3] += a * t.wt;
-                    }
-                    if (rgba[3] > 0) for (0..3) |k| {
-                        rgba[k] /= rgba[3];
-                    };
+                    const a = bm.rgba[o + 3];
+                    if (a == 0) continue;
+                    const word = (@as(u32, bm.rgba[o]) << 16) | (@as(u32, bm.rgba[o + 1]) << 8) | bm.rgba[o + 2];
+                    if (a == 255 and p.canvas.offset_y == 0) row[tx] = word else p.canvas.blend(tx, ty, word, a);
                 }
-                const word = (@as(u32, @intFromFloat(@round(rgba[0]))) << 16) | (@as(u32, @intFromFloat(@round(rgba[1]))) << 8) | @as(u32, @intFromFloat(@round(rgba[2])));
-                p.canvas.blend(@intCast(tx), @intCast(ty), word, @intFromFloat(@round(rgba[3])));
+                continue;
+            }
+            const v = std.math.clamp(sy + (@as(f64, @floatFromInt(yy)) + 0.5) * fy - 0.5, 0, bhf);
+            const y_0: u32 = @intFromFloat(@floor(v));
+            const y_1 = @min(bm.h - 1, y_0 + 1);
+            const ay: u32 = @intFromFloat(@round((v - @floor(v)) * 256));
+            const r0 = bm.rgba[@as(usize, y_0) * bm.w * 4 ..];
+            const r1 = bm.rgba[@as(usize, y_1) * bm.w * 4 ..];
+            const row = p.canvas.px + ty * p.canvas.w;
+            var xx = xx0;
+            while (xx < xx1) : (xx += 1) {
+                const tx: usize = @intCast(ox + @as(i64, @intCast(xx)));
+                const c: Col = if (cols) |cs| cs[xx - xx0] else colOf(bm, sx, fx, bwf, xx);
+                // The four around the sample point, weighted by distance
+                // in 1/256ths (the weights sum to 65536), colour
+                // premultiplied so a transparent edge does not darken.
+                // Integers: the float taps were 14 ns a pixel, and a
+                // picture resampled across a band was most of a step.
+                const w00 = (256 - c.ax) * (256 - ay);
+                const w10 = c.ax * (256 - ay);
+                const w01 = (256 - c.ax) * ay;
+                const w11 = c.ax * ay;
+                const o0 = @as(usize, c.x_0) * 4;
+                const o1 = @as(usize, c.x_1) * 4;
+                const a00: u32 = r0[o0 + 3];
+                const a10: u32 = r0[o1 + 3];
+                const a01: u32 = r1[o0 + 3];
+                const a11: u32 = r1[o1 + 3];
+                const asum = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+                if (asum == 0) continue;
+                var word: u32 = 0;
+                inline for (.{ 0, 1, 2 }) |k| {
+                    const csum: u64 = @as(u64, r0[o0 + k]) * a00 * w00 + @as(u64, r0[o1 + k]) * a10 * w10 + @as(u64, r1[o0 + k]) * a01 * w01 + @as(u64, r1[o1 + k]) * a11 * w11;
+                    const ch: u32 = @intCast(@min(255, (csum + asum / 2) / asum));
+                    word |= ch << (16 - 8 * k);
+                }
+                const a = (asum + 32768) >> 16;
+                if (a >= 255 and p.canvas.offset_y == 0) row[tx] = word else p.canvas.blend(tx, ty, word, a);
             }
         }
+    }
+
+    /// A scaled picture's column `xx`: its two taps and the weight of the
+    /// right one, in 1/256ths.
+    const PicCol = struct { x_0: u32, x_1: u32, ax: u32 };
+    fn colOf(bm: layout.Bitmap, sx: f64, fx: f64, bwf: f64, xx: usize) PicCol {
+        const u = std.math.clamp(sx + (@as(f64, @floatFromInt(xx)) + 0.5) * fx - 0.5, 0, bwf);
+        const x_0: u32 = @intFromFloat(@floor(u));
+        return .{ .x_0 = x_0, .x_1 = @min(bm.w - 1, x_0 + 1), .ax = @intFromFloat(@round((u - @floor(u)) * 256)) };
     }
 
     /// A 1px frame inside a rect.
@@ -2203,6 +2344,8 @@ const Painter = struct {
     }
 
     fn text(p: *const Painter, f: layout.Fragment) void {
+        const sp_ = p.timed(.text);
+        defer sp_.end();
         const b = p.l.get(f.box);
         const st = b.style;
         var font = layout.fontOf(st);

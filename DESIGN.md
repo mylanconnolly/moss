@@ -24819,9 +24819,10 @@ frame's layers flip with it): `wire.layerRows` rows a half, as many as
 the viewport but both halves within the bound — 600 rows at 1920 wide
 (1920 x 1200 x 4 = 9.2 MB, 2,250 pages), 520 for a 1000x520 view
 (1000 x 1040 x 4 = 4.2 MB, 1,016 pages). Its pieces are cut into strips
-of 64 rows laid left to right in shelves of 64 (`pack`), so the window
-finds a strip by the same arithmetic as the page from the layers' sizes
-alone. A layer set larger than the atlas moves with the page (said).
+of 32 rows (64 until 2026-12-19), each in the first shelf with room
+across for it (`pack`), so the window finds a strip by the same
+arithmetic as the page from the layers' sizes alone. What does not fit
+moves with the page, box by box (next section).
 The window's allocation, charged to it, handed to the page as its
 pixel buffers are; a refusal means no layers, said.
 
@@ -24885,6 +24886,106 @@ pinned boxes.
 - A painter that culls text by its document x on a canvas whose x is
   shifted (`dx`) loses text with no other symptom: the first strip
   painted at a nonzero x showed a sticky column without its words.
+
+### Pinned columns that fit, and sides that are there (as built, 2026-12-19)
+
+The board, maximized at 1920x902 on a page with a fixed header and two
+view-tall sticky side columns: the pinned content still jumped and
+scrolling grew worse. Its log said why: the layers never engaged
+(`larger than the layer atlas`: all three pins or none), the tile's
+sides were empty for whole scrolls (`0 good rows`; `the steps painted 0
+px a step into its sides; 0 fills`), and the page's own step painted
+1.2M px in 69-88 ms with nothing kept. A synthetic fixture of that shape
+(`tools/testdata/web/perf/pinned.html`: a translucent 56 px header, a
+272 px left and a 316 px right column `calc(100vh - 56px)` tall, 480
+cards with pictures, rounded corners and shadows; `?opaque` gives the
+columns solid grounds) is now in `zig build perf`, and its drill twin
+(`boot/web/pinned.html`) in the browser drill.
+
+*Held box by box.* `layersOf` decides each pin's fate and says it once a
+document, and again when it changes (`webpage: pinned 2 of 3, <div
+id=right> 474x388: moves with the page: larger than what is left of the
+atlas`):
+- **in place** — an opaque box (its own ground opaque over its whole
+  rect, `opaqueOver`; or one with a backdrop filter) wholly within the
+  view: its pixels are the frame's own rows where they are, copied by
+  the window from the frame, no atlas. What is under it is kept only
+  for the rows the window can bring out from under it: all of a
+  header's; the top `m` (the tile's side) of a box reaching the view's
+  foot (scrolling down shows them under what is above; scrolling up,
+  its rows land on itself or below the view); none for one covering the
+  view.
+- **a layer** — translucent: pixels and under piece in the atlas, as
+  before.
+- **moves with the page** — what does not fit, or cannot be held apart,
+  with the reason.
+  Fixed boxes are chosen first, then the cheapest in atlas; one that does
+  not fit no longer takes the others with it.
+The arithmetic at 1920x902 (`m` 149, an atlas half of 600 rows = 18
+shelves of 32): the header (1920x56, alpha) is 2 strips x 2 pieces = 4
+shelves. Opaque columns in place need only their under rows' top 149: 5
+strips each, 272 and 316 wide, sharing shelves — 6 shelves in all, 10 of
+18 used. Translucent columns need 27 strips x 2 pieces each:
+54 x (272 + 316) px = 16.5 shelves across, 14 left: the left column is
+held, the right moves (said). That is the page's own choice of
+translucency costing ~1.2M px against an atlas of 1.15M; the opaque
+shape costs no atlas pixels for the columns at all.
+
+*Sides that are there.* Two causes, both in the page. The loop filled
+the sides only when no frame was owed (`if (w.overdraw and
+!w.render_owed)`): on a live site a timer or a picture damages a frame
+every turn, so they were never filled. They now come before any task
+(`eventloop.zig`). And a step painted only what it uncovered in the
+view; the side it went toward was left to that fill. A step now also
+fills that side in the frame it makes (`Overdraw.fillSide`), so the next
+notch has rows to move into. The window counts what it shows: `page
+t2: that scroll's window frames: … G of N moved frames showed ground, P
+px`.
+Measured with the drill's `?load` (a timer task of 200 ms every 250 ms,
+a card with a picture every 300 ms, 30 notches 50 ms apart, x86_64
+KVM): moved frames showing ground went from 27 of 120 (22%) and 43 of
+118 (36%) to 2 of 168 (1%) and 20 of 161 (12%) (browser+1x and browser
+rows); with a lighter load (60 ms every 150 ms) none, before or after.
+What is left is notches that fold into a step longer than the side
+(149 rows) while a 200 ms task runs; under aarch64 TCG, where that page
+runs several times slower, 42 of 86 and 61 of 100 still do. The drill
+asserts none for a notch within the sides ahead of a busy page, both
+columns still (0 px changed), the feed moved, and the page's own frame
+after within 4 a channel of what the window composed.
+
+*The page's step.* `paint.Options.profile` times each kind of paint
+(text, pictures, rounded clips and boxes, gradients, layers, fills,
+borders) and counts pictures resampled; the page says it per scroll
+(`webpage: that scroll's paint a step, us: text …, pictures … (N px
+resampled), rounded …; the walk and the rest …`), webshot after each
+bench. On the fixture before: a 100 px step 4.42 ms, of it pictures
+1.87 ms (scaled per pixel with floats) and rounded 1.61 ms (coverage
+per pixel over the whole box). Now pictures are resampled by integer
+bilinear with a column table (an unscaled one is a row copy), and a
+rounded box's interior rows are runs (`fillRect`) with only the corner
+bands covered per pixel: 2.2-2.9 ms a step (pictures 0.8-0.95 ms for
+95k px resampled, rounded 0.47-0.55 ms), a 300 px step 3.4-4.1 ms, a
+frame painted afresh 9.6-12 ms (was 23); the window's composed move 0.56
+ms opaque, 0.86-1.06 ms translucent. On the board's saved page (cache
+only, every fetch blocked): 3 pinned layers held, a 100 px step 4.1 ms
+painting 0.93M px (rounded 2.0 ms, pictures 0.5, text 0.5, layers 0.5),
+a frame's layers afresh 6.3 ms, the window's move 0.58 ms; what the
+window composed there differs from the page's frame in 69,190 px (not
+traced: a pin that stops sticking within the step is the likely one).
+The Pi runs these ~3x slower: ~7-9 ms a fixture step and ~12 ms on that
+page (it said 69-88 ms), so a notch costs the page a frame or two, not
+five.
+
+*Lessons.*
+- One all-or-nothing budget turns a page slightly over it into a page
+  with nothing held; decide per box and say each.
+- An opaque pinned box is already in the frame: holding it costs a copy
+  of rows the window has, not an atlas.
+- "Fill when nothing else is owed" is never on a live page; a side
+  filled in the frame that moved toward it is there for the next notch.
+- A drill counter of frames showing ground turned "seems to work less
+  well" into a number, and caught that held frames had been counted as
+  ground.
 
 ### A second tab's page keeps the window's height (as built, 2026-12-17)
 

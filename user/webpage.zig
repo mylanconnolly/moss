@@ -1380,7 +1380,7 @@ fn stepLayers(before: f64) void {
     if (has_back and pinned_gen == costs.relayouts and pinned.state == .valid) {
         if (atlasFor(target)) |dst| if (atlasFor(shownBuffer())) |src| {
             var nb: web.scroll.Built = .{};
-            web.scroll.layersOf(l, &page.pins, vw, vh, over, page.scroll_y, &nb);
+            web.scroll.layersOf(l, &page.pins, vw, vh, over, page.scroll_y, &nb, vw, atlasRows());
             var opts = paintOptsWith(true);
             opts.visits = null;
             opts.highlights = &.{};
@@ -1395,7 +1395,7 @@ fn stepLayers(before: f64) void {
     }
     buildLayers(target);
 }
-var lay_stats: struct { builds: u64 = 0, px: u64 = 0, us: u64 = 0, worst_us: u64 = 0, moves: u64 = 0, move_us: u64 = 0, smear_said: bool = false } = .{};
+var lay_stats: struct { builds: u64 = 0, px: u64 = 0, us: u64 = 0, worst_us: u64 = 0, moves: u64 = 0, move_us: u64 = 0, said_sig: u64 = 0 } = .{};
 
 fn attachLayers() void {
     if (lay_base) |b| _ = usys.shmUnmap(@intFromPtr(b));
@@ -1435,10 +1435,14 @@ fn atlasFor(view: [*]u32) ?[*]u32 {
 fn buildLayers(view: [*]u32) void {
     const l = page.layout orelse return;
     pinned_gen = costs.relayouts;
-    web.scroll.layersOf(l, &page.pins, vw, vh, over, page.scroll_y, &pinned);
-    if (pinned.state == .stale and lay_base == null and !lay_asked) attachLayers();
+    web.scroll.layersOf(l, &page.pins, vw, vh, over, page.scroll_y, &pinned, vw, atlasRows());
+    // Opaque boxes held in place need no atlas; anything else asks for it
+    // the first time.
+    var need_atlas = false;
+    for (pinned.slice()) |ly| need_atlas = need_atlas or ly.pieces() > 0;
+    if (pinned.state == .stale and need_atlas and lay_base == null and !lay_asked) attachLayers();
     if (pinned.state == .stale) {
-        const atlas = atlasFor(view) orelse {
+        const atlas: [*]u32 = if (!need_atlas) &no_atlas else atlasFor(view) orelse {
             pinned.state = .smear;
             pinned.why = "the window gave no atlas for pinned layers";
             return sayLayers();
@@ -1457,11 +1461,41 @@ fn buildLayers(view: [*]u32) void {
     sayLayers();
 }
 
-/// A frame's layers that could not be held apart: said once a document.
+/// What layers fit in: the atlas the window gave, or the one it would
+/// give (`wire.layerRows`), before it is asked for.
+fn atlasRows() usize {
+    if (lay_base != null) return lay_rows;
+    if (lay_asked) return 0;
+    return wire.layerRows(@intCast(vw), @intCast(vh));
+}
+
+var no_atlas: [1]u32 = .{0};
+
+/// What became of each pinned box (held translucent in the atlas, held
+/// opaque in place, or moving with the page and why), said once a
+/// document and again when it changes; and a frame's layers that could
+/// not be held apart.
 fn sayLayers() void {
-    if (pinned.state != .smear or lay_stats.smear_said) return;
-    lay_stats.smear_said = true;
-    logLine("webpage: pinned boxes move with the page while the window is ahead of it: ", pinned.why);
+    const sig = pinned.signature();
+    if (sig == lay_stats.said_sig) return;
+    lay_stats.said_sig = sig;
+    if (pinned.state == .smear and pinned.n_fates == 0) {
+        logLine("webpage: pinned boxes move with the page while the window is ahead of it: ", pinned.why);
+        return;
+    }
+    const l = page.layout orelse return;
+    var line: [256]u8 = undefined;
+    for (pinned.fates[0..pinned.n_fates], 0..) |f, k| {
+        var nb: [96]u8 = undefined;
+        const b = l.get(f.box);
+        const desc = if (b.node) |n| script.describeNode(l.doc, n, &nb) else "(anonymous)";
+        const what: []const u8 = switch (f.what) {
+            .alpha => "held (translucent, a layer)",
+            .in_place => "held (opaque, in place)",
+            .moves => "moves with the page: ",
+        };
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: pinned {d} of {d}, {s} {d}x{d}: {s}{s}{s}", .{ k + 1, pinned.n_fates, desc, f.w, f.h, what, f.why, if (pinned.state == .smear) " (all move: the layers are not the frame)" else "" }) catch "webpage: pinned");
+    }
 }
 
 /// The layers of the frame about to be committed (`now`: of the frame
@@ -1471,7 +1505,7 @@ fn sendLayers(now: bool) void {
     const n = if (pinned.state == .valid) pinned.n else 0;
     for (pinned.layers[0..n], 0..) |ly, i| {
         if ((i + 1) * wire.layer_bytes > data_len) break;
-        wire.packLayer(.{ .x = ly.x, .y = ly.y, .w = ly.w, .h = ly.h, .lo = ly.lo, .hi = ly.hi, .still = ly.still }, data[i * wire.layer_bytes ..][0..wire.layer_bytes]);
+        wire.packLayer(.{ .x = ly.x, .y = ly.y, .w = ly.w, .h = ly.h, .lo = ly.lo, .hi = ly.hi, .in_place = ly.kind == .in_place, .under_h = ly.under_h }, data[i * wire.layer_bytes ..][0..wire.layer_bytes]);
     }
     event(.layers, n * wire.layer_bytes, @as(u64, @intFromEnum(pinned.state)) | (@as(u64, @intFromBool(now)) << 63));
 }
@@ -2101,7 +2135,7 @@ fn fresh() void {
     stopScripts();
     ld = .{};
     pinned = .{};
-    lay_stats.smear_said = false;
+    lay_stats.said_sig = 0;
     picture_shown = false;
     idle_not_before = 0;
     scrolling_said = 0;
@@ -4136,6 +4170,8 @@ const ScrollStats = struct {
     layer_px: u64 = 0,
 };
 var scroll_stats: ScrollStats = .{};
+/// The steps' paint, by kind of work (said with each scroll's lines).
+var step_prof: web.paint.Profile = .{ .clock = usys.cycles };
 /// When the command being served arrived (cycles; 0: none timed): its
 /// commit carries the microseconds since, for the window's log.
 var cmd_began: u64 = 0;
@@ -4191,6 +4227,20 @@ fn sayScrollStats() void {
         lay_stats.move_us = 0;
         if (lst.builds + lst.moves > 0) _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll's pinned layers ({s}, {d} of them): {d} us a step, {d} px; {d} moved in {d} us, {d} built in {d} us (worst {d})", .{ @tagName(pinned.state), pinned.n, st.layer_us / st.steps, st.layer_px / st.steps, lst.moves, lst.move_us, lst.builds, lst.us, lst.worst_us }) catch "webpage: that scroll's pinned layers");
     }
+    {
+        // Where a step's paint went (`web.paint.Profile`), a step's share.
+        const pr = step_prof;
+        step_prof = .{ .clock = usys.cycles };
+        const hz = @max(usys.cycleHz() / 1_000_000, 1);
+        const n: u64 = @max(1, st.steps);
+        const T = web.paint.Profile.Cat;
+        const us = struct {
+            fn of(p_: web.paint.Profile, c: T, hz_: u64, n_: u64) u64 {
+                return p_.ticks[@intFromEnum(c)] / hz_ / n_;
+            }
+        };
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll's paint a step, us: text {d}, pictures {d} ({d} px resampled), rounded {d}, gradients {d}, layers {d}, fills {d}, borders {d}; the walk and the rest {d}", .{ us.of(pr, .text, hz, n), us.of(pr, .pictures, hz, n), pr.scaled_px / n, us.of(pr, .rounded, hz, n), us.of(pr, .gradients, hz, n), us.of(pr, .layers, hz, n), us.of(pr, .fills, hz, n), us.of(pr, .borders, hz, n), (st.paint_us -| pr.total() / hz) / n }) catch "webpage: that scroll's paint");
+    }
     // What made the first relayout between its steps, and which box
     // makes every step whole: "whole: layout" and a count of relayouts
     // left the board's Reddit scroll to guesses (2026-12-17).
@@ -4237,6 +4287,7 @@ fn scrollBy(dy: f64) void {
     var visits: usize = 0;
     var opts = paintOptsWith(true);
     opts.visits = &visits;
+    opts.profile = &step_prof;
     const r = web.scroll.scrollTo(l, &page.pins, frame, before, page.scroll_y, opts) catch outOfMemory();
     // The tile's sides: kept as they move, the rows the viewport left
     // painted into them (in place with one buffer: the window is told
@@ -4256,6 +4307,11 @@ fn scrollBy(dy: f64) void {
         oopts.visits = null;
         oopts.skip = pinned.skip();
         scroll_stats.over_px += overdraw.step(l, tileOf(paintTarget()), tileOf(shownBuffer()), vw, vh, before, page.scroll_y, pageGround(), oopts) catch outOfMemory();
+        // The side the scroll goes toward, filled in this frame: the
+        // window moves into it at the next notch, and the loop's fill
+        // waits for the input to stop (the board's sides were empty for
+        // whole flings, 2026-12-18).
+        scroll_stats.over_px += overdraw.fillSide(l, tileOf(paintTarget()), vw, vh, page.scroll_y, page.extent, pageGround(), oopts, page.scroll_y > before) catch outOfMemory();
         over_fresh = true;
     }
     last_glyphs = web.fonts.rasterized;

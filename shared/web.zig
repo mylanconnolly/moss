@@ -343,7 +343,9 @@ pub const Event = enum(u64) {
 /// A pinned layer on the wire (`Event.layers`): where it is on the
 /// frame's viewport, the window offsets it holds still over, and whether
 /// it is held as it was painted (a backdrop filter).
-pub const WireLayer = struct { x: i32, y: i32, w: u32, h: u32, lo: f64, hi: f64, still: bool };
+/// `in_place`: its pixels are the frame's own where they are (opaque);
+/// `under_h`: the rows of what is under it kept in the atlas.
+pub const WireLayer = struct { x: i32, y: i32, w: u32, h: u32, lo: f64, hi: f64, in_place: bool, under_h: u32 };
 pub const layer_bytes = 40;
 
 pub fn packLayer(l: WireLayer, out: *[layer_bytes]u8) void {
@@ -353,11 +355,11 @@ pub fn packLayer(l: WireLayer, out: *[layer_bytes]u8) void {
     std.mem.writeInt(u32, out[12..16], l.h, .little);
     std.mem.writeInt(u64, out[16..24], @bitCast(l.lo), .little);
     std.mem.writeInt(u64, out[24..32], @bitCast(l.hi), .little);
-    std.mem.writeInt(u64, out[32..40], @intFromBool(l.still), .little);
+    std.mem.writeInt(u64, out[32..40], @as(u64, @intFromBool(l.in_place)) | (@as(u64, l.under_h) << 1), .little);
 }
 
 pub fn unpackLayer(in: *const [layer_bytes]u8) WireLayer {
-    return .{ .x = std.mem.readInt(i32, in[0..4], .little), .y = std.mem.readInt(i32, in[4..8], .little), .w = std.mem.readInt(u32, in[8..12], .little), .h = std.mem.readInt(u32, in[12..16], .little), .lo = @bitCast(std.mem.readInt(u64, in[16..24], .little)), .hi = @bitCast(std.mem.readInt(u64, in[24..32], .little)), .still = std.mem.readInt(u64, in[32..40], .little) != 0 };
+    return .{ .x = std.mem.readInt(i32, in[0..4], .little), .y = std.mem.readInt(i32, in[4..8], .little), .w = std.mem.readInt(u32, in[8..12], .little), .h = std.mem.readInt(u32, in[12..16], .little), .lo = @bitCast(std.mem.readInt(u64, in[16..24], .little)), .hi = @bitCast(std.mem.readInt(u64, in[24..32], .little)), .in_place = std.mem.readInt(u64, in[32..40], .little) & 1 != 0, .under_h = @truncate(std.mem.readInt(u64, in[32..40], .little) >> 1) };
 }
 
 /// The rows of each half of a page's layer atlas: as many as the
@@ -371,7 +373,7 @@ pub fn layerRows(w: u32, h: u32) u32 {
 }
 
 test "a layer packs and unpacks; an atlas fits one shared buffer" {
-    const l: WireLayer = .{ .x = 3, .y = -40, .w = 1920, .h = 64, .lo = 150, .hi = 654.5, .still = true };
+    const l: WireLayer = .{ .x = 3, .y = -40, .w = 1920, .h = 64, .lo = 150, .hi = 654.5, .in_place = true, .under_h = 149 };
     var b: [layer_bytes]u8 = undefined;
     packLayer(l, &b);
     try std.testing.expectEqual(l, unpackLayer(&b));
