@@ -1007,6 +1007,8 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   Mac with the same faces, caching what it fetches under
   `zig-out/webshot-cache`; `WEBSHOT_DUMP=needle` prints box subtrees by
   id/class, `WEBSHOT_FRAG=text` the fragments holding a string,
+  `WEBSHOT_SVG=needle` the markup of each inline `<svg>` holding the
+  needle as the SVG renderer gets it,
   `WEBSHOT_AT=x,y` / `WEBSHOT_BOX=n` what is at a point or above a box;
   `WEBSHOT_PAGE=1` reproduces the page domain's memory limits;
   `WEBSHOT_DARK=1` is the dark appearance, `WEBSHOT_VH` the viewport's

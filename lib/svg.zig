@@ -249,6 +249,9 @@ const Style = struct {
     color: [4]f64 = .{ 0, 0, 0, 1 },
     visible: bool = true,
     clip_even_odd: bool = false,
+    cap: enum { butt, round, square } = .butt,
+    join: enum { miter, round, bevel } = .miter,
+    miter_limit: f64 = 4,
     // Not inherited.
     opacity: f64 = 1,
     display: bool = true,
@@ -546,6 +549,16 @@ fn applyProp(tree: *const Tree, a: std.mem.Allocator, st: *Style, name: []const 
         if (parseColor(tree, a, v)) |p| st.stroke = p;
     } else if (eq(u8, name, "stroke-width")) {
         if (length(v, 1)) |x| st.stroke_width = @max(0, x);
+    } else if (eq(u8, name, "stroke-linecap")) {
+        const w = std.mem.trim(u8, v, " ");
+        if (eq(u8, w, "butt")) st.cap = .butt else if (eq(u8, w, "round")) st.cap = .round else if (eq(u8, w, "square")) st.cap = .square;
+    } else if (eq(u8, name, "stroke-linejoin")) {
+        const w = std.mem.trim(u8, v, " ");
+        if (eq(u8, w, "miter") or eq(u8, w, "miter-clip") or eq(u8, w, "arcs")) st.join = .miter else if (eq(u8, w, "round")) st.join = .round else if (eq(u8, w, "bevel")) st.join = .bevel;
+    } else if (eq(u8, name, "stroke-miterlimit")) {
+        if (number(v)) |x| if (x >= 1) {
+            st.miter_limit = x;
+        };
     } else if (eq(u8, name, "fill-opacity")) {
         if (number(v)) |x| st.fill_opacity = std.math.clamp(x, 0, 1);
     } else if (eq(u8, name, "stroke-opacity")) {
@@ -583,7 +596,7 @@ fn applyDecls(tree: *const Tree, a: std.mem.Allocator, st: *Style, decls: []cons
     }
 }
 
-const presentation = [_][]const u8{ "fill", "stroke", "stroke-width", "fill-opacity", "stroke-opacity", "opacity", "fill-rule", "color", "display", "visibility", "clip-path", "clip-rule" };
+const presentation = [_][]const u8{ "fill", "stroke", "stroke-width", "fill-opacity", "stroke-opacity", "opacity", "fill-rule", "color", "display", "visibility", "clip-path", "clip-rule", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit" };
 
 /// An element's style: inherited from its parent's, then its
 /// presentation attributes, the sheet's rules by specificity, its
@@ -769,6 +782,9 @@ const Builder = struct {
     poly: *Poly,
     cur: [2]f64 = .{ 0, 0 },
     start: [2]f64 = .{ 0, 0 },
+    /// A closepath ended the subpath: drawing that follows without a
+    /// moveto starts a new one at the closed one's start (SVG 2 9.3.4).
+    reopen: bool = false,
 
     fn dev(b: *const Builder, p: [2]f64) [2]f64 {
         return b.m.apply(p[0], p[1]);
@@ -776,15 +792,23 @@ const Builder = struct {
     fn move(b: *Builder, p: [2]f64) Error!void {
         b.cur = p;
         b.start = p;
+        b.reopen = false;
         try b.poly.begin(b.a, b.dev(p));
     }
+    fn reopenAt(b: *Builder) Error!void {
+        if (!b.reopen) return;
+        b.reopen = false;
+        try b.poly.begin(b.a, b.dev(b.start));
+    }
     fn line(b: *Builder, p: [2]f64) Error!void {
+        try b.reopenAt();
         b.cur = p;
         try b.poly.to(b.a, b.dev(p));
     }
     fn close(b: *Builder) Error!void {
         b.poly.close();
         b.cur = b.start;
+        b.reopen = true;
     }
     fn steps(b: *const Builder, pts: []const [2]f64) usize {
         var len: f64 = 0;
@@ -796,6 +820,7 @@ const Builder = struct {
         return @intFromFloat(std.math.clamp(@ceil(@sqrt(len) * 1.5), 2, 64));
     }
     fn cubic(b: *Builder, p1: [2]f64, p2: [2]f64, p3: [2]f64) Error!void {
+        try b.reopenAt();
         const p0 = b.cur;
         const n = b.steps(&.{ p0, p1, p2, p3 });
         for (1..n + 1) |k| {
@@ -808,6 +833,7 @@ const Builder = struct {
         b.cur = p3;
     }
     fn quad(b: *Builder, p1: [2]f64, p2: [2]f64) Error!void {
+        try b.reopenAt();
         const p0 = b.cur;
         const n = b.steps(&.{ p0, p1, p2 });
         for (1..n + 1) |k| {
@@ -821,6 +847,7 @@ const Builder = struct {
     fn arc(b: *Builder, rx_in: f64, ry_in: f64, phi_deg: f64, large: bool, sweep: bool, p: [2]f64) Error!void {
         const p0 = b.cur;
         if (p0[0] == p[0] and p0[1] == p[1]) return;
+        try b.reopenAt();
         var rx = @abs(rx_in);
         var ry = @abs(ry_in);
         if (rx == 0 or ry == 0) return b.line(p);
@@ -1188,34 +1215,67 @@ fn drawShape(ctx: *Ctx, poly: *Poly, st: Style, m: Mat) Error!void {
     if (stroke) |c| if (sw > 0) {
         var outline: Poly = .{};
         const hw = @max(0.35, sw / 2);
+        var kept: std.ArrayList([2]f64) = .empty;
         for (0..poly.starts.items.len) |k| {
-            const pts = poly.subpath(k);
+            // The subpath without repeated points: a join needs the
+            // directions on either side of a vertex.
+            kept.clearRetainingCapacity();
+            for (poly.subpath(k)) |p| {
+                if (kept.items.len > 0) {
+                    const l = kept.items[kept.items.len - 1];
+                    if (@abs(l[0] - p[0]) < 1e-9 and @abs(l[1] - p[1]) < 1e-9) continue;
+                }
+                try kept.append(ctx.a, p);
+            }
+            const closed = poly.closed.items[k];
+            if (closed and kept.items.len > 2) {
+                const f = kept.items[0];
+                const l = kept.items[kept.items.len - 1];
+                if (@abs(l[0] - f[0]) < 1e-9 and @abs(l[1] - f[1]) < 1e-9) _ = kept.pop();
+            }
+            const pts = kept.items;
             const n = pts.len;
+            if (n == 1 and st.cap != .butt) {
+                // A zero-length subpath with round or square caps is a
+                // dot (SVG 2 13.5.6).
+                const p = pts[0];
+                if (st.cap == .round) try strokeDisc(ctx.a, &outline, p, hw) else {
+                    try outline.begin(ctx.a, .{ p[0] - hw, p[1] - hw });
+                    try outline.to(ctx.a, .{ p[0] + hw, p[1] - hw });
+                    try outline.to(ctx.a, .{ p[0] + hw, p[1] + hw });
+                    try outline.to(ctx.a, .{ p[0] - hw, p[1] + hw });
+                }
+                continue;
+            }
             if (n < 2) continue;
-            const segs = if (poly.closed.items[k]) n else n - 1;
+            const segs = if (closed) n else n - 1;
             for (0..segs) |i| {
                 const p = pts[i];
                 const q = pts[(i + 1) % n];
-                const dx = q[0] - p[0];
-                const dy = q[1] - p[1];
-                const len = @sqrt(dx * dx + dy * dy);
-                if (len == 0) continue;
-                const nx = -dy / len * hw;
-                const ny = dx / len * hw;
+                const d = unitDir(p, q);
+                const nx = -d[1] * hw;
+                const ny = d[0] * hw;
                 try outline.begin(ctx.a, .{ p[0] + nx, p[1] + ny });
                 try outline.to(ctx.a, .{ q[0] + nx, q[1] + ny });
                 try outline.to(ctx.a, .{ q[0] - nx, q[1] - ny });
                 try outline.to(ctx.a, .{ p[0] - nx, p[1] - ny });
             }
-            // Round joins (and caps): a disc at every vertex, wound the
-            // way the quads are.
-            if (hw > 0.75) for (pts) |p| {
-                try outline.begin(ctx.a, .{ p[0] + hw, p[1] });
-                for (1..12) |j| {
-                    const t = @as(f64, @floatFromInt(j)) * 2 * std.math.pi / 12;
-                    try outline.to(ctx.a, .{ p[0] + hw * @cos(t), p[1] + hw * @sin(t) });
-                }
-            };
+            // Joins at the inner vertices, and at every one of a closed
+            // subpath.
+            const first_j: usize = if (closed) 0 else 1;
+            const last_j: usize = if (closed) n else n - 1;
+            for (first_j..last_j) |j| {
+                const v = pts[j];
+                const d1 = unitDir(pts[(j + n - 1) % n], v);
+                const d2 = unitDir(v, pts[(j + 1) % n]);
+                try strokeJoin(ctx.a, &outline, v, d1, d2, hw, st);
+            }
+            if (!closed) {
+                const d0 = unitDir(pts[0], pts[1]);
+                const d9 = unitDir(pts[n - 2], pts[n - 1]);
+                try strokeCap(ctx.a, &outline, pts[0], .{ -d0[0], -d0[1] }, hw, st.cap);
+                try strokeCap(ctx.a, &outline, pts[n - 1], d9, hw, st.cap);
+            }
         }
         // Quads of either orientation: even-odd would cut their overlaps,
         // non-zero with both orientations could cancel — so orient every
@@ -1231,6 +1291,70 @@ fn drawShape(ctx: *Ctx, poly: *Poly, st: Style, m: Mat) Error!void {
         }
         if (try ctx.r.edgeCover(ctx.a, &outline, false)) |bounds| ctx.r.composite(bounds, c, st.stroke_opacity * opacity);
     };
+}
+
+fn unitDir(p: [2]f64, q: [2]f64) [2]f64 {
+    const dx = q[0] - p[0];
+    const dy = q[1] - p[1];
+    const len = @sqrt(dx * dx + dy * dy);
+    return if (len == 0) .{ 1, 0 } else .{ dx / len, dy / len };
+}
+
+fn strokeDisc(a: std.mem.Allocator, out: *Poly, p: [2]f64, hw: f64) Error!void {
+    const k: usize = @intFromFloat(std.math.clamp(@ceil(hw * 3), 8, 48));
+    try out.begin(a, .{ p[0] + hw, p[1] });
+    for (1..k) |j| {
+        const t = @as(f64, @floatFromInt(j)) * 2 * std.math.pi / @as(f64, @floatFromInt(k));
+        try out.to(a, .{ p[0] + hw * @cos(t), p[1] + hw * @sin(t) });
+    }
+}
+
+/// A line's end, `d` pointing out of the line (SVG 2 13.5.6).
+fn strokeCap(a: std.mem.Allocator, out: *Poly, p: [2]f64, d: [2]f64, hw: f64, cap: @TypeOf(@as(Style, .{}).cap)) Error!void {
+    switch (cap) {
+        .butt => {},
+        .round => try strokeDisc(a, out, p, hw),
+        .square => {
+            const nx = -d[1] * hw;
+            const ny = d[0] * hw;
+            try out.begin(a, .{ p[0] + nx, p[1] + ny });
+            try out.to(a, .{ p[0] + nx + d[0] * hw, p[1] + ny + d[1] * hw });
+            try out.to(a, .{ p[0] - nx + d[0] * hw, p[1] - ny + d[1] * hw });
+            try out.to(a, .{ p[0] - nx, p[1] - ny });
+        },
+    }
+}
+
+/// The join at `v` between a segment arriving along `d1` and one
+/// leaving along `d2` (SVG 2 13.5.7): what the two quads leave open on
+/// the outer side.
+fn strokeJoin(a: std.mem.Allocator, out: *Poly, v: [2]f64, d1: [2]f64, d2: [2]f64, hw: f64, st: Style) Error!void {
+    const cross = d1[0] * d2[1] - d1[1] * d2[0];
+    const dot = d1[0] * d2[0] + d1[1] * d2[1];
+    if (@abs(cross) < 1e-9 and dot > 0) return; // straight on
+    if (st.join == .round) return strokeDisc(a, out, v, hw);
+    // The outer side: away from where the path turns.
+    const s: f64 = if (cross > 0) -1 else 1;
+    const n1 = [2]f64{ -d1[1] * hw * s, d1[0] * hw * s };
+    const n2 = [2]f64{ -d2[1] * hw * s, d2[0] * hw * s };
+    try out.begin(a, v);
+    try out.to(a, .{ v[0] + n1[0], v[1] + n1[1] });
+    if (st.join == .miter) {
+        // The miter's length over the stroke's width is 1/sin(θ/2), θ
+        // the angle between the segments.
+        const cos_t = std.math.clamp(-dot, -1, 1);
+        const sin_half = @sqrt((1 - cos_t) / 2);
+        if (sin_half > 1e-6 and 1 / sin_half <= st.miter_limit) {
+            const mx = n1[0] + n2[0];
+            const my = n1[1] + n2[1];
+            const ml = @sqrt(mx * mx + my * my);
+            if (ml > 1e-9) {
+                const len = hw / sin_half;
+                try out.to(a, .{ v[0] + mx / ml * len, v[1] + my / ml * len });
+            }
+        }
+    }
+    try out.to(a, .{ v[0] + n2[0], v[1] + n2[1] });
 }
 
 fn attrLen(n: *const Node, name: []const u8, pct_of: f64) f64 {
@@ -1651,6 +1775,49 @@ test "svg: arcs, even-odd, use and a symbol, compact numbers" {
     try std.testing.expectEqual(@as(u8, 0), pixel(img, 25, 25)[3]);
     // The symbol drawn through `use`, scaled into its 20×20 box.
     try std.testing.expectEqual([4]u8{ 0x12, 0x34, 0x56, 255 }, pixel(img, 70, 20));
+}
+
+test "svg: drawing on after a closepath starts a new subpath at the closed one's start" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Two squares: the second (after `z`, no moveto) begins at (10,2),
+    // the first's start. Joined into the first's points instead, the
+    // pair is one bow-tie with nothing at (7,4).
+    const img = try render(a,
+        \\<svg xmlns="http://www.w3.org/2000/svg" width="20" height="12"><path d="M10 2h8v8h-8zl-8 0 0 8 8 0z"/></svg>
+    , 1);
+    try std.testing.expectEqual(@as(u8, 255), pixel(img, 7, 4)[3]);
+    try std.testing.expectEqual(@as(u8, 255), pixel(img, 14, 6)[3]);
+    try std.testing.expectEqual(@as(u8, 0), pixel(img, 1, 1)[3]);
+}
+
+test "svg: stroke caps and joins" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A butt cap ends at the line's end; a square one reaches half the
+    // width past it; a round one only along the axis.
+    const img = try render(a,
+        \\<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" fill="none" stroke="black" stroke-width="6">
+        \\<path d="M10 5H30"/><path d="M10 20H30" stroke-linecap="square"/><path d="M10 35H30" stroke-linecap="round"/>
+        \\</svg>
+    , 1);
+    try std.testing.expectEqual(@as(u8, 0), pixel(img, 8, 5)[3]);
+    try std.testing.expectEqual(@as(u8, 255), pixel(img, 8, 20)[3]);
+    try std.testing.expectEqual(@as(u8, 255), pixel(img, 8, 35)[3]);
+    try std.testing.expectEqual(@as(u8, 0), pixel(img, 7, 31)[3]);
+    // A miter join fills the outer corner; a bevel cuts it; a round
+    // join rounds it.
+    const corner = try render(a,
+        \\<svg xmlns="http://www.w3.org/2000/svg" width="60" height="20" fill="none" stroke="black" stroke-width="6">
+        \\<path d="M2 16V4h14"/><path d="M22 16V4h14" stroke-linejoin="bevel"/><path d="M42 16V4h14" stroke-linejoin="round"/>
+        \\</svg>
+    , 1);
+    try std.testing.expectEqual(@as(u8, 255), pixel(corner, 0, 1)[3]);
+    try std.testing.expectEqual(@as(u8, 0), pixel(corner, 20, 1)[3]);
+    try std.testing.expectEqual(@as(u8, 0), pixel(corner, 39, 1)[3]);
+    try std.testing.expectEqual(@as(u8, 255), pixel(corner, 42, 1)[3]);
 }
 
 // Wikipedia's sprite on the board (2026-12-15): ten clipped `use`s in

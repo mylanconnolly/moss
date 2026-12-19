@@ -2282,6 +2282,104 @@ pub fn serializeOuter(a: std.mem.Allocator, doc: *const Document, id: NodeId, ou
     try serializeNode(a, doc, id, .{}, out);
 }
 
+/// An inline `<svg>` as a picture of its own: its outer markup, and after
+/// it, in a `<defs>`, every element of its tree that something inside
+/// names by `#id` (a `<use>`'s `href`, a `url(#…)` paint, clip or mask)
+/// but that lies outside it — the sprite sheet a site's icons `<use>`,
+/// the gradient another `<svg>` defines. What those name is followed too,
+/// to a bound: the renderer sees one self-contained document.
+pub fn serializeSvgPicture(a: std.mem.Allocator, doc: *const Document, svg: NodeId, out: *std.ArrayList(u8)) Error!void {
+    const start = out.items.len;
+    try serializeNode(a, doc, svg, .{}, out);
+    var queue: std.ArrayList(NodeId) = .empty;
+    defer queue.deinit(a);
+    try queue.append(a, svg);
+    var added: std.ArrayList(NodeId) = .empty;
+    defer added.deinit(a);
+    const root = doc.treeRoot(svg);
+    var qi: usize = 0;
+    while (qi < queue.items.len and added.items.len < 64) : (qi += 1) {
+        const top = queue.items[qi];
+        var w = doc.walk(top);
+        var cur: ?NodeId = top;
+        while (cur) |el| : (cur = w.next()) {
+            for (doc.get(el).attrs.items) |at| {
+                var rest = at.value;
+                while (refId(rest)) |r| {
+                    rest = r.rest;
+                    const target = elementById(doc, root, r.id) orelse continue;
+                    if (target == svg or inSubtree(doc, target, svg)) continue;
+                    if (std.mem.indexOfScalar(NodeId, added.items, target) != null) continue;
+                    var inside = false;
+                    for (added.items) |t| if (inSubtree(doc, target, t)) {
+                        inside = true;
+                    };
+                    if (inside) continue;
+                    try added.append(a, target);
+                    try queue.append(a, target);
+                }
+            }
+        }
+    }
+    if (added.items.len == 0) return;
+    // Before the closing tag: `</svg>` is the markup's last six bytes.
+    const end = std.mem.lastIndexOf(u8, out.items[start..], "</svg>") orelse return;
+    const close_at = start + end;
+    var defs: std.ArrayList(u8) = .empty;
+    defer defs.deinit(a);
+    try defs.appendSlice(a, "<defs>");
+    for (added.items) |t| try serializeNode(a, doc, t, .{}, &defs);
+    try defs.appendSlice(a, "</defs>");
+    try out.insertSlice(a, close_at, defs.items);
+}
+
+const RefId = struct { id: []const u8, rest: []const u8 };
+
+/// The next `#id` an attribute value names: a whole `#id` (an `href`) or
+/// a `url(#id)` within it.
+fn refId(v: []const u8) ?RefId {
+    const t = std.mem.trim(u8, v, " \t\r\n");
+    if (t.len > 1 and t[0] == '#' and std.mem.indexOfAny(u8, t, " ()") == null) return .{ .id = t[1..], .rest = "" };
+    const u = std.mem.indexOf(u8, v, "url(") orelse return null;
+    var s = v[u + 4 ..];
+    const close = std.mem.indexOfScalar(u8, s, ')') orelse return null;
+    const inner = std.mem.trim(u8, s[0..close], " \"'");
+    s = s[close + 1 ..];
+    if (inner.len > 1 and inner[0] == '#') return .{ .id = inner[1..], .rest = s };
+    return refId(s);
+}
+
+fn inSubtree(doc: *const Document, id: NodeId, top: NodeId) bool {
+    var c: ?NodeId = id;
+    while (c) |x| : (c = doc.get(x).parent) if (x == top) return true;
+    return false;
+}
+
+fn elementById(doc: *const Document, root: NodeId, id: []const u8) ?NodeId {
+    var w = doc.walk(root);
+    while (w.next()) |el| if (doc.getAttr(el, "id")) |v| if (std.mem.eql(u8, v, id)) return el;
+    return null;
+}
+
+test "html: an inline svg's picture carries the sprite symbols and gradients it names from outside" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const doc = try parse(arena.allocator(), "<svg style=display:none><symbol id=s viewBox='0 0 20 20'><path d='M0 0h20v20z' fill='url(#g)'/></symbol><linearGradient id=g><stop offset=0 stop-color=red /></linearGradient><symbol id=unused/></svg><p><svg id=icon><use href='#s'/><rect fill='url(#g)'/></svg>", .{});
+    var w = doc.walk(dom.document_id);
+    var icon: ?NodeId = null;
+    while (w.next()) |el| if (doc.getAttr(el, "id")) |v| if (std.mem.eql(u8, v, "icon")) {
+        icon = el;
+    };
+    var out: std.ArrayList(u8) = .empty;
+    try serializeSvgPicture(arena.allocator(), doc, icon.?, &out);
+    try std.testing.expect(std.mem.endsWith(u8, out.items, "</defs></svg>"));
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "<symbol id=\"s\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "<lineargradient") != null or std.mem.indexOf(u8, out.items, "<linearGradient id=\"g\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "unused") == null);
+    // Once each, though named twice.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "id=\"g\""));
+}
 /// A host's shadow root, when the options ask for it, as the template
 /// the parser would make it from.
 fn serializeShadow(a: std.mem.Allocator, doc: *const Document, host: NodeId, opts: SerializeOptions, out: *std.ArrayList(u8)) Error!void {

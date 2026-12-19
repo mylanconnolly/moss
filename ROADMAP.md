@@ -3299,6 +3299,17 @@ not fix, each verified by reading:
   reserves it nor honours `scrollbar-color: transparent`, so it draws
   its grey bar there). The sign-in panel in the left column is the
   saved page's own, in Chrome too at these widths.
+- **A heavy site's post page, the second fidelity pass (2026-12-19;
+  DESIGN, "A heavy site's post page, a second fidelity pass").** From
+  the owner's photos, Firefox beside moss on the Pi. ~~Icons the wrong
+  shape~~ (an SVG element's attribute names were lowercased by
+  `setAttribute`; a closepath's continuation; stroke caps and joins; a
+  sprite's `<use>` across `<svg>`s: done). Left: page CSS that styles an
+  inline SVG's insides (`.icon path { fill: … }`) does not reach the
+  renderer, which sees the markup and the `<svg>`'s own colour and fill;
+  the reftest harness draws no inline SVG, so icon fixes are tested in
+  `lib/svg.zig` and by `tools/testdata/web/svg-icons.html` against
+  Chrome.
 - **Reddit's gallery, what is left (2026-12-18; DESIGN, "Reddit's
   gallery: clips, stacking, filters and scrollers").** Built: the clip
   of absolute boxes by the overflow boxes above their containing block,

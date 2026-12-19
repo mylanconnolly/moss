@@ -26993,6 +26993,45 @@ the jar and the stores are all in the host.
   courtesy, not a check: the host must decide from its own state,
   especially once the answer can carry credentials.
 
+### A heavy site's post page, a second fidelity pass (as built, 2026-12-19)
+
+The owner photographed a heavy site's post page in Firefox and in moss
+on the Pi, side by side. The pass worked from the saved front page and
+its cached replies (the same design system), reproduced each fault on
+the host with `tools/webref`, reduced it to a page of its own and fixed
+the engine, never the site.
+
+**Icons the wrong shape.** The search magnifier drawn as a ring with no
+handle, the comment bubble as a "C", the clear cross as a "↘": every
+one of them the top-left 16 px of a 20-unit icon. The path renderer was
+innocent (all 298 distinct paths in the site's scripts, drawn one per
+cell, matched Chrome pixel for pixel): the site's components build their
+icons with a template whose bound attributes are set by
+`setAttribute('viewBox', …)`, and the binding lowercased every name it
+was given, so the `<svg>` held `viewbox`, which SVG does not know. With
+no viewBox an icon is drawn in user units, at 20 units in a 16 px box,
+clipped. DOM §4.9 lowercases a name only on an HTML element: the
+`*Attribute` methods now take the element (`elemAttrKey`) and keep an
+SVG or MathML element's names as given. `WEBSHOT_SVG=needle` prints the
+markup of each inline `<svg>` that contains the needle as it is handed
+to the renderer — the line that found this.
+
+Two path faults the synthetic sheet (`tools/testdata/web/svg-icons.html`,
+twenty icons of our own, one per path feature) found on the way:
+drawing that continues after a `z` without a moveto joined the closed
+subpath's points instead of starting a new subpath at its start (SVG 2
+§9.3.4); and strokes had round joins and caps whatever they asked for —
+`stroke-linecap` (butt, round, square), `stroke-linejoin` (miter with
+`stroke-miterlimit`, round, bevel) and a zero-length subpath's dot are
+built now. A sprite's `<use href="#id">` that names a `<symbol>` in
+another `<svg>` of the page (how icon sets ship) drew nothing: the
+renderer gets one `<svg>`'s markup. `html.serializeSvgPicture` appends
+to it, in a `<defs>`, every element outside it that it names by `#id`
+(a `use`, a `url(#…)` paint, clip or mask), and what those name, to 64
+elements. The fetched WPT trees hold no SVG path tests (`wpt-th` has
+dom, html, shadow-dom and custom-elements only), so the sheet against
+Chrome is the conformance check.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

@@ -3163,7 +3163,7 @@ fn renderSvg(i: usize, doc: *const dom.Document, node: dom.NodeId, b: *const web
     if (cw < 1 or ch < 1) return failed(i, first);
     const scratch = pictureScratch();
     var markup: std.ArrayList(u8) = .empty;
-    web.html.serializeOuter(scratch, doc, node, &markup) catch return failed(i, first);
+    web.html.serializeSvgPicture(scratch, doc, node, &markup) catch return failed(i, first);
     const c = b.style.color;
     const w: usize = @intFromFloat(@round(cw));
     const h: usize = @intFromFloat(@round(ch));

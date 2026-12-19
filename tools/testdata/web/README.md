@@ -14,6 +14,15 @@ replace the directory wholesale and update the hash below.
 | `css-parsing-tests/` | https://github.com/SimonSapin/css-parsing-tests | `203ce36bffd617db7f118c551e32794561fb273d` | CSS Syntax Level 3: component values, declarations, rules, stylesheets, colours, `An+B`; `LICENSE` (MIT) |
 | `reftests/acid1.html` | https://www.w3.org/Style/CSS/Test/CSS1/current/test5526c.htm | as served 2026-09-18 (the page says "last modified: 1 Dec 98") | Acid1, the CSS1 box-model test, byte for byte; `acid1.gif` is W3C's reference rendering for a human eye (real fonts, so never compared by pixel). W3C Software and Document License |
 
+## The icon sheet
+
+`svg-icons.html` is twenty icons of our own, one per SVG path feature a
+site's icon set leans on (compact arc flags, implicit linetos, smooth
+curves, even-odd rings, a closepath's continuation, stroke caps and
+joins, a sprite's `<use>`): not a reftest (the reftest harness draws no
+inline SVG), but compared with Chrome by `tools/webref
+file://…/svg-icons.html --size 640x200 --no-scripts`.
+
 ## Reftests
 
 `reftests/` holds the layout engine's own tests in the WPT style: each

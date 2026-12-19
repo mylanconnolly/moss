@@ -611,7 +611,9 @@ pub fn main(init: std.process.Init) !u8 {
             const chh = b.h - b.border[0] - b.border[2] - b.padding[0] - b.padding[2];
             if (cw < 1 or chh < 1) continue;
             var markup: std.ArrayList(u8) = .empty;
-            try web.html.serializeOuter(gpa, doc, node, &markup);
+            try web.html.serializeSvgPicture(gpa, doc, node, &markup);
+            if (std.c.getenv("WEBSHOT_SVG")) |needle| if (std.mem.indexOf(u8, markup.items, std.mem.span(needle)) != null)
+                std.debug.print("webshot: svg {d:.1}x{d:.1}: {s}\n", .{ cw, chh, markup.items });
             const c = b.style.color;
             const fill: ?[4]f64 = if (b.style.fill) |f| switch (f) {
                 .none => .{ 0, 0, 0, 0 },

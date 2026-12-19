@@ -6258,6 +6258,14 @@ fn attrKey(vm: *Vm, v: Value, a: std.mem.Allocator) Error![]u8 {
     return s;
 }
 
+/// An attribute name for an element's `*Attribute` methods: lowercased
+/// only on an HTML element (DOM §4.9): an SVG element's `viewBox` set by
+/// a framework keeps its case, or the icon loses its viewBox.
+fn elemAttrKey(vm: *Vm, id: NodeId, v: Value, a: std.mem.Allocator) Error![]u8 {
+    if (pageOf(vm).doc.get(id).namespace == .html) return attrKey(vm, v, a);
+    return strArg(vm, v, a);
+}
+
 const Scratch = struct {
     arena: std.heap.ArenaAllocator,
     fn init(vm: *Vm) Scratch {
@@ -8912,7 +8920,7 @@ fn getAttribute(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value
     const id = try thisElement(vm, this);
     var sc = Scratch.init(vm);
     defer sc.deinit();
-    const name = try attrKey(vm, arg(args, 0), sc.a());
+    const name = try elemAttrKey(vm, id, arg(args, 0), sc.a());
     const v = p.doc.getAttr(id, name) orelse return Value.null_;
     return jsStr(vm, v);
 }
@@ -8920,7 +8928,7 @@ fn getAttribute(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value
 fn setAttribute(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
-    const name = try attrKey(vm, arg(args, 0), p.doc.a);
+    const name = try elemAttrKey(vm, id, arg(args, 0), p.doc.a);
     if (!validAttrName(name)) {
         p.doc.a.free(name);
         return throwDom(vm, .InvalidCharacterError, "not a valid attribute name");
@@ -9040,7 +9048,7 @@ fn removeAttribute(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Va
     const id = try thisElement(vm, this);
     var sc = Scratch.init(vm);
     defer sc.deinit();
-    const name = try attrKey(vm, arg(args, 0), sc.a());
+    const name = try elemAttrKey(vm, id, arg(args, 0), sc.a());
     p.removeAttr(id, name);
     return Value.undefined_;
 }
@@ -9050,7 +9058,7 @@ fn hasAttribute(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value
     const id = try thisElement(vm, this);
     var sc = Scratch.init(vm);
     defer sc.deinit();
-    const name = try attrKey(vm, arg(args, 0), sc.a());
+    const name = try elemAttrKey(vm, id, arg(args, 0), sc.a());
     return Value.fromBool(p.doc.hasAttr(id, name));
 }
 
@@ -9062,7 +9070,7 @@ fn hasAttributes(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
 fn toggleAttribute(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
-    const name = try attrKey(vm, arg(args, 0), p.doc.a);
+    const name = try elemAttrKey(vm, id, arg(args, 0), p.doc.a);
     if (!validAttrName(name)) {
         p.doc.a.free(name);
         return throwDom(vm, .InvalidCharacterError, "not a valid attribute name");
@@ -15164,6 +15172,32 @@ test "script: errors are reported and do not stop the next script, timers run wh
 /// 2026-12-17T21:28:02.402Z: the wall clock for the relative-time test.
 fn testWall() f64 {
     return 1797542882402;
+}
+
+test "script: an SVG element's attributes keep their case; an HTML element's are lowercased" {
+    // A framework sets a bound `viewBox` by setAttribute (2026-12-19: a
+    // site's icons were drawn without one, clipped to a corner).
+    const tp = try TestPage.open(
+        \\<body><div id=d></div><script>
+        \\  var d = document.getElementById('d');
+        \\  d.innerHTML = '<svg width="16" height="16"><path d="M0 0h20v20z"/></svg>';
+        \\  var s = d.firstChild;
+        \\  s.setAttribute('viewBox', '0 0 20 20'); s.setAttribute('preserveAspectRatio', 'none');
+        \\  d.setAttribute('DATA-X', '1');
+        \\  console.log(s.getAttribute('viewBox'), s.getAttribute('viewbox'), s.hasAttribute('viewBox'), d.getAttribute('data-x'), d.getAttribute('DATA-X'));
+        \\  console.log(d.innerHTML.indexOf('viewBox="0 0 20 20"') > 0, d.innerHTML.indexOf('viewbox') < 0);
+        \\  s.toggleAttribute('viewBox'); console.log(s.hasAttribute('viewBox')); s.removeAttribute('preserveAspectRatio'); console.log(s.attributes.length);
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    try std.testing.expectEqualStrings(
+        \\log:0 0 20 20 null true 1 1
+        \\log:true true
+        \\log:false
+        \\log:2
+        \\
+    , tp.host.lines.items);
 }
 
 test "script: a date's age in words, from the wall clock and Intl.RelativeTimeFormat's English" {
