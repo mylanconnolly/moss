@@ -27179,6 +27179,17 @@ variable face draws its default instance, bold synthesized above 600),
 before), `local()` sources, and the Font Loading API beyond its stub
 (`document.fonts.ready` resolved, `check` true).
 
+**What it cost, and what was not reached.** The page image grew by
+about 40 KB (x86_64 5 783 496 → 5 823 272 bytes, aarch64 5 068 680 →
+5 103 464), most of it the NumberFormat core and the unit table. The
+smaller items of the photo (the header search's height and chip radius,
+the composer's height, the action pills) were to be measured again after
+the font: the saved front page's header controls agree with Chrome to
+3 px; the rest are on the post page, which was not saved, and wait for
+it. The reductions are kept beside the reftests (`svg-icons.html`,
+`accordion.html`) and as unit tests in each module; the saved page and
+its replies stay the owner's and out of the tree.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

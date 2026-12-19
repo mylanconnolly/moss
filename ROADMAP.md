@@ -3333,7 +3333,15 @@ not fix, each verified by reading:
   fonts: variable-font instancing (`fvar`/`gvar`/`avar`/`HVAR`,
   `font-variation-settings`), WOFF2's transformed `hmtx`, `local()`
   sources, a code point outside the Latin subset fetching its own
-  subset, and the Font Loading API past its stub.
+  subset, and the Font Loading API past its stub. Re-measured after these
+  (item 8 of the owner's list): on the saved front page the header's
+  controls agree with Chrome to 3 px (the overflow button sits 2.8 px
+  high); the post page's search chip radius, composer height and action
+  pills could not be measured here (the saved page has none of them)
+  and wait for a saved post page. The `browser` rows under `-Dweb-check`
+  time out on the `?load` fixture's "load done" (every one of 309
+  restyle checks agreed; without the check both rows pass): whether that
+  predates this pass was not run down.
   Left: a text field's default width is `size` × 0.5 em, about 40 %
   narrower than Chrome's (the font's average character width); page CSS that styles an
   inline SVG's insides (`.icon path { fill: … }`) does not reach the
