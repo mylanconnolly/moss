@@ -610,6 +610,19 @@ pub const Lexer = struct {
         }
         // Decimal: a separator cannot follow a leading zero (`0_1`).
         if (c == '0' and l.peekByte(1) == '_') return l.fail("misplaced numeric separator", start);
+        // The common case: digits alone, short enough to be exact in a
+        // double, then nothing a number could continue with.
+        if (c != '.') {
+            var i = start;
+            var v: u64 = 0;
+            while (i < l.src.len and i - start < 15 and l.src[i] >= '0' and l.src[i] <= '9') : (i += 1) v = v * 10 + (l.src[i] - '0');
+            const after: u8 = if (i < l.src.len) l.src[i] else 0;
+            if (i - start < 15 and after != '.' and after != 'e' and after != 'E' and after != '_' and after != 'n' and !(after >= '0' and after <= '9')) {
+                l.pos = i;
+                t.number = @floatFromInt(v);
+                return l.finishNumber(t, start, false);
+            }
+        }
         if (c != '.') try l.scanDigits(start);
         try l.scanDecimalRest();
         var buf: [512]u8 = undefined;
@@ -705,6 +718,20 @@ pub const Lexer = struct {
     fn scanString(l: *Lexer, quote: u8) Error!Token {
         const start = l.pos;
         l.pos += 1;
+        // Most strings hold no escape: their value is the source between
+        // the quotes, no copy (a byte appended at a time into the arena
+        // before, 2026-12-18).
+        {
+            var i = l.pos;
+            while (i < l.src.len) : (i += 1) {
+                const c = l.src[i];
+                if (c == quote) {
+                    l.pos = i + 1;
+                    return .{ .kind = .string, .start = start, .end = l.pos, .text = l.src[start + 1 .. i] };
+                }
+                if (c == '\\' or c == '\n' or c == '\r') break;
+            }
+        }
         var out: std.ArrayList(u8) = .empty;
         var t: Token = .{ .kind = .string, .start = start, .end = start };
         while (true) {
@@ -825,6 +852,25 @@ pub const Lexer = struct {
     /// to the closing backtick or the next `${`.
     fn scanTemplate(l: *Lexer, start: u32, whole: Kind, head: Kind) Error!Token {
         l.pos = start + 1;
+        // A part with no escape and no CR cooks to its raw text: both are
+        // the source's bytes.
+        {
+            var i = l.pos;
+            while (i < l.src.len) : (i += 1) {
+                const c = l.src[i];
+                if (c == '`') {
+                    const text = l.src[start + 1 .. i];
+                    l.pos = i + 1;
+                    return .{ .kind = whole, .start = start, .end = l.pos, .text = text, .raw = text };
+                }
+                if (c == '$' and i + 1 < l.src.len and l.src[i + 1] == '{') {
+                    const text = l.src[start + 1 .. i];
+                    l.pos = i + 2;
+                    return .{ .kind = head, .start = start, .end = l.pos, .text = text, .raw = text };
+                }
+                if (c == '\\' or c == '\r') break;
+            }
+        }
         var out: std.ArrayList(u8) = .empty;
         var invalid = false;
         const raw_start = l.pos;
@@ -1082,6 +1128,34 @@ test "lexer: strings cook their escapes and flag legacy octal" {
     try std.testing.expect(ts[2].legacy_octal and !ts[0].legacy_octal);
     try std.testing.expectError(error.SyntaxError, tokens(a, "'abc"));
     try std.testing.expectError(error.SyntaxError, tokens(a, "'a\nb'"));
+}
+
+test "lexer: a string, a template part or a number with nothing to cook is read in place" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const src = "'plain' \"two\" `tu` 12345 1e3 0 123456789012345678 7n 'esc\\x41'";
+    const ts = try tokens(arena.allocator(), src);
+    const lo = @intFromPtr(src.ptr);
+    const inSrc = struct {
+        fn f(base: usize, n: usize, s: []const u8) bool {
+            return @intFromPtr(s.ptr) >= base and @intFromPtr(s.ptr) + s.len <= base + n;
+        }
+    }.f;
+    try std.testing.expectEqualStrings("plain", ts[0].text);
+    try std.testing.expect(inSrc(lo, src.len, ts[0].text));
+    try std.testing.expectEqualStrings("two", ts[1].text);
+    try std.testing.expectEqualStrings("tu", ts[2].text);
+    try std.testing.expect(inSrc(lo, src.len, ts[2].text) and inSrc(lo, src.len, ts[2].raw));
+    try std.testing.expectEqual(@as(f64, 12345), ts[3].number);
+    try std.testing.expectEqual(@as(f64, 1000), ts[4].number);
+    try std.testing.expectEqual(@as(f64, 0), ts[5].number);
+    try std.testing.expectEqual(@as(f64, 123456789012345678.0), ts[6].number); // past 15 digits: the general path
+    try std.testing.expectEqual(Kind.bigint, ts[7].kind);
+    try std.testing.expectEqualStrings("escA", ts[8].text); // cooked: a copy
+    try std.testing.expect(!inSrc(lo, src.len, ts[8].text));
+    try std.testing.expectError(error.SyntaxError, tokens(arena.allocator(), "12a"));
+    try std.testing.expectError(error.SyntaxError, tokens(arena.allocator(), "'open"));
+    try std.testing.expectError(error.SyntaxError, tokens(arena.allocator(), "`open"));
 }
 
 test "lexer: templates, their raw text, and continuation after a substitution" {
