@@ -28,6 +28,8 @@ A record:
 - `node`: the fabric node that hosts the page. 0 is this machine.
 - `exit`: the node the page's fetches leave through. 0 is this
   machine.
+- `cookies`: how many cookies the site of the page's document has in
+  the window's jar.
 
 An `id` that names no page gives `false` and zeros, not an error. So
 does a page that has died, apart from its `node` and `exit`. A page

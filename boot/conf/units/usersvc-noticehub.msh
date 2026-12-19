@@ -7,7 +7,7 @@
 {
   image:    users
   arg:      3073
-  budget:   { kobj: 8mb, user: 932mb }
+  budget:   { kobj: 8mb, user: 956mb }
   grant:    [log, spawner, bootfs]
   profiles: [noticehub]
   after:    apply

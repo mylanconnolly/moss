@@ -266,6 +266,8 @@ pub const commands = [_]Entry{
     .{ .name = "signal", .family = 4, .summary = "Make a signal: something a script can wait on." },
     .{ .name = "signature", .family = 0, .summary = "Show what a command takes and answers." },
     .{ .name = "site-check", .family = 21, .summary = "Ask whether a site is on one of the machine's lists of known-bad sites." },
+    .{ .name = "site-data", .family = 11, .summary = "List the sites that keep storage or cookies with this window's pages." },
+    .{ .name = "site-data-clear", .family = 11, .summary = "Clear what a site, or every site, keeps with this window's pages." },
     .{ .name = "site-list-add", .family = 21, .summary = "Add a list of known-bad sites of your own, by its URL." },
     .{ .name = "site-list-enable", .family = 21, .summary = "Turn one of the machine's lists of known-bad sites on or off." },
     .{ .name = "site-list-remove", .family = 21, .summary = "Remove a list of known-bad sites an administrator added." },

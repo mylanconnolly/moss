@@ -95,7 +95,7 @@ pub const Host = struct {
     /// outlives the document; `detached`: nobody takes the answer.
     /// `headers`: the script's own, "name: value" lines (the host keeps
     /// what a page may set: `netqueue.pageHeaders`).
-    start: ?*const fn (ctx: *anyopaque, abs_url: []const u8, post: bool, body: []const u8, origin: []const u8, headers: []const u8, keepalive: bool, detached: bool) ?u32 = null,
+    start: ?*const fn (ctx: *anyopaque, abs_url: []const u8, post: bool, body: []const u8, origin: []const u8, headers: []const u8, keepalive: bool, detached: bool, creds: Creds) ?u32 = null,
     /// The script lets request `id` go (an abort).
     abort: ?*const fn (ctx: *anyopaque, id: u32) void = null,
     /// Request `id` to its end now, its arrivals delivered meanwhile
@@ -112,8 +112,12 @@ pub const Host = struct {
     /// Whether `fetch(abs_url)` would return now, without waiting on the
     /// network: false while what was started early for it is on its way.
     ready: ?*const fn (ctx: *anyopaque, abs_url: []const u8) bool = null,
-    /// `localStorage`, kept by the host per origin under a quota.
-    storage: ?*const fn (ctx: *anyopaque, op: StorageOp, key: []const u8, value: []const u8, buf: []u8) StorageResult = null,
+    /// `localStorage` (and, `session`, the tab's `sessionStorage`), kept
+    /// by the host per origin under a quota; `document.cookie` and the
+    /// storage's usage are operations of the same call. A text answer
+    /// may be the host's own memory (a long value), valid until the
+    /// next call.
+    storage: ?*const fn (ctx: *anyopaque, op: StorageOp, session: bool, key: []const u8, value: []const u8, buf: []u8) StorageResult = null,
     /// The user-agent stylesheet, parsed: what `getComputedStyle` runs
     /// the cascade with for a document that is not the page's (an
     /// iframe's, one a script made), which the page does not lay out.
@@ -247,7 +251,11 @@ pub fn describeNode(doc: *const dom.Document, id: NodeId, buf: []u8) []const u8 
 /// host's own `traverse`). None of them is a load.
 pub const UrlChange = enum(u8) { push = 1, replace = 2, traverse = 3 };
 
-pub const StorageOp = enum { get, set, remove, clear, key_at, length };
+/// A script request's credentials mode (Fetch §2.2.5), told to the host,
+/// which decides what it means for the request's cookies.
+pub const Creds = enum(u2) { same_origin = 0, omit = 1, include = 2 };
+
+pub const StorageOp = enum { get, set, remove, clear, key_at, length, usage, cookie_get, cookie_set, cookie_enabled };
 pub const StorageResult = union(enum) { ok, none, text: []const u8, count: u32, quota };
 
 /// What a request came back with.
@@ -999,7 +1007,6 @@ pub const ReadyState = enum { loading, interactive, complete };
 pub const LoadStage = enum { scripts, dom_content_loaded, load, done };
 
 const HistoryEntry = struct { url: []u8, state: Value };
-const SessionItem = struct { key: []u8, value: []u8 };
 const Observation = struct {
     observer: Value,
     doc: u32,
@@ -1023,7 +1030,6 @@ const Observation = struct {
 };
 const PendingRecord = struct { observer: Value, record: Value };
 const MutationKind = enum { child_list, attributes, character_data };
-const session_quota: usize = 256 << 10;
 
 /// A document the page holds: its own (index 0), an iframe's or an
 /// `<object>`'s (fetched and parsed on first `contentDocument`), or one a
@@ -1256,8 +1262,6 @@ pub const Page = struct {
     /// What the last URL change was (see `UrlChange`).
     url_change: UrlChange = .push,
     modules_run: u32 = 0,
-    /// `sessionStorage`: the page's own, gone with the document.
-    session_items: std.ArrayList(SessionItem) = .empty,
     /// MutationObservers: what each watches, and the records queued for
     /// it until the delivery microtask runs.
     observers: std.ArrayList(Observation) = .empty,
@@ -1379,11 +1383,6 @@ pub const Page = struct {
         p.timers.deinit(p.a);
         for (p.history.items) |h| p.a.free(h.url);
         p.history.deinit(p.a);
-        for (p.session_items.items) |it| {
-            p.a.free(it.key);
-            p.a.free(it.value);
-        }
-        p.session_items.deinit(p.a);
         p.focus_value.deinit(p.a);
         p.posted.deinit(p.a);
         for (p.observers.items) |*ob| ob.free(p.a);
@@ -1882,7 +1881,10 @@ pub const Page = struct {
         try vm.defineValue(nav, "languages", (try vm.arrayFromList(&.{try vm.str("en")})).asValue(), .default);
         try vm.defineValue(nav, "platform", try vm.str("moss"), .default);
         try vm.defineValue(nav, "onLine", Value.true_, .default);
-        try vm.defineValue(nav, "cookieEnabled", Value.false_, .default);
+        // Whether the host keeps cookies at all (Settings may block them).
+        var ce_buf: [16]u8 = undefined;
+        const ce = if (p.host.storage) |f| f(p.host.ctx, .cookie_enabled, false, "", "", &ce_buf) else StorageResult.none;
+        try vm.defineValue(nav, "cookieEnabled", Value.fromBool(ce == .count and ce.count != 0), .default);
         try vm.defineValue(g, "navigator", nav.asValue(), .hidden);
         const console = try vm.newObject();
         _ = try vm.defineNative(console, "log", 0, consoleLog);
@@ -1911,6 +1913,9 @@ pub const Page = struct {
         _ = try vm.defineNative(g, "getComputedStyle", 1, getComputedStyle);
         _ = try vm.defineNative(g, "__fetch", 3, fetchNative);
         _ = try vm.defineNative(g, "__netStart", 5, netStartNative);
+        _ = try vm.defineNative(g, "__cookie", 0, cookieGetNative);
+        _ = try vm.defineNative(g, "__cookieSet", 1, cookieSetNative);
+        _ = try vm.defineNative(g, "__storageUsage", 0, storageUsageNative);
         _ = try vm.defineNative(g, "__netAbort", 1, netAbortNative);
         _ = try vm.defineNative(g, "__netWait", 1, netWaitNative);
         _ = try vm.defineNative(g, "__netNote", 2, netNoteNative);
@@ -2267,6 +2272,28 @@ pub const Page = struct {
         const ev = try p.newEvent(I.event, "popstate", false, false, true);
         try p.setEventProp(ev, "state", e.state);
         _ = p.dispatch(p.vm.global.asValue(), ev) catch |err| p.reportError(err, "popstate");
+    }
+
+    /// HTML §12.2.4: another document of this origin changed its
+    /// `localStorage`; the window hears a `storage` event (the host says
+    /// so, with the other document's URL; `name` null for a `clear`).
+    pub fn fireStorage(p: *Page, from: []const u8, name: ?[]const u8, old: ?[]const u8, new: ?[]const u8) void {
+        p.fireStorageInner(from, name, old, new) catch |e| p.reportError(e, "storage");
+        p.runJobs();
+    }
+
+    fn fireStorageInner(p: *Page, from: []const u8, name: ?[]const u8, old: ?[]const u8, new: ?[]const u8) Error!void {
+        const vm = p.vm;
+        const f = try vm.get(vm.global, .{ .atom = try vm.atom("__storageEvent") }, vm.global.asValue());
+        if (!f.isObject()) return;
+        const mark = vm.heap.tempMark();
+        defer vm.heap.tempRelease(mark);
+        var args: [4]Value = undefined;
+        for ([_]?[]const u8{ name, old, new, from }, &args) |t, *a| {
+            a.* = if (t) |x| try jsStr(vm, x) else Value.null_;
+            if (a.isString()) vm.heap.tempPush(a.asCell());
+        }
+        _ = try vm.call(f, vm.global.asValue(), &args);
     }
 
     // ------------------------------------------------------ wrappers
@@ -11190,7 +11217,10 @@ fn netStartNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value 
     const f = arg(args, 3);
     const flags: i32 = if (f.isNumber()) @intFromFloat(f.asNumber()) else 0;
     const headers = if (arg(args, 4).isString()) try strArg(vm, arg(args, 4), sc.a()) else "";
-    const id = start(p.host.ctx, req.url, req.post, req.body, req.origin, headers, flags & 1 != 0, flags & 2 != 0) orelse return Value.fromInt(-1);
+    // Bits 2 and 3: `credentials: 'omit'` and `'include'` (or an XHR's
+    // `withCredentials`).
+    const creds: Creds = if (flags & 4 != 0) .omit else if (flags & 8 != 0) .include else .same_origin;
+    const id = start(p.host.ctx, req.url, req.post, req.body, req.origin, headers, flags & 1 != 0, flags & 2 != 0, creds) orelse return Value.fromInt(-1);
     return Value.fromInt(@intCast(id));
 }
 
@@ -12979,67 +13009,44 @@ fn thisStorage(vm: *Vm, this: Value) Error!bool {
     return vm.throwTypeError("Illegal invocation (wrong receiver for thisStorage)");
 }
 
-fn sessionFind(p: *Page, key: []const u8) ?usize {
-    for (p.session_items.items, 0..) |it, i| if (std.mem.eql(u8, it.key, key)) return i;
-    return null;
-}
-
-fn sessionUsed(p: *Page) usize {
-    var n: usize = 0;
-    for (p.session_items.items) |it| n += it.key.len + it.value.len;
-    return n;
-}
-
-/// One storage operation on either store; the host's answer for the
-/// local one, the page's list for the session one.
+/// One storage operation on either store, both the host's (HTML
+/// §12.2: `localStorage` the origin's, `sessionStorage` the tab's);
+/// a page with no host has none.
 fn storageOp(vm: *Vm, session: bool, op: StorageOp, key: []const u8, value: []const u8, buf: []u8) Error!StorageResult {
     const p = pageOf(vm);
-    if (!session) {
-        const f = p.host.storage orelse return .none;
-        return f(p.host.ctx, op, key, value, buf);
-    }
-    switch (op) {
-        .get => {
-            const i = sessionFind(p, key) orelse return .none;
-            return .{ .text = p.session_items.items[i].value };
-        },
-        .set => {
-            // The bytes the old entry for this key holds, freed by the write.
-            const old: usize = if (sessionFind(p, key)) |i| p.session_items.items[i].key.len + p.session_items.items[i].value.len else 0;
-            if (sessionUsed(p) - old + key.len + value.len > session_quota) return .quota;
-            const v = try p.a.dupe(u8, value);
-            if (sessionFind(p, key)) |i| {
-                p.a.free(p.session_items.items[i].value);
-                p.session_items.items[i].value = v;
-            } else {
-                const k = try p.a.dupe(u8, key);
-                try p.session_items.append(p.a, .{ .key = k, .value = v });
-            }
-            return .ok;
-        },
-        .remove => {
-            if (sessionFind(p, key)) |i| {
-                const it = p.session_items.orderedRemove(i);
-                p.a.free(it.key);
-                p.a.free(it.value);
-            }
-            return .ok;
-        },
-        .clear => {
-            for (p.session_items.items) |it| {
-                p.a.free(it.key);
-                p.a.free(it.value);
-            }
-            p.session_items.clearRetainingCapacity();
-            return .ok;
-        },
-        .key_at => {
-            const n = std.fmt.parseInt(usize, key, 10) catch return .none;
-            if (n >= p.session_items.items.len) return .none;
-            return .{ .text = p.session_items.items[n].key };
-        },
-        .length => return .{ .count = @intCast(p.session_items.items.len) },
-    }
+    const f = p.host.storage orelse return .none;
+    return f(p.host.ctx, op, session, key, value, buf);
+}
+
+/// `__cookie()`: `document.cookie` as the host reads it for the
+/// document it served (never an HttpOnly cookie).
+fn cookieGetNative(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
+    var buf: [8192]u8 = undefined;
+    return switch (try storageOp(vm, false, .cookie_get, "", "", &buf)) {
+        .text => |t| jsStr(vm, t),
+        else => vm.str(""),
+    };
+}
+
+/// `__cookieSet(text)`: one `document.cookie` assignment, parsed and
+/// kept (or refused) by the host's jar.
+fn cookieSetNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    var sc = Scratch.init(vm);
+    defer sc.deinit();
+    const v = try strArg(vm, arg(args, 0), sc.a());
+    var buf: [16]u8 = undefined;
+    _ = try storageOp(vm, false, .cookie_set, "", v, &buf);
+    return Value.undefined_;
+}
+
+/// `__storageUsage()`: the origin's bytes of keys and values, for
+/// `navigator.storage.estimate()`.
+fn storageUsageNative(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
+    var buf: [16]u8 = undefined;
+    return switch (try storageOp(vm, false, .usage, "", "", &buf)) {
+        .count => |n| Value.fromInt(@intCast(@min(n, std.math.maxInt(i32)))),
+        else => Value.fromInt(0),
+    };
 }
 
 fn storageGetItem(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
@@ -13062,7 +13069,8 @@ fn storageSetItem(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Val
     const value = try strArg(vm, arg(args, 1), sc.a());
     var buf: [16]u8 = undefined;
     return switch (try storageOp(vm, session, .set, key, value, &buf)) {
-        .quota => vm.throwError(.Error, "QuotaExceededError: the origin's storage is full"),
+        // HTML §12.2.1: a DOMException named QuotaExceededError (code 22).
+        .quota => throwDom(vm, .QuotaExceededError, "Failed to execute 'setItem' on 'Storage': Setting the value exceeded the quota."),
         else => Value.undefined_,
     };
 }
@@ -13250,6 +13258,8 @@ const TestHost = struct {
     activated: ?NodeId = null,
     /// A tiny in-memory store: key/value pairs per test host.
     store: std.ArrayList([2][]u8) = .empty,
+    session_store: std.ArrayList([2][]u8) = .empty,
+    cookie: std.ArrayList(u8) = .empty,
     /// A directory whose files answer fetches and requests by the URL's
     /// last segment (the Acid3 support files), and what was read.
     dir: ?[]const u8 = null,
@@ -13266,7 +13276,7 @@ const TestHost = struct {
     aborted: std.ArrayList(u8) = .empty,
     notes: std.ArrayList(u8) = .empty,
     mpage: ?*Page = null,
-    fn start(ctx: *anyopaque, abs_url: []const u8, post: bool, body_text: []const u8, _: []const u8, headers: []const u8, keepalive: bool, detached: bool) ?u32 {
+    fn start(ctx: *anyopaque, abs_url: []const u8, post: bool, body_text: []const u8, _: []const u8, headers: []const u8, keepalive: bool, detached: bool, _: Creds) ?u32 {
         const h: *TestHost = @ptrCast(@alignCast(ctx));
         const line = std.fmt.allocPrint(h.a, "{d}:{s} {s} {s}{s}{s}{s}{s};", .{ h.n_started, if (post) "POST" else "GET", abs_url, body_text, if (keepalive) " keepalive" else "", if (detached) " beacon" else "", if (headers.len > 0) " | " else "", headers }) catch return null;
         defer h.a.free(line);
@@ -13411,16 +13421,35 @@ const TestHost = struct {
     }
     /// Canned answers: /data.json is JSON, /missing is a 404, /refuse is
     /// refused by policy, anything else echoes its URL and body.
-    fn storage(ctx: *anyopaque, op: StorageOp, key: []const u8, value: []const u8, buf: []u8) StorageResult {
+    fn storage(ctx: *anyopaque, op: StorageOp, session: bool, key: []const u8, value: []const u8, buf: []u8) StorageResult {
         const h: *TestHost = @ptrCast(@alignCast(ctx));
+        const store = if (session) &h.session_store else &h.store;
+        switch (op) {
+            .cookie_enabled => return .{ .count = 1 },
+            .cookie_get => {
+                @memcpy(buf[0..h.cookie.items.len], h.cookie.items);
+                return .{ .text = buf[0..h.cookie.items.len] };
+            },
+            .cookie_set => {
+                h.cookie.clearRetainingCapacity();
+                h.cookie.appendSlice(h.a, value) catch {};
+                return .ok;
+            },
+            .usage => {
+                var n: u32 = 0;
+                for (store.items) |kv| n += @intCast(kv[0].len + kv[1].len);
+                return .{ .count = n };
+            },
+            else => {},
+        }
         var found: ?usize = null;
-        for (h.store.items, 0..) |kv, i| if (std.mem.eql(u8, kv[0], key)) {
+        for (store.items, 0..) |kv, i| if (std.mem.eql(u8, kv[0], key)) {
             found = i;
         };
         switch (op) {
             .get => {
                 const i = found orelse return .none;
-                const v = h.store.items[i][1];
+                const v = store.items[i][1];
                 const n = @min(v.len, buf.len);
                 @memcpy(buf[0..n], v[0..n]);
                 return .{ .text = buf[0..n] };
@@ -13429,38 +13458,39 @@ const TestHost = struct {
                 if (key.len + value.len > 64) return .quota;
                 const v = h.a.dupe(u8, value) catch return .quota;
                 if (found) |i| {
-                    h.a.free(h.store.items[i][1]);
-                    h.store.items[i][1] = v;
+                    h.a.free(store.items[i][1]);
+                    store.items[i][1] = v;
                 } else {
                     const k = h.a.dupe(u8, key) catch return .quota;
-                    h.store.append(h.a, .{ k, v }) catch return .quota;
+                    store.append(h.a, .{ k, v }) catch return .quota;
                 }
                 return .ok;
             },
             .remove => {
                 if (found) |i| {
-                    const kv = h.store.orderedRemove(i);
+                    const kv = store.orderedRemove(i);
                     h.a.free(kv[0]);
                     h.a.free(kv[1]);
                 }
                 return .ok;
             },
             .clear => {
-                for (h.store.items) |kv| {
+                for (store.items) |kv| {
                     h.a.free(kv[0]);
                     h.a.free(kv[1]);
                 }
-                h.store.clearRetainingCapacity();
+                store.clearRetainingCapacity();
                 return .ok;
             },
             .key_at => {
                 const n = std.fmt.parseInt(usize, key, 10) catch return .none;
-                if (n >= h.store.items.len) return .none;
-                const k = h.store.items[n][0];
+                if (n >= store.items.len) return .none;
+                const k = store.items[n][0];
                 @memcpy(buf[0..k.len], k);
                 return .{ .text = buf[0..k.len] };
             },
-            .length => return .{ .count = @intCast(h.store.items.len) },
+            .length => return .{ .count = @intCast(store.items.len) },
+            else => return .none,
         }
     }
     fn request(ctx: *anyopaque, a: std.mem.Allocator, abs_url: []const u8, post: bool, body: []const u8, origin: []const u8, out: *Response) bool {
@@ -13585,6 +13615,12 @@ const TestPage = struct {
             ta.free(kv[1]);
         }
         tp.host.store.deinit(ta);
+        for (tp.host.session_store.items) |kv| {
+            ta.free(kv[0]);
+            ta.free(kv[1]);
+        }
+        tp.host.session_store.deinit(ta);
+        tp.host.cookie.deinit(ta);
         for (tp.host.served.items) |t| ta.free(t);
         tp.host.served.deinit(ta);
         tp.host.started.deinit(ta);
@@ -14610,7 +14646,7 @@ test "script: forms fire submit, input and change, and a script can submit or re
     try std.testing.expectEqualStrings("log:post /go 4 4 true 1 b 1 tt true submit:true submit:true lclick input:vw input:vw change:vw submit:true\n", tp.host.lines.items);
 }
 
-test "script: localStorage goes through the host, sessionStorage stays in the page" {
+test "script: localStorage and sessionStorage go through the host, a quota is a DOMException" {
     const tp = try TestPage.open(
         \\<body><script>
         \\  var out = [];
@@ -14618,8 +14654,14 @@ test "script: localStorage goes through the host, sessionStorage stays in the pa
         \\  out.push(localStorage.length, localStorage.getItem('a'), localStorage.getItem('b'), localStorage.getItem('zz'), localStorage.key(0), localStorage.key(1), localStorage.key(2));
         \\  localStorage.removeItem('a');
         \\  out.push(localStorage.length, localStorage.getItem('a'));
-        \\  var q = false; try { localStorage.setItem('big', 'x'.repeat(100)); } catch (e) { q = /QuotaExceededError/.test(e.message); }
+        \\  var q = ''; try { localStorage.setItem('big', 'x'.repeat(100)); } catch (e) { q = e.name + '/' + e.code + '/' + (e instanceof DOMException); }
         \\  out.push('quota:' + q);
+        \\  localStorage.n = 1; out.push(typeof localStorage.n, localStorage.n, 'n' in localStorage, Object.keys(localStorage).join(','));
+        \\  var fk = []; for (var k in localStorage) if (Object.prototype.hasOwnProperty.call(localStorage, k)) fk.push(k); out.push(fk.join(','));
+        \\  delete localStorage.n; out.push(localStorage.getItem('n'), 'n' in localStorage);
+        \\  localStorage.setItem('getItem', 'shadow'); out.push(typeof localStorage.getItem, localStorage.getItem('getItem'));
+        \\  localStorage.removeItem('getItem');
+        \\  document.cookie = 'a=b; Path=/'; out.push(document.cookie, navigator.cookieEnabled);
         \\  sessionStorage.setItem('s', 'v'); sessionStorage.setItem('t', 'w');
         \\  out.push(sessionStorage.length, sessionStorage.getItem('s'), sessionStorage.key(1), localStorage.getItem('s'));
         \\  sessionStorage.clear();
@@ -14630,7 +14672,7 @@ test "script: localStorage goes through the host, sessionStorage stays in the pa
     defer tp.close();
     tp.page.runScripts();
     // (`join` renders a null as nothing.)
-    try std.testing.expectEqualStrings("log:2 one two  a b  1  quota:true 2 v t  0 1 true\n", tp.host.lines.items);
+    try std.testing.expectEqualStrings("log:2 one two  a b  1  quota:QuotaExceededError/22/true string 1 true b,n b,n  false function shadow a=b; Path=/ true 2 v t  0 1 true\n", tp.host.lines.items);
     try std.testing.expectEqual(@as(usize, 1), tp.host.store.items.len);
 }
 

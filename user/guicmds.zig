@@ -185,6 +185,11 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     // `page-info ID`: what the page domain behind a `page` leaf holds —
     // its memory against its budget, and whether it is alive.
     if (std.mem.eql(u8, name, "page-info")) return .{ .params = &.{.{ .name = "id", .shape = .string }}, .ret = .record };
+    // `site-data`: every site the window's pages left storage or cookies
+    // with, by registrable domain; `site-data-clear SITE WHAT` clears a
+    // site's ("" every site's): WHAT is "storage", "cookies" or "all".
+    if (std.mem.eql(u8, name, "site-data")) return .{ .ret = .list };
+    if (std.mem.eql(u8, name, "site-data-clear")) return .{ .params = &.{ .{ .name = "site", .shape = .string }, .{ .name = "what", .shape = .string } }, .ret = .record };
     // `picture-info`: the picture this program was last handed.
     if (std.mem.eql(u8, name, "picture-info")) return .{ .ret = .record };
     // `download-start URL`: a download as a job of the window's broker
@@ -1118,6 +1123,8 @@ fn layoutPage(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usi
     const nav: i64 = if (rec.get("nav")) |n| (if (n == .int) n.int else 0) else 0;
     const node: u64 = @intCast(std.math.clamp(intField(rec, "node", 0), 0, 0xffff));
     const exit: u64 = @intCast(std.math.clamp(intField(rec, "exit", 0), 0, 0xffff));
+    // The third-party cookie setting, the window's for all its pages.
+    if (paint) if (rec.get("cookies")) |c| if (c == .str) guipage.setCookiePolicy(c.str);
     if (!visible) {
         if (paint) if (page_it) |it| if (guipage.slotFor(it, id, node)) |s| guipage.sync(s, url, nav, 0, 0, boolField(rec, "scripts", true), exit, pageHttps(rec), boolField(rec, "exact", false));
         return .{};
@@ -3164,6 +3171,28 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         }
         return Value{ .list = rows };
     }
+    if (std.mem.eql(u8, name, "site-data")) {
+        if (!guipage.hostReady()) return Value{ .list = &.{} };
+        var rows: [96]@import("webstore.zig").SiteRow = undefined;
+        const n = guipage.host.siteRows(&rows);
+        const out = try it.arena.alloc(Value, n);
+        for (rows[0..n], out) |r, *v| v.* = try mshl.toValue(it.arena, .{
+            .site = try it.arena.dupe(u8, r.site[0..r.site_len]),
+            .storage = @as(i64, @intCast(r.storage)),
+            .cookies = @as(i64, @intCast(r.cookies)),
+        });
+        return Value{ .list = out };
+    }
+    if (std.mem.eql(u8, name, "site-data-clear")) {
+        if (args.len < 2 or args[0] != .str or args[1] != .str) return it.fail("site-data-clear: a site (\"\" for every site) and what to clear are needed", .{});
+        const what = args[1].str;
+        const storage = std.mem.eql(u8, what, "all") or std.mem.eql(u8, what, "storage");
+        const jar = std.mem.eql(u8, what, "all") or std.mem.eql(u8, what, "cookies");
+        if (!storage and !jar) return it.fail("site-data-clear: what is \"storage\", \"cookies\" or \"all\", not \"{s}\"", .{what});
+        if (!guipage.hostReady()) return try mshl.toValue(it.arena, .{ .files = @as(i64, 0), .cookies = @as(i64, 0) });
+        const c = guipage.host.clearSiteData(args[0].str, storage, jar);
+        return try mshl.toValue(it.arena, .{ .files = @as(i64, @intCast(c.files)), .cookies = @as(i64, @intCast(c.cookies)) });
+    }
     if (std.mem.eql(u8, name, "page-info")) {
         if (args.len < 1 or args[0] != .str) return it.fail("page-info: a page id is needed", .{});
         var used: i64 = 0;
@@ -3171,7 +3200,9 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         var alive = false;
         var node: i64 = 0;
         var exit: i64 = 0;
+        var cookies: i64 = 0;
         if (guipage.slotById(args[0].str)) |s| {
+            cookies = @intCast(guipage.cookieCount(s));
             const inf = guipage.info(s);
             used = @intCast(inf.used_kb);
             limit = @intCast(inf.limit_kb);
@@ -3179,8 +3210,8 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             node = @intCast(inf.node);
             exit = @intCast(inf.exit);
         }
-        const keys = try it.arena.dupe([]const u8, &.{ "alive", "used_kb", "limit_kb", "node", "exit" });
-        const vals = try it.arena.dupe(Value, &.{ .{ .bool = alive }, .{ .int = used }, .{ .int = limit }, .{ .int = node }, .{ .int = exit } });
+        const keys = try it.arena.dupe([]const u8, &.{ "alive", "used_kb", "limit_kb", "node", "exit", "cookies" });
+        const vals = try it.arena.dupe(Value, &.{ .{ .bool = alive }, .{ .int = used }, .{ .int = limit }, .{ .int = node }, .{ .int = exit }, .{ .int = cookies } });
         return .{ .record = .{ .keys = keys, .vals = vals } };
     }
     if (std.mem.eql(u8, name, "keyboard-seat")) {

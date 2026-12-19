@@ -714,7 +714,7 @@ fn netNews(mask: u64) void {
 fn prefetch(url_text: []const u8, prio: web.netqueue.Priority, image: bool) void {
     if (!std.ascii.startsWithIgnoreCase(url_text, "http:") and !std.ascii.startsWithIgnoreCase(url_text, "https:")) return;
     if (net_page.findWhole(url_text) != null) return;
-    _ = net_page.start(url_text, false, "", "", "", .whole, prio, 4 << 20, image);
+    _ = net_page.start(url_text, false, "", "", "", .whole, prio, 4 << 20, image, 0);
 }
 
 fn scriptPrefetch(_: *anyopaque, abs_url: []const u8, prio: u3) void {
@@ -728,9 +728,9 @@ fn scriptReady(_: *anyopaque, abs_url: []const u8) bool {
     return net_page.ended(h);
 }
 
-fn scriptStart(_: *anyopaque, url_text: []const u8, post: bool, body: []const u8, origin: []const u8, headers: []const u8, keepalive: bool, detached: bool) ?u32 {
+fn scriptStart(_: *anyopaque, url_text: []const u8, post: bool, body: []const u8, origin: []const u8, headers: []const u8, keepalive: bool, detached: bool, creds: script.Creds) ?u32 {
     costs.requests += 1;
-    const h = net_page.start(url_text, post, body, origin, headers, if (detached) .detached else .stream, if (detached) .rest else .fetch, 0, false) orelse return null;
+    const h = net_page.start(url_text, post, body, origin, headers, if (detached) .detached else .stream, if (detached) .rest else .fetch, 0, false, @intFromEnum(creds)) orelse return null;
     if (net_page.get(h)) |r| r.keepalive = keepalive;
     return h;
 }
@@ -906,9 +906,15 @@ fn scriptActivate(_: *anyopaque, id: dom.NodeId) void {
     activate(id, false);
 }
 
-/// `localStorage`: the host keeps it per origin; one call per operation.
-fn scriptStorage(_: *anyopaque, op: script.StorageOp, k: []const u8, v: []const u8, buf: []u8) script.StorageResult {
-    if (k.len + v.len > data_len) return .quota;
+/// A value longer than one data buffer, read back by pieces: the
+/// page's own copy, kept for the next long value.
+var long_value: std.ArrayList(u8) = .empty;
+
+/// `localStorage`, `sessionStorage` and `document.cookie`: the host
+/// keeps them, for the origin of the document it served this page; one
+/// call per operation, and a value longer than the data buffer goes by
+/// pieces (`set_more`, `get_from`).
+fn scriptStorage(_: *anyopaque, op: script.StorageOp, session: bool, k: []const u8, v: []const u8, buf: []u8) script.StorageResult {
     const t_call = usys.cycles();
     costs.storage += 1;
     defer costs.storage_us += usSince(t_call);
@@ -919,15 +925,32 @@ fn scriptStorage(_: *anyopaque, op: script.StorageOp, k: []const u8, v: []const 
         .clear => .clear,
         .key_at => .key_at,
         .length => .length,
+        .usage => .usage,
+        .cookie_get => .cookie_get,
+        .cookie_set => .cookie_set,
+        .cookie_enabled => .cookie_enabled,
     };
+    const flag: u64 = if (session) wire.storage_session else 0;
+    if (k.len > data_len) return .quota;
     var key_len: u64 = k.len;
+    var val: []const u8 = v;
     if (op == .key_at) {
         key_len = std.fmt.parseInt(u64, k, 10) catch return .none;
     } else {
+        // A long value goes ahead in pieces the host holds until the
+        // `set` that ends it.
+        while (k.len + val.len > data_len) {
+            const n = data_len;
+            @memcpy(data[0..n], val[0..n]);
+            switch (call(.{ .storage = .{ .op = @intFromEnum(wire.StorageOp.set_more) | flag, .key_len = 0, .value_len = n } })) {
+                .ok => val = val[n..],
+                else => return .quota,
+            }
+        }
         @memcpy(data[0..k.len], k);
-        @memcpy(data[k.len .. k.len + v.len], v);
+        @memcpy(data[k.len .. k.len + val.len], val);
     }
-    switch (call(.{ .storage = .{ .op = @intFromEnum(wop), .key_len = key_len, .value_len = v.len } })) {
+    switch (call(.{ .storage = .{ .op = @intFromEnum(wop) | flag, .key_len = key_len, .value_len = val.len } })) {
         .ok => return .ok,
         .none => return .none,
         .text => |t| {
@@ -935,7 +958,25 @@ fn scriptStorage(_: *anyopaque, op: script.StorageOp, k: []const u8, v: []const 
             @memcpy(buf[0..n], data[0..n]);
             return .{ .text = buf[0..n] };
         },
-        .count => |c| return .{ .count = @intCast(@min(c.n, std.math.maxInt(u32))) },
+        // A value longer than the buffer: its length, then its pieces.
+        .count => |c| if (op != .get) return .{ .count = @intCast(@min(c.n, std.math.maxInt(u32))) } else {
+            const total: usize = @intCast(@min(c.n, web.sitestore.quota));
+            long_value.resize(js_meta.allocator(), total) catch return .none;
+            var at: usize = 0;
+            while (at < total) {
+                @memcpy(data[0..k.len], k);
+                switch (call(.{ .storage = .{ .op = @intFromEnum(wire.StorageOp.get_from) | flag, .key_len = k.len, .value_len = at } })) {
+                    .text => |t| {
+                        const n = @min(@min(t.len, data_len), total - at);
+                        if (n == 0) break;
+                        @memcpy(long_value.items[at .. at + n], data[0..n]);
+                        at += n;
+                    },
+                    else => break,
+                }
+            }
+            return .{ .text = long_value.items[0..at] };
+        },
         .refused => |r| return if (r.code == @intFromEnum(wire.RefuseCode.quota)) .quota else .none,
         else => return .none,
     }
@@ -977,6 +1018,7 @@ fn runScripts(doc: *dom.Document) void {
         return;
     }
     js_meta = mosslib.heapalloc.Allocator.init(&js_meta_buf);
+    long_value = .empty; // its memory was the old heap's
     // A page's scripts get a shallower stack than the runner's: 64K
     // values and 4,000 frames (the defaults cost 4 MB of the 8 here).
     vm.initWith(&js_region, js_meta.allocator(), .{ .stack_values = 1 << 16, .max_frames = 4000, .meta_stride = js_meta_buf.len / 8 }) catch {
@@ -1900,7 +1942,7 @@ fn openNav(url_text: []const u8, post: bool, body: []const u8) Opened {
 /// `openUrl` with the page's origin, for a script's cross-origin
 /// request (the broker does the CORS check).
 fn openUrlFrom(url_text: []const u8, post: bool, body: []const u8, origin: []const u8) Opened {
-    return openUrlFlags(url_text, post, body, origin, 0);
+    return openUrlFlags(url_text, post, body, origin, wire.open_cors);
 }
 
 fn openUrlFlags(url_text: []const u8, post: bool, body: []const u8, origin: []const u8, extra: u64) Opened {
@@ -5788,6 +5830,20 @@ fn serveCommand(cmd: wire.HostResp) void {
             },
             .stop => usys.exit(0),
             .traverse => |t| traverse(@bitCast(t.delta)),
+            .storage_event => |e| if (scripts_up) {
+                // Another document of this origin changed its storage:
+                // the window hears it (the host names that document).
+                const lens = [4]usize{ @truncate(e.urlkey), @truncate(e.urlkey >> 32), @truncate(e.values), @truncate(e.values >> 32) };
+                var at: usize = 0;
+                var parts: [4][]const u8 = undefined;
+                for (lens, &parts) |l, *t| {
+                    const n = @min(l, data_len -| at);
+                    t.* = data[at .. at + n];
+                    at += n;
+                }
+                scripts.fireStorage(parts[0], if (e.flags & 1 != 0) null else parts[1], if (e.flags & 2 != 0) null else parts[2], if (e.flags & 4 != 0) null else parts[3]);
+                afterScript();
+            },
             else => {},
         }
     }

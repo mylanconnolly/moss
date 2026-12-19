@@ -311,7 +311,11 @@ fn run(w: *Worker, i: usize) void {
         // request: only the safelisted, there being no preflight here).
         var page_hdrs: [16]nq.Header = undefined;
         var extra: [16]http.Header = undefined;
-        const nh = nq.pageHeaders(s.headers[0..s.headers_len], s.origin_len > 0, &page_hdrs);
+        // Cross-origin by the host's record of the page, not the page's.
+        var ob: [1024]u8 = undefined;
+        const jar = s.client.jar;
+        const cross = if (jar) |*j| j.cors and !std.mem.eql(u8, Host.originOf(s.url[0..s.url_len], &ob) orelse "null", if (j.origin_len == 0) "null" else j.originText()) else s.origin_len > 0;
+        const nh = nq.pageHeaders(s.headers[0..s.headers_len], cross, &page_hdrs);
         for (page_hdrs[0..nh], extra[0..nh]) |ph, *x| x.* = .{ .name = ph.name, .value = ph.value };
         var out = h.openWith(&work, &s.client, s.url[0..s.url_len], s.post, s.body[0..s.body_len], s.origin[0..s.origin_len], extra[0..nh], tag);
         // The network service out of sockets (they are the system's):
@@ -320,6 +324,7 @@ fn run(w: *Worker, i: usize) void {
             fx.lock.acquire();
             const freed = drainPool(fx, &w.net);
             fx.lock.release();
+            s.client.jar = jar;
             if (freed > 0) out = h.openWith(&work, &s.client, s.url[0..s.url_len], s.post, s.body[0..s.body_len], s.origin[0..s.origin_len], extra[0..nh], tag);
         }
         fx.lock.acquire();
@@ -576,6 +581,8 @@ pub fn start(h: *Host, pg: u8, off: u64, len: u64, flags: u64) void {
     s.image = flags & wire.open_image != 0;
     s.detached = flags & wire.fetch_detached != 0;
     s.client = .{};
+    // Its cookies and CORS by the host's record of the page, now.
+    s.client.jar = Host.jarReq(p, flags & ~wire.open_look, origin_len > 0);
     s.status = 0;
     s.ct_len = 0;
     s.redirected = false;

@@ -82,6 +82,8 @@ const Host = struct {
     app: App,
     /// The store, shared by every load of the same run (a reload).
     store: *Store,
+    /// The tab's `sessionStorage`, the host's too (this load's only).
+    session: ?Store = null,
     lines: std.ArrayList(u8) = .empty,
     errors: u32 = 0,
     served: std.ArrayList([]u8) = .empty,
@@ -146,6 +148,7 @@ const Host = struct {
     }
 
     fn deinit(h: *Host) void {
+        if (h.session) |*x| x.deinit();
         if (h.ua_arena) |*ar| ar.deinit();
         for (h.served.items) |t| h.a.free(t);
         h.served.deinit(h.a);
@@ -215,8 +218,12 @@ const Host = struct {
         h.activated.append(h.a, id) catch {};
     }
 
-    fn storage(ctx: *anyopaque, op: script.StorageOp, key: []const u8, value: []const u8, buf: []u8) script.StorageResult {
+    fn storage(ctx: *anyopaque, op: script.StorageOp, session: bool, key: []const u8, value: []const u8, buf: []u8) script.StorageResult {
         const h: *Host = @ptrCast(@alignCast(ctx));
+        if (session) {
+            if (h.session == null) h.session = .{ .a = h.a };
+            return h.session.?.op(op, key, value, buf);
+        }
         return h.store.op(op, key, value, buf);
     }
 };
@@ -294,6 +301,10 @@ const Store = struct {
                 return .{ .text = buf[0..k.len] };
             },
             .length => return .{ .count = @intCast(s.items.items.len) },
+            .cookie_enabled => return .{ .count = 0 },
+            .cookie_get => return .{ .text = buf[0..0] },
+            .cookie_set => return .ok,
+            .usage => return .{ .count = 0 },
         }
     }
 };

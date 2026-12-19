@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>moss fixture: sign in</title>
+</head>
+<body>
+<h1>Sign in</h1>
+<p>A login-shaped flow for the cookie jar: this form posts to /login,
+which sets a session cookie and redirects to /account, which reads it
+on the server's side.</p>
+<form method="post" action="/login">
+<input name="user" value="test">
+<input type="password" name="pass" value="test-pass">
+<button>Sign in</button>
+</form>
+<script>
+  // Signed in without a hand on the keyboard: the drill watches what
+  // the account page says it saw.
+  setTimeout(function () { document.forms[0].requestSubmit(); }, 50);
+</script>
+</body>
+</html>

@@ -2800,6 +2800,22 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "webhost: storage: kept http://www.moss.test:8080", 1, "the visits page's localStorage was not kept on the disk", spec, polls)) return false;
     if (!try waitLogN(log_path, "page t2: load done", visits_done, "the visits page never finished loading", spec, polls)) return false;
     if (std.mem.indexOf(u8, readLog(log_path), "webhost: storage: cannot open") != null) return sfail(spec, log_path, "the page storage could not be written in the Browser's folder");
+    // The cookie jar (2026-12-19), the window's broker's: a form posts
+    // to /login, whose 303 sets an HttpOnly session cookie the next hop
+    // carries (the account page says what the server was sent); the
+    // page's script sees only what is not HttpOnly, cannot set HttpOnly
+    // nor Secure from http, sets one of its own; its fetch of /remember
+    // keeps a lasting cookie, and its requests carry them all — but one
+    // with `credentials: 'omit'` carries none. A picture from another
+    // site ([::1]) tries to set one: third-party, so not kept.
+    if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the sign-in page");
+    sleepMs(200);
+    if (!q.chord("meta_l", "a")) return false;
+    if (!q.typeText("http://www.moss.test:8080/signin.html") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "page t2: title \"moss fixture: account server=[sid=test-session-42] script=[js=set-by-script; keep=yes] fetch=[sid=test-session-42; js=set-by-script; keep=yes] omit=[] enabled=true long=true\"", 1, "the sign-in flow's cookies were not what a browser sends and shows (the account page's title says what it saw)", spec, polls)) return false;
+    if (!try waitLogN(log_path, "webhost: cookies: document.cookie on http://www.moss.test:8080 refused: http_only_from_script", 1, "a script set an HttpOnly cookie", spec, polls)) return false;
+    if (!try waitLogN(log_path, "webhost: cookies: document.cookie on http://www.moss.test:8080 refused: secure_from_insecure", 1, "an http page's script set a Secure cookie", spec, polls)) return false;
+    if (!try waitLogN(log_path, "webhost: cookies: 1 from [::1] not kept (a third-party context)", 1, "a cross-site picture's cookie was not refused as third-party", spec, polls)) return false;
     // A page whose script submits a form from a promise job (a site's
     // entry page: await, fill a hidden field by name, requestSubmit).
     // Until 2026-12-17 the continuation never ran, the field went out
@@ -3157,9 +3173,28 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         const at = std.mem.indexOf(u8, log, tag).? + tag.len;
         const end = std.mem.indexOfScalarPos(u8, log, at, '\n') orelse log.len;
         const held = log[at..end];
-        for ([_][]const u8{ "bookmarks.msh", "history.msh", "storage" }) |name| {
-            if (std.mem.indexOf(u8, held, name) == null) return sfail(spec, log_path, "the Browser's folder lacks its bookmarks, history or page storage");
+        for ([_][]const u8{ "bookmarks.msh", "history.msh", "storage", "cookies.dat" }) |name| {
+            if (std.mem.indexOf(u8, held, name) == null) return sfail(spec, log_path, "the Browser's folder lacks its bookmarks, history, page storage or cookies");
         }
+    }
+    // Web again: the lasting cookie is read back from cookies.dat, the
+    // session ones went with the window that had them.
+    sleepMs(300);
+    {
+        const fields = countOccurrences(readLog(log_path), "gui: widget url-t1 at");
+        if (!clickScanout(&q, pill[0], pill[1])) return sfail(spec, log_path, "click the Web pill again");
+        if (!try waitLogN(log_path, "dock: activate browser", 2, "the Web pill did not launch the browser again", spec, polls)) return false;
+        if (!try waitLogN(log_path, "gui: widget url-t1 at", fields + 1, "the reopened window's address field never appeared", spec, polls)) return false;
+        sleepMs(500);
+        const f = widgetCenter(readLog(log_path), "url-t1") orelse return false;
+        if (!clickScanout(&q, f[0], f[1])) return sfail(spec, log_path, "click the reopened window's address field");
+        sleepMs(200);
+        if (!q.typeText("http://www.moss.test:8080/account") or !q.sendKey("ret")) return false;
+        if (!try waitLogN(log_path, "webhost: cookies: 1 kept from the last session", 1, "the lasting cookie was not read back from the Browser's folder", spec, polls)) return false;
+        if (!try waitLogN(log_path, "page t1: title \"moss fixture: account server=[keep=yes]", 1, "after a restart the server was not sent the lasting cookie alone", spec, polls)) return false;
+        const c2 = parseDot(readLog(log_path), "close=") orelse return sfail(spec, log_path, "could not find the close dot again");
+        if (!clickScanout(&q, c2[0], c2[1])) return sfail(spec, log_path, "click close again");
+        if (!try waitLogN(log_path, "browser: closed tabs=1", 2, "the reopened browser never closed", spec, polls)) return false;
     }
     sleepMs(300);
     return try desktopLogout(spec, log_path, polls, &q);
@@ -3377,7 +3412,7 @@ fn webbarDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "browser: search engine Fixture added and made the default", 1, "the custom engine was not added", spec, polls)) return false;
     sleepMs(400);
     // The rest is further down the pane: each wheeled into view.
-    for ([_][2][]const u8{ .{ "https-strict", "browser: HTTPS mode is strict" }, .{ "https-upgrade", "browser: HTTPS mode is upgrade" }, .{ "scripts-default", "browser: scripts off by default" }, .{ "scripts-default", "browser: scripts on by default" }, .{ "clear-storage", "browser: site storage cleared (" } }) |bl| {
+    for ([_][2][]const u8{ .{ "https-strict", "browser: HTTPS mode is strict" }, .{ "https-upgrade", "browser: HTTPS mode is upgrade" }, .{ "scripts-default", "browser: scripts off by default" }, .{ "scripts-default", "browser: scripts on by default" }, .{ "clear-storage", "browser: site storage cleared (" }, .{ "cookies-block-all", "webhost: cookies: third-party cookies: block-all" }, .{ "cookies-block-third", "webhost: cookies: third-party cookies: block-third-party" }, .{ "clear-cookies", "browser: cookies cleared (" } }) |bl| {
         const w = webbarReveal(&q, log_path, bl[0]) orelse return sfail(spec, log_path, "wheel a settings control into view");
         if (!clickScanout(&q, w[0], w[1])) return false;
         if (!try waitLogN(log_path, bl[1], 1, "a setting did not take effect", spec, polls)) return false;

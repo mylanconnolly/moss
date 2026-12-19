@@ -11,7 +11,12 @@
 # the broker's cap, over what a page can hold), /dl-big.txt (a text
 # download larger than one part), /bytes.bin (a binary one), and
 # /submit, which
-# answers a form with the method, query and body it received. Serves
+# answers a form with the method, query and body it received; and a
+# login-shaped flow for the cookie jar (signin.html posts to /login,
+# which sets a session cookie and sends the browser on to /account,
+# which says what Cookie header it was sent; /remember sets a lasting
+# cookie, /whoami answers with the Cookie header, /track.png sets one
+# as a picture from another site would). Serves
 # until the boot ends. A port as the unit's word serves there instead
 # (the browser drill's HTTPS-first fixture serves on 80, the default
 # port, which the browser's https try is made for).
@@ -31,6 +36,8 @@ let pages = [
   { path: "/linked.html", file: "linked.html" }
   { path: "/app.html", file: "app.html" }
   { path: "/visits.html", file: "visits.html" }
+  { path: "/signin.html", file: "signin.html" }
+  { path: "/account.js", file: "account.js" }
   { path: "/entry.html", file: "entry.html" }
   { path: "/components.html", file: "components.html" }
   { path: "/components.js", file: "components.js" }
@@ -60,8 +67,21 @@ let pages = [
   { path: "/linked.css", file: "linked.css" }
   { path: "/css/imported.css", file: "css/imported.css" }
 ]
+# The Cookie header a request carried ("" for none).
+def cookie-of [req] {
+  match ($req.headers | keys | any { $it == "cookie" }) {
+    true => ($req.headers | get "cookie")
+    _ => ""
+  }
+}
+
 def page [req] {
   match $req.path {
+    "/login" => { status: 303, headers: { location: "/account", set-cookie: "sid=test-session-42; Path=/; HttpOnly; SameSite=Lax" }, body: "signed in" }
+    "/account" => { status: 200, headers: { content-type: "text/html; charset=utf-8" }, body: ("<!DOCTYPE html><title>moss fixture: account</title><h1>Account</h1><p id=\"s\">" + (cookie-of $req) + "</p><img src=\"http://[::1]:8080/track.png\" width=\"8\" height=\"8\"><script src=\"/account.js\"></script>") }
+    "/remember" => { status: 200, headers: { content-type: "text/plain", set-cookie: "keep=yes; Path=/; Max-Age=86400" }, body: "remembered" }
+    "/whoami" => { status: 200, headers: { content-type: "text/plain" }, body: (cookie-of $req) }
+    "/track.png" => { status: 200, headers: { content-type: "image/png", set-cookie: "track=test-id; Path=/; SameSite=None; Secure" }, body: { file: "img/solid.png" } }
     "/r1" => { status: 301, headers: { location: "/r2" }, body: "moved" }
     "/r2" => { status: 302, headers: { location: "r3" }, body: "found" }
     "/r3" => { status: 303, headers: { location: "/about.html" }, body: "see other" }

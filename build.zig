@@ -1095,6 +1095,7 @@ pub fn build(b: *std.Build) void {
         "web/mod.js",                        "web/mod2.js",
         "web/hello.txt.gz",                  "scripts/worker-demo.msh",
         "web/visits.html",                   "web/long.html",
+        "web/signin.html",                   "web/account.js",
         "web/busy.html",                     "web/wheel.html",
         "web/hop.html",                      "web/glass.html",
         "web/pinned.html",

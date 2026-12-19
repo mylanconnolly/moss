@@ -268,6 +268,14 @@ pub const HostResp = union(enum(u64)) {
     /// requests with news (a head, bytes, their end) by slot, bit `id &
     /// 0xff`: the page takes each with `fetch_take`.
     fetches: struct { mask: u64 },
+    /// A `storage` event for the page's window (HTML §12.2.4): another
+    /// document of the origin changed its `localStorage`. data[0..]
+    /// holds the other document's URL, the key, the old value and the
+    /// new one, by these lengths (`urlkey`: the URL's in its low 32
+    /// bits, the key's above; `values`: the old value's low, the new
+    /// one's high); `flags` bit 0: the key is null (a `clear`), bit 1:
+    /// the old value is null, bit 2: the new one is.
+    storage_event: struct { urlkey: u64, values: u64, flags: u64 },
 };
 
 pub const Event = enum(u64) {
@@ -502,8 +510,35 @@ pub const RefuseCode = enum(u64) {
     quota = 11,
 };
 
-/// `PageReq.storage` operations.
-pub const StorageOp = enum(u64) { get = 0, set = 1, remove = 2, clear = 3, key_at = 4, length = 5 };
+/// `PageReq.storage` operations. The origin is never the page's word:
+/// the host names it from the document it served the page.
+/// - `get`: `text` when the value fits the data buffer, else `count`
+///   with its length, which the page then reads by `get_from` (the
+///   offset in `value_len`, the key in data[0..key_len]).
+/// - `set_more`: a piece of a value longer than the buffer (data[0..
+///   value_len]), held by the host until the `set` that ends it; any
+///   other operation drops what is held.
+/// - `usage`: the origin's bytes of keys and values (`count`).
+/// - `cookie_get`: the document's cookies as `document.cookie` reads
+///   them (`text`); `cookie_set`: one assignment, data[0..value_len];
+///   `cookie_enabled`: `count` 1 when cookies are kept at all.
+pub const StorageOp = enum(u64) { get = 0, set = 1, remove = 2, clear = 3, key_at = 4, length = 5, set_more = 6, get_from = 7, usage = 8, cookie_get = 9, cookie_set = 10, cookie_enabled = 11 };
+
+/// `PageReq.storage`'s `op` bit for the tab's `sessionStorage` rather
+/// than the origin's `localStorage`.
+pub const storage_session: u64 = 1 << 8;
+
+/// `open` and `fetch_start`'s bit for a script's own request (fetch,
+/// XMLHttpRequest): the host decides same-origin or CORS itself, from
+/// the document it served the page, and applies the credentials mode
+/// (`open_creds`); a subresource or a navigation goes without it.
+pub const open_cors: u64 = 1 << 3;
+/// Bits 4-5: the request's credentials mode (Fetch §2.2.5):
+/// `creds_same_origin` (the default), `creds_omit`, `creds_include`.
+pub const open_creds_shift: u6 = 4;
+pub const creds_same_origin: u64 = 0;
+pub const creds_omit: u64 = 1;
+pub const creds_include: u64 = 2;
 
 /// The font buffer: `count` files, each a `[]u8` of `len` bytes, packed
 /// as a header of little-endian u32s (count, then each length) and the

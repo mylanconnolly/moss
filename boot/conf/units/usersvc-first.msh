@@ -4,7 +4,7 @@
 {
   image:    users
   arg:      1
-  budget:   { kobj: 8mb, user: 932mb }
+  budget:   { kobj: 8mb, user: 956mb }
   grant:    [log, spawner, bootfs]
   profiles: [firstboot]
   give: [

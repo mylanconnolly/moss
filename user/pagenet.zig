@@ -58,6 +58,8 @@ pub const Req = struct {
     kind: Kind = .whole,
     prio: nq.Priority = .rest,
     image: bool = false,
+    /// A script's request's credentials mode (`wire.creds_*`).
+    creds: u2 = 0,
     post: bool = false,
     url: []u8 = &.{},
     body: []u8 = &.{},
@@ -130,7 +132,7 @@ pub const Net = struct {
 
     /// Start a request; its handle, or null when it must be made the old
     /// way (no async here, the table full).
-    pub fn start(n: *Net, url: []const u8, post: bool, body: []const u8, origin: []const u8, headers: []const u8, kind: Kind, prio: nq.Priority, max: usize, image: bool) ?u32 {
+    pub fn start(n: *Net, url: []const u8, post: bool, body: []const u8, origin: []const u8, headers: []const u8, kind: Kind, prio: nq.Priority, max: usize, image: bool, creds: u2) ?u32 {
         if (n.off) return null;
         if (url.len == 0 or url.len > 8 << 10 or body.len > 8192 or origin.len > 512) return null;
         // Headers past the wire's room for them go: the request does not.
@@ -144,7 +146,7 @@ pub const Net = struct {
         const a = n.cb.alloc();
         const r = &n.reqs[i];
         const gen = r.gen +% 1;
-        r.* = .{ .used = true, .gen = gen, .kind = kind, .prio = prio, .image = image, .post = post, .max = max, .t_start = usys.nowMs() };
+        r.* = .{ .used = true, .gen = gen, .kind = kind, .prio = prio, .image = image, .creds = creds, .post = post, .max = max, .t_start = usys.nowMs() };
         r.url = a.dupe(u8, url) catch return n.freeing(i);
         r.body = a.dupe(u8, body) catch return n.freeing(i);
         r.origin = a.dupe(u8, origin) catch return n.freeing(i);
@@ -199,7 +201,10 @@ pub const Net = struct {
             @memcpy(d[at .. at + part.len], part);
             at += part.len;
         }
-        const flags: u64 = (if (r.post) @as(u64, 1) else 0) | (if (r.image) wire.open_image else 0) | (if (r.kind == .detached) wire.fetch_detached else 0) |
+        // A script's request (not a subresource started early): the host
+        // decides its same-origin or CORS, and its cookies by `creds`.
+        const script_req: u64 = if (r.kind == .whole) 0 else wire.open_cors | (@as(u64, r.creds) << wire.open_creds_shift);
+        const flags: u64 = (if (r.post) @as(u64, 1) else 0) | script_req | (if (r.image) wire.open_image else 0) | (if (r.kind == .detached) wire.fetch_detached else 0) |
             (@as(u64, r.body.len) << 8) | (@as(u64, r.origin.len) << 32) | (@as(u64, @intFromEnum(r.prio)) << 48) | (@as(u64, r.headers.len) << 52);
         switch (n.cb.call(.{ .fetch_start = .{ .off = 0, .len = r.url.len, .flags = flags } })) {
             .started => |s| {

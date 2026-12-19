@@ -286,6 +286,28 @@ pub fn setStorageDir(view_chan: u64, buf: [*]u8, dir: []const u8) void {
 
 /// Whether the broker is up (a page has been hosted): a download is a
 /// job of the same broker (`guidownload`).
+/// The browser's third-party cookie setting (its page leaves' `cookies`
+/// key), for the host's every page; kept until the host is up.
+var cookie_policy: @import("webstore.zig").CookiePolicy = .block_third;
+pub fn setCookiePolicy(word: []const u8) void {
+    const p = @import("webstore.zig").CookiePolicy.parse(word);
+    cookie_policy = p;
+    if (host_ready) host.setCookiePolicy(p);
+}
+
+/// How many cookies the site of the document in a page leaf has (the
+/// Site panel's line).
+pub fn cookieCount(s: *Slot) usize {
+    if (!host_ready) return 0;
+    var buf: [2048]u8 = undefined;
+    host.lock.acquire();
+    const p = host.page(s.page);
+    const n = @min(p.doc_len, buf.len);
+    @memcpy(buf[0..n], p.doc[0..n]);
+    host.lock.release();
+    return host.cookieCountFor(buf[0..n]);
+}
+
 pub fn hostReady() bool {
     return host_ready;
 }
@@ -332,6 +354,7 @@ fn ensureHost(it: *mshl.Interp) bool {
         host.tiles = true; // the window scrolls without its pages
         if (!host.init()) return refuse("no channel for the pages");
         if (storage_view != 0 and storage_dir_len > 0) host.setStorageDir(storage_view, storage_buf, storage_dir[0..storage_dir_len]);
+        host.setCookiePolicy(cookie_policy);
         if (view != 0) _ = host.loadFontsFrom(view, view_buf, if (view_is_assets) "" else "assets/");
         tlscmds.warmRoots(); // before the first page's handshake
         host_ready = true;

@@ -321,6 +321,8 @@ For a script that has a display: a window from a description, and the screen.
 | [`quit-window`](quit-window.md) | Ask a running window to close itself. |
 | [`restore-window`](restore-window.md) | Bring a running window forward by its title. |
 | [`sessionfont`](sessionfont.md) | Set or clear the session's font and appearance layer. |
+| [`site-data`](site-data.md) | List the sites that keep storage or cookies with this window's pages. |
+| [`site-data-clear`](site-data-clear.md) | Clear what a site, or every site, keeps with this window's pages. |
 | [`toggle-window`](toggle-window.md) | Show, raise or hide a running window by its title. |
 
 ## Documents

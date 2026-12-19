@@ -98,6 +98,38 @@ def set-https [state, mode] {
   keep-settings $state { https: $mode }
 }
 
+# Cookies: the window's broker keeps the jar (webhost, webstore); the
+# setting is the third-party one, carried by the page leaves (`cookies`):
+# "block-third" (the default: a cross-site subresource's or request's
+# cookies are neither sent nor kept), "block-all", or "allow".
+def cookie-mode [settings] {
+  match (field-or $settings "cookies" "") {
+    "block-all" => "block-all"
+    "allow" => "allow"
+    _ => "block-third"
+  }
+}
+
+def set-cookies [state, mode] {
+  log ("browser: cookies: " + (match $mode { "block-all" => "every cookie blocked"; "allow" => "third-party cookies allowed"; _ => "third-party cookies blocked" }))
+  keep-settings $state { cookies: $mode }
+}
+
+def cookie-words [mode] {
+  match $mode {
+    "block-all" => "No site may keep cookies: sites that sign you in will not keep you signed in."
+    "allow" => "Every site may keep cookies, also one a page loads from another site (third-party cookies), which can follow you from site to site."
+    _ => "Sites you visit may keep cookies; a site a page loads from elsewhere (an advertiser, a tracker) may not (third-party cookies are blocked)."
+  }
+}
+
+# The sites that keep something on this machine, for Settings: kept in
+# the state when Settings opens and after a clear (asking reads the
+# storage folder).
+def site-rows [] {
+  [] + ((site-data) | map (fn [r] { { id: $r.site, cells: [$r.site, (match $r.storage { 0 => "—"; $n => ((str (($n + 1023) / 1024)) + " KB") }), (str $r.cookies)] } }))
+}
+
 def close-tab [state, index] {
   match ((len $state.tabs) < 2) {
     true => $state
@@ -634,6 +666,7 @@ def site-panel [state, tab] {
       # The page holds one channel to this window and nothing else; what
       # it fetches goes through this window's broker — which may itself
       # leave through another node's network (the exit).
+      { kind: "label", text: ("Cookies: " + (match $info.cookies { 0 => "none from this site"; 1 => "1 from this site"; $n => ((str $n) + " from this site") }) + (match (cookie-mode $state.settings) { "block-all" => " (all cookies blocked)"; "allow" => ""; _ => " (third-party cookies blocked)" })) }
       { kind: "label", text: ("Page domain: " + (match $info.alive { true => "alive"; _ => "gone" }) + (match $info.node { 0 => (", " + (str $info.used_kb) + " KB of " + (str $info.limit_kb) + " KB"); $n => (", hosted on node " + (str $n)) }) + (match $info.exit { 0 => ""; $n => (", fetching through node " + (str $n)) })) }
       # The two node lists side by side: the panel takes its room from
       # the page, and one list over the other took most of it.
@@ -700,12 +733,12 @@ def keyword-search [settings, typed] {
 }
 
 # The browser's settings: settings.msh in this app's folder, a record
-# of what the user chose ({ engine, engines, https, scripts }; an empty
+# of what the user chose ({ engine, engines, https, scripts, cookies }; an empty
 # word is "not chosen", and the administrator's default or the
 # browser's own applies). Each change is kept at once and takes effect
 # at once: the next search, the next load.
 def load-settings [] {
-  let blank = { engine: "", engines: [], https: "", scripts: "" }
+  let blank = { engine: "", engines: [], https: "", scripts: "", cookies: "" }
   match (cat "settings.msh") {
     ok $text => (match ($text | from-data) {
         ok $v => ($blank | merge $v)
@@ -938,6 +971,7 @@ def settings-view [state] {
   let admin = (field-or $state.policy "search" "")
   let custom = (eng-custom $state.settings $eng.id)
   let mode = (https-mode $state.policy $state.settings)
+  let cmode = (cookie-mode $state.settings)
   let g = (str $state.sgen)
   let which = (match $chosen {
       true => "."
@@ -974,8 +1008,22 @@ def settings-view [state] {
           { kind: "toggle", id: "scripts-default", label: "Run sites' scripts", on: (scripts-default $state.policy $state.settings) }
           { kind: "label", wrap: true, muted: true, text: "A site's own setting (the Site panel) and the administrator's rules come first." }
           { kind: "row", gap: 8, children: [{ kind: "button", id: "clear-history", label: "Clear History" } { kind: "label", flex: 1, wrap: true, muted: true, text: "Deletes the list of pages visited and the suggestions made from it. Bookmarks stay." }] }
-          { kind: "row", gap: 8, children: [{ kind: "button", id: "clear-storage", label: "Clear Site Storage" } { kind: "label", flex: 1, wrap: true, muted: true, text: "Deletes what sites kept on this machine (localStorage). A page open now keeps its own until it is loaded again." }] }
-          { kind: "label", wrap: true, muted: true, text: "Cookies: none are kept (moss has no cookie jar yet), so there are none to clear." }
+          { kind: "row", gap: 6, children: [
+              { kind: "label", text: "Cookies" }
+              { kind: "button", id: "cookies-block-third", label: "Block Third-Party", variant: (match $cmode { "block-third" => "primary"; _ => "quiet" }) }
+              { kind: "button", id: "cookies-block-all", label: "Block All", variant: (match $cmode { "block-all" => "primary"; _ => "quiet" }) }
+              { kind: "button", id: "cookies-allow", label: "Allow All", variant: (match $cmode { "allow" => "primary"; _ => "quiet" }) }
+            ] }
+          { kind: "label", wrap: true, muted: true, text: (cookie-words $cmode) }
+          { kind: "list", id: "sitedata", key: "sitedata", lines: 4, fit: true, pick: true, selected: $state.site_sel, cols: [{ title: "Site", w: 4 } { title: "Storage", w: 1 } { title: "Cookies", w: 1 }], rows: $state.sites, empty: "No site keeps anything on this machine." }
+          { kind: "row", gap: 8, children: ([] + (match $state.site_sel {
+                  "" => []
+                  $site => [{ kind: "button", id: "clear-site", label: ("Clear " + $site) }]
+                }) + [
+                { kind: "button", id: "clear-storage", label: "Clear Site Storage" }
+                { kind: "button", id: "clear-cookies", label: "Clear Cookies" }
+                { kind: "label", flex: 1, wrap: true, muted: true, text: "What sites kept on this machine: their storage (localStorage) and their cookies. Clearing one site clears both of its." }
+              ]) }
           { kind: "label", wrap: true, muted: true, text: (known-bad-state) }
         ] }
       { kind: "section", title: "About", children: [
@@ -987,21 +1035,6 @@ def settings-view [state] {
 
 def eng-custom [settings, id] {
   (field-or $settings "engines" []) | any (fn [e] { $e.id == $id })
-}
-
-# Clear Site Storage: every file of storage/ (a page's localStorage, one
-# a site), and how many went.
-def clear-storage [] {
-  let names = (match (ls "storage") {
-      ok $rows => ([] + ($rows | filter (fn [r] { $r.type == "file" }) | map (fn [r] { $r.name })))
-      _ => []
-    })
-  $names | reduce 0 {
-    match (rm ("storage/" + $it)) {
-      ok _ => ($acc + 1)
-      _ => $acc
-    }
-  }
 }
 
 # The window's menus, carried by the view so they follow the state:
@@ -1040,7 +1073,7 @@ def browser-menus [state, cur] {
 
 let hist = (load-history)
 let final = (gui {
-    init:  { tabs: [(new-tab "t1" $home (node-default (load-policy) "render") (node-default (load-policy) "exit"))], active: "t1", next: 2, bookmarks: (load-bookmarks), show: "", finding: false, find: "", find_nav: 0, fgen: 0, zoom: 100, note: "", noscript: (load-noscript), policy: (load-policy), downloads: [], omni: (omni-closed), urev: 0, history: $hist.entries, hseq: $hist.lines, settings: (load-settings), sgen: 0, snote: "" }
+    init:  { tabs: [(new-tab "t1" $home (node-default (load-policy) "render") (node-default (load-policy) "exit"))], active: "t1", next: 2, bookmarks: (load-bookmarks), show: "", finding: false, find: "", find_nav: 0, fgen: 0, zoom: 100, note: "", noscript: (load-noscript), policy: (load-policy), downloads: [], omni: (omni-closed), urev: 0, history: $hist.entries, hseq: $hist.lines, settings: (load-settings), sgen: 0, snote: "", sites: [], site_sel: "" }
     title: "Web"
     width: 1000
     view: (fn [state] {
@@ -1135,7 +1168,7 @@ let final = (gui {
         let bar = (match $many { true => 48; _ => 0 })
         let above = ((match $state.finding { true => 64; _ => 0 }) + (match $state.show { "bookmarks" => 128; "site" => 340; _ => 0 }) + (match $state.omni.open { true => 204; _ => 0 }) + $run + $bar)
         let page_h = (match $strip { 0 => (520 - $above); _ => (520 - $above - $strip - 48) })
-        let pages = ($state.tabs | map (fn [t] { { kind: "page", id: $t.id, url: $t.url, nav: $t.nav, step: $t.step, step_nav: $t.step_nav, visible: (($t.id == $state.active) and ((len $main) == 0)), h: $page_h, grow: true, zoom: $state.zoom, find: $state.find, find_nav: $state.find_nav, scripts: (scripts-for $policy $state.settings $noscript $t.url), node: $t.node, exit: $t.exit, https: (https-mode $policy $state.settings), exact: $t.exact } }))
+        let pages = ($state.tabs | map (fn [t] { { kind: "page", id: $t.id, url: $t.url, nav: $t.nav, step: $t.step, step_nav: $t.step_nav, visible: (($t.id == $state.active) and ((len $main) == 0)), h: $page_h, grow: true, zoom: $state.zoom, find: $state.find, find_nav: $state.find_nav, scripts: (scripts-for $policy $state.settings $noscript $t.url), node: $t.node, exit: $t.exit, https: (https-mode $policy $state.settings), exact: $t.exact, cookies: (cookie-mode $state.settings) } }))
         # The status line runs under the page edge to edge, a slim line
         # inset by a few pixels of its own (`bleed: 4`), not the
         # window's whole inset.
@@ -1195,7 +1228,7 @@ let final = (gui {
           "settings" => {
             let open = ($state.show != "settings")
             log ("browser: settings " + (match $open { true => "shown"; _ => "closed" }))
-            $state | merge { show: (match $open { true => "settings"; _ => "" }), snote: "" }
+            $state | merge { show: (match $open { true => "settings"; _ => "" }), snote: "", sites: (match $open { true => (site-rows); _ => [] }), site_sel: "" }
           }
           # Settings: the engine (a click on its row), a custom one added
           # or removed, the HTTPS mode, scripts, clearing.
@@ -1231,11 +1264,27 @@ let final = (gui {
             log ("browser: history cleared (" + (str (len $state.history)) + " pages)")
             $state | merge { history: [], hseq: 0, snote: "" }
           }
+          # Site data: the window's broker holds it (memory and files);
+          # it clears both, and says how much went.
           "clear-storage" => {
-            let n = (clear-storage)
-            log ("browser: site storage cleared (" + (str $n) + " files)")
-            $state
+            let c = (site-data-clear "" "storage")
+            log ("browser: site storage cleared (" + (str $c.files) + " files)")
+            $state | merge { sites: (site-rows), site_sel: "" }
           }
+          "clear-cookies" => {
+            let c = (site-data-clear "" "cookies")
+            log ("browser: cookies cleared (" + (str $c.cookies) + " cookies)")
+            $state | merge { sites: (site-rows), site_sel: "" }
+          }
+          "clear-site" => {
+            let c = (site-data-clear $state.site_sel "all")
+            log ("browser: " + $state.site_sel + " cleared (" + (str $c.files) + " storage files, " + (str $c.cookies) + " cookies)")
+            $state | merge { sites: (site-rows), site_sel: "" }
+          }
+          "sitedata" => ($state | merge { site_sel: $ev.row })
+          "cookies-block-third" => (set-cookies $state "block-third")
+          "cookies-block-all" => (set-cookies $state "block-all")
+          "cookies-allow" => (set-cookies $state "allow")
           # The warning: back (the tab stays where it was), or on.
           "warn-back" => {
             let cur = (active-tab $state)

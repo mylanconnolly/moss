@@ -302,7 +302,7 @@ pub const source =
     \\        var nb = null, over = false;
     \\        // The script's own headers go with it (an `Accept` a server
     \\        // chooses its answer's type by); the host keeps what a page may set.
-    \\        id = __netStart(rq.url, rq.method, body, rq.keepalive ? 1 : 0, hdrLines(rq.headers._m));
+    \\        id = __netStart(rq.url, rq.method, body, (rq.keepalive ? 1 : 0) | (rq.credentials === 'omit' ? 4 : rq.credentials === 'include' ? 8 : 0), hdrLines(rq.headers._m));
     \\        if (id >= 0) {
     \\          sinks[id] = {
     \\            head: function (st, url, redirected, type) {
@@ -340,7 +340,7 @@ pub const source =
     \\    var xfire = function (x, t, loaded, total) { var e = new Event(t); if (loaded !== undefined) { e.loaded = loaded; e.total = total; e.lengthComputable = total > 0; } x.dispatchEvent(e); };
     \\    var stText = { 200: 'OK', 201: 'Created', 204: 'No Content', 301: 'Moved Permanently', 302: 'Found', 304: 'Not Modified', 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 500: 'Internal Server Error' };
     \\    def(g, '__xhrSend', function (x, method, url, body, sync) {
-    \\      var id = __netStart(url, method, body === null || body === undefined ? undefined : String(body), 0, hdrLines(x.__h || []));
+    \\      var id = __netStart(url, method, body === null || body === undefined ? undefined : String(body), x.withCredentials ? 8 : 0, hdrLines(x.__h || []));
     \\      if (id < 0) return false;
     \\      var parts = [], n = 0;
     \\      xset(x, '__netId', id, false);
@@ -622,13 +622,18 @@ pub const source =
     \\  nd('permissions', { query: function () { return Promise.resolve({ state: 'denied', onchange: null, addEventListener: function () {} }); } });
     \\  nd('clipboard', { writeText: function () { return Promise.reject(new Error('NotAllowedError')); }, readText: function () { return Promise.reject(new Error('NotAllowedError')); } });
     \\  nd('mediaDevices', { enumerateDevices: function () { return Promise.resolve([]); }, getUserMedia: function () { return Promise.reject(new Error('NotAllowedError')); } });
-    \\  nd('storage', { estimate: function () { return Promise.resolve({ quota: 32768, usage: 0 }); }, persist: function () { return Promise.resolve(false); } });
+    \\  // The origin's quota is the host's 5 MiB; its data is never evicted
+    \\  // (only the user clears it), so it is persistent already.
+    \\  nd('storage', { estimate: function () { return Promise.resolve({ quota: 5242880, usage: __storageUsage() }); }, persist: function () { return Promise.resolve(true); }, persisted: function () { return Promise.resolve(true); } });
+    \\  g.__storageEvent = function (k, o, n, u) { var e = new StorageEvent('storage', { key: k, oldValue: o, newValue: n, url: u, storageArea: g.localStorage }); g.dispatchEvent(e); };
     \\  nd('locks', { request: function (n, o, f) { return Promise.resolve((typeof o === 'function' ? o : f)({ name: n, mode: 'exclusive' })); } });
     \\  nd('getBattery', function () { return Promise.resolve({ charging: true, level: 1, chargingTime: 0, dischargingTime: Infinity, addEventListener: function () {} }); });
     \\  // the document's remaining members
     \\  var D = Document.prototype;
     \\  var dd = function (k, desc) { if (!(k in D) && !(k in document)) Object.defineProperty(D, k, desc); };
-    \\  dd('cookie', { configurable: true, get: function () { var jar = this.__cookies || []; return jar.map(function (c) { return c[0] + '=' + c[1]; }).join('; '); }, set: function (v) { v = String(v); var parts = v.split(';'); var nv = parts[0].trim(); var i = nv.indexOf('='); if (i < 0) return; var name = nv.slice(0, i).trim(), value = nv.slice(i + 1).trim(); var gone = false; for (var j = 1; j < parts.length; j++) { var a = parts[j].trim().toLowerCase(); if (a.indexOf('max-age=') === 0 && parseInt(a.slice(8), 10) <= 0) gone = true; if (a.indexOf('expires=') === 0) { var t = Date.parse(a.slice(8)); if (!isNaN(t) && t < Date.now()) gone = true; } } var jar = this.__cookies || (this.__cookies = []); jar = jar.filter(function (c) { return c[0] !== name; }); if (!gone) jar.push([name, value]); this.__cookies = jar; } });
+    \\  // The host's jar, for the document it served this page; another
+    \\  // document (a DOMParser's, a frame's) has no cookies.
+    \\  dd('cookie', { configurable: true, get: function () { return this === g.document ? __cookie() : ''; }, set: function (v) { if (this === g.document) __cookieSet(String(v)); } });
     \\  dd('currentScript', { configurable: true, get: function () { return __currentScript(this); } });
     \\  // contentType (DOM §4.5) where it is known: the page's document and a
     \\  // DOMParser's (the type it was asked for). A frame's or a created

@@ -136,8 +136,10 @@ fn spawnInit(log_h: u64, arg: u64) u64 {
         // a download's connection was refused. 448MB: these are limits,
         // not reservations of the machine's memory. 1020MB since the
         // page grew from 118 to 404MB (2026-12-18: the session 360 to
-        // 932; DESIGN, "A page's memory map").
-        usys.kbLimits(12 << 10, 1020 << 10),
+        // 932; DESIGN, "A page's memory map"). 1044MB since the browser
+        // keeps its sites' storage and cookies in a 24MB heap of its own
+        // (2026-12-19: the Web app 828 to 852, the session 932 to 956).
+        usys.kbLimits(12 << 10, 1044 << 10),
     );
     _ = usys.capDrop(ch.data[0]);
     if (r.err != .ok) {

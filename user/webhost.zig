@@ -11,8 +11,11 @@
 //! per open, redirects followed here, `http` and `https` only, no
 //! content coding asked for (the page would have to inflate it in its
 //! own domain — a later stage), a size cap, and a 10 s stall limit.
-//! No cache and no cookie jar yet; they arrive with the window that
-//! needs them.
+//! No cache yet. The cookie jar and the pages' storage are this
+//! module's too, kept in `webstore` (user/webstore.zig): the `Cookie`
+//! header goes on each hop of a page's request here, every `Set-Cookie`
+//! is taken here, and both are decided from the document this host
+//! served the page (`Page.doc`), never from what a page says it is.
 const std = @import("std");
 const shared = @import("shared");
 const mosslib = @import("mosslib");
@@ -21,6 +24,7 @@ const netcmds = @import("netcmds.zig");
 const tlscmds = @import("tlscmds.zig");
 const fsc = @import("fsclient.zig");
 const webfetch = @import("webfetch.zig");
+const webstore = @import("webstore.zig");
 const http = mosslib.http;
 const web = mosslib.web;
 const wire = shared.web;
@@ -70,13 +74,6 @@ comptime {
 /// A connection key: scheme|host|port, a host name's worst case.
 pub const conn_key_max = 320;
 pub const page_kobj_kb: u64 = 2 << 10;
-/// The storage buffer per host and each origin's share of it.
-pub const storage_bytes: usize = 128 << 10;
-pub const storage_quota: usize = 32 << 10;
-/// Origins whose storage waits to be written at once, and the longest
-/// origin text kept for one (a longer one is written at once).
-const max_dirty = 4;
-const dirty_origin_max = 256;
 /// Relay mode: the records a page produces between the window's polls
 /// (events, its fetch and storage requests) wait here.
 const out_bytes: usize = 16 << 10;
@@ -100,7 +97,9 @@ const head_max = 16 << 10;
 /// chunks in one query (Reddit, 2026-12-17: one over 2 KB came back
 /// refused and its components never ran).
 pub const url_max = 8 << 10;
-const request_max = url_max + (4 << 10);
+/// Room for a request's line and headers past its URL: 4 KB, and 8 KB for
+/// its `Cookie` header (`webstore.cookieHeader` stops short of more).
+const request_max = url_max + (12 << 10);
 const url_work = 8 << 10;
 
 pub const Conn = union(enum) {
@@ -245,6 +244,9 @@ pub const Command = union(enum) {
     stop,
     /// Back or Forward within the document's own entries.
     traverse: i64,
+    /// Another page of the origin changed its `localStorage`: the next
+    /// of the page's events waiting in `webstore`.
+    storage_event,
 };
 
 /// A queued command. The text a `load` or `find` carries lives in the
@@ -315,6 +317,17 @@ pub const Page = struct {
     title_len: usize = 0,
     url: [2048]u8 = undefined,
     url_len: usize = 0,
+    /// The URL of the document this host served the page: the final
+    /// URL of its last navigation that opened a document (`open` with
+    /// `open_look`), empty after one that failed (an error page) or
+    /// before any. The origin storage and cookies answer for is this
+    /// one's (`docOrigin`), never the page's `url` report.
+    doc: [url_max]u8 = undefined,
+    doc_len: usize = 0,
+    /// The next navigation is the user's (a `load` the window sent),
+    /// not the page's own (a link, a form, a script): same-site for
+    /// cookies whatever the document before it.
+    nav_user: bool = false,
     hover: [2048]u8 = undefined,
     hover_len: usize = 0,
     load_state: wire.LoadState = .loading,
@@ -634,9 +647,39 @@ pub const Client = struct {
     /// none), for the app's status line; cleared by the next look.
     fallback: [256]u8 = undefined,
     fallback_len: usize = 0,
+    /// The next open is a page's: what its cookies and its CORS are
+    /// decided by, from the host's own record of the page (`jarReq`).
+    /// Null (a download, the window's own fetch, an exit's client): no
+    /// cookies are sent or kept. Cleared by the open it is for.
+    jar: ?JarReq = null,
 
     pub fn fallbackHost(c: *const Client) []const u8 {
         return c.fallback[0..c.fallback_len];
+    }
+};
+
+/// What a page's request is, for its cookies and its CORS: all of it
+/// the host's own record, never a word of the page's but the request's
+/// kind (a navigation, a script's request) and its credentials mode.
+pub const JarReq = struct {
+    /// The top-level document's URL as the host served it (a
+    /// navigation's initiator; empty: none yet, or an opaque one).
+    top: [2048]u8 = undefined,
+    top_len: usize = 0,
+    /// That document's origin (empty: opaque).
+    origin: [512]u8 = undefined,
+    origin_len: usize = 0,
+    nav: bool = false,
+    user: bool = false,
+    /// A script's request: same-origin or CORS, decided here.
+    cors: bool = false,
+    creds: u64 = wire.creds_include,
+
+    pub fn topUrl(j: *const JarReq) []const u8 {
+        return j.top[0..j.top_len];
+    }
+    pub fn originText(j: *const JarReq) []const u8 {
+        return j.origin[0..j.origin_len];
     }
 };
 
@@ -717,36 +760,25 @@ pub const Host = struct {
     fell_back: web.https_first.Remembered(16, 255) = .{},
     /// An exit's content type for the open just answered.
     ct_buf: [256]u8 = undefined,
-    /// Per-origin storage for every page of this host (`localStorage`):
-    /// records of (origin, key, value), one per live key, in one buffer;
-    /// an origin may hold `storage_quota` bytes of keys and values. Held
-    /// while the host lives — a browser's pages share it, a headless
-    /// render's too.
-    storage: [storage_bytes]u8 = undefined,
-    storage_len: usize = 0,
-    /// Where the storage persists (a view and a directory under it), or
-    /// 0: memory only. Origins are loaded on first touch and written on
-    /// every change, one file per origin named by a hash of the origin.
+    /// What sites keep (`localStorage`, `sessionStorage`, the cookie
+    /// jar): `webstore`'s, mapped on the first page's need and held for
+    /// the host's life — a browser's pages share it, a headless
+    /// render's too. Its own lock, a leaf under every other.
+    sites: ?*webstore.Sites = null,
+    sites_lock: Lock = .{},
+    sites_refused: bool = false,
+    /// Where the storage persists (a view of the host's own with a
+    /// buffer of its own, and a directory under it), or 0: memory only.
     store_view: u64 = 0,
     store_buf: [*]u8 = undefined,
     store_dir: [128]u8 = undefined,
     store_dir_len: usize = 0,
-    store_dir_made: bool = false,
-    loaded: [32]u64 = @splat(0),
-    n_loaded: usize = 0,
-    /// The storage buffer's own lock, under `lock` where both are held:
-    /// a write to the disk holds only this one, so the window's thread
-    /// (which takes `lock` to show a page) never waits on the disk.
-    store_lock: Lock = .{},
-    /// Origins changed since their files were last written: written when
-    /// a page next waits for a command (`flushStorage`), not inside the
-    /// call that changed them — a page's `setItem` waited for its
-    /// origin's file to be rewritten on the board's disk, inside the
-    /// portal's click listener (2026-12-15).
-    dirty: [max_dirty][dirty_origin_max]u8 = undefined,
-    dirty_len: [max_dirty]usize = @splat(0),
-    n_dirty: usize = 0,
-    /// A page is waiting for a command: a good moment to write.
+    /// The third-party cookie setting (the browser's Settings).
+    cookie_policy: webstore.CookiePolicy = .block_third,
+    /// A page is waiting for a command: a good moment to write what its
+    /// storage changed — not inside the call that changed it (a page's
+    /// `setItem` waited for its origin's file on the board's disk,
+    /// inside the portal's click listener, 2026-12-15).
     flush_ready: bool = false,
     lock: Lock = .{},
     /// The broker's own lock: its connections, the parked ones and its
@@ -817,118 +849,74 @@ pub const Host = struct {
         return true;
     }
 
-    /// Persist the pages' storage under `dir` of `view` (the session's
-    /// home): what is there is read as an origin is first touched, and
-    /// every change is written back.
+    /// Persist the pages' storage under `dir` of `view` (the browser's
+    /// own folder) and the cookie jar beside it. The host takes a view
+    /// of its own of `view`'s root, with its own buffer: the window's
+    /// interpreter goes on using `view` and `buf` (`ls`, `rm`) while the
+    /// serving thread writes. Without one (refused), memory only.
     pub fn setStorageDir(h: *Host, view: u64, buf: [*]u8, dir: []const u8) void {
-        h.store_view = view;
-        h.store_buf = buf;
+        if (h.store_view != 0) return;
+        const own = fsc.fsDerive(view, buf, "", false) orelse {
+            warnf(h.log, "webhost: storage: no view of its own for the pages' storage; kept in memory", .{});
+            return;
+        };
+        const sh = usys.shmCreate(shared.fs_buf_pages);
+        if (sh.err != .ok) {
+            _ = usys.capDrop(own);
+            return;
+        }
+        const m = usys.shmMap(sh.data[0]);
+        const attached = m.err == .ok and switch (usys.callTyped(shared.FsReq, shared.FsResp, own, .attach_buf, sh.data[0])) {
+            .ok => true,
+            .err => false,
+        };
+        if (!attached) {
+            if (m.err == .ok) _ = usys.shmUnmap(m.data[0]);
+            _ = usys.capDrop(sh.data[0]);
+            _ = usys.capDrop(own);
+            warnf(h.log, "webhost: storage: the view's buffer was refused; kept in memory", .{});
+            return;
+        }
+        h.store_view = own;
+        h.store_buf = @ptrFromInt(m.data[0]);
         h.store_dir_len = @min(dir.len, h.store_dir.len);
         @memcpy(h.store_dir[0..h.store_dir_len], dir[0..h.store_dir_len]);
     }
 
-    fn storePath(h: *Host, origin: []const u8, buf: []u8) ?[]const u8 {
-        const hash = std.hash.Wyhash.hash(0, origin);
-        return std.fmt.bufPrint(buf, "{s}/{x:0>16}.dat", .{ h.store_dir[0..h.store_dir_len], hash }) catch null;
-    }
-
-    /// The origin's file into the buffer, once per host life.
-    fn storageLoad(h: *Host, origin: []const u8) void {
-        if (h.store_view == 0) return;
-        const hash = std.hash.Wyhash.hash(0, origin);
-        for (h.loaded[0..h.n_loaded]) |x| if (x == hash) return;
-        if (h.n_loaded < h.loaded.len) {
-            h.loaded[h.n_loaded] = hash;
-            h.n_loaded += 1;
-        }
-        var pbuf: [192]u8 = undefined;
-        const path = h.storePath(origin, &pbuf) orelse return;
-        const dst = h.storage[h.storage_len..];
-        const got = fsc.readWhole(h.store_view, h.store_buf, path, dst) orelse return;
-        // Only whole records of this origin, none already present.
-        var at: usize = 0;
-        var kept: usize = 0;
-        while (at + Rec.head <= got.len) {
-            const r = got[at..];
-            const size = Rec.size(r);
-            if (at + size > got.len) break;
-            if (!std.mem.eql(u8, Rec.origin(r[0..size]), origin) or h.storageFind(origin, Rec.key(r[0..size])) != null) {
-                at += size;
-                continue;
-            }
-            if (kept != at) std.mem.copyForwards(u8, dst[kept .. kept + size], got[at .. at + size]);
-            kept += size;
-            h.storage_len += size;
-            at += size;
-        }
-        logf(h.log, "webhost: storage: loaded {s} ({d} bytes)", .{ origin, kept });
-    }
-
-    /// An origin's storage changed: its file is written when a page next
-    /// waits for a command (or at once, with no room to remember it).
-    /// Called under `store_lock`.
-    fn storageChanged(h: *Host, origin: []const u8) void {
-        if (h.store_view == 0) return;
-        for (h.dirty[0..h.n_dirty], h.dirty_len[0..h.n_dirty]) |*d, n| if (std.mem.eql(u8, d[0..n], origin)) return;
-        if (h.n_dirty == max_dirty or origin.len > dirty_origin_max) return h.storageSave(origin);
-        @memcpy(h.dirty[h.n_dirty][0..origin.len], origin);
-        h.dirty_len[h.n_dirty] = origin.len;
-        h.n_dirty += 1;
-    }
-
-    /// Write every changed origin's file. Holds only `store_lock`: the
-    /// page that changed it has its answer already, and the window can
-    /// show pages meanwhile. Also before a page goes (`destroy`).
+    /// Whatever the pages' storage and the jar changed, written now (a
+    /// page goes, the host goes).
     pub fn flushStorage(h: *Host) void {
-        h.store_lock.acquire();
-        defer h.store_lock.release();
         h.flush_ready = false;
-        while (h.n_dirty > 0) {
-            h.n_dirty -= 1;
-            const n = h.dirty_len[h.n_dirty];
-            var o: [dirty_origin_max]u8 = undefined;
-            @memcpy(o[0..n], h.dirty[h.n_dirty][0..n]);
-            h.storageSave(o[0..n]);
-        }
+        if (h.sites) |st| webstore.flush(st, true);
     }
 
-    /// The origin's records to its file (rewritten whole).
-    fn storageSave(h: *Host, origin: []const u8) void {
-        if (h.store_view == 0) return;
-        const first = !h.store_dir_made;
-        if (first) {
-            _ = fsc.fsMkdir(h.store_view, h.store_buf, h.store_dir[0..h.store_dir_len]);
-            h.store_dir_made = true;
-        }
-        var pbuf: [192]u8 = undefined;
-        const path = h.storePath(origin, &pbuf) orelse return;
+    /// The third-party cookie setting, for every page of the host.
+    pub fn setCookiePolicy(h: *Host, p: webstore.CookiePolicy) void {
+        if (h.cookie_policy != p) logf(h.log, "webhost: cookies: third-party cookies: {s}", .{p.word()});
+        h.cookie_policy = p;
+        if (h.sites) |st| webstore.setPolicy(st, p);
+    }
 
-        const fd = switch (fsc.fsOpen(h.store_view, h.store_buf, path, 1)) {
-            .fd => |fd| fd,
-            .err => |e| {
-                warnf(h.log, "webhost: storage: cannot open {s}: {s}", .{ path, @tagName(e) });
-                return;
-            },
-        };
-        defer fsc.fsClose(h.store_view, fd);
-        _ = fsc.fsTruncate(h.store_view, fd, 0);
-        var off: u64 = 0;
-        var at: usize = 0;
-        while (at < h.storage_len) {
-            const r = h.storage[at..h.storage_len];
-            const size = Rec.size(r);
-            if (std.mem.eql(u8, Rec.origin(r), origin)) {
-                if (!fsc.fsWriteAt(h.store_view, h.store_buf, fd, off, r[0..size])) {
-                    warnf(h.log, "webhost: storage: writing {s} failed", .{path});
-                    return;
-                }
-                off += size;
-            }
-            at += size;
-        }
-        // Said once a host life, after the first whole write: where the
-        // pages' storage went (the browser drill waits for it).
-        if (first) logf(h.log, "webhost: storage: kept {s} in {s}", .{ origin, h.store_dir[0..h.store_dir_len] });
+    /// Settings: every site that keeps something, by registrable domain.
+    pub fn siteRows(h: *Host, rows: []webstore.SiteRow) usize {
+        const st = webstore.ensure(h) orelse return 0;
+        return webstore.listSites(st, rows);
+    }
+
+    /// Settings: a site's data cleared (`site` empty: every site's).
+    pub fn clearSiteData(h: *Host, site: []const u8, storage: bool, jar: bool) webstore.Cleared {
+        const st = webstore.ensure(h) orelse return .{};
+        const c = webstore.clearSite(st, site, storage, jar);
+        logf(h.log, "webhost: site data cleared for {s}: {d} storage files, {d} cookies", .{ if (site.len == 0) "every site" else site, c.files, c.cookies });
+        return c;
+    }
+
+    /// The Site panel: how many cookies the site of `url` has.
+    pub fn cookieCountFor(h: *Host, url: []const u8) usize {
+        const st = webstore.ensure(h) orelse return 0;
+        var hb: [256]u8 = undefined;
+        const t = mosslib.web.cookies.target(url, &hb) orelse return 0;
+        return webstore.cookieCount(st, t.host);
     }
 
     /// Read the system faces from a view (`assets/fonts/...` under it)
@@ -1281,8 +1269,12 @@ pub const Host = struct {
 
     /// Destroy a page's domain and drop everything held for it.
     pub fn destroy(h: *Host, id: PageId) void {
-        // What its storage changed reaches the disk before it goes.
-        if (h.n_dirty > 0) h.flushStorage();
+        // What its storage changed reaches the disk before it goes; its
+        // sessionStorage and its storage events go with it.
+        if (h.sites) |st| {
+            webstore.flush(st, true);
+            if (h.pages[id].used) webstore.pageGone(st, id, h.pages[id].badge, false);
+        }
         h.lock.acquire();
         defer h.lock.release();
         const badge = h.pages[id].badge;
@@ -1346,6 +1338,8 @@ pub const Host = struct {
     pub fn deinit(h: *Host) void {
         for (0..max_pages) |i| h.destroy(@intCast(i));
         webfetch.stop(h);
+        // The browser closes: what waits is written, session cookies go.
+        if (h.sites) |st| webstore.close(st);
         h.pump_stop.store(true, .release);
         if (h.pump_up) while (!h.pump_done.load(.acquire)) usys.sleepMs(10);
         if (h.fonts_va != 0) _ = usys.shmUnmap(h.fonts_va);
@@ -1527,6 +1521,7 @@ pub const Host = struct {
         p.busy_cmd = @tagName(q.cmd);
         const rep: wire.HostResp = switch (q.cmd) {
             .load => blk: {
+                p.nav_user = true;
                 const url_slice = p.texts[0][0..p.text_len[0]];
                 const n = @min(url_slice.len, p.data_len);
                 @memcpy(p.data()[0..n], url_slice[0..n]);
@@ -1561,6 +1556,7 @@ pub const Host = struct {
             .scripts => |on| .{ .scripts = .{ .on = if (on) 1 else 0 } },
             .stop => .stop,
             .traverse => |d| .{ .traverse = .{ .delta = @bitCast(d) } },
+            .storage_event => if (h.sites) |st| (webstore.takeEvent(st, id, p.data()) orelse .idle) else .idle,
         };
         // Shift the queue.
         for (1..p.qlen) |i| p.queue[i - 1] = p.queue[i];
@@ -1585,7 +1581,10 @@ pub const Host = struct {
     pub fn step(h: *Host) Step {
         // A page is idle and storage is waiting to be written: now,
         // holding no lock the window takes.
-        if (h.flush_ready and h.n_dirty > 0) h.flushStorage();
+        if (h.sites) |st| if (webstore.dirty(st)) {
+            webstore.flush(st, h.flush_ready);
+            h.flush_ready = false;
+        };
         if (h.takePosted()) |e| return e;
         var live = false;
         for (h.pages) |p| if (p.used and !p.dead) {
@@ -1693,7 +1692,7 @@ pub const Host = struct {
                 }
                 h.reply(.ok, 0);
             },
-            .storage => |s| if (h.relay) h.relayStorage(p, s.op, s.key_len, s.value_len) else h.storageReq(p, s.op, s.key_len, s.value_len),
+            .storage => |s| if (h.relay) h.relayStorage(p, s.op, s.key_len, s.value_len) else h.storageReq(id, s.op, s.key_len, s.value_len),
             .fetch_start => |q| webfetch.start(h, id, q.off, q.len, q.flags),
             .fetch_take => |q| webfetch.take(h, id, q.id, q.max, q.wait),
             .fetch_drop => |q| webfetch.drop(h, id, q.id, q.keep),
@@ -1729,106 +1728,68 @@ pub const Host = struct {
 
     // ------------------------------------------------------- storage
 
-    /// A record: origin, key and value lengths, then the three texts.
-    const Rec = struct {
-        const head = 8;
-        fn olen(b: []const u8) usize {
-            return std.mem.readInt(u16, b[0..2], .little);
-        }
-        fn klen(b: []const u8) usize {
-            return std.mem.readInt(u16, b[2..4], .little);
-        }
-        fn vlen(b: []const u8) usize {
-            return std.mem.readInt(u32, b[4..8], .little);
-        }
-        fn size(b: []const u8) usize {
-            return head + olen(b) + klen(b) + vlen(b);
-        }
-        fn origin(b: []const u8) []const u8 {
-            return b[head .. head + olen(b)];
-        }
-        fn key(b: []const u8) []const u8 {
-            return b[head + olen(b) .. head + olen(b) + klen(b)];
-        }
-        fn value(b: []const u8) []const u8 {
-            const o = head + olen(b) + klen(b);
-            return b[o .. o + vlen(b)];
-        }
-    };
-
-    /// The record for (origin, key): its offset, or null.
-    fn storageFind(h: *Host, origin: []const u8, key: []const u8) ?usize {
-        var at: usize = 0;
-        while (at < h.storage_len) {
-            const r = h.storage[at..h.storage_len];
-            if (std.mem.eql(u8, Rec.origin(r), origin) and std.mem.eql(u8, Rec.key(r), key)) return at;
-            at += Rec.size(r);
-        }
-        return null;
+    /// The origin of the document this host served page `p` (its
+    /// `doc`, recorded from the navigation the host itself opened), into
+    /// `buf`; null for an opaque origin (an error page, no document yet,
+    /// a scheme with no host). Never the page's word: a page reports its
+    /// URL (`url` events: `pushState`, a fragment), and a compromised one
+    /// could report anything.
+    pub fn docOrigin(p: *const Page, buf: []u8) ?[]const u8 {
+        return originOf(p.doc[0..p.doc_len], buf);
     }
 
-    fn storageDrop(h: *Host, at: usize) void {
-        const n = Rec.size(h.storage[at..h.storage_len]);
-        std.mem.copyForwards(u8, h.storage[at .. h.storage_len - n], h.storage[at + n .. h.storage_len]);
-        h.storage_len -= n;
-    }
-
-    /// Bytes of keys and values the origin holds.
-    fn storageUsed(h: *Host, origin: []const u8) usize {
-        var used: usize = 0;
-        var at: usize = 0;
-        while (at < h.storage_len) {
-            const r = h.storage[at..h.storage_len];
-            if (std.mem.eql(u8, Rec.origin(r), origin)) used += Rec.klen(r) + Rec.vlen(r);
-            at += Rec.size(r);
-        }
-        return used;
-    }
-
-    /// The `n`th key of the origin, in record order.
-    fn storageKeyAt(h: *Host, origin: []const u8, n: usize) ?[]const u8 {
-        var i: usize = 0;
-        var at: usize = 0;
-        while (at < h.storage_len) {
-            const r = h.storage[at..h.storage_len];
-            if (std.mem.eql(u8, Rec.origin(r), origin)) {
-                if (i == n) return Rec.key(r);
-                i += 1;
-            }
-            at += Rec.size(r);
-        }
-        return null;
-    }
-
-    /// The page's origin, from the URL it reported (the host's truth,
-    /// not the page's word), into `buf`.
-    fn pageOrigin(p: *Page, buf: []u8) ?[]const u8 {
+    pub fn originOf(url: []const u8, buf: []u8) ?[]const u8 {
+        if (url.len == 0) return null;
         var fba = std.heap.FixedBufferAllocator.init(buf);
-        const u = web.url.parse(fba.allocator(), p.urlText(), null) catch return null;
+        const u = web.url.parse(fba.allocator(), url, null) catch return null;
         const o = u.origin(fba.allocator()) catch return null;
         if (std.mem.eql(u8, o, "null")) return null;
         return o;
     }
 
-    fn storageReq(h: *Host, p: *Page, op_raw: u64, key_len_raw: u64, value_len_raw: u64) void {
+    /// The document's URL for what depends on its path (`document.cookie`,
+    /// a `storage` event's `url`): the page's own report when it is of
+    /// the same origin as the document the host served (`pushState`
+    /// moves within an origin), else the host's record.
+    pub fn docUrl(p: *const Page) []const u8 {
+        return mosslib.web.cookies.documentUrl(p.doc[0..p.doc_len], p.urlText());
+    }
+
+    /// The host served page `p` a document from `url` (a navigation's
+    /// final URL), or none (`url` empty: an error page, which has an
+    /// opaque origin and no storage).
+    fn noteDocument(p: *Page, url: []const u8) void {
+        p.doc_len = @min(url.len, p.doc.len);
+        @memcpy(p.doc[0..p.doc_len], url[0..p.doc_len]);
+    }
+
+    fn storageReq(h: *Host, id: PageId, op_raw: u64, key_len_raw: u64, value_len_raw: u64) void {
+        const p = &h.pages[id];
         const d = p.data();
+        const o_op = std.enums.fromInt(wire.StorageOp, op_raw & 0xff) orelse return h.refuse(.bad_url);
+        // `key_at` names an index and `get_from` an offset where the
+        // lengths go; the rest carry a key and a value in the buffer.
+        const by_index = o_op == .key_at;
+        const key_len: usize = if (by_index) 0 else @intCast(@min(key_len_raw, d.len));
+        const value_len: usize = if (o_op == .get_from) 0 else @intCast(@min(value_len_raw, d.len - key_len));
+        const arg: u64 = if (by_index) key_len_raw else value_len_raw;
+        var out: webstore.Out = undefined;
+        var change: ?webstore.Change = null;
         var obuf: [1024]u8 = undefined;
-        const origin = pageOrigin(p, &obuf);
-        const key_len: usize = @intCast(@min(key_len_raw, d.len));
-        const value_len: usize = @intCast(@min(value_len_raw, d.len - key_len));
-        const key_at = op_raw == @intFromEnum(wire.StorageOp.key_at);
-        // The key and value are copied out: the buffer carries the answer.
-        var kv: [4096]u8 = undefined;
-        if (!key_at and key_len + value_len > kv.len) return h.refuse(.quota);
-        const key: []const u8 = if (key_at) "" else blk: {
-            @memcpy(kv[0..key_len], d[0..key_len]);
-            break :blk kv[0..key_len];
-        };
-        const value: []const u8 = if (key_at) "" else blk: {
-            @memcpy(kv[key_len .. key_len + value_len], d[key_len .. key_len + value_len]);
-            break :blk kv[key_len .. key_len + value_len];
-        };
-        switch (h.storageOp(origin, op_raw, key_len_raw, key, value, d)) {
+        const origin = docOrigin(p, &obuf);
+        const st = webstore.ensure(h) orelse return h.refuse(.memory);
+        // The key and value are read where they lie: the page waits in
+        // this call, and a page that wrote over them meanwhile would
+        // only spoil its own write. A key the answer overwrites is done
+        // with by then.
+        var kbuf: [4096]u8 = undefined;
+        const key: []const u8 = if (key_len <= kbuf.len) blk: {
+            @memcpy(kbuf[0..key_len], d[0..key_len]);
+            break :blk kbuf[0..key_len];
+        } else d[0..key_len];
+        out = webstore.op(st, .{ .page = id, .badge = p.badge, .origin = origin, .url = docUrl(p) }, op_raw, arg, key, d[key_len .. key_len + value_len], d, &change);
+        if (change) |c| h.storageChanged(id, origin.?, c);
+        switch (out) {
             .ok => h.reply(.ok, 0),
             .none => h.reply(.none, 0),
             .count => |n| h.reply(.{ .count = .{ .n = n } }, 0),
@@ -1837,76 +1798,23 @@ pub const Host = struct {
         }
     }
 
-    pub const StorageOut = union(enum) { ok, none, count: u64, text: usize, refused: wire.RefuseCode };
-
-    /// One `localStorage` operation for `origin` (null: no origin, so
-    /// refused): the answer, with a value or key written to `out`. The
-    /// page's path and the relay's share it (a remote page's storage is
-    /// the window's, like its network).
-    fn storageOp(h: *Host, origin_opt: ?[]const u8, op_raw: u64, key_len_raw: u64, key: []const u8, value: []const u8, out: []u8) StorageOut {
-        const origin = origin_opt orelse return .{ .refused = .policy };
-        const op = std.enums.fromInt(wire.StorageOp, op_raw) orelse return .{ .refused = .bad_url };
-        h.store_lock.acquire();
-        defer h.store_lock.release();
-        h.storageLoad(origin);
-        switch (op) {
-            .get => {
-                const at = h.storageFind(origin, key) orelse return .none;
-                const v = Rec.value(h.storage[at..h.storage_len]);
-                const n = @min(v.len, out.len);
-                @memcpy(out[0..n], v[0..n]);
-                return .{ .text = n };
-            },
-            .set => {
-                if (origin.len > 0xffff or key.len > 0xffff) return .{ .refused = .quota };
-                if (h.storageFind(origin, key)) |at| h.storageDrop(at);
-                if (h.storageUsed(origin) + key.len + value.len > storage_quota) return .{ .refused = .quota };
-                const size = Rec.head + origin.len + key.len + value.len;
-                if (h.storage_len + size > h.storage.len) return .{ .refused = .quota };
-                const r = h.storage[h.storage_len .. h.storage_len + size];
-                std.mem.writeInt(u16, r[0..2], @intCast(origin.len), .little);
-                std.mem.writeInt(u16, r[2..4], @intCast(key.len), .little);
-                std.mem.writeInt(u32, r[4..8], @intCast(value.len), .little);
-                @memcpy(r[Rec.head .. Rec.head + origin.len], origin);
-                @memcpy(r[Rec.head + origin.len .. Rec.head + origin.len + key.len], key);
-                @memcpy(r[Rec.head + origin.len + key.len ..], value);
-                h.storage_len += size;
-                h.storageChanged(origin);
-                return .ok;
-            },
-            .remove => {
-                if (h.storageFind(origin, key)) |at| {
-                    h.storageDrop(at);
-                    h.storageChanged(origin);
-                }
-                return .ok;
-            },
-            .clear => {
-                var at: usize = 0;
-                while (at < h.storage_len) {
-                    const r = h.storage[at..h.storage_len];
-                    if (std.mem.eql(u8, Rec.origin(r), origin)) h.storageDrop(at) else at += Rec.size(r);
-                }
-                h.storageChanged(origin);
-                return .ok;
-            },
-            .key_at => {
-                const k = h.storageKeyAt(origin, @intCast(key_len_raw)) orelse return .none;
-                const n = @min(k.len, out.len);
-                @memcpy(out[0..n], k[0..n]);
-                return .{ .text = n };
-            },
-            .length => {
-                var n: u64 = 0;
-                var at: usize = 0;
-                while (at < h.storage_len) {
-                    const r = h.storage[at..h.storage_len];
-                    if (std.mem.eql(u8, Rec.origin(r), origin)) n += 1;
-                    at += Rec.size(r);
-                }
-                return .{ .count = n };
-            },
+    /// A page changed its origin's `localStorage`: every other page of
+    /// this host showing a document of that origin hears a `storage`
+    /// event (HTML §12.2.4: other documents, never the one that wrote).
+    fn storageChanged(h: *Host, from: PageId, origin: []const u8, c: webstore.Change) void {
+        const st = h.sites orelse return;
+        var to: [max_pages]u8 = undefined;
+        var n: usize = 0;
+        for (&h.pages, 0..) |*q, i| {
+            if (i == from or !q.used or q.dead) continue;
+            var ob: [1024]u8 = undefined;
+            const o = docOrigin(q, &ob) orelse continue;
+            if (!std.mem.eql(u8, o, origin)) continue;
+            to[n] = @intCast(i);
+            n += 1;
         }
+        webstore.notify(st, to[0..n], docUrl(&h.pages[from]), c);
+        for (to[0..n]) |i| _ = h.sendLocked(i, .storage_event);
     }
 
     fn noteEvent(h: *Host, p: *Page, kind: wire.Event, a: u64, b: u64) void {
@@ -2138,12 +2046,14 @@ pub const Host = struct {
 
     fn relayStorage(h: *Host, p: *Page, op_raw: u64, key_len_raw: u64, value_len_raw: u64) void {
         const d = p.data();
-        const key_at = op_raw == @intFromEnum(wire.StorageOp.key_at);
+        const o_op = op_raw & 0xff;
+        const key_at = o_op == @intFromEnum(wire.StorageOp.key_at);
         const key_len: usize = if (key_at) 0 else @intCast(@min(key_len_raw, d.len));
-        const value_len: usize = if (key_at) 0 else @intCast(@min(value_len_raw, d.len - key_len));
+        const value_len: usize = if (key_at or o_op == @intFromEnum(wire.StorageOp.get_from)) 0 else @intCast(@min(value_len_raw, d.len - key_len));
         var head: [7]u8 = undefined;
-        head[0] = @intCast(op_raw & 0xff);
-        wire.putU32(head[1..5], key_len_raw);
+        // The op, its session bit as bit 7; the index or offset after.
+        head[0] = @intCast((o_op & 0x7f) | (if (op_raw & wire.storage_session != 0) @as(u64, 0x80) else 0));
+        wire.putU32(head[1..5], if (o_op == @intFromEnum(wire.StorageOp.get_from)) value_len_raw else key_len_raw);
         wire.putU16(head[5..7], key_len);
         if (!h.outPut(p, .storage, &head, d[0 .. key_len + value_len])) return h.refuse(.busy);
         p.pending = .storage;
@@ -2780,6 +2690,9 @@ pub const Host = struct {
                 wire.putU64(&b, @bitCast(d));
                 break :blk w.put(.traverse, &b);
             },
+            // A page on another node hears no storage events (its relay
+            // carries none): the command is taken and dropped there.
+            .storage_event => true,
         };
         if (!ok) return false;
         for (1..p.qlen) |i| p.queue[i - 1] = p.queue[i];
@@ -2850,11 +2763,17 @@ pub const Host = struct {
                 defer h.lock.release();
                 h.broker_lock.acquire();
                 defer h.broker_lock.release();
-                p.client.look = flags & wire.open_look != 0;
+                const look = flags & wire.open_look != 0;
+                p.client.look = look;
                 p.client.image = flags & wire.open_image != 0;
+                p.client.jar = jarReq(p, flags, origin.len > 0);
                 switch (h.brokerOpenFrom(&p.client, url, flags & 1 != 0, body, origin, tag)) {
-                    .refused => |code| r.feed = .{ .refused = code },
+                    .refused => |code| {
+                        if (look) noteDocument(p, "");
+                        r.feed = .{ .refused = code };
+                    },
                     .opened => |op| {
+                        if (look and wire.isDocumentType(op.ct)) noteDocument(p, op.url);
                         const un = @min(op.url.len, r.feed_text.len);
                         @memcpy(r.feed_text[0..un], op.url[0..un]);
                         const cn = @min(op.ct.len, r.feed_text.len - un);
@@ -2877,16 +2796,25 @@ pub const Host = struct {
                 h.lock.release();
             },
             .storage => if (pl.len >= 7) {
-                const op_raw: u64 = pl[0];
-                const klen_raw = wire.getU32(pl[1..]);
+                const op_raw: u64 = (pl[0] & 0x7f) | (if (pl[0] & 0x80 != 0) wire.storage_session else 0);
+                const arg: u64 = wire.getU32(pl[1..]);
                 const klen: usize = @intCast(@min(wire.getU16(pl[5..]), pl.len - 7));
                 const key = pl[7 .. 7 + klen];
                 const value = pl[7 + klen ..];
                 h.lock.acquire();
                 defer h.lock.release();
+                // The origin is the window's record of the document it
+                // fetched for the remote page, as for a page of its own.
                 var obuf: [1024]u8 = undefined;
-                const origin = pageOrigin(p, &obuf);
-                r.feed = switch (h.storageOp(origin, op_raw, klen_raw, key, value, &r.feed_text)) {
+                const origin = docOrigin(p, &obuf);
+                const st = webstore.ensure(h) orelse {
+                    r.feed = .{ .s_refused = .memory };
+                    return;
+                };
+                var change: ?webstore.Change = null;
+                const out = webstore.op(st, .{ .page = id, .badge = p.badge, .origin = origin, .url = docUrl(p) }, op_raw, arg, key, value, &r.feed_text, &change);
+                if (change) |c| h.storageChanged(id, origin.?, c);
+                r.feed = switch (out) {
                     .ok => .s_ok,
                     .none => .s_none,
                     .count => |n| .{ .s_count = n },
@@ -2980,11 +2908,15 @@ pub const Host = struct {
         c.look = false;
         const image = c.image;
         c.image = false;
+        // A page's request: its cookies and CORS by the host's record.
+        const jr: ?JarReq = c.jar;
+        c.jar = null;
+        const cors = if (jr) |j| j.cors else false;
         // HTTPS first applies to a navigation (a look) that is a GET of
         // the page's own: never a form's POST (it must not be sent
         // twice), never a script's request or a subresource.
         const mode = c.https_mode;
-        const upgrading = mode != .off and look and !post_in and origin.len == 0;
+        const upgrading = mode != .off and look and !post_in and origin.len == 0 and !cors;
         const exact = look and c.exact_next;
         if (look) {
             c.exact_next = false;
@@ -3047,6 +2979,9 @@ pub const Host = struct {
         // same hop, not a redirect (counting it down from zero was the
         // browser drill's first integer overflow, 2026-09-23).
         var retry_fresh = false;
+        // A navigation's redirect chain stays same-site, or has left it
+        // (RFC 6265bis §5.2.2: a cross-site hop makes the rest so).
+        var chain_same = true;
         while (true) {
             if (hops > max_redirects) return .{ .refused = .redirects };
             fba.reset();
@@ -3111,37 +3046,54 @@ pub const Host = struct {
                 .{ .name = "User-Agent", .value = web.agent.user_agent },
             };
             const headers_post = headers_get ++ [_]http.Header{.{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" }};
-            const origin_hdr = [_]http.Header{.{ .name = "Origin", .value = origin }};
-            var with_extra: [24]http.Header = undefined;
-            const hdrs: []const http.Header = if (extra.len == 0)
-                (if (origin.len == 0) (if (post) &headers_post else &headers_get) else if (post) &(headers_post ++ origin_hdr) else &(headers_get ++ origin_hdr))
-            else blk: {
-                // The script's headers, its Accept and Content-Type over the
-                // broker's (a redirected POST goes on as a GET: no type).
-                var n: usize = 0;
-                const own = struct {
-                    fn has(xs: []const http.Header, name: []const u8) bool {
-                        for (xs) |x| if (std.ascii.eqlIgnoreCase(x.name, name)) return true;
-                        return false;
-                    }
-                };
-                for (if (post) &headers_post else &headers_get) |d| {
-                    if (own.has(extra, d.name)) continue;
-                    with_extra[n] = d;
-                    n += 1;
-                }
-                if (origin.len > 0) {
-                    with_extra[n] = origin_hdr[0];
-                    n += 1;
-                }
-                for (extra) |x| {
-                    if (n == with_extra.len) break;
-                    if (!post and std.ascii.eqlIgnoreCase(x.name, "content-type")) continue;
-                    with_extra[n] = x;
-                    n += 1;
-                }
-                break :blk with_extra[0..n];
+            // A page's script request is same-origin or cross-origin by
+            // the host's own record of the page's document, each hop
+            // afresh (a redirect may cross); the `Origin` sent is that
+            // document's. Anything else sends the origin it was given (a
+            // script domain lent the network), or none.
+            var ob: [1024]u8 = undefined;
+            const hop_origin = originOf(url, &ob) orelse "null";
+            const cross = if (jr) |*j| cors and !std.mem.eql(u8, hop_origin, if (j.origin_len == 0) "null" else j.originText()) else origin.len > 0;
+            const send_origin: []const u8 = if (jr) |*j| (if (cross) (if (j.origin_len == 0) "null" else j.originText()) else "") else origin;
+            // The cookies for this hop (none for a request that is not a
+            // page's, or that its credentials mode or the third-party
+            // setting keeps from them).
+            var cookie_buf: [8192]u8 = undefined;
+            var jar_ctx: ?webstore.RequestCtx = null;
+            if (jr) |*j| if (webstore.ensure(h)) |_| {
+                jar_ctx = .{ .url = url, .top = j.topUrl(), .nav = j.nav, .user = j.user, .chain_same = chain_same, .post = post, .creds = if (cors) j.creds else wire.creds_include, .origin = if (cors) (if (j.origin_len == 0) "null" else j.originText()) else "" };
             };
+            const cookie: []const u8 = if (jar_ctx) |jc| webstore.cookieHeader(h.sites.?, jc, &cookie_buf) else "";
+            var all: [32]http.Header = undefined;
+            var n_hdrs: usize = 0;
+            const own = struct {
+                fn has(xs: []const http.Header, name: []const u8) bool {
+                    for (xs) |x| if (std.ascii.eqlIgnoreCase(x.name, name)) return true;
+                    return false;
+                }
+            };
+            // The script's headers, its Accept and Content-Type over the
+            // broker's (a redirected POST goes on as a GET: no type).
+            for (if (post) &headers_post else &headers_get) |d| {
+                if (own.has(extra, d.name)) continue;
+                all[n_hdrs] = d;
+                n_hdrs += 1;
+            }
+            if (send_origin.len > 0) {
+                all[n_hdrs] = .{ .name = "Origin", .value = send_origin };
+                n_hdrs += 1;
+            }
+            for (extra) |x| {
+                if (n_hdrs == all.len - 1) break;
+                if (!post and std.ascii.eqlIgnoreCase(x.name, "content-type")) continue;
+                all[n_hdrs] = x;
+                n_hdrs += 1;
+            }
+            if (cookie.len > 0) {
+                all[n_hdrs] = .{ .name = "Cookie", .value = cookie };
+                n_hdrs += 1;
+            }
+            const hdrs: []const http.Header = all[0..n_hdrs];
             http.formatRequest(a, &req, if (post) "POST" else "GET", target.path, host_text, hdrs, body, true) catch {
                 logf(h.log, "webhost: {s}: {s}: the request does not fit the scratch ({d} of {d} used at hop {d})", .{ tag, url, fba.end_index, w.scratch.len, hops });
                 return .{ .refused = .memory };
@@ -3251,6 +3203,18 @@ pub const Host = struct {
                 }
             }
             if (retry_fresh) continue;
+            // The hop's `Set-Cookie` lines, kept or not by the same rules
+            // its `Cookie` header was made by (a redirect's too: each hop
+            // is its own response).
+            if (jar_ctx) |jc| {
+                var lines: [48][]const u8 = undefined;
+                var nl: usize = 0;
+                for (head.headers) |hd| if (std.ascii.eqlIgnoreCase(hd.name, "set-cookie") and nl < lines.len) {
+                    lines[nl] = hd.value;
+                    nl += 1;
+                };
+                webstore.takeSetCookies(h.sites.?, jc, lines[0..nl]);
+            }
             if (head.status >= 300 and head.status < 400) if (http.headerValue(head.headers, "location")) |loc| {
                 // A redirect's body is left unread: the connection goes.
                 conn.close(w.net);
@@ -3281,6 +3245,9 @@ pub const Host = struct {
                 }
                 trying = false;
                 fell = false;
+                if (jr) |*j| if (j.nav and !j.user) {
+                    chain_same = chain_same and (j.top_len == 0 or mosslib.web.cookies.sameSite(j.topUrl(), url));
+                };
                 @memcpy(w.url_buf[0..text.len], text);
                 url = w.url_buf[0..text.len];
                 // A redirected POST is followed as a GET, as browsers do.
@@ -3301,12 +3268,17 @@ pub const Host = struct {
                 logf(h.log, "webhost: {s}: {s}: refused: the site says {d} bytes, past the {d} this fetch may take", .{ tag, url, head.framing.length, c.limit });
                 return .{ .refused = .too_large };
             }
-            if (origin.len > 0) {
+            // CORS (Fetch §4.9, the CORS check): the host's decision,
+            // since it alone knows the page's origin and sees the head.
+            if (cross) {
                 const allow = http.headerValue(head.headers, "access-control-allow-origin") orelse "";
                 const trimmed = std.mem.trim(u8, allow, " \t");
-                if (!std.mem.eql(u8, trimmed, "*") and !std.mem.eql(u8, trimmed, origin)) {
+                const with_creds = if (jr) |*j| cors and j.creds == wire.creds_include else false;
+                const creds_ok = !with_creds or std.mem.eql(u8, std.mem.trim(u8, http.headerValue(head.headers, "access-control-allow-credentials") orelse "", " \t"), "true");
+                const origin_ok = std.mem.eql(u8, trimmed, send_origin) or (std.mem.eql(u8, trimmed, "*") and !with_creds);
+                if (!origin_ok or !creds_ok) {
                     conn.close(w.net);
-                    logf(h.log, "webhost: {s}: {s}: cross-origin answer not allowed for {s} (Access-Control-Allow-Origin: \"{s}\")", .{ tag, url, origin, trimmed });
+                    logf(h.log, "webhost: {s}: {s}: cross-origin answer not allowed for {s} (Access-Control-Allow-Origin: \"{s}\"{s})", .{ tag, url, send_origin, trimmed, if (!creds_ok) ", credentials asked and not allowed" else if (with_creds and std.mem.eql(u8, trimmed, "*")) ", no wildcard with credentials" else "" });
                     return .{ .refused = .policy };
                 }
             }
@@ -3394,6 +3366,35 @@ pub const Host = struct {
         return out[0..n];
     }
 
+    /// The cookie and CORS context of a page's open, from the host's
+    /// record of the page: its document (`doc`), whether the window asked
+    /// for this navigation (`nav_user`, taken by it), and of the page's
+    /// word only the request's kind and credentials mode. `legacy_cors`:
+    /// a page that sent its origin (the older wire) made a script's
+    /// request; the origin it sent is not used.
+    pub fn jarReq(p: *Page, flags: u64, legacy_cors: bool) JarReq {
+        var j: JarReq = .{};
+        j.top_len = @min(p.doc_len, j.top.len);
+        @memcpy(j.top[0..j.top_len], p.doc[0..j.top_len]);
+        var ob: [1024]u8 = undefined;
+        if (docOrigin(p, &ob)) |o| if (o.len <= j.origin.len) {
+            @memcpy(j.origin[0..o.len], o);
+            j.origin_len = o.len;
+        };
+        j.nav = flags & wire.open_look != 0;
+        if (j.nav) {
+            j.user = p.nav_user;
+            p.nav_user = false;
+        }
+        j.cors = !j.nav and (flags & wire.open_cors != 0 or legacy_cors);
+        j.creds = switch ((flags >> wire.open_creds_shift) & 3) {
+            wire.creds_omit => wire.creds_omit,
+            wire.creds_include => wire.creds_include,
+            else => if (j.cors) wire.creds_same_origin else wire.creds_include,
+        };
+        return j;
+    }
+
     fn open(h: *Host, id: PageId, off: u64, len: u64, flags: u64) void {
         const p = &h.pages[id];
         const d = p.data();
@@ -3407,11 +3408,22 @@ pub const Host = struct {
         @memcpy(h.origin_buf[0..origin_len], d[off + len + body_len .. off + len + body_len + origin_len]);
         var tag_buf: [24]u8 = undefined;
         const tag = std.fmt.bufPrint(&tag_buf, "page {d}", .{id}) catch "page";
-        p.client.look = flags & wire.open_look != 0;
+        const look = flags & wire.open_look != 0;
+        p.client.look = look;
         p.client.image = flags & wire.open_image != 0;
+        p.client.jar = jarReq(p, flags, origin_len > 0);
         switch (h.brokerOpenFrom(&p.client, d[off .. off + len], flags & 1 != 0, h.body[0..body_len], h.origin_buf[0..origin_len], tag)) {
-            .refused => |code| h.refuse(code),
+            .refused => |code| {
+                // A navigation that failed shows an error page: an opaque
+                // origin, with no storage and no cookies.
+                if (look) noteDocument(p, "");
+                h.refuse(code);
+            },
             .opened => |op| {
+                // A navigation that opened a document: what the page
+                // shows next is that URL's (a download leaves the page
+                // as it was).
+                if (look and wire.isDocumentType(op.ct)) noteDocument(p, op.url);
                 // The answer: status, then the final URL and the content
                 // type in the data buffer.
                 const url_len = @min(op.url.len, d.len);
