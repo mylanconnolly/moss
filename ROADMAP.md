@@ -2796,15 +2796,15 @@ not fix, each verified by reading:
   the Pi: a black page). Owed: a shared buffer charged to its creator's
   account like any other memory, the machine-wide bound kept only as a
   backstop.
-- **A program's stage is a constant, and costs its whole size in frames.**
-  `loader.Stage.default_pages` (1408 pages, 5.5 MB since 2026-12-18) is
-  shared memory backed whole and kept by every program that hosts
-  another. The page image on x86_64 is within 0.3 MB of it; 8 MB was
-  tried and ran the 512 MB drill machines out of frames. Owed: the
-  stage sized from the image it is about to hold (and given back after
-  the spawn where the host need not keep it). Until then
+- ~~**A program's stage is a constant, and costs its whole size in frames.**~~
+  Done 2026-12-19: `loader.Stage` starts at 1 MB and grows to fit the
+  image loaded into it, up to one shared buffer's bound (2,250 pages);
+  only a host that has loaded a large image holds a large stage. What
+  remains: a stage never shrinks again, the bound is still one shared
+  buffer's (an image over 8.8 MB cannot be staged), and
   `CompressionStream`, SHA-384/512 and Intl's Segmenter, DisplayNames
-  and Locale stay out of the page image to make room.
+  and Locale, taken out of the page image to fit the old constant, can
+  come back.
 - **The browser's address bar and its tools (asked for 2026-12-17;
   after page correctness).** Built 2026-12-17 (DESIGN, "The address
   bar, search and the browser's Settings"; the `webbar` drill), struck

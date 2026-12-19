@@ -48,16 +48,18 @@ pub const Stage = struct {
     /// passed 4 MB on 2026-12-13 (4,230,344 bytes against 1024 pages'
     /// 4,194,304) with binary downloads, and Files could not open a
     /// picture: 1280 pages (5 MB).
-    /// x86_64's page image reached 5,237,912 bytes on 2026-12-18 (streams,
-    /// attribute nodes, Intl), 5 KB under 1280 pages, with the deflater
-    /// and two hashes taken out to get there. 2048 pages was tried and
-    /// failed the gate the same day: a stage is shared memory, backed
-    /// whole when made and kept by every program that hosts another, so
-    /// 3 MB more for each ran the 512 MB machines out of frames (a
-    /// shell's 8-page buffer refused, a page's .bss fault with no frame).
-    /// 1408 pages (5.5 MB): room for the next additions and no more. Owed
-    /// (ROADMAP): a stage sized from the image it is about to hold.
-    pub const default_pages: u64 = 1408;
+    /// Since 2026-12-19 a stage is as large as the largest image it has
+    /// held, not a constant: it starts at `default_pages` (1 MB) and
+    /// `grow`s to fit what is loaded into it, up to the most one shared
+    /// buffer may be. The constant had been raised five times (384, 768,
+    /// 1024, 1280, 1408 pages) as images grew, each time after some
+    /// program stopped loading, and every program that hosts another
+    /// kept the whole of it in frames for life: twenty hosts at 5.5 MB
+    /// on a 512 MB machine. Now only a host that has loaded a large
+    /// image holds a large stage.
+    pub const default_pages: u64 = 256;
+    /// The most a stage may be: one shared buffer's bound.
+    pub const max_pages: u64 = shared.display.shm_buffer_pages;
 
     /// Why the last `load` refused, for the caller's log: a stage too
     /// small once read as "image missing" for a day.
@@ -78,6 +80,30 @@ pub const Stage = struct {
         return .{ .handle = s.data[0], .va = m.data[0], .bytes = m.data[1] * 4096 };
     }
 
+    /// Make the stage hold at least `want` bytes, keeping its first
+    /// `keep`: a new, larger buffer takes the old one's place (the handle
+    /// and address change: callers read them after staging, never
+    /// before). False when one buffer may not be that large or none can
+    /// be had; the stage is then as it was.
+    pub fn grow(self: *Stage, want: u64, keep: u64) bool {
+        if (want <= self.bytes) return true;
+        var pages = (want + 4095) / 4096;
+        if (pages > max_pages) {
+            last_refusal = "larger than one shared buffer may be";
+            return false;
+        }
+        // Room to spare, so a slightly larger image next time is not a
+        // new buffer again.
+        pages = @min(max_pages, pages + pages / 8);
+        var next = init(pages) orelse return false;
+        const n = @min(keep, self.bytes);
+        if (n > 0) @memcpy(next.slice(n), self.slice(n));
+        _ = usys.shmUnmap(self.va);
+        _ = usys.capDrop(self.handle);
+        self.* = next;
+        return true;
+    }
+
     /// Copy catalog image `id` out of a boot archive into the stage.
     /// Refuses an entry that is missing, oversized, not a MOSS image, or
     /// whose self-declared name disagrees with the catalog — a mislabeled
@@ -88,10 +114,7 @@ pub const Stage = struct {
             last_refusal = "not in the archive";
             return false;
         };
-        if (image.len > self.bytes) {
-            last_refusal = "larger than the program stage (raise loader.Stage.default_pages)";
-            return false;
-        }
+        if (!self.grow(image.len, 0)) return false;
         if (image.len < @sizeOf(shared.UserImageHeader)) {
             last_refusal = "too small to be an image";
             return false;

@@ -55,7 +55,10 @@ pub fn stageDigest(chan: u64, buf: [*]u8, digest: *const [shared.img_digest_hex_
     };
     defer fsc.fsClose(chan, fd);
     var off: usize = 0;
-    while (off < stage.bytes) {
+    while (true) {
+        // A full stage may only mean a larger image: it grows (keeping
+        // what is read) until one shared buffer can be no larger.
+        if (off == stage.bytes and !stage.grow(stage.bytes * 2, off) and !stage.grow(loader.Stage.max_pages * 4096, off)) break;
         const n = fsc.fsReadAt(chan, fd, off, @min(shared.fs_max_io, stage.bytes - off)) orelse return null;
         if (n == 0) break;
         @memcpy(stage.slice(off + n)[off..], buf[0..n]);
