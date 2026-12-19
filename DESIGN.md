@@ -26213,7 +26213,7 @@ does not, what the part threw.
   rewrite of the request. The site's own loader swallowed the result;
   only reading its sequence found it.
 - A static table with non-zero defaults is in the image: 128 request
-  records were 30 KB of a page image with 90 KB to spare.
+  records were 30 KB of a page image with 60 KB to spare.
 - Count the sockets before the connections. Six to an origin is what a
   browser on a desktop allows; a network service with sixteen for the
   whole system, shared with the servers the drills talk to, allows four.
