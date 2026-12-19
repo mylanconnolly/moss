@@ -1788,7 +1788,12 @@ pub const Host = struct {
     pub fn originOf(url: []const u8, buf: []u8) ?[]const u8 {
         if (url.len == 0) return null;
         var fba = std.heap.FixedBufferAllocator.init(buf);
-        const u = web.url.parse(fba.allocator(), url, null) catch return null;
+        // Only the scheme and authority are parsed: the whole of a long
+        // URL did not fit the caller's buffer, the parse failed, and a
+        // same-origin request with a long query was "of no origin", so
+        // cross-origin, so refused for want of a CORS header: a site's
+        // own feed request, on the Pi (2026-12-19).
+        const u = web.url.parse(fba.allocator(), mosslib.web.cookies.originText(url), null) catch return null;
         const o = u.origin(fba.allocator()) catch return null;
         if (std.mem.eql(u8, o, "null")) return null;
         return o;
