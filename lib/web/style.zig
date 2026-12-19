@@ -1744,6 +1744,15 @@ fn wideKeyword(values: []const css.Value) ?Declared {
     return null;
 }
 
+/// `push`'s throwaway for a trial apply: a container-level buffer, not a
+/// local — a safe build fills a local `undefined` array with 0xAA on
+/// every call, and 4 KB a declaration was 19% of the native profile's
+/// memset on a feed's load (2026-12-19). The trial's allocator starts at
+/// its beginning each time; `push` does not nest (the trial applies a
+/// value, which never parses a declaration), and a cascade runs on one
+/// thread.
+var push_trial_mem: [4096]u8 = undefined;
+
 fn push(a: std.mem.Allocator, decls: *std.ArrayList(Declaration), prop: Prop, values: []const css.Value, important: bool) Error!void {
     if (wideKeyword(values)) |w| return decls.append(a, .{ .prop = prop, .value = w, .important = important });
     // A value that does not parse for its property is dropped here, at
@@ -1753,8 +1762,7 @@ fn push(a: std.mem.Allocator, decls: *std.ArrayList(Declaration), prop: Prop, va
     // 2.4 KB a declaration over Wikipedia's bundle (2026-09-18). A trial
     // too big for the throwaway is taken as valid.
     var scratch: Computed = .{};
-    var trial_mem: [4096]u8 = undefined;
-    var trial = std.heap.FixedBufferAllocator.init(&trial_mem);
+    var trial = std.heap.FixedBufferAllocator.init(&push_trial_mem);
     _ = applyValues(&scratch, prop, values, &scratch, 16, .{ .width = 0, .height = 0 }, trial.allocator()) catch |e| switch (e) {
         error.OutOfMemory => {},
         error.Invalid => return,
@@ -4630,7 +4638,10 @@ const RuleIndex = struct {
 
     /// The rules an element could match, in order, once each.
     fn candidatesFor(ix: *const RuleIndex, a: std.mem.Allocator, doc: *const Document, id: NodeId, out: *std.ArrayList(u32)) Error!void {
-        out.clearRetainingCapacity();
+        // Emptied by its length: `clearRetainingCapacity` in a safe build
+        // fills the old items with 0xAA first — once an element, for a
+        // list of every rule the element before could match.
+        out.items.len = 0;
         const n = doc.get(id);
         if (n.kind != .element) return;
         try out.appendSlice(a, ix.universal.items);

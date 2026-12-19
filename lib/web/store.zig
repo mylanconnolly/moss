@@ -19,8 +19,12 @@ pub fn Chunked(comptime T: type, comptime chunk_bits: u5) type {
 
         pub fn append(self: *Self, a: std.mem.Allocator, v: T) std.mem.Allocator.Error!void {
             if (self.len == self.chunks.items.len * chunk_len) {
-                const chunk = try a.alloc(T, chunk_len);
-                try self.chunks.append(a, chunk.ptr);
+                // Raw: an element is written by its append before anything
+                // reads it (`len` guards), so the safe build's 0xAA fill
+                // of a whole chunk (512 boxes) was a pass for nothing.
+                const bytes = a.rawAlloc(chunk_len * @sizeOf(T), .of(T), @returnAddress()) orelse return error.OutOfMemory;
+                const ptr: [*]T = @ptrCast(@alignCast(bytes));
+                try self.chunks.append(a, ptr);
             }
             self.chunks.items[self.len >> chunk_bits][self.len & mask] = v;
             self.len += 1;

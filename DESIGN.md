@@ -27516,6 +27516,27 @@ while the last one's time ran`): a quiet page still has every change
 checked, a busy one at intervals, and the checks take at most a quarter
 of its time. Both rows pass with the switch on.
 
+**Safe-build fills.** A safe build writes 0xAA over every `undefined`
+local array on entry and over every block `Allocator.alloc` hands out;
+`tools/nativeprof.py --callers memset` names who asked. Removed, each
+by not asking for a fill it overwrote anyway (no safety switched off):
+`style.push`'s 4 KB trial buffer per declaration (a container-level
+buffer: `push` does not nest), `selectors.hasClass` and the `*=`
+attribute match (`std.mem.indexOf` builds a 256-entry skip table on a
+long value: a token walk and a first-byte scan instead), the sort of
+long lists (`sorted.stable` merges through a per-type container-level
+buffer where the block sort filled a 512-element cache),
+`RuleIndex.candidatesFor`'s list emptied by its length
+(`clearRetainingCapacity` fills the old items), the layout's 2 MB
+scratch stack and each 512-element chunk of the box and fragment lists
+(taken raw: written before they are read), and the CSS parser's token
+list (sized a token per three bytes up front: 7 MB filled for a 700 KB
+sheet). memset's share of the native samples: the heavy fixture's run
+26% -> 13.5%, the saved feed's load 15% -> 10-11%. What is left is
+spread thin: list growth in the DOM, the script heap's own blocks, the
+glyph rasterizer's edge sort (`lib/font.zig`, `std.mem.sort`) — none
+over 1% of the load.
+
 *The paint lists.* `paintContent` gathered each unit's positioned boxes
 into a list in the layout's arena and never gave it back: every paint
 grew the arena. It is given back (last in, first out: the arenas take

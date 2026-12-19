@@ -583,10 +583,15 @@ pub const Parser = struct {
     pub fn init(a: std.mem.Allocator, input: []const u8, unicode_ranges: bool) Error!Parser {
         var t = try Tokenizer.init(a, input);
         t.unicode_ranges = unicode_ranges;
-        var list: std.ArrayList(Token) = .empty;
         // About a token per three bytes of CSS: one allocation, no doubling
-        // — then shrunk to what came, in place (the last allocation).
-        try list.ensureTotalCapacity(a, input.len / 3 + 16);
+        // — then shrunk to what came, in place (the last allocation). Taken
+        // raw: `ensureTotalCapacity` in a safe build fills it with 0xAA
+        // first, 7 MB for a 700 KB sheet, and every token is written by
+        // its append before it is read.
+        const cap = input.len / 3 + 16;
+        const raw = a.rawAlloc(cap * @sizeOf(Token), .of(Token), @returnAddress()) orelse return error.OutOfMemory;
+        const tp: [*]Token = @ptrCast(@alignCast(raw));
+        var list: std.ArrayList(Token) = .{ .items = tp[0..0], .capacity = cap };
         while (true) {
             const tok = try t.next();
             if (tok == .eof) break;

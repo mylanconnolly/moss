@@ -415,7 +415,7 @@ fn matchSimple(doc: *const Document, id: NodeId, s: Simple) bool {
                 .dash => strEq(ci, have, at.value) or (have.len > at.value.len and have[at.value.len] == '-' and strEq(ci, have[0..at.value.len], at.value)),
                 .prefix => at.value.len > 0 and have.len >= at.value.len and strEq(ci, have[0..at.value.len], at.value),
                 .suffix => at.value.len > 0 and have.len >= at.value.len and strEq(ci, have[have.len - at.value.len ..], at.value),
-                .substring => at.value.len > 0 and (if (at.insensitive) std.ascii.indexOfIgnoreCase(have, at.value) != null else std.mem.indexOf(u8, have, at.value) != null),
+                .substring => at.value.len > 0 and (if (at.insensitive) std.ascii.indexOfIgnoreCase(have, at.value) != null else containsPlain(have, at.value)),
             };
         },
         .pseudo => |ps| return matchPseudo(doc, id, ps),
@@ -565,17 +565,44 @@ fn isEditable(doc: *const Document, id: NodeId) bool {
 /// Whether a class list holds `class`: a substring search with the
 /// boundaries checked (a tokenizer per test was most of a large site's
 /// cascade — descendant selectors test every ancestor).
-fn hasClass(list: []const u8, class: []const u8) bool {
-    if (class.len == 0 or class.len > list.len) return false;
+/// Whether `needle` occurs in `hay`: its first byte found, then compared
+/// (`std.mem.indexOf` on a long value builds a skip table a safe build
+/// fills on every call; an attribute selector's needle is short).
+fn containsPlain(hay: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > hay.len) return needle.len == 0;
     var from: usize = 0;
-    while (std.mem.indexOfPos(u8, list, from, class)) |at| {
-        const end = at + class.len;
-        const before_ok = at == 0 or isClassSpace(list[at - 1]);
-        const after_ok = end == list.len or isClassSpace(list[end]);
-        if (before_ok and after_ok) return true;
+    while (std.mem.indexOfScalarPos(u8, hay, from, needle[0])) |at| {
+        if (at + needle.len > hay.len) return false;
+        if (std.mem.eql(u8, hay[at..][0..needle.len], needle)) return true;
         from = at + 1;
     }
     return false;
+}
+
+/// Whether the class list holds `class` as one of its tokens. A walk over
+/// the tokens: `std.mem.indexOfPos` on a long list builds a 256-entry
+/// skip table on its stack, which a safe build fills with 0xAA on every
+/// call (10% of the memset on a feed's load, 2026-12-19).
+fn hasClass(list: []const u8, class: []const u8) bool {
+    if (class.len == 0 or class.len > list.len) return false;
+    var i: usize = 0;
+    while (i < list.len) {
+        while (i < list.len and isClassSpace(list[i])) i += 1;
+        const start = i;
+        while (i < list.len and !isClassSpace(list[i])) i += 1;
+        if (i - start == class.len and std.mem.eql(u8, list[start..i], class)) return true;
+    }
+    return false;
+}
+
+test "selectors: hasClass finds whole tokens only" {
+    try std.testing.expect(hasClass("a bb ccc", "bb"));
+    try std.testing.expect(hasClass("\tbb\n", "bb"));
+    try std.testing.expect(hasClass("x  y", "y"));
+    try std.testing.expect(!hasClass("abb bba", "bb"));
+    try std.testing.expect(!hasClass("", "a"));
+    try std.testing.expect(!hasClass("a", ""));
+    try std.testing.expect(hasClass("a-very-long-class-name-that-is-long another-long-class-name-here and-more", "and-more"));
 }
 
 fn isClassSpace(c: u8) bool {

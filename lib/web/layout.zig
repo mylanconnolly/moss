@@ -656,7 +656,10 @@ pub fn layoutDocumentFrom(a: std.mem.Allocator, doc: *const Document, styles: *c
     var t = now();
     const l = try a.create(Layout);
     l.* = .{ .a = a, .doc = doc, .styles = styles, .fonts = fonts, .images = images, .viewport_w = viewport_w, .viewport_h = viewport_h, .px_scale = style.px_scale };
-    l.scratch_buf = try a.alloc(u8, scratch_size);
+    // Taken raw: `alloc` in a safe build fills all 2 MB with 0xAA, every
+    // layout (each a script's read forced), and what the stack hands out
+    // goes through `alloc` again, which fills each block it gives.
+    l.scratch_buf = (a.rawAlloc(scratch_size, .of(u8), @returnAddress()) orelse return error.OutOfMemory)[0..scratch_size];
     l.scratch_fba = std.heap.FixedBufferAllocator.init(l.scratch_buf);
     in_progress = l;
     l.root_style.display = .block;
