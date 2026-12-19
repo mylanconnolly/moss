@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html><head><title>moss fixture: widget</title></head><body>
+<script id="w">
+// A third-party widget's frame, as such a frame starts (a synthetic one:
+// moss's own, written from the platform's side): it reads where it is,
+// who framed it and what the browser is, checks that each answer has
+// the type and shape browsers give, then tells its parent it is ready
+// and waits for a reply over a MessageChannel port. Served from
+// another origin than the page that frames it (http://[::1]:8080).
+(function () {
+  var fails = [];
+  var t = function (name, ok) { if (!ok) fails.push(name); };
+  var str = function (v) { return typeof v === 'string'; };
+  var num = function (v) { return typeof v === 'number' && isFinite(v); };
+  var fn = function (v) { return typeof v === 'function'; };
+  t('location.href', str(location.href) && location.href.indexOf('/widget.html?k=abc&co=') > 0);
+  t('location.search', location.search.indexOf('?k=abc') === 0);
+  t('location.hash', location.hash === '#frag');
+  t('location.origin', location.origin === 'http://[::1]:8080');
+  t('location.ancestorOrigins', location.ancestorOrigins && location.ancestorOrigins.length === 1 && location.ancestorOrigins[0] === 'http://www.moss.test:8080');
+  t('document.referrer', document.referrer === 'http://www.moss.test:8080/');
+  t('document.URL', document.URL === location.href);
+  t('document.domain', document.domain === '[::1]');
+  t('document.currentScript', document.currentScript && document.currentScript.id === 'w');
+  t('document.scripts', document.scripts && document.scripts.length >= 1 && fn(Array.prototype.slice));
+  t('document.cookie', str(document.cookie));
+  t('window.name', window.name === 'w-frame');
+  t('self!==top', self !== top && window.parent === window.top);
+  t('frameElement', window.frameElement === null);
+  var ua = navigator.userAgent;
+  t('navigator.userAgent', str(ua) && /^Mozilla\/5\.0 \([^)]+\) /.test(ua) && ua.match(/\(([^)]*)\)/) !== null);
+  t('navigator.languages', Array.isArray(navigator.languages) && navigator.languages.length > 0 && str(navigator.languages[0]));
+  t('navigator.language', str(navigator.language));
+  t('navigator.platform', str(navigator.platform));
+  t('navigator.hardwareConcurrency', num(navigator.hardwareConcurrency) && navigator.hardwareConcurrency >= 1);
+  t('navigator.deviceMemory', num(navigator.deviceMemory));
+  t('navigator.plugins', navigator.plugins && num(navigator.plugins.length) && fn(navigator.plugins.item));
+  t('navigator.mimeTypes', navigator.mimeTypes && num(navigator.mimeTypes.length));
+  t('navigator.webdriver', navigator.webdriver === false);
+  t('navigator.cookieEnabled', typeof navigator.cookieEnabled === 'boolean');
+  t('navigator.vendor', str(navigator.vendor));
+  t('navigator.appVersion', str(navigator.appVersion) && navigator.appVersion.length > 0);
+  t('screen', num(screen.width) && num(screen.height) && num(screen.availWidth) && num(screen.colorDepth));
+  t('window sizes', num(window.innerWidth) && num(window.innerHeight) && num(window.outerWidth) && num(window.outerHeight) && num(window.devicePixelRatio));
+  t('performance.now', num(performance.now()));
+  t('performance.timing', performance.timing && num(performance.timing.navigationStart));
+  t('performance.timeOrigin', num(performance.timeOrigin));
+  t('getEntriesByType', Array.isArray(performance.getEntriesByType('navigation')) && Array.isArray(performance.getEntriesByType('resource')));
+  t('getEntries', Array.isArray(performance.getEntries()));
+  t('Intl timeZone', str(Intl.DateTimeFormat().resolvedOptions().timeZone));
+  var stack = new Error('x').stack;
+  t('Error.stack', str(stack) && stack.split('\n').length >= 2 && /\n    at /.test(stack));
+  t('native toString', /^function \w*\(\) \{\s*\[native code\]\s*\}$/.test(Function.prototype.toString.call(Math.max)) && /\[native code\]/.test(String(document.createElement)));
+  var c = document.createElement('canvas');
+  t('canvas getContext', c.getContext('2d') !== undefined);
+  t('canvas toDataURL', str(c.toDataURL()) && /^data:[^,]*,/.test(c.toDataURL()));
+  t('crypto.getRandomValues', crypto.getRandomValues(new Uint8Array(8)).length === 8);
+  t('TextEncoder', new TextEncoder().encode('ab').length === 2);
+  t('btoa/atob', atob(btoa('moss')) === 'moss');
+  t('requestAnimationFrame', fn(window.requestAnimationFrame));
+  t('MutationObserver', fn(window.MutationObserver) && fn(new MutationObserver(function () {}).observe));
+  t('history', num(history.length) && history.state === null);
+  t('localStorage', (function () { try { localStorage.setItem('w', '1'); return localStorage.getItem('w') === '1'; } catch (e) { return false; } })());
+  // A relative request goes to this frame's origin, never the parent's.
+  var x = new XMLHttpRequest();
+  x.open('GET', 'meta?from=widget', false);
+  x.send();
+  t('relative XHR', x.status === 200 && x.responseURL === 'http://[::1]:8080/meta?from=widget');
+  var meta = x.responseText;
+  t('XHR referer', meta.indexOf('referer=' + location.href.split('#')[0]) >= 0);
+  t('XHR fetch metadata', meta.indexOf('site=same-origin;mode=cors;dest=empty') >= 0);
+  // The parent is another origin: its document is not this frame's.
+  t('parent closed', (function () { try { return parent.document && false; } catch (e) { return e.name === 'SecurityError'; } })());
+  var ch = new MessageChannel();
+  ch.port1.onmessage = function (e) {
+    document.title = 'moss fixture: widget heard ' + e.data;
+    ch.port1.postMessage('done:' + (fails.length ? fails.join(',') : 'none'));
+  };
+  window.addEventListener('message', function (e) {
+    if (e.origin !== 'http://www.moss.test:8080' || e.source !== parent) return;
+    if (e.data === 'who') e.source.postMessage({ meta: meta }, e.origin);
+  });
+  parent.postMessage({ ready: true, fails: fails, origin: location.origin }, 'http://www.moss.test:8080', [ch.port2]);
+})();
+</script></body></html>

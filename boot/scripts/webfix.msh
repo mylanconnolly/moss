@@ -59,6 +59,8 @@ let pages = [
   { path: "/img/sprite.svg", file: "img/sprite.svg" }
   { path: "/scripts.html", file: "scripts.html" }
   { path: "/families.html", file: "families.html" }
+  { path: "/frames.html", file: "frames.html" }
+  { path: "/widget.html", file: "widget.html" }
 
   { path: "/churn.html", file: "churn.html" }
   { path: "/app.js", file: "app.js" }
@@ -75,6 +77,20 @@ def cookie-of [req] {
   }
 }
 
+# A request header's value ("" for none).
+def header-of [req, name] {
+  match ($req.headers | keys | any { $it == $name }) {
+    true => ($req.headers | get $name)
+    _ => ""
+  }
+}
+
+# What a request said of where it came from: its Referer and its Fetch
+# Metadata (the frames fixture checks them).
+def meta-of [req] {
+  "referer=" + (header-of $req "referer") + ";site=" + (header-of $req "sec-fetch-site") + ";mode=" + (header-of $req "sec-fetch-mode") + ";dest=" + (header-of $req "sec-fetch-dest")
+}
+
 def page [req] {
   match $req.path {
     "/login" => { status: 303, headers: { location: "/account", set-cookie: "sid=test-session-42; Path=/; HttpOnly; SameSite=Lax" }, body: "signed in" }
@@ -82,6 +98,13 @@ def page [req] {
     "/remember" => { status: 200, headers: { content-type: "text/plain", set-cookie: "keep=yes; Path=/; Max-Age=86400" }, body: "remembered" }
     "/whoami" => { status: 200, headers: { content-type: "text/plain" }, body: (cookie-of $req) }
     "/track.png" => { status: 200, headers: { content-type: "image/png", set-cookie: "track=test-id; Path=/; SameSite=None; Secure" }, body: { file: "img/solid.png" } }
+    # Frames (frames.html): documents that forbid being framed, one that
+    # allows its own origin, and what a request said of its source.
+    "/xfo-deny.html" => { status: 200, headers: { content-type: "text/html; charset=utf-8", x-frame-options: "DENY" }, body: "<!DOCTYPE html><title>deny</title><script>parent.leaked = 1</script>" }
+    "/xfo-same.html" => { status: 200, headers: { content-type: "text/html; charset=utf-8", x-frame-options: "SAMEORIGIN" }, body: "<!DOCTYPE html><title>same</title><p>same origin only</p>" }
+    "/fa-none.html" => { status: 200, headers: { content-type: "text/html; charset=utf-8", content-security-policy: "default-src 'self'; frame-ancestors 'none'" }, body: "<!DOCTYPE html><title>none</title><script>parent.leaked = 1</script>" }
+    "/meta" => { status: 200, headers: { content-type: "text/plain; charset=utf-8" }, body: (meta-of $req) }
+    "/meta-frame.html" => { status: 200, headers: { content-type: "text/html; charset=utf-8" }, body: ("<!DOCTYPE html><title>meta</title><script>parent.postMessage('nav:" + (meta-of $req) + "', '*')</script>") }
     "/r1" => { status: 301, headers: { location: "/r2" }, body: "moved" }
     "/r2" => { status: 302, headers: { location: "r3" }, body: "found" }
     "/r3" => { status: 303, headers: { location: "/about.html" }, body: "see other" }

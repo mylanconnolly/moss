@@ -727,6 +727,31 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
         host.destroy(e);
     }
 
+    // 11. Frames (2026-12-19): a page of www.moss.test frames a widget of
+    // another origin ([::1]) invisibly; the widget checks that its own
+    // document, origin, referrer and the platform's answers have the
+    // shapes browsers give, and the two talk by messages and a port; the
+    // documents whose X-Frame-Options or frame-ancestors forbid it are
+    // not shown, and a frame removed is closed. The page's title says
+    // how it went; the host's record of the widget's frame is its own.
+    {
+        const e = host.spawn(stage.handle, 800, 480) orelse fail("spawn refused for the frames", 210);
+        loadPage(e, "http://www.moss.test:8080/frames.html");
+        var n: usize = 0;
+        while (n < 20000 and !std.mem.startsWith(u8, host.page(e).titleText(), "moss fixture: frames ok") and !std.mem.startsWith(u8, host.page(e).titleText(), "moss fixture: frames fail")) : (n += 1) {
+            switch (host.step()) {
+                .dead => fail("the frames page died", 211),
+                .failed, .idle => fail("the host stopped", 212),
+                else => {},
+            }
+        }
+        const pe = host.page(e);
+        webhost.logf(glog, "webpagecli: frames: \"{s}\"; the host's frame 1 is {s}", .{ pe.titleText(), if (pe.frames[1].live) pe.frames[1].urlText() else "(none)" });
+        demand(std.mem.eql(u8, pe.titleText(), "moss fixture: frames ok"), "the frames page found something wrong", 213);
+        demand(pe.frames[1].live and std.mem.startsWith(u8, pe.frames[1].urlText(), "http://[::1]:8080/widget.html?k=abc"), "the host did not record the widget's frame as its own document", 214);
+        host.destroy(e);
+    }
+
     _ = usys.log(glog, "webpagecli: page domains ok");
     host.deinit();
     usys.exit(0);

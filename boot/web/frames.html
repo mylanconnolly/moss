@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html><head><title>moss fixture: frames loading</title></head><body>
+<h1>Frames</h1>
+<p>A widget of another origin in an invisible frame, and documents that
+forbid being framed.</p>
+<script>
+// The parent of a third-party widget (moss's own synthetic fixture): an
+// invisible frame of another origin with a query, a reply over the port
+// the widget sends, and the frames a document's X-Frame-Options and
+// frame-ancestors refuse. The title says how it went.
+(function () {
+  var notes = [], done = 0, want = 8;
+  var finish = function () {
+    if (++done < want) return;
+    document.title = notes.length ? 'moss fixture: frames fail: ' + notes.join(', ') : 'moss fixture: frames ok';
+  };
+  var w = document.createElement('iframe');
+  w.setAttribute('name', 'w-frame');
+  w.setAttribute('style', 'display: none');
+  w.src = 'http://[::1]:8080/widget.html?k=abc&co=aHR0cDovL3d3dy5tb3NzLnRlc3Q6ODA4MA..#frag';
+  window.addEventListener('message', function (e) {
+    if (typeof e.data === 'string' && e.data.indexOf('nav:') === 0) return;
+    if (e.source !== w.contentWindow) { notes.push('a message from elsewhere'); return; }
+    if (e.origin !== 'http://[::1]:8080') notes.push('origin ' + e.origin);
+    if (e.data && e.data.ready) {
+      if (e.data.fails.length) notes.push('widget: ' + e.data.fails.join(' '));
+      try { w.contentWindow.document; notes.push('read the widget document'); } catch (x) { if (x.name !== 'SecurityError') notes.push(x.name); }
+      if (w.contentDocument !== null) notes.push('contentDocument');
+      var port = e.ports[0];
+      if (!port) { notes.push('no port'); finish(); return; }
+      port.onmessage = function (m) {
+        if (m.data !== 'done:none') notes.push('port said ' + m.data);
+        finish();
+      };
+      port.postMessage('hello');
+      e.source.postMessage('who', 'http://[::1]:8080');
+      e.source.postMessage('to the wrong origin', 'http://www.moss.test:8080');
+    } else if (e.data && e.data.meta) {
+      finish();
+    }
+  });
+  document.body.appendChild(w);
+  // The frame's own navigation: an iframe destination, navigate mode,
+  // cross-site, and the referrer as strict-origin-when-cross-origin cuts it.
+  var m = document.createElement('iframe');
+  m.src = 'http://[::1]:8080/meta-frame.html';
+  window.addEventListener('message', function (e) {
+    if (typeof e.data !== 'string' || e.data.indexOf('nav:') !== 0) return;
+    if (e.data !== 'nav:referer=http://www.moss.test:8080/;site=cross-site;mode=navigate;dest=iframe') notes.push(e.data);
+    finish();
+  });
+  document.body.appendChild(m);
+  // Documents that may not be shown here: each still fires load, and
+  // nothing of it is the page's.
+  [['xfo-deny.html', 'http://www.moss.test:8080/'], ['fa-none.html', 'http://www.moss.test:8080/'], ['xfo-same.html', 'http://[::1]:8080/']].forEach(function (d) {
+    var f = document.createElement('iframe');
+    f.src = d[1] + d[0];
+    f.onload = function () {
+      try { if (f.contentWindow.location.href !== 'about:blank') notes.push(d[0] + ' shown at ' + f.contentWindow.location.href); } catch (x) { if (x.name !== 'SecurityError') notes.push(x.name); }
+      if (window.leaked) notes.push(d[0] + ' ran');
+      finish();
+    };
+    document.body.appendChild(f);
+  });
+  // A same-origin frame that allows it: its document is the page's to read.
+  var s = document.createElement('iframe');
+  s.src = 'xfo-same.html';
+  s.onload = function () {
+    if (!s.contentDocument || s.contentDocument.title !== 'same') notes.push('the same-origin frame was not shown');
+    finish();
+  };
+  document.body.appendChild(s);
+  // A frame removed: its timers stop and its window is closed.
+  var r = document.createElement('iframe');
+  r.src = 'about:blank';
+  document.body.appendChild(r);
+  var rw = r.contentWindow;
+  r.remove();
+  if (rw.closed !== true && rw.parent !== null) notes.push('a removed frame lives on');
+  finish();
+})();
+</script></body></html>
