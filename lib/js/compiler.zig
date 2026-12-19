@@ -125,7 +125,8 @@ pub const CodeCache = struct {
     }
 
     fn insert(cc: *CodeCache, a: std.mem.Allocator, h: *heap.Heap, key: [32]u8, code: *Code, bytes: usize) void {
-        if (bytes > max_bytes) return;
+        // (A hit whose copy failed compiled afresh: its entry is there.)
+        if (bytes > max_bytes or cc.find(&key) != null) return;
         if (!cc.rooted) {
             h.addRoot(.{ .ctx = cc, .trace = trace }) catch return;
             cc.rooted = true;
