@@ -22,6 +22,7 @@
 //! Not built: the other math functions, `@supports` beyond a property
 //! check, the user origin, `revert`, and animations.
 const std = @import("std");
+const sorted = @import("sorted.zig");
 const css = @import("css.zig");
 const weburl = @import("url.zig");
 const color = @import("color.zig");
@@ -1427,7 +1428,7 @@ fn collectRulesFaces(a: std.mem.Allocator, rules: []const css.Rule, env: Env, ou
                 }
                 // In offset order (a stable sort keeps a repeated offset's
                 // later block later).
-                std.mem.sort(Keyframe, frames.items, {}, struct {
+                sorted.stable(Keyframe, frames.items, {}, struct {
                     fn lt(_: void, x: Keyframe, y: Keyframe) bool {
                         return x.offset < y.offset;
                     }
@@ -4545,7 +4546,7 @@ const RuleIndex = struct {
             var it = std.mem.tokenizeAny(u8, cls, " \t\r\n\x0c");
             while (it.next()) |c| if (ix.classes.get(c)) |list| try out.appendSlice(a, list.items);
         }
-        std.mem.sort(u32, out.items, {}, std.sort.asc(u32));
+        sorted.stable(u32, out.items, {}, std.sort.asc(u32));
         // A class named twice brings its rules twice.
         var w: usize = 0;
         for (out.items, 0..) |v, i| {
@@ -6282,7 +6283,7 @@ pub fn forEachSource(a: std.mem.Allocator, text_a: std.mem.Allocator, doc: *cons
                 document_too = true;
             } else if (doc.isConnected(ad.scope)) try scopes.append(text_a, ad.scope);
         };
-        std.mem.sort(NodeId, scopes.items, {}, std.sort.asc(NodeId));
+        sorted.stable(NodeId, scopes.items, {}, std.sort.asc(NodeId));
         if (document_too) try f(ctx, .{ .text = text, .imports = false });
         if (scopes.items.len > 0) try f(ctx, .{ .text = text, .imports = false, .scopes = scopes.items });
     }

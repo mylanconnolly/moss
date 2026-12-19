@@ -26,6 +26,7 @@
 //! value), which paints without any box moving. The host paints whole
 //! then.
 const std = @import("std");
+const sorted = @import("sorted.zig");
 const layout = @import("layout.zig");
 const style = @import("style.zig");
 const cull = @import("cull.zig");
@@ -201,7 +202,7 @@ pub const Rects = struct {
         };
         if (rs.n == max) {
             // Full: the two nearest in y become one.
-            std.mem.sort(Rect, rs.items[0..rs.n], {}, byTop);
+            sorted.stable(Rect, rs.items[0..rs.n], {}, byTop);
             var best: usize = 0;
             var gap: f64 = std.math.inf(f64);
             for (0..rs.n - 1) |i| {

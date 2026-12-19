@@ -40,6 +40,7 @@ pub const paint = @import("web/paint.zig");
 pub const filter = @import("web/filter.zig");
 pub const scroll = @import("web/scroll.zig");
 pub const cull = @import("web/cull.zig");
+pub const sorted = @import("web/sorted.zig");
 pub const damage = @import("web/damage.zig");
 pub const fonts = @import("web/fonts.zig");
 pub const families = @import("web/families.zig");
@@ -63,6 +64,7 @@ test {
     _ = netqueue;
     _ = keys;
     _ = invalidate;
+    _ = sorted;
     _ = encoding;
     _ = dom;
     _ = tokenizer;

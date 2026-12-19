@@ -26,6 +26,7 @@
 //! `Fonts.stops`, `wordItems`, `Fonts.extent`),
 //! hyphenation, `overflow: scroll` scrolling inside a box.
 const std = @import("std");
+const sorted = @import("sorted.zig");
 const store = @import("store.zig");
 const dom = @import("dom.zig");
 const style = @import("style.zig");
@@ -695,13 +696,13 @@ pub fn layoutDocumentFrom(a: std.mem.Allocator, doc: *const Document, styles: *c
             return x.box < y.box;
         }
     };
-    std.mem.sort(Absolute, l.absolutes.items, {}, ByBox.lt);
+    sorted.stable(Absolute, l.absolutes.items, {}, ByBox.lt);
     var ai: usize = 0;
     while (ai < l.absolutes.items.len) : (ai += 1) {
         const ab = l.absolutes.items[ai];
         const before = l.absolutes.items.len;
         try layoutAbsolute(l, ab.box, ab.cb);
-        if (l.absolutes.items.len != before) std.mem.sort(Absolute, l.absolutes.items[ai + 1 ..], {}, ByBox.lt);
+        if (l.absolutes.items.len != before) sorted.stable(Absolute, l.absolutes.items[ai + 1 ..], {}, ByBox.lt);
     }
     // An absolute box an overflow box clips (CSS Overflow 3 §2.2: the
     // clipped part is not scrollable overflow of anything above) makes
@@ -762,8 +763,8 @@ fn settle(l: *Layout) Error!void {
             return x.box < y.box;
         }
     };
-    std.mem.sort(Absolute, l.absolutes.items, {}, ByBox.abs);
-    std.mem.sort(FloatRec, l.floats.items, {}, ByBox.flt);
+    sorted.stable(Absolute, l.absolutes.items, {}, ByBox.abs);
+    sorted.stable(FloatRec, l.floats.items, {}, ByBox.flt);
 }
 
 // --------------------------------------------------------- box building
@@ -5808,7 +5809,7 @@ fn layoutFlexContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
         try items.append(sa(l), .{ .box = c, .base = base.?, .hyp = hyp, .min = min, .max = max, .outer = extras + main_margins, .auto_main = auto_main });
     }
     // `order`: a stable sort on the property.
-    std.mem.sort(FlexItem, items.items, l, struct {
+    sorted.stable(FlexItem, items.items, l, struct {
         fn lessThan(ctx: *Layout, x: FlexItem, y: FlexItem) bool {
             return ctx.get(x.box).style.order < ctx.get(y.box).style.order;
         }
@@ -6603,7 +6604,7 @@ fn copySubtree(l: *Layout, n_root: BoxId, o_root: BoxId, dx: f64, dy: f64, outer
         // Its intrinsic widths, when they are its subtree's alone.
         if (l.same[pr.n].widths) try carryWidths(l, p, pr.n, pr.o);
     }
-    std.mem.sort(FragRun, runs.items, {}, struct {
+    sorted.stable(FragRun, runs.items, {}, struct {
         fn lt(_: void, x: FragRun, y: FragRun) bool {
             return x.old_first < y.old_first;
         }
@@ -8700,7 +8701,7 @@ fn visualLine(l: *const Layout, b: *const Box, line: usize, buf: []u8) []const u
         idx[n] = ln.first_frag + k;
         n += 1;
     }
-    std.mem.sort(u32, idx[0..n], l, struct {
+    sorted.stable(u32, idx[0..n], l, struct {
         fn lt(lay: *const Layout, x: u32, y: u32) bool {
             return lay.fragments.get(x).x < lay.fragments.get(y).x;
         }
@@ -8811,7 +8812,7 @@ test "layout: bidi — an inline box split by reordering has a piece each side" 
         }
     }
     try std.testing.expectEqual(@as(usize, 2), n);
-    std.mem.sort(*const Fragment, spans[0..n], {}, struct {
+    sorted.stable(*const Fragment, spans[0..n], {}, struct {
         fn lt(_: void, x: *const Fragment, y: *const Fragment) bool {
             return x.x < y.x;
         }

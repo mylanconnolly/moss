@@ -8,6 +8,7 @@
 //! that laid it out, so the pixels a test asserts and the pixels a
 //! page domain shows come from the same calls.
 const std = @import("std");
+const sorted = @import("sorted.zig");
 const ui = @import("../ui.zig");
 const layout = @import("layout.zig");
 const style = @import("style.zig");
@@ -1122,7 +1123,7 @@ const Painter = struct {
                 for (p.l.absolutes.items) |ab| if (p.gathered(ab.box) and layout.clipAncestor(p.l, ab.box) == null and stackingParent(p.l, ab.box) == id) try layer.append(p.l.a, .{ .box = ab.box, .z = zOf(p.l, ab.box) });
             }
         }
-        std.mem.sort(Layered, layer.items, {}, layerBelow);
+        sorted.stable(Layered, layer.items, {}, layerBelow);
         var i: usize = 0;
         while (i < layer.items.len and layer.items[i].z < 0) : (i += 1) try p.paintPositioned(layer.items[i].box);
         try p.paintFlow(id, .backgrounds);
@@ -2882,7 +2883,7 @@ test "paint: the reftests, counted" {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".html") or std.mem.endsWith(u8, entry.name, "-ref.html")) continue;
         try names.append(a, try a.dupe(u8, entry.name));
     }
-    std.mem.sort([]const u8, names.items, {}, struct {
+    sorted.stable([]const u8, names.items, {}, struct {
         fn f(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.order(u8, x, y) == .lt;
         }
@@ -2979,7 +2980,7 @@ test "paint: the WPT reftest subsets, counted" {
     var mods: std.ArrayList([]const u8) = .empty;
     var it = root.iterate();
     while (try it.next(io)) |entry| if (entry.kind == .directory and std.mem.startsWith(u8, entry.name, "css-")) try mods.append(a, try a.dupe(u8, entry.name));
-    std.mem.sort([]const u8, mods.items, {}, struct {
+    sorted.stable([]const u8, mods.items, {}, struct {
         fn f(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.order(u8, x, y) == .lt;
         }
@@ -2993,7 +2994,7 @@ test "paint: the WPT reftest subsets, counted" {
             if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".html") or std.mem.indexOf(u8, entry.name, "-ref") != null) continue;
             try names.append(a, try a.dupe(u8, entry.name));
         }
-        std.mem.sort([]const u8, names.items, {}, struct {
+        sorted.stable([]const u8, names.items, {}, struct {
             fn f(_: void, x: []const u8, y: []const u8) bool {
                 return std.mem.order(u8, x, y) == .lt;
             }

@@ -26,6 +26,7 @@
 //! carried out of it is painted. A stuck sticky column then costs
 //! nothing a step.
 const std = @import("std");
+const sorted = @import("sorted.zig");
 const ui = @import("../ui.zig");
 const layout = @import("layout.zig");
 const paint = @import("paint.zig");
@@ -2017,7 +2018,7 @@ pub fn layersOf(l: *const Layout, pins: *const Pins, w: usize, h: usize, m: usiz
     var chosen: [max_layers]bool = @splat(false);
     var order: [max_layers]usize = undefined;
     for (0..n_cand) |k| order[k] = k;
-    std.mem.sort(usize, order[0..n_cand], cand[0..n_cand], struct {
+    sorted.stable(usize, order[0..n_cand], cand[0..n_cand], struct {
         // A fixed box first (a header's jump is the one seen), then the
         // cheapest.
         fn lt(cs: []Layer, a: usize, b: usize) bool {
