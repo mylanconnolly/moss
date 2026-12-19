@@ -337,9 +337,6 @@ pub const Source = struct {
     /// The text's length either way.
     len: usize = 0,
     blocks: ?Packed = null,
-    /// Made on the first view of a packed source (`viewCached`).
-    cache: ?*BlockCache = null,
-
     pub const block_bits = 14;
     pub const block: usize = 1 << block_bits;
     /// Texts under this stay plain.
@@ -358,24 +355,41 @@ pub const Source = struct {
         line_start: []u32,
     };
 
-    /// The last blocks a lazy compile unpacked, kept for the next one:
-    /// neighbouring functions compile in neighbouring calls, and a view
-    /// unpacked one to three 16 KB blocks every time (62 ms of a heavy
-    /// load's 277 in lazy compiles, 2026-12-18).
+    /// The heap's unpacked blocks: what a lazy compile parses. A packed
+    /// source's function is parsed from the block that holds it, in
+    /// place — no copy, every position absolute — when it lies in one
+    /// (most do: 95% of a heavy load's), from a copy of its blocks when
+    /// it spans more. The blocks of every packed source the heap's code
+    /// uses share `slots` slots, least recently used first out; a slot
+    /// holds a reference to its source. Before (2026-12-18) each lazy
+    /// compile unpacked one to three blocks into its scratch, copied from
+    /// a four-block cache per source when it could (64 KB a source),
+    /// 5 us a function whatever its size.
+    ///
+    /// The options measured on the heavy load (host): a cache of 8, 16,
+    /// 32 or 64 blocks hit 75, 80, 87 and 93% of 2,825 block reads; the
+    /// whole text of every source kept unpacked while compiles used it
+    /// took the unpacking from 28.5 ms to 6 ms and cost 3.1 MB of
+    /// bookkeeping at the peak; 32 blocks, 512 KB, took it to 11 ms for
+    /// less than the per-source caches held.
     pub const BlockCache = struct {
-        index: [slots]u32 = @splat(std.math.maxInt(u32)),
-        used: [slots]u32 = @splat(0),
+        slots: []Slot,
         tick: u32 = 0,
-        bytes: [slots][block]u8 = undefined,
-        pub const slots = 4;
+        /// Reads that found their block, and that unpacked it; views that
+        /// spanned blocks (a tool's report).
+        hits: usize = 0,
+        misses: usize = 0,
+        spans: usize = 0,
+        pub const Slot = struct { src: ?*Source = null, index: u32 = 0, used: u32 = 0, bytes: *[block]u8 };
+        pub const slot_count = 32;
     };
 
     /// A view of `[lo, hi)` for a parser: the returned text is a slice
-    /// of the full length whose bytes are valid from the block holding
-    /// `lo` through the block holding `hi` and a margin after (the
-    /// token after a function's end, the source right after it), so
-    /// every position stays absolute. `buf` is what was unpacked (empty
-    /// for a plain source); it belongs to `a`.
+    /// whose bytes are valid from the block holding `lo` to its end, so
+    /// every position stays absolute and the lexer meets the end of the
+    /// text where the function ends (`viewFunction`), or a margin after
+    /// it (`view`). `buf` is what was unpacked (empty when nothing was
+    /// or for a plain source); it belongs to `a`.
     pub const View = struct { text: []const u8, buf: []u8 };
 
     pub fn init(a: std.mem.Allocator, text: []const u8, name: []const u8) std.mem.Allocator.Error!*Source {
@@ -447,7 +461,6 @@ pub const Source = struct {
             a.free(p.lines);
             a.free(p.line_start);
         }
-        if (s.cache) |c| a.destroy(c);
         a.free(s.text);
         a.free(s.name);
         a.destroy(s);
@@ -482,39 +495,103 @@ pub const Source = struct {
         return .{ .text = base[0..s.len], .buf = buf };
     }
 
-    /// `view`, through the source's block cache (made in `keep`, the
-    /// allocator the source belongs to): a block a recent view unpacked
-    /// is copied, not unpacked again.
-    pub fn viewCached(s: *Source, lo: usize, hi: usize, a: std.mem.Allocator, keep: std.mem.Allocator) std.mem.Allocator.Error!View {
-        if (s.blocks == null) return .{ .text = s.text, .buf = &.{} };
-        if (s.cache == null) {
-            const c = keep.create(BlockCache) catch return s.view(lo, hi, a);
-            c.* = .{};
-            s.cache = c;
-        }
-        const c = s.cache.?;
+    /// `view` for a lazy compile: `[lo, hi)`, the function's span, and the
+    /// text ends at `hi` — the parse of a function stops at its end, and
+    /// past it the lexer sees the end of the text, never bytes outside
+    /// what was unpacked (`view`'s margin guarded only the token after
+    /// the closing brace). In place in the heap's block cache when the
+    /// span lies in one block, else copied into `a` from the cache.
+    pub fn viewFunction(s: *Source, lo: usize, hi: usize, a: std.mem.Allocator, h: *heap.Heap) std.mem.Allocator.Error!View {
+        if (s.blocks == null) return .{ .text = s.text[0..@min(hi, s.len)], .buf = &.{} };
+        const c = cacheOf(h) orelse return s.view(lo, hi, a);
+        const end = @min(hi, s.len);
         const b0 = @min(lo, s.len -| 1) >> block_bits;
-        const last = @min(s.len, hi + 1024);
-        const b1 = @min(s.blockCount() - 1, (last -| 1) >> block_bits);
-        const buf = try a.alloc(u8, (b1 - b0 + 1) * block);
+        const b1 = @max(b0, (end -| 1) >> block_bits);
+        if (b0 == b1) {
+            const bytes = cachedBlock(c, s, b0, h);
+            const base: [*]const u8 = @ptrFromInt(@intFromPtr(bytes) - b0 * block);
+            return .{ .text = base[0..end], .buf = &.{} };
+        }
+        c.spans += 1;
+        const n = (b1 - b0 + 1) * block;
+        // `rawAlloc`: no 0xAA fill in a safe build; every byte the text
+        // shows is written below.
+        const buf = (a.rawAlloc(n, .@"1", @returnAddress()) orelse return error.OutOfMemory)[0..n];
         var i = b0;
         while (i <= b1) : (i += 1) {
-            const dst = buf[(i - b0) * block ..][0..block];
-            c.tick +%= 1;
-            if (std.mem.indexOfScalar(u32, &c.index, @intCast(i))) |k| {
-                @memcpy(dst, &c.bytes[k]);
-                c.used[k] = c.tick;
-                continue;
-            }
-            _ = s.unpackBlock(i, dst);
-            // The least recently used slot takes it.
-            const k = std.mem.indexOfMin(u32, &c.used);
-            @memcpy(&c.bytes[k], dst);
-            c.index[k] = @intCast(i);
-            c.used[k] = c.tick;
+            const bytes = cachedBlock(c, s, i, h);
+            const want = @min(block, s.len - i * block);
+            @memcpy(buf[(i - b0) * block ..][0..want], bytes[0..want]);
         }
         const base: [*]const u8 = @ptrFromInt(@intFromPtr(buf.ptr) - b0 * block);
-        return .{ .text = base[0..s.len], .buf = buf };
+        return .{ .text = base[0..end], .buf = buf };
+    }
+
+    /// The heap's block cache, made on its first use (in `h.meta`).
+    fn cacheOf(h: *heap.Heap) ?*BlockCache {
+        if (h.block_cache) |p| return @ptrCast(@alignCast(p));
+        const c = h.meta.create(BlockCache) catch return null;
+        const slots = h.meta.alloc(BlockCache.Slot, BlockCache.slot_count) catch {
+            h.meta.destroy(c);
+            return null;
+        };
+        for (slots, 0..) |*sl, k| {
+            const b = h.meta.create([block]u8) catch {
+                for (slots[0..k]) |x| h.meta.destroy(x.bytes);
+                h.meta.free(slots);
+                h.meta.destroy(c);
+                return null;
+            };
+            sl.* = .{ .bytes = b };
+        }
+        c.* = .{ .slots = slots };
+        h.block_cache = c;
+        h.drop_block_cache = dropCache;
+        return c;
+    }
+
+    /// The heap's teardown: every slot's reference given back, the cache
+    /// freed.
+    fn dropCache(h: *heap.Heap) void {
+        const c: *BlockCache = @ptrCast(@alignCast(h.block_cache orelse return));
+        for (c.slots) |*sl| {
+            if (sl.src) |src| src.release(h.meta);
+            h.meta.destroy(sl.bytes);
+        }
+        h.meta.free(c.slots);
+        h.meta.destroy(c);
+        h.block_cache = null;
+    }
+
+    /// One reference less; the last frees it.
+    fn release(s: *Source, a: std.mem.Allocator) void {
+        s.refs -= 1;
+        if (s.refs == 0) s.deinit(a);
+    }
+
+    /// Block `i` of `s`, from the cache or unpacked into its least
+    /// recently used slot.
+    fn cachedBlock(c: *BlockCache, s: *Source, i: usize, h: *heap.Heap) *[block]u8 {
+        c.tick +%= 1;
+        var victim = &c.slots[0];
+        for (c.slots) |*sl| {
+            if (sl.src == s and sl.index == i) {
+                sl.used = c.tick;
+                c.hits += 1;
+                return sl.bytes;
+            }
+            if (sl.used < victim.used) victim = sl;
+        }
+        c.misses += 1;
+        // The slot's reference moves to this source (taken first: the
+        // old one may be this source too).
+        s.refs += 1;
+        if (victim.src) |old| old.release(h.meta);
+        victim.src = s;
+        victim.index = @intCast(i);
+        victim.used = c.tick;
+        _ = s.unpackBlock(i, victim.bytes);
+        return victim.bytes;
     }
 
     /// `[lo, hi)` copied into `out` (as much as fits); the bytes written.
@@ -793,13 +870,31 @@ test "source: a big text packs in blocks and reads back by span, view and line" 
         try std.testing.expectEqual(line, got[0]);
         try std.testing.expectEqual(col, got[1]);
     }
-    // A view through the block cache: the same bytes, the second time
-    // from the cache, and after the cache has turned over.
-    for ([_]usize{ lo, lo, 5 * Source.block + 3, 2 * Source.block, 4 * Source.block, lo }) |at| {
-        const cv = try s.viewCached(at, at + 400, a, a);
-        defer a.free(cv.buf);
-        try std.testing.expectEqualStrings(text[at .. at + 400], cv.text[at .. at + 400]);
+    // A function's view through the heap's block cache: the same bytes,
+    // in place when the span lies in one block, ending where it does;
+    // the cache's slots hold references, given back at the heap's
+    // teardown. (The test holds a reference of its own, as a code would.)
+    s.refs += 1;
+    {
+        var region: [64 << 10]u8 align(16) = undefined;
+        var hp = heap.Heap.init(&region, a, struct {
+            fn t(_: *heap.Heap, _: *heap.Cell, _: *heap.Marker) void {}
+        }.t);
+        defer hp.deinit();
+        for ([_]usize{ lo, lo + 5, 5 * Source.block + 3, 2 * Source.block, 4 * Source.block, lo }) |at| {
+            const fv = try s.viewFunction(at, at + 400, a, &hp);
+            defer if (fv.buf.len > 0) a.rawFree(fv.buf, .@"1", @returnAddress());
+            try std.testing.expectEqual(at + 400, fv.text.len);
+            try std.testing.expectEqualStrings(text[at .. at + 400], fv.text[at .. at + 400]);
+            // In place when one block holds it.
+            try std.testing.expectEqual((at >> Source.block_bits) != ((at + 399) >> Source.block_bits), fv.buf.len > 0);
+        }
+        const c: *Source.BlockCache = @ptrCast(@alignCast(hp.block_cache.?));
+        try std.testing.expect(c.hits >= 2 and c.misses >= 4);
+        try std.testing.expect(s.refs > 1);
     }
+    try std.testing.expectEqual(@as(usize, 1), s.refs);
+    s.refs -= 1;
     // A small text stays plain and answers the same.
     const small_src = try Source.init(a, "let x = 1;\nlet y = 2;", "s.js");
     defer small_src.deinit(a);

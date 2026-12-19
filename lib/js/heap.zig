@@ -153,6 +153,11 @@ pub const Heap = struct {
     /// The profiler, when one runs (`profile.zig`): every guard and poll
     /// in the engine reads it here, one branch when it is null.
     prof: ?*profile.Profiler = null,
+    /// The unpacked blocks of the packed sources lazy compiles parse
+    /// (`bytecode.Source.BlockCache`, made on first use) and what frees
+    /// it at teardown (its slots hold references to their sources).
+    block_cache: ?*anyopaque = null,
+    drop_block_cache: ?*const fn (h: *Heap) void = null,
 
     pub fn init(region: []u8, meta: std.mem.Allocator, tracer: *const fn (heap: *Heap, cell: *Cell, m: *Marker) void) Heap {
         var h: Heap = .{ .region = region, .meta = meta, .tracer = tracer };
@@ -171,6 +176,7 @@ pub const Heap = struct {
             var w = h.walk();
             while (w.next()) |c| if (c.kind != .bytes and c.kind != .free) f(h, c);
         }
+        if (h.drop_block_cache) |drop| drop(h);
         h.mark_stack.deinit(h.meta);
         h.large.deinit(h.meta);
         h.roots.deinit(h.meta);

@@ -170,7 +170,7 @@ pub fn compileLazy(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings
     // The text around the function, unpacked (a big script's is packed).
     const g_unpack = prof.enter(h.prof, "lazy compile: unpack", false);
     var t = phaseNow();
-    const view = try src.viewCached(d.start, d.end, scratch, a);
+    const view = try src.viewFunction(d.start, d.end, scratch, h);
     g_unpack.leave();
     if (phase_clock != null) {
         const t1 = phaseNow();

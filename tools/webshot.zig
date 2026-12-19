@@ -2211,6 +2211,10 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
     std.debug.print("webshot: scripts: {d} documents in the page (frames and made ones live in the bookkeeping heap)\n", .{page.docs.items.len});
     const cs = js.compiler.stats;
     std.debug.print("webshot: scripts: {d} functions compiled with their scripts, {d} left as stubs, {d} stubs compiled on call ({d} KB of source parsed again); not stubs because: {d} methods or class parts, {d} dynamic, {d} in parameter defaults, {d} arrows with super, {d} called at once\n", .{ cs.eager, cs.stubs, cs.lazy_compiles, cs.lazy_source_bytes / 1024, cs.not_normal, cs.dynamic, cs.in_params, cs.super_arrow, cs.called_at_once });
+    if (vm.heap.block_cache) |bc| {
+        const c: *js.bytecode.Source.BlockCache = @ptrCast(@alignCast(bc));
+        std.debug.print("webshot: scripts: the lazy compiles' block cache: {d} reads found their block, {d} unpacked it; {d} functions spanned blocks\n", .{ c.hits, c.misses, c.spans });
+    }
     const ps = js.parser.stats;
     std.debug.print("webshot: scripts: the parser dropped {d} bodies and kept {d} called at once, {d} dynamic, {d} arrows with super\n", .{ ps.dropped, ps.kept_called, ps.kept_dynamic, ps.kept_super });
     if (page.verbose) {
