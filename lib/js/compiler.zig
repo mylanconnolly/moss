@@ -56,8 +56,9 @@ pub const Options = struct {
 /// compiled once per realm — three times in one load, 157-463 ms each on
 /// the board for an 861 KB script (2026-12-18).
 ///
-/// The key is a BLAKE3 digest of the text, its name (an error's stack
-/// says where a function came from) and the compile's options: two
+/// The key is a BLAKE3 digest of the text and the compile's options
+/// (not its name: a retry under a cache-busting URL is the same text,
+/// and a copy's stacks name the first compile's URL): two
 /// texts that differ in a byte never share code, and a script cannot
 /// arrange to be taken for another. A hit returns a copy of the code
 /// (`cloneCode`), in any realm. A code's bytecode, constants and scopes
@@ -105,8 +106,9 @@ pub const CodeCache = struct {
         var h = std.crypto.hash.Blake3.init(.{});
         const flags = [_]u8{ @intFromBool(opts.strict), @intFromBool(opts.lazy) };
         h.update(&flags);
-        h.update(opts.name);
-        h.update(&.{0});
+        // Not the name: a widget that fetches its bundle again under a
+        // cache-busting URL is the same text. A copy's functions keep the
+        // first compile's name in their stacks.
         h.update(src);
         var out: [32]u8 = undefined;
         h.final(&out);
