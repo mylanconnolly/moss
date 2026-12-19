@@ -155,9 +155,10 @@ pub const Heap = struct {
     prof: ?*profile.Profiler = null,
     /// The unpacked blocks of the packed sources lazy compiles parse
     /// (`bytecode.Source.BlockCache`, made on first use) and what frees
-    /// it at teardown (its slots hold references to their sources).
+    /// it: after a collection when no compile used it since the last,
+    /// and at teardown (`all`; its slots hold references to sources).
     block_cache: ?*anyopaque = null,
-    drop_block_cache: ?*const fn (h: *Heap) void = null,
+    drop_block_cache: ?*const fn (h: *Heap, all: bool) void = null,
 
     pub fn init(region: []u8, meta: std.mem.Allocator, tracer: *const fn (heap: *Heap, cell: *Cell, m: *Marker) void) Heap {
         var h: Heap = .{ .region = region, .meta = meta, .tracer = tracer };
@@ -176,7 +177,7 @@ pub const Heap = struct {
             var w = h.walk();
             while (w.next()) |c| if (c.kind != .bytes and c.kind != .free) f(h, c);
         }
-        if (h.drop_block_cache) |drop| drop(h);
+        if (h.drop_block_cache) |drop| drop(h, true);
         h.mark_stack.deinit(h.meta);
         h.large.deinit(h.meta);
         h.roots.deinit(h.meta);
@@ -510,6 +511,7 @@ pub const Heap = struct {
         // (a longer stride let the top run through the region class by
         // class and left a small heap out of memory with little live).
         h.threshold = @min(@max(@min(1 << 20, h.region.len / 4), live), @max(h.region.len / 4, 1 << 16));
+        if (h.drop_block_cache) |drop| drop(h, false);
     }
 };
 
