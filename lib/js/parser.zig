@@ -75,6 +75,14 @@ pub const Parser = struct {
     a: std.mem.Allocator,
     lex: lexer.Lexer,
     tok: Token,
+    /// The token after `tok` when a peek has lexed it, and where the
+    /// lexer stands after it: `advance` takes it rather than lexing it
+    /// again. (`assignmentLink` peeks after every identifier that starts
+    /// an expression, for an arrow's `=>`: a sixth of a minified
+    /// bundle's tokens were lexed twice.) Whatever moves the lexer by
+    /// hand — a rescan, a restore, a jump — drops it (`unpeek`).
+    peeked: ?Token = null,
+    peeked_pos: u32 = 0,
     /// Where the previous token ended, for spans.
     prev_end: u32 = 0,
     err: []const u8 = "",
@@ -224,7 +232,19 @@ pub const Parser = struct {
 
     fn advance(p: *Parser) Error!void {
         p.prev_end = p.tok.end;
+        if (p.peeked) |t| {
+            p.tok = t;
+            p.lex.pos = p.peeked_pos;
+            p.peeked = null;
+            return;
+        }
         p.tok = p.lex.next() catch |e| return p.failLex(e);
+    }
+
+    /// Forget a peeked token: the lexer is about to be moved by hand
+    /// (it stands right after `tok` whether or not one was peeked).
+    fn unpeek(p: *Parser) void {
+        p.peeked = null;
     }
 
     fn at(p: *const Parser, k: Kind) bool {
@@ -259,9 +279,13 @@ pub const Parser = struct {
 
     /// The token after the current one, without consuming anything.
     fn peek(p: *Parser) Error!Token {
+        if (p.peeked) |t| return t;
         const st = p.lex.save();
         defer p.lex.restore(st);
-        return p.lex.next() catch |e| return p.failLex(e);
+        const t = p.lex.next() catch |e| return p.failLex(e);
+        p.peeked = t;
+        p.peeked_pos = p.lex.pos;
+        return t;
     }
 
     /// Automatic semicolon insertion (§12.10): a `;`, or a `}`, the end,
@@ -398,6 +422,7 @@ pub const Parser = struct {
         // only needs freeing.
         var owned_privates: ?*PrivateScope = null;
         defer if (owned_privates) |ps| p.freeReferenced(ps);
+        p.unpeek();
         p.lex.pos = start;
         try p.advance();
         _ = try p.pushScope(true);
@@ -429,6 +454,7 @@ pub const Parser = struct {
         // only needs freeing.
         var owned_privates: ?*PrivateScope = null;
         defer if (owned_privates) |ps| p.freeReferenced(ps);
+        p.unpeek();
         p.lex.pos = params_start;
         try p.advance();
         _ = try p.pushScope(true);
@@ -1350,6 +1376,8 @@ pub const Parser = struct {
             copied = i + 1;
         }
         const lz: ast.Function.Lazy = .{ .free = &.{}, .uses_this = sum.uses_this, .uses_new_target = sum.uses_new_target, .uses_super = sum.uses_super, .uses_super_call = sum.uses_super_call, .is_decl = is_decl };
+        // A peeked token's cooked text may be in what the reset takes.
+        p.unpeek();
         arena.reset(mark);
         const free = try p.a.alloc([]const u8, n);
         for (held, 0..) |h, i| free[i] = if (p.inSource(h)) h else try p.a.dupe(u8, h);
@@ -2045,6 +2073,7 @@ pub const Parser = struct {
                     const params = try p.a.dupe(*Node, &.{id});
                     return try p.parseArrowBody(pos, params, true);
                 }
+                p.unpeek();
                 p.lex.restore(st);
                 p.tok = tok;
             }
@@ -2468,6 +2497,7 @@ pub const Parser = struct {
             try p.advance();
             try exprs.append(p.a, try p.parseExpression(true));
             if (!p.at(.rbrace)) return p.fail("expected '}' in template", p.tok.start);
+            p.unpeek();
             t = p.lex.rescanTemplateContinuation(p.tok) catch |e| return p.failLex(e);
             p.tok = t;
         }
@@ -2494,6 +2524,7 @@ pub const Parser = struct {
             },
             .template, .template_head => return p.parseTemplate(false),
             .slash, .slash_assign => {
+                p.unpeek();
                 const re = p.lex.rescanRegExp(t) catch |e| return p.failLex(e);
                 // A literal's pattern is an early error when it does not
                 // compile (§13.2.7.1).
