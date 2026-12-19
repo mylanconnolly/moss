@@ -858,10 +858,14 @@ fn buildBoxes(l: *Layout, parent: BoxId, id: NodeId) Error!void {
         l.box(bid).marker_text = try markerText(l, id, st);
         l.box(bid).key ^= std.hash.Wyhash.hash(4, l.box(bid).marker_text);
     }
-    try buildGenerated(l, bid, id, .before);
-    var c = doc.flatFirst(id);
-    while (c) |cid| : (c = doc.flatNext(cid)) try buildBoxes(l, bid, cid);
-    try buildGenerated(l, bid, id, .after);
+    // `content-visibility: hidden` skips the contents, generated ones
+    // too (CSS Containment 2 §4.1): the box is laid out empty.
+    if (!st.content_hidden) {
+        try buildGenerated(l, bid, id, .before);
+        var c = doc.flatFirst(id);
+        while (c) |cid| : (c = doc.flatNext(cid)) try buildBoxes(l, bid, cid);
+        try buildGenerated(l, bid, id, .after);
+    }
     try finishContainer(l, bid);
 }
 
@@ -2304,7 +2308,10 @@ fn layoutAbsoluteFresh(l: *Layout, id: BoxId, cb_x: f64, cb_y: f64, cb_w: f64, c
     }
     try layoutBlockContents(l, id, &inner, cb_w);
     if (given_h) |h| l.box(id).h = h + verticalExtras(l.get(id));
-    if (top == null and bottom != null) try moveBox(l, id, 0, cb_y + cb_h - bottom.? - b.margin[2] - l.get(id).h - l.get(id).y);
+    // Its translation (`rel_dy`, applied with its contents) stays: a bar
+    // at `bottom: 0` moved down by `translateY(100%)` is off the screen,
+    // not drawn at its foot (a site's hidden bottom bar, 2026-12-19).
+    if (top == null and bottom != null) try moveBox(l, id, 0, cb_y + cb_h - bottom.? - b.margin[2] - l.get(id).h + l.get(id).rel_dy - l.get(id).y);
     // The same down (CSS 2.1 §10.6.4): `top`, `height` and `bottom`
     // given, an auto margin takes the room.
     if (top != null and bottom != null and (st.height != .auto or isReplacedBox(l, b)) and (margins[0] == null or margins[2] == null)) {
@@ -2328,7 +2335,7 @@ fn layoutAbsoluteFresh(l: *Layout, id: BoxId, cb_x: f64, cb_y: f64, cb_w: f64, c
         const ab = l.get(an);
         const nb = l.get(id);
         const outer = nb.h + nb.margin[0] + nb.margin[2];
-        try moveBox(l, id, 0, ab.contentY() + sp.dy + sp.fy * (ab.contentH() - outer) + nb.margin[0] - nb.y);
+        try moveBox(l, id, 0, ab.contentY() + sp.dy + sp.fy * (ab.contentH() - outer) + nb.margin[0] + nb.rel_dy - nb.y);
     };
 }
 
@@ -4856,9 +4863,15 @@ fn replacedSize(l: *const Layout, id: BoxId, cb_w: f64) [2]f64 {
 fn translateBox(l: *Layout, id: BoxId) Error!void {
     const b = l.get(id);
     const t = b.style.translate;
-    if (t[0] == .px and t[0].px == 0 and t[1] == .px and t[1].px == 0) return;
-    const dx = resolveLP(t[0], b.w);
-    const dy = resolveLP(t[1], b.h);
+    const u = b.style.translate_prop;
+    const none = struct {
+        fn f(v: [2]style.LengthPercent) bool {
+            return v[0] == .px and v[0].px == 0 and v[1] == .px and v[1].px == 0;
+        }
+    }.f;
+    if (none(t) and none(u)) return;
+    const dx = resolveLP(t[0], b.w) + resolveLP(u[0], b.w);
+    const dy = resolveLP(t[1], b.h) + resolveLP(u[1], b.h);
     try moveBox(l, id, dx, dy);
     l.box(id).rel_dx += dx;
     l.box(id).rel_dy += dy;
@@ -7077,6 +7090,42 @@ fn boxOf(l: *const Layout, doc: *const dom.Document, sel_text: []const u8) *cons
     const id = sel.queryFirst(doc, dom.document_id).?;
     for (0..l.boxes.len) |i| if (l.boxes.get(i).node == id) return l.boxes.get(i);
     unreachable;
+}
+
+// A stray fragment of a site's text at the window's foot (2026-12-19): a
+// bottom bar at `bottom: 0` moved off the screen by `translateY(100%)`
+// was put back at the foot after its translation; the `translate`
+// property was not read; the visually hidden patterns `clip: rect(…)`,
+// `content-visibility: hidden` and a closed `[popover]` were drawn.
+test "layout: what a page hides at the foot stays hidden" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0'><div id=a style='position:fixed;bottom:0;height:30px;transform:translateY(100%)'>x</div><div id=b style='position:fixed;bottom:40px;height:30px;translate:0 100%'>x</div><div id=c style='position:absolute;top:10px;height:30px;translate:5px 20px'>x</div><div id=cv style='content-visibility:hidden'><p>gone</p></div><div id=pop popover>x</div><dialog id=dl>x</dialog><span id=sr style='position:absolute;clip:rect(1px, 1px, 1px, 1px)'>x</span>", 400);
+    const doc = l.doc;
+    // The viewport is 300 tall (layoutText's).
+    const vh = l.viewport_h;
+    try std.testing.expectEqual(vh, boxOf(l, doc, "#a").y);
+    try std.testing.expectEqual(vh - 40, boxOf(l, doc, "#b").y);
+    try std.testing.expectEqual(@as(f64, 30), boxOf(l, doc, "#c").y);
+    try std.testing.expectEqual(@as(f64, 5), boxOf(l, doc, "#c").x);
+    try std.testing.expectEqual(@as(f64, 0), boxOf(l, doc, "#cv").h);
+    try std.testing.expect(!hasBox(l, doc, "#pop"));
+    try std.testing.expect(!hasBox(l, doc, "#dl"));
+    // `clip: rect(1px, 1px, 1px, 1px)` is an inset that leaves nothing.
+    const clip = boxOf(l, doc, "#sr").style.clip_path;
+    try std.testing.expect(clip == .inset);
+    try std.testing.expectEqual(@as(f64, 1), clip.inset.top.px);
+    try std.testing.expectEqual(@as(f64, -1), clip.inset.right.calc.px);
+    try std.testing.expectEqual(@as(f64, 100), clip.inset.bottom.calc.pct);
+}
+
+fn hasBox(l: *const Layout, doc: *const dom.Document, sel_text: []const u8) bool {
+    const selectors = @import("selectors.zig");
+    const sel = selectors.Selector.parse(l.a, sel_text) catch unreachable;
+    const id = sel.queryFirst(doc, dom.document_id).?;
+    for (0..l.boxes.len) |i| if (l.boxes.get(i).node == id) return true;
+    return false;
 }
 
 test "layout: blocks stack, margins collapse, widths fill" {

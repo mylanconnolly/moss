@@ -263,7 +263,7 @@ pub const Deps = struct {
                 .focus => try d.put(a, ':', "focus", f),
                 .focus_within => try d.put(a, ':', "focus-within", f),
                 .defined => try d.put(a, ':', "defined", f),
-                .checked, .disabled, .enabled, .required, .optional, .read_write, .read_only, .placeholder_shown, .link, .lang => d.form |= f,
+                .checked, .disabled, .enabled, .required, .optional, .read_write, .read_only, .placeholder_shown, .popover_open, .link, .lang => d.form |= f,
                 .not, .is, .where => |list| for (list) |inner| try d.complex(a, inner, f),
                 .has => |list| {
                     d.has = true;

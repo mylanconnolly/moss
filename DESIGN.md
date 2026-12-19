@@ -27068,6 +27068,32 @@ unit or malformed currency is a RangeError. Checked against node's ICU
 (Chrome's) on 46 option sets × 25 values: 1153 of 1153 agree; the test
 keeps 20 of those lines.
 
+**A stray fragment at the window's foot.** One photo had the tail of the
+community's name drawn over the page near the dock. The saved front
+page does not carry the element, so the visually hidden patterns were
+tried one by one against Chrome (a page of fourteen, each a pattern
+sites ship). Four drew in moss and not in Chrome. A box at `bottom: 0`
+moved down by `transform: translateY(100%)` — how a bar or toast waits
+off the screen — was laid out, translated with its contents, then put
+back at the containing block's foot by the `bottom` inset, which
+measured from where the translation had left it: it now keeps its
+translation (`rel_dy`) there, and in the static position's share.
+The `translate` property (CSS Transforms 2) was not read; it is a
+layout move with `transform`'s, and makes a containing block.
+`clip: rect(t, r, b, l)` (CSS 2.1's, the older visually hidden idiom)
+is the `clip-path` inset it is, its right and bottom `calc(100% - x)`;
+a `clip-path` given too wins. `content-visibility: hidden` builds no
+boxes for the contents (a layout field, not in `paint_fields`). A
+`[popover]` is not rendered unless showing: `showPopover`,
+`hidePopover` and `togglePopover` run HTML §6.12's steps around a node
+flag (`dom.Flags.popover_open`, the flags now a u16), `:popover-open`
+matches it and restyles through the control-state path, `beforetoggle`
+and `toggle` fire; a shown popover is centred in the viewport without a
+top layer. `clip: rect(0 0 0 0)` with a 1 px `overflow: hidden` box,
+`clip-path: inset(50%)`, `left: -10000px`, `visibility: collapse`,
+`opacity: 0`, `overflow: clip`, a closed `dialog`, `hidden` and
+`hidden="until-found"` already agreed.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

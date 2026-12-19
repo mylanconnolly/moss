@@ -32,7 +32,8 @@ pub const Namespace = enum(u8) { html, svg, mathml, other };
 /// `custom` once upgraded or constructed, `failed` when that threw).
 /// `script_started`: a script element's "already started" (it ran, or
 /// will run, once). `shadow_closed`: a shadow root's mode is closed.
-pub const Flags = packed struct(u8) { checked_set: bool = false, checked: bool = false, freed: bool = false, owns_strings: bool = false, ce: CeState = .none, script_started: bool = false, shadow_closed: bool = false };
+/// `popover_open`: the popover is showing (HTML §6.12, `showPopover`).
+pub const Flags = packed struct(u16) { checked_set: bool = false, checked: bool = false, freed: bool = false, owns_strings: bool = false, ce: CeState = .none, script_started: bool = false, shadow_closed: bool = false, popover_open: bool = false, _pad: u7 = 0 };
 
 pub const CeState = enum(u2) { none, custom, failed, precustomized };
 

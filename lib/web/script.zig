@@ -582,6 +582,7 @@ pub const interfaces = [_]Iface{
         .{ .name = "getClientRects", .f = getClientRects },
         .{ .name = "scrollIntoView", .f = scrollIntoView },
         .{ .name = "getAttribute", .len = 1, .f = getAttribute },
+        .{ .name = "__popoverOpen", .len = 1, .f = popoverOpen },
         .{ .name = "setAttribute", .len = 2, .f = setAttribute },
         .{ .name = "removeAttribute", .len = 1, .f = removeAttribute },
         .{ .name = "hasAttribute", .len = 1, .f = hasAttribute },
@@ -8915,6 +8916,24 @@ fn setHref(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     return attrSetter(vm, this, "href", arg(args, 0));
 }
 
+/// `__popoverOpen(state?)`: whether the popover is showing, after
+/// setting it when a boolean is given (the prelude's showPopover,
+/// hidePopover and togglePopover are HTML §6.12's steps around it).
+fn popoverOpen(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    const was = p.doc.get(id).flags.popover_open;
+    const a0 = arg(args, 0);
+    if (a0.isBool()) {
+        const now = vm.toBoolean(a0);
+        if (now != was) {
+            p.doc.node(id).flags.popover_open = now;
+            p.touchAt(.checked, id, "");
+        }
+    }
+    return Value.fromBool(was);
+}
+
 fn getAttribute(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
@@ -15241,6 +15260,33 @@ test "script: Intl.NumberFormat's notations, styles, units, signs and rounding a
         \\log:3K
         \\log:true
         \\log:true
+        \\
+    , tp.host.lines.items);
+}
+
+test "script: a popover shows and hides, :popover-open says which, toggle events follow" {
+    const tp = try TestPage.open(
+        \\<body><div id=p popover>menu</div><div id=q>not one</div><script>
+        \\  var p = document.getElementById('p'), log = [];
+        \\  p.addEventListener('beforetoggle', function (e) { log.push('before:' + e.newState); });
+        \\  p.addEventListener('toggle', function (e) { log.push('toggle:' + e.newState); console.log(log.join(' ')); });
+        \\  console.log(p.matches(':popover-open'), getComputedStyle(p).display);
+        \\  p.showPopover();
+        \\  console.log(p.matches(':popover-open'), getComputedStyle(p).display);
+        \\  console.log(p.togglePopover(), p.matches(':popover-open'));
+        \\  try { document.getElementById('q').showPopover(); } catch (e) { console.log(e.name); }
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    _ = tp.page.runDue(10);
+    try std.testing.expectEqualStrings(
+        \\log:false none
+        \\log:true block
+        \\log:false false
+        \\log:NotSupportedError
+        \\log:before:open before:closed toggle:open
+        \\log:before:open before:closed toggle:open toggle:closed
         \\
     , tp.host.lines.items);
 }

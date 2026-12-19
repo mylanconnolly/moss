@@ -349,6 +349,10 @@ pub const Computed = struct {
     overflow_clip_margin: f64 = 0,
     overflow_clip_box: ClipBox = .padding_box,
     visibility: Visibility = .visible,
+    /// `content-visibility: hidden`: the contents are skipped (CSS
+    /// Containment 2 §4): no boxes, the size an empty box's. A layout
+    /// field (not in `invalidate.paint_fields`).
+    content_hidden: bool = false,
     cursor: Cursor = .auto,
     opacity: f64 = 1,
     box_sizing: BoxSizing = .content_box,
@@ -403,6 +407,9 @@ pub const Computed = struct {
     /// The translation part of `transform` (a percentage is of the box's
     /// own size); scales and rotations are not painted yet.
     translate: [2]LengthPercent = .{ .{ .px = 0 }, .{ .px = 0 } },
+    /// The `translate` property (CSS Transforms 2 §5.1): applied before
+    /// `transform`, so a layout move like `translate`'s.
+    translate_prop: [2]LengthPercent = .{ .{ .px = 0 }, .{ .px = 0 } },
     /// The `transform` list when it is more than translations (then
     /// `translate` is zero and the painter maps the box through it);
     /// empty for none or for pure translations.
@@ -588,6 +595,8 @@ pub const Prop = enum {
     overflow_x,
     overflow_y,
     visibility,
+    content_visibility,
+    clip,
     cursor,
     opacity,
     box_sizing,
@@ -620,6 +629,7 @@ pub const Prop = enum {
     border_bottom_left_radius,
     fill,
     transform,
+    translate,
     transform_origin,
     clip_path,
     overflow_clip_margin,
@@ -4983,6 +4993,8 @@ pub fn copyProp(out: *Computed, from: *const Computed, p: Prop) void {
         .overflow_x => out.overflow_x = from.overflow_x,
         .overflow_y => out.overflow_y = from.overflow_y,
         .visibility => out.visibility = from.visibility,
+        .content_visibility => out.content_hidden = from.content_hidden,
+        .clip => out.clip_path = from.clip_path,
         .cursor => out.cursor = from.cursor,
         .opacity => out.opacity = from.opacity,
         .flex_direction => out.flex_direction = from.flex_direction,
@@ -5033,6 +5045,7 @@ pub fn copyProp(out: *Computed, from: *const Computed, p: Prop) void {
             out.has_transform = from.has_transform;
         },
         .transform_origin => out.transform_origin = from.transform_origin,
+        .translate => out.translate_prop = from.translate_prop,
         .clip_path => out.clip_path = from.clip_path,
         .filter => {
             out.filter = from.filter;
@@ -5471,8 +5484,59 @@ fn applyValues(out: *Computed, p: Prop, vals_in: []const css.Value, parent: *con
             out.transform_origin = transformOriginOf(vals, font_size, env) orelse return error.Invalid;
             return true;
         },
+        .translate => {
+            // `none`, or x [y [z]] (z has no place in a flat page).
+            if (vals.len == 1) if (ident(vals[0])) |w| {
+                if (!std.ascii.eqlIgnoreCase(w, "none")) return error.Invalid;
+                out.translate_prop = .{ .{ .px = 0 }, .{ .px = 0 } };
+                return true;
+            };
+            if (vals.len > 3) return error.Invalid;
+            const x = lengthPercent(vals[0], font_size, env) orelse return error.Invalid;
+            const y: LengthPercent = if (vals.len >= 2) lengthPercent(vals[1], font_size, env) orelse return error.Invalid else .{ .px = 0 };
+            out.translate_prop = .{ x, y };
+            // A translation makes a containing block, as `transform` does.
+            out.has_transform = true;
+            return true;
+        },
         .clip_path => {
             out.clip_path = clipPathOf(a, vals, font_size, env) orelse return error.Invalid;
+            return true;
+        },
+        .clip => {
+            // CSS 2.1 §11.1.2's `clip: rect(top, right, bottom, left)`,
+            // offsets from the border box's top left (`auto` its edge),
+            // as the inset it is (CSS Masking 1 §6.1): the visually
+            // hidden pattern's `rect(0 0 0 0)` or `rect(1px, 1px, 1px,
+            // 1px)` clips everything. `auto` clips nothing. A clip-path
+            // set too wins.
+            if (vals.len == 1) if (ident(vals[0])) |w| if (std.ascii.eqlIgnoreCase(w, "auto")) {
+                return true;
+            };
+            if (vals.len != 1 or vals[0] != .function or !std.ascii.eqlIgnoreCase(vals[0].function.name, "rect")) return error.Invalid;
+            var sides: [4]?f64 = undefined;
+            var k: usize = 0;
+            for (vals[0].function.values) |x| {
+                if (isWs(x) or (x == .token and x.token == .comma)) continue;
+                if (k == 4) return error.Invalid;
+                if (ident(x)) |w| {
+                    if (!std.ascii.eqlIgnoreCase(w, "auto")) return error.Invalid;
+                    sides[k] = null;
+                } else {
+                    const lp = lengthPercent(x, font_size, env) orelse return error.Invalid;
+                    if (lp != .px) return error.Invalid;
+                    sides[k] = lp.px;
+                }
+                k += 1;
+            }
+            if (k != 4) return error.Invalid;
+            if (out.clip_path != .none) return true;
+            const from_end = struct {
+                fn f(v: ?f64) LengthPercent {
+                    return if (v) |x| .{ .calc = .{ .px = -x, .pct = 100 } } else .{ .px = 0 };
+                }
+            }.f;
+            out.clip_path = .{ .inset = .{ .top = .{ .px = sides[0] orelse 0 }, .right = from_end(sides[1]), .bottom = from_end(sides[2]), .left = .{ .px = sides[3] orelse 0 }, .radius = .{ .px = 0 } } };
             return true;
         },
         .filter, .backdrop_filter => {
@@ -5897,6 +5961,11 @@ fn applyValues(out: *Computed, p: Prop, vals_in: []const css.Value, parent: *con
         .overflow_x => out.overflow_x = keyword(Overflow, v) orelse return error.Invalid,
         .overflow_y => out.overflow_y = keyword(Overflow, v) orelse return error.Invalid,
         .visibility => out.visibility = keyword(Visibility, v) orelse return error.Invalid,
+        .clip, .translate => return error.Invalid, // the many-value switch above
+        .content_visibility => {
+            const w = ident(v) orelse return error.Invalid;
+            if (std.ascii.eqlIgnoreCase(w, "hidden")) out.content_hidden = true else if (std.ascii.eqlIgnoreCase(w, "visible") or std.ascii.eqlIgnoreCase(w, "auto")) out.content_hidden = false else return error.Invalid;
+        },
         .cursor => out.cursor = keyword(Cursor, v) orelse return error.Invalid,
         .opacity => {
             const x: f64 = if (v == .token and v.token == .number) v.token.number.value else if (v == .token and v.token == .percentage) v.token.percentage.value / 100 else return error.Invalid;
@@ -6066,6 +6135,8 @@ pub const ua_sheet =
     \\input[type=checkbox], input[type=radio] { margin: 3px 3px 3px 4px }
     \\input[type=hidden] { display: none }
     \\dialog:not([open]) { display: none }
+    \\[popover]:not(:popover-open):not(dialog[open]) { display: none }
+    \\[popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 0.25em; overflow: auto; color: #000000; background-color: #ffffff; z-index: 2147483647 }
     \\dialog { position: absolute; left: 0; right: 0; margin: auto; border: solid; padding: 1em; background-color: #ffffff; color: #000000 }
     \\details:not([open]) > :not(summary:first-of-type) { display: none }
     \\textarea { white-space: pre-wrap; font-family: monospace }

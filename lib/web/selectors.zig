@@ -84,6 +84,7 @@ pub const Pseudo = union(enum) {
     read_write,
     read_only,
     placeholder_shown,
+    popover_open,
     lang: []const u8,
     /// `:defined` (Selectors 4 §14.3, HTML §4.13): not a custom element
     /// waiting for its definition (`dom.isDefined`).
@@ -506,6 +507,7 @@ fn matchPseudo(doc: *const Document, id: NodeId, ps: Pseudo) bool {
         .optional => return isFormField(n.name) and attrValue(doc, id, "required") == null,
         .read_write => return isEditable(doc, id),
         .read_only => return !isEditable(doc, id),
+        .popover_open => return doc.get(id).flags.popover_open,
         .placeholder_shown => return isEditable(doc, id) and attrValue(doc, id, "placeholder") != null and (doc.controlValue(id) orelse @as([]const u8, "")).len == 0,
         .defined => return dom.isDefined(doc, id),
         .host => |arg| {
@@ -1118,6 +1120,7 @@ const Parser = struct {
         if (eq(name, "read-write")) return .read_write;
         if (eq(name, "read-only")) return .read_only;
         if (eq(name, "placeholder-shown")) return .placeholder_shown;
+        if (eq(name, "popover-open")) return .popover_open;
         if (eq(name, "hover")) return .hover;
         if (eq(name, "active")) return .active;
         if (eq(name, "focus") or eq(name, "focus-visible")) return .focus;
@@ -1125,7 +1128,7 @@ const Parser = struct {
         if (eq(name, "defined")) return .defined;
         if (eq(name, "host")) return .{ .host = null };
         // History and other states: valid, never matched here.
-        const states = [_][]const u8{ "visited", "target", "target-within", "default", "indeterminate", "valid", "invalid", "in-range", "out-of-range", "user-invalid", "user-valid", "autofill", "fullscreen", "modal", "open", "closed", "popover-open", "playing", "paused", "blank", "current", "past", "future", "local-link" };
+        const states = [_][]const u8{ "visited", "target", "target-within", "default", "indeterminate", "valid", "invalid", "in-range", "out-of-range", "user-invalid", "user-valid", "autofill", "fullscreen", "modal", "open", "closed", "playing", "paused", "blank", "current", "past", "future", "local-link" };
         for (states) |st| if (eq(name, st)) return .never;
         return error.Invalid;
     }
