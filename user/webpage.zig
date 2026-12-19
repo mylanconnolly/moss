@@ -1067,7 +1067,9 @@ fn cause() []const u8 {
 /// keeps the clock: tell it when the next timer or frame is due.
 fn scheduleWake() void {
     const now: f64 = @floatFromInt(usys.nowMs());
-    var due: ?f64 = if (scripts_up) scripts.nextDue() else null;
+    var due: ?f64 = if (scripts_up) scripts.nextTaskDue() else null;
+    // Animation frames: the next rendering opportunity.
+    if (scripts_up and scripts.framesWanted()) due = @min(due orelse std.math.inf(f64), @as(f64, @floatFromInt(loop.last_render_ms + web.eventloop.frame_ms)));
     // A running transition or animation wants the next frame.
     if (anim.running()) due = @min(due orelse std.math.inf(f64), now + web.animate.frame_ms);
     // Idle callbacks, once their next period may start.
@@ -1253,6 +1255,133 @@ fn paintTarget() [*]u32 {
 
 /// Take the second buffer after `px`; without one the page paints in
 /// place.
+/// The pinned layers' atlas (`attach_layers`): `lay_rows` rows a half,
+/// half 0 for the frames in `px`, half 1 for those in `back`; none
+/// without a tile or when the window had no room.
+var lay_base: ?[*]u32 = null;
+var lay_rows: usize = 0;
+/// The atlas was asked for at this size (the window makes it on the first
+/// ask: a page with no pinned box never costs one).
+var lay_asked = false;
+/// The shown frame's pinned layers, and what the next commit's are.
+var pinned: web.scroll.Built = .{};
+var layers_fresh = false;
+/// The layout the shown frame's layers were painted from (a step's
+/// layers are moved from them while it stands: `stepLayers`).
+var pinned_gen: u64 = std.math.maxInt(u64);
+
+/// A scroll step's layers, into the frame being painted: moved from the
+/// shown frame's when the layout and the layers are the same (their
+/// pixels copied, what is under them moved and only the rows that came
+/// in painted), else painted afresh.
+fn stepLayers(before: f64) void {
+    const l = page.layout orelse return;
+    const target = paintTarget();
+    if (has_back and pinned_gen == costs.relayouts and pinned.state == .valid) {
+        if (atlasFor(target)) |dst| if (atlasFor(shownBuffer())) |src| {
+            var nb: web.scroll.Built = .{};
+            web.scroll.layersOf(l, &page.pins, vw, vh, over, page.scroll_y, &nb);
+            var opts = paintOptsWith(true);
+            opts.visits = null;
+            opts.highlights = &.{};
+            const t0 = usys.cycles();
+            if (web.scroll.moveLayers(l, &pinned, src, &nb, before, page.scroll_y, dst, vw, lay_rows, pageGround(), opts) catch outOfMemory()) |_| {
+                pinned = nb;
+                lay_stats.moves += 1;
+                lay_stats.move_us += usSince(t0);
+                return;
+            }
+        };
+    }
+    buildLayers(target);
+}
+var lay_stats: struct { builds: u64 = 0, px: u64 = 0, us: u64 = 0, worst_us: u64 = 0, moves: u64 = 0, move_us: u64 = 0, smear_said: bool = false } = .{};
+
+fn attachLayers() void {
+    if (lay_base) |b| _ = usys.shmUnmap(@intFromPtr(b));
+    lay_base = null;
+    lay_rows = 0;
+    lay_asked = true;
+    if (over == 0) return;
+    const r = callCap(.attach_layers);
+    switch (r.rep) {
+        .pixels => |lp| if (r.cap != 0) {
+            const m = usys.shmMap(r.cap);
+            _ = usys.capDrop(r.cap);
+            if (m.err != .ok) return;
+            if (lp.w != vw or lp.w * lp.h * 2 * 4 > m.data[1] * 4096) {
+                _ = usys.shmUnmap(m.data[0]);
+                return;
+            }
+            lay_base = @ptrFromInt(m.data[0]);
+            lay_rows = @intCast(lp.h);
+        },
+        else => if (r.cap != 0) {
+            _ = usys.capDrop(r.cap);
+        },
+    }
+}
+
+/// The atlas half for the frame in `view` (`px` or `back`).
+fn atlasFor(view: [*]u32) ?[*]u32 {
+    const b = lay_base orelse return null;
+    const half: usize = if (has_back and view == back) 1 else 0;
+    return b + half * vw * lay_rows;
+}
+
+/// The pinned layers of the frame in `view` at the page's offset,
+/// painted into its atlas half and checked against it (`web.scroll`'s
+/// `paintLayers`); without an atlas, pinned boxes move with the page.
+fn buildLayers(view: [*]u32) void {
+    const l = page.layout orelse return;
+    pinned_gen = costs.relayouts;
+    web.scroll.layersOf(l, &page.pins, vw, vh, over, page.scroll_y, &pinned);
+    if (pinned.state == .stale and lay_base == null and !lay_asked) attachLayers();
+    if (pinned.state == .stale) {
+        const atlas = atlasFor(view) orelse {
+            pinned.state = .smear;
+            pinned.why = "the window gave no atlas for pinned layers";
+            return sayLayers();
+        };
+        const t0 = usys.cycles();
+        var opts = paintOptsWith(true);
+        opts.visits = null;
+        opts.highlights = &.{};
+        web.scroll.paintLayers(l, &pinned, view, vw, vh, page.scroll_y, atlas, vw, lay_rows, pageGround(), opts) catch outOfMemory();
+        const us = usSince(t0);
+        lay_stats.builds += 1;
+        lay_stats.px += pinned.painted;
+        lay_stats.us += us;
+        lay_stats.worst_us = @max(lay_stats.worst_us, us);
+    }
+    sayLayers();
+}
+
+/// A frame's layers that could not be held apart: said once a document.
+fn sayLayers() void {
+    if (pinned.state != .smear or lay_stats.smear_said) return;
+    lay_stats.smear_said = true;
+    logLine("webpage: pinned boxes move with the page while the window is ahead of it: ", pinned.why);
+}
+
+/// The layers of the frame about to be committed (`now`: of the frame
+/// shown), for the window.
+fn sendLayers(now: bool) void {
+    if (!has_pixels or over == 0) return;
+    const n = if (pinned.state == .valid) pinned.n else 0;
+    for (pinned.layers[0..n], 0..) |ly, i| {
+        if ((i + 1) * wire.layer_bytes > data_len) break;
+        wire.packLayer(.{ .x = ly.x, .y = ly.y, .w = ly.w, .h = ly.h, .lo = ly.lo, .hi = ly.hi, .still = ly.still }, data[i * wire.layer_bytes ..][0..wire.layer_bytes]);
+    }
+    event(.layers, n * wire.layer_bytes, @as(u64, @intFromEnum(pinned.state)) | (@as(u64, @intFromBool(now)) << 63));
+}
+
+/// Pinned boxes the frame has (the layers say which of them hold):
+/// the scrolling content and the tile's sides are painted without them.
+fn hasPins() bool {
+    return page.pins.fixed.len + page.pins.sticky.len > 0;
+}
+
 fn attachBack() void {
     has_back = false;
     front = 0;
@@ -1306,7 +1435,7 @@ fn event(kind: wire.Event, a: u64, b: u64) void {
 /// frames — an extent and a wake each — read as app news (2026-12-15).
 fn appNews(kind: wire.Event) bool {
     return switch (kind) {
-        .commit, .want_idle, .wake, .extent, .tile, .scrolling => false,
+        .commit, .want_idle, .wake, .extent, .tile, .scrolling, .layers => false,
         else => true,
     };
 }
@@ -1362,6 +1491,7 @@ fn attach() void {
             over = pp.over;
             overdraw = .{ .m = over };
             attachBack();
+            lay_asked = false;
             viewportSelfTest();
         },
         else => {
@@ -1835,6 +1965,8 @@ fn fresh() void {
     kept_snap = null;
     stopScripts();
     ld = .{};
+    pinned = .{};
+    lay_stats.smear_said = false;
     picture_shown = false;
     idle_not_before = 0;
     scrolling_said = 0;
@@ -3325,6 +3457,10 @@ fn resize(w: u64, h: u64) void {
         _ = usys.shmUnmap(@intFromPtr(tileOf(back)));
         has_back = false;
     }
+    if (lay_base) |b| _ = usys.shmUnmap(@intFromPtr(b));
+    lay_base = null;
+    lay_rows = 0;
+    pinned = .{};
     over = 0;
     overdraw = .{};
     front = 0;
@@ -3355,6 +3491,7 @@ fn resize(w: u64, h: u64) void {
                 over = @intCast(pp.over);
                 overdraw = .{ .m = over };
                 attachBack();
+                lay_asked = false;
             }
         },
         else => if (p.cap != 0) {
@@ -3663,6 +3800,10 @@ const ScrollStats = struct {
     /// Pixels painted into the tile's sides by the steps (the rows the
     /// viewport left).
     over_px: u64 = 0,
+    /// The steps' pinned layers: their time and pixels (each layer over
+    /// black and white, and what is under it).
+    layer_us: u64 = 0,
+    layer_px: u64 = 0,
 };
 var scroll_stats: ScrollStats = .{};
 /// When the command being served arrived (cycles; 0: none timed): its
@@ -3711,6 +3852,14 @@ fn sayScrollStats() void {
         const os = over_stats;
         over_stats = .{};
         _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll's tile: {d} rows each way; the steps painted {d} px a step into its sides; {d} fills painted {d} px in {d} us", .{ over, st.over_px / st.steps, os.fills, os.px, os.us }) catch "webpage: that scroll's tile");
+        const lst = lay_stats;
+        lay_stats.builds = 0;
+        lay_stats.px = 0;
+        lay_stats.us = 0;
+        lay_stats.worst_us = 0;
+        lay_stats.moves = 0;
+        lay_stats.move_us = 0;
+        if (lst.builds + lst.moves > 0) _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll's pinned layers ({s}, {d} of them): {d} us a step, {d} px; {d} moved in {d} us, {d} built in {d} us (worst {d})", .{ @tagName(pinned.state), pinned.n, st.layer_us / st.steps, st.layer_px / st.steps, lst.moves, lst.move_us, lst.builds, lst.us, lst.worst_us }) catch "webpage: that scroll's pinned layers");
     }
     // What made the first relayout between its steps, and which box
     // makes every step whole: "whole: layout" and a count of relayouts
@@ -3764,8 +3913,18 @@ fn scrollBy(dy: f64) void {
     // first that they are not to be shown).
     if (over > 0) {
         if (!has_back) sendTile(true);
+        // The new frame's pinned layers: what the window holds still
+        // when it next moves ahead of the page.
+        if (hasPins()) {
+            const t_l = usys.cycles();
+            stepLayers(before);
+            scroll_stats.layer_us += usSince(t_l);
+            scroll_stats.layer_px += pinned.painted;
+            layers_fresh = true;
+        }
         var oopts = paintOptsWith(true);
         oopts.visits = null;
+        oopts.skip = pinned.skip();
         scroll_stats.over_px += overdraw.step(l, tileOf(paintTarget()), tileOf(shownBuffer()), vw, vh, before, page.scroll_y, pageGround(), oopts) catch outOfMemory();
         over_fresh = true;
     }
@@ -3825,9 +3984,19 @@ fn fillOverdraw() void {
     const l = page.layout orelse return;
     if (!has_pixels or over == 0) return;
     const t0 = usys.cycles();
+    // The shown frame's layers first (the sides are painted without
+    // the boxes they hold), into its own atlas half: the window uses
+    // none of it until told.
+    var layers_built = false;
+    if (pinned.state == .stale or (hasPins() and pinned.state == .none)) {
+        buildLayers(shownBuffer());
+        layers_built = true;
+    }
     var opts = paintOptsWith(true);
     opts.visits = null;
+    opts.skip = pinned.skip();
     const px_n = overdraw.fill(l, tileOf(shownBuffer()), vw, vh, page.scroll_y, page.extent, pageGround(), opts) catch outOfMemory();
+    if (layers_built) sendLayers(true);
     over_stats.fills += 1;
     over_stats.px += px_n;
     over_stats.us += usSince(t0);
@@ -3858,7 +4027,7 @@ fn sayScrolling() void {
     }
     var flags: u64 = 0;
     if (scripts_up and scripts.wheel_cancelable > 0) flags |= 1;
-    if (scripts_up and scripts.key_listeners > 0) flags |= 2;
+    if (scripts_up and (scripts.key_listeners > 0 or scripts.windowKeyHandler())) flags |= 2;
     h = (h ^ flags) *% 0x100000001b3;
     h = (h ^ n) *% 0x100000001b3;
     if (h == scrolling_said) return;
@@ -3878,6 +4047,12 @@ fn commitAll() void {
     // has, unless it made its own (a scroll step, a whole paint).
     if (over > 0 and has_back and !over_fresh) overdraw.copyValid(tileOf(paintTarget()), tileOf(shownBuffer()), vw, vh);
     over_fresh = false;
+    // A frame not made by a scroll step owes its layers (the loop's
+    // `overdraw` paints them); the window holds pinned content where it
+    // is meanwhile.
+    if (!layers_fresh) pinned = .{ .state = if (!hasPins() or over == 0) .none else if (lay_base == null and lay_asked) .smear else .stale };
+    layers_fresh = false;
+    if (has_pixels) sendLayers(false);
     if (has_pixels) sendTile(false);
     // The frame just painted is the one to show; the next paint goes
     // into the other buffer.
@@ -5035,7 +5210,7 @@ fn loopWork() web.eventloop.Work {
     const now = usys.nowMs();
     const load_tasks = scripts_up and scripts.loadTasksLeft();
     var due = false;
-    if (scripts_up and !load_tasks) if (scripts.nextDue()) |d| {
+    if (scripts_up and !load_tasks) if (scripts.nextTaskDue()) |d| {
         due = d <= scripts.now();
     };
     return .{
@@ -5046,7 +5221,8 @@ fn loopWork() web.eventloop.Work {
         .pictures_near = ld.active and ld.pictures_near,
         .render_owed = (scripts_up and scripts.dirty) or paint_owed,
         .idle_wanted = scripts_up and !load_tasks and scripts.idle_wanted and now >= idle_not_before,
-        .overdraw = has_pixels and page.layout != null and overdraw.owed(page.scroll_y, page.extent, vh),
+        .frames = scripts_up and !load_tasks and scripts.framesWanted(),
+        .overdraw = has_pixels and page.layout != null and (overdraw.owed(page.scroll_y, page.extent, vh) or (over > 0 and (lay_base != null or !lay_asked) and pinned.state == .stale)),
     };
 }
 
@@ -5076,6 +5252,12 @@ fn serve() noreturn {
             },
             .render => {
                 const t0 = usys.nowMs();
+                // HTML's order: the animation frame callbacks, then style,
+                // layout and paint of what they and the tasks changed.
+                if (scripts_up and scripts.framesWanted()) {
+                    _ = scripts.runFrames(scripts.now());
+                    noteTask("animation frames", usys.nowMs() - t0);
+                }
                 afterScript();
                 // Nothing the render could do is left owed: the loop must
                 // not come back to it at once.
@@ -5104,7 +5286,7 @@ fn serve() noreturn {
             },
             .tasks => {
                 const t0 = usys.nowMs();
-                _ = scripts.runDueUntil(scripts.now(), scripts.now() + @as(f64, @floatFromInt(web.eventloop.frame_ms)));
+                _ = scripts.runTasksUntil(scripts.now(), scripts.now() + @as(f64, @floatFromInt(web.eventloop.frame_ms)));
                 noteTask(scripts.last_task_name, usys.nowMs() - t0);
                 maybeReclaim();
                 scheduleWake();

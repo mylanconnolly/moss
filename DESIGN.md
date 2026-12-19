@@ -24739,6 +24739,150 @@ the busy stretch.
 - A drill that checks a size is not a drill that checks pixels: the +1x
   row had maximized the browser for weeks over a refused buffer.
 
+### Pinned content holds still while the window scrolls ahead of the page (as built, 2026-12-18)
+
+The user, on the Pi with the window not maximized, once scrolling was
+fast: "the header that should stay pinned to the top does jump while
+scrolling then get rendered again in the right place". The window moved
+the whole tile, fixed header included, and the page's frame put it back.
+
+*As built.* The page paints its pinned content — every viewport-fixed
+box (`layout.inFixed`: one under a transformed ancestor scrolls with
+the page and is not pinned), and every sticky box whose scrollport is
+the viewport — into layers, and tells the window where they are
+(`Event.layers`, with the frame or at once); the window composes the
+moved tile under them and holds them still.
+- **A layer** (`web.scroll.Layer`, `layersOf`) is a pin's rect on the
+  frame's viewport (a sticky box's may reach into the tile's sides) and
+  the window offsets it holds over: a fixed box always; a sticky box
+  from where it sticks to where its container lets it go
+  (`stickyHold`: the run over which `layout.stickyOffset` rises one for
+  one with the scroll); a box that never sticks to the top moves with
+  the page. At window offset `S`, the frame at `s0`, it stands
+  `-((S - clamp(S, lo, hi)) - (s0 - clamp(s0, lo, hi)))` rows from where
+  the frame has it.
+- **Its pixels** are the pin painted alone (`paint.paintPinned`) over
+  black and over white: the black paint is its premultiplied colour,
+  and 255 less the most any channel rose over white is its alpha, kept
+  in the pixel's top byte. Exact for anything that blends linearly over
+  what is under it — translucent grounds, anti-aliased text.
+- **What is under it** is the page painted without any pinned box
+  (`paint.Options.skip`) over the layer's rect: where the frame's own
+  rows hold a pinned box, the window takes these rows instead when it
+  moves them. The tile's sides are painted without the pinned boxes
+  too.
+- **The frame's own pixels stay the old single paint**: the viewport
+  rows are painted exactly as before, so a frame shown where the page
+  has it is the old paint pixel for pixel (checked in every layer
+  test), and the layers are only read when the window is ahead. Each
+  set of layers is checked as it is painted: composed over what is
+  under them at the frame's own offset, they must give the frame within
+  3 a channel on all but 0.5% of their pixels (`paintLayers`); if not —
+  a box painted over a pin, an effect of an ancestor the pin alone does
+  not carry — the frame's pinned content "cannot be held apart" and the
+  window moves everything, as before, said once a document (`webpage:
+  pinned boxes move with the page …: why`).
+- **A backdrop filter** cannot be redone by the window (it has no filter
+  code, and must not grow one): such a layer holds the frame's own
+  pixels over its rect, opaque, with no under piece — held still with
+  its last backdrop until the page's next frame.
+- **A scrim**: a fixed box over the whole viewport with an opaque
+  ground means nothing that scrolls is visible: the window does not
+  move at all (`still`).
+- **When they are painted**: a scroll step moves them from the shown
+  frame's when the layout and the layers are the same (`moveLayers`:
+  the pixels copied, what is under each moved by how far the content
+  moved beneath it, only the rows that came in painted — checked equal
+  to layers painted afresh), else paints them; any other frame owes
+  them, and the loop paints them with the tile's sides (`overdraw`,
+  before a task starts and before it waits) into the frame shown. While
+  they are owed the window shows the frame where the page has it.
+- **The window** (`guipage.blit`, `web.scroll.Compose`): each row from
+  the tile, or the page's ground past it; where the source row is one
+  of the frame's own rows under a layer, the layer's under piece; then
+  each layer standing on that row, blended. States: `none` (no pinned
+  box: the tile moves alone), `valid` (composed), `stale` and `still`
+  (the frame where it is), `smear` (everything moves, as before).
+
+*Where the layer pixels live.* Not in the frame's buffer: one buffer is
+at most 2,250 pages, and at 1920x902 that leaves 298 rows for the tile's
+sides and anything else — a sticky column of a few hundred rows would
+not fit beside a header. The window allocates one more shared buffer
+for a page that has pinned boxes, when it first asks
+(`attach_layers`: a page without any never costs one — made for every
+page, the atlases of the guishell drill's apps ran its 512 MB machine
+out of frames), the atlas, two halves (one for each pixel buffer, so a
+frame's layers flip with it): `wire.layerRows` rows a half, as many as
+the viewport but both halves within the bound — 600 rows at 1920 wide
+(1920 x 1200 x 4 = 9.2 MB, 2,250 pages), 520 for a 1000x520 view
+(1000 x 1040 x 4 = 4.2 MB, 1,016 pages). Its pieces are cut into strips
+of 64 rows laid left to right in shelves of 64 (`pack`), so the window
+finds a strip by the same arithmetic as the page from the layers' sizes
+alone. A layer set larger than the atlas moves with the page (said).
+The window's allocation, charged to it, handed to the page as its
+pixel buffers are; a refusal means no layers, said.
+
+*What a user sees now*, the page busy and the window a notch ahead:
+- an opaque fixed header: still at the top, the content moving under it;
+- a translucent fixed header: still, the content moving under it seen
+  through it as the page would paint it;
+- a fixed header over a sticky column: both still while the column is
+  stuck; the column moving with the page where it would;
+- a fixed box with a backdrop filter: still, its blur of what was under
+  it when the page last painted, until the page's next frame;
+- a modal's opaque scrim over the whole view: nothing moves (nothing
+  that scrolls shows);
+- a sticky table header: still while stuck, moving with the table
+  before it sticks and after the table leaves;
+- a fixed box under a transformed ancestor: it moves with the page, as
+  the page paints it.
+
+*The two small residuals.* `onwheel`, `onmousewheel`, `onkeydown` and
+`onkeypress` handlers count for the window's rules now — set as
+attributes in the markup or as properties (`setHandlerAttribute`,
+`noteHandler`; a wheel handler on the document's roots is passive), and
+the window's own `onkeydown`/`onkeypress` are read when the page says
+what it listens for. And `requestAnimationFrame` callbacks run at the
+rendering opportunity, first in the loop's `render`, before style,
+layout and paint (`runFrames`, HTML §8.1.7.3 step 13: every callback
+asked for before the frame, in order, with the frame's time; one asked
+for in one is the next frame's), never with the tasks
+(`runTasksUntil`, `nextTaskDue`); a page with frames wanted is woken at
+the next frame's time.
+
+Measured: `zig build perf` (the heavy fixture: a fixed header and a
+sticky side column, 1920x902, host ReleaseSafe), `scroll while busy`:
+a tile of 149 rows each way and an atlas of 600 rows; the frame 2.0 ms,
+its 2 layers painted afresh 9.1 ms (790,560 px: the side column is
+tall, and each layer is painted three times) — what a frame that is not
+a scroll step owes, painted in the loop's `overdraw`, not in the frame —
+its sides 0.8 ms; the window's composed move of 148 px 0.48 ms (under a
+millisecond at 1920x902, the tile, the under pieces and two blended
+layers); the page's step 0.9 ms, its layers moved from the last frame's
+in 2.65 ms (146,000 px painted, the rest copied); what the window
+composed differs from the page's own frame there in 0 px. The browser
+drill (`busyScroll`, both rows, both architectures): busy.html's opaque
+header and glass.html's translucent header over a translucent sticky
+column, a notch ahead of a page in a 3 s loop: the header still at the
+top while the content moved (`7 composed with pinned layers held`), and
+the page's own frame when it caught up differs from what the window
+composed in 0 px of the page's rect (within 4 a channel). The long
+page's twenty steps cost the page 2.9-3.5 ms a step under KVM where
+they cost 1.2-1.7: the step's layers and the sides painted without the
+pinned boxes.
+
+*Lessons.*
+- A layer's alpha need not be tracked through the painter: painting it
+  over black and over white gives colour and alpha exactly for
+  everything that blends linearly.
+- Composing layers at the frame's own offset and comparing with the
+  frame is a cheap proof that a pin can be held apart; whatever the
+  analysis would have missed (a box painted over it, an ancestor's
+  effect) fails it.
+- A painter that culls text by its document x on a canvas whose x is
+  shifted (`dx`) loses text with no other symptom: the first strip
+  painted at a nonzero x showed a sticky column without its words.
+
 ### A second tab's page keeps the window's height (as built, 2026-12-17)
 
 On the board, maximized: one tab's page was `1920x902` at y 95; after

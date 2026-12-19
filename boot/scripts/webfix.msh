@@ -44,6 +44,7 @@ let pages = [
   { path: "/busy.html", file: "busy.html" }
   { path: "/wheel.html", file: "wheel.html" }
   { path: "/hop.html", file: "hop.html" }
+  { path: "/glass.html", file: "glass.html" }
   { path: "/anim.html", file: "anim.html" }
   { path: "/portal.html", file: "portal.html" }
   { path: "/portal.js", file: "portal.js" }

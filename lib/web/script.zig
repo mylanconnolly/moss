@@ -2588,6 +2588,18 @@ pub const Page = struct {
         p.load_stage = .done;
         if (p.docs.items[0].scripts_off) return;
         if (p.docs.items[0].realm) |r| vm.switchRealm(r);
+        // Handler attributes in the markup count as handlers set.
+        {
+            var w = p.doc.walk(dom.document_id);
+            while (w.next()) |id| {
+                const n = p.doc.get(id);
+                if (n.kind != .element) continue;
+                for (n.attrs.items) |at| {
+                    if (at.name.len < 7 or at.name[0] != 'o' or at.name[1] != 'n') continue;
+                    p.noteHandler(at.name, p.doc.isHtml(id, "html") or p.doc.isHtml(id, "body"));
+                }
+            }
+        }
         var list: std.ArrayList(NodeId) = .empty;
         defer list.deinit(p.a);
         p.collectParserScripts(&list) catch return;
@@ -2660,6 +2672,28 @@ pub const Page = struct {
     /// Whether the document's load still has tasks (`runLoadTask`).
     pub fn loadTasksLeft(p: *const Page) bool {
         return p.load_stage != .done;
+    }
+
+    /// A handler (an attribute or a property) for `name` (`onwheel`, …)
+    /// was set, on one of the document's roots or not: counted for the
+    /// window's asynchronous scroll (`wheel_cancelable`, `key_listeners`).
+    pub fn noteHandler(p: *Page, name: []const u8, on_root: bool) void {
+        const eq = std.mem.eql;
+        if ((eq(u8, name, "onwheel") or eq(u8, name, "onmousewheel")) and !on_root) {
+            p.wheel_listeners +|= 1;
+            p.wheel_cancelable +|= 1;
+        } else if (eq(u8, name, "onkeydown") or eq(u8, name, "onkeypress")) p.key_listeners +|= 1;
+    }
+
+    /// The window's own key handlers (`window.onkeydown = f` is a plain
+    /// property of the global): whether one is set now.
+    pub fn windowKeyHandler(p: *Page) bool {
+        const vm = p.vm;
+        for ([_][]const u8{ "onkeydown", "onkeypress" }) |n| {
+            const v = vm.get(vm.global, .{ .atom = vm.atom(n) catch continue }, vm.global.asValue()) catch continue;
+            if (v.isObject()) return true;
+        }
+        return false;
     }
 
     /// The document's parser-inserted script elements, in document
@@ -4116,6 +4150,68 @@ pub const Page = struct {
     /// end; the budget bounds how many follow it (a storm of zero-delay
     /// timers, a queue of inserted scripts) before the loop turns.
     pub fn runDueUntil(p: *Page, now_ms: f64, deadline: ?f64) bool {
+        return p.runDueWith(now_ms, deadline, true);
+    }
+
+    /// The tasks due now within the budget, and no animation frame: those
+    /// run at the rendering opportunity (`runFrames`), the embedder's.
+    pub fn runTasksUntil(p: *Page, now_ms: f64, deadline: ?f64) bool {
+        return p.runDueWith(now_ms, deadline, false);
+    }
+
+    /// HTML §8.1.7.3 "update the rendering" step 13, "run the animation
+    /// frame callbacks": every callback asked for before this frame, in
+    /// order, with the frame's time; one asked for in one is the next
+    /// frame's. The embedder runs them first in its rendering, before
+    /// style, layout and paint. True when any ran.
+    pub fn runFrames(p: *Page, now_ms: f64) bool {
+        p.resetDoc();
+        const task_was = p.task;
+        defer p.task = task_was;
+        const limit_id = p.next_timer;
+        var ran = false;
+        while (true) {
+            var best: ?usize = null;
+            for (p.timers.items, 0..) |t, k| {
+                if (!t.raf or t.id >= limit_id) continue;
+                if (best == null or t.id < p.timers.items[best.?].id) best = k;
+            }
+            const k = best orelse break;
+            var t = p.timers.orderedRemove(k);
+            ran = true;
+            const vm = p.vm;
+            const mark = vm.heap.tempMark();
+            defer vm.heap.tempRelease(mark);
+            if (t.func.isCell()) vm.heap.tempPush(t.func.asCell());
+            t.args[0] = Value.fromF64(now_ms);
+            p.resetDoc();
+            p.task = .animation_frame;
+            p.last_task_name = "an animation frame";
+            _ = vm.callRooted(t.func, vm.global.asValue(), t.args[0..1]) catch |e| p.reportError(e, "an animation frame");
+            p.runJobs();
+        }
+        return ran;
+    }
+
+    /// Animation frame callbacks wait for a rendering opportunity.
+    pub fn framesWanted(p: *const Page) bool {
+        for (p.timers.items) |t| if (t.raf) return true;
+        return false;
+    }
+
+    /// When the next task is due (a timer, a message, an inserted script;
+    /// not an animation frame), or null.
+    pub fn nextTaskDue(p: *Page) ?f64 {
+        if (p.pending_loads.items.len > 0 or p.pending_scripts.items.len > 0 or p.posted.items.len > 0) return p.now();
+        if (p.scroll_owed or p.resize_owed or p.scrolled_elements.items.len > 0) return p.now();
+        var best: ?f64 = p.scrollend_at;
+        for (p.timers.items) |t| if (!t.raf and (best == null or t.when < best.?)) {
+            best = t.when;
+        };
+        return best;
+    }
+
+    fn runDueWith(p: *Page, now_ms: f64, deadline: ?f64, frames: bool) bool {
         p.resetDoc();
         const task_was = p.task;
         defer p.task = task_was;
@@ -4180,7 +4276,7 @@ pub const Page = struct {
             // The earliest due timer, by (when, id).
             var best: ?usize = null;
             for (p.timers.items, 0..) |t, k| {
-                if (t.when > now_ms or t.id >= limit_id) continue;
+                if (t.when > now_ms or t.id >= limit_id or (t.raf and !frames)) continue;
                 if (best == null or t.when < p.timers.items[best.?].when or (t.when == p.timers.items[best.?].when and t.id < p.timers.items[best.?].id)) best = k;
             }
             const k = best orelse break;
@@ -6832,6 +6928,16 @@ fn setHandlerAttribute(vm: *Vm, this: Value, args: []const Value, _: Value) Erro
     const key = try vm.toPropertyKey(Vm.functionData(f).data);
     const v = arg(args, 0);
     _ = try vm.objects.defineOwn(Vm.asObject(this), key, if (v.isObject()) v else Value.null_, .hidden);
+    // A handler may cancel a wheel (not on the document's roots, where
+    // it is passive: DOM §2.7) or take a key: the window must know.
+    if (v.isObject()) {
+        const p = pageOf(vm);
+        var nb: [24]u8 = undefined;
+        const name = js.builtins.utf8Clip(vm, Vm.asString(Vm.functionData(f).data), &nb);
+        const node = p.nodeOfValue(this);
+        const root = if (node) |id| id == dom.document_id or p.doc.isHtml(id, "html") or p.doc.isHtml(id, "body") else true;
+        p.noteHandler(name, root);
+    }
     return Value.undefined_;
 }
 
@@ -13896,6 +14002,42 @@ test "script: a storm of zero-delay timers yields within a frame's budget, and i
     tp.page.runIdle(50);
     try tp.evalOk("if (idle.join() !== 'a:true:false,b,c') throw new Error(idle.join())");
     try std.testing.expect(!tp.page.idle_wanted);
+}
+
+test "script: animation frames run at the rendering opportunity, not with the tasks" {
+    const tp = try TestPage.open(
+        \\<body><script>var log = [];
+        \\requestAnimationFrame(function (t) { log.push('raf1:' + (typeof t)); requestAnimationFrame(function () { log.push('raf-next'); }); });
+        \\setTimeout(function () { log.push('timer'); }, 0);
+        \\requestAnimationFrame(function () { log.push('raf2'); });</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    try std.testing.expect(tp.page.framesWanted());
+    _ = tp.page.runTasksUntil(1e9, null);
+    try tp.evalOk("if (log.join() !== 'timer') throw new Error(log.join())");
+    try std.testing.expect(tp.page.nextTaskDue() == null);
+    _ = tp.page.runFrames(16);
+    // The frame's callbacks in order; one asked for in a callback waits
+    // for the next frame.
+    try tp.evalOk("if (log.join() !== 'timer,raf1:number,raf2') throw new Error(log.join())");
+    try std.testing.expect(tp.page.framesWanted());
+    _ = tp.page.runFrames(32);
+    try tp.evalOk("if (log.join() !== 'timer,raf1:number,raf2,raf-next') throw new Error(log.join())");
+}
+
+test "script: wheel and key handlers, attributes and properties, are counted for the window" {
+    const tp = try TestPage.open(
+        \\<body onwheel="1"><div id="a" onwheel="return false"></div><div id="b"></div>
+        \\<script>document.getElementById('b').onkeydown = function () {}; document.body.onkeydown = null; window.onkeypress = function () {};</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    // The div's onwheel may cancel (the body's is passive); a key handler
+    // on the div, and the window's own.
+    try std.testing.expectEqual(@as(u32, 1), tp.page.wheel_cancelable);
+    try std.testing.expect(tp.page.key_listeners >= 1);
+    try std.testing.expect(tp.page.windowKeyHandler());
 }
 
 test "script: module scripts run deferred through the loader, location and history move the page" {

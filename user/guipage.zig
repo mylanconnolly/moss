@@ -147,6 +147,11 @@ pub const AsyncStats = struct {
     timed_out: u64 = 0,
     /// Wheels over a scroll container, left to the page.
     to_page: u64 = 0,
+    /// Moved frames composed with the pinned layers held still, and
+    /// those shown where the page has them (layers owed, or pinned
+    /// content over the whole view).
+    composed: u64 = 0,
+    held: u64 = 0,
 };
 
 /// A page that has left the user's input waiting this long is shown as
@@ -781,8 +786,18 @@ pub fn blit(s: *Slot, ctx: *anyopaque, row: *const fn (ctx: *anyopaque, index: u
         if (ground_rows > 0) sayGround(s, p, d, ground_rows);
         if (good == 0) d = 0;
     }
+    // Pinned content: composed and held still when the page painted its
+    // layers for this frame; the frame where it is while they are owed or
+    // when pinned content covers the view; moved with everything when
+    // the page could not hold it apart.
+    if (d != 0 and (p.layer_state == .stale or p.layer_state == .still)) {
+        s.as.held += 1;
+        d = 0;
+    }
     if (d == 0) {
         for (0..s.h) |index| row(ctx, index, px[index * s.w .. index * s.w + s.w]);
+    } else if (p.layer_state == .valid and s.w <= max_compose_w and composeLayers(s, p, d, ctx, row)) {
+        s.as.composed += 1;
     } else {
         const tile = p.tilePixels();
         const over: i64 = p.over;
@@ -961,6 +976,41 @@ pub fn animating() bool {
     return false;
 }
 
+/// The widest view the window composes with pinned layers (the widest
+/// display); the row and the strips' places are on the stack.
+const max_compose_w = 1920;
+
+/// The moved frame composed (`web.scroll.Compose`): the tile, what is
+/// under the pinned boxes where the frame's rows hold them, the layers
+/// over them where they stand. False when the layers do not fit the
+/// atlas as the page packed them (then everything moves). Holding the lock.
+fn composeLayers(s: *Slot, p: *const webhost.Page, d: i64, ctx: *anyopaque, row: *const fn (ctx: *anyopaque, index: usize, src: []const u32) void) bool {
+    var origins: [mosslib.web.scroll.max_strips][2]u32 = undefined;
+    const ls = p.layers[0..p.n_layers];
+    const n = mosslib.web.scroll.pack(ls, s.w, p.lay_rows, &origins) orelse return false;
+    var buf: [max_compose_w]u32 = undefined;
+    const comp: mosslib.web.scroll.Compose = .{
+        .tile = p.tilePixels().ptr,
+        .w = s.w,
+        .h = s.h,
+        .m = p.over,
+        .above = p.tile.above,
+        .below = p.tile.below,
+        .ground = p.tile.ground,
+        .s0 = @floatFromInt(p.tile.y),
+        .S = @floatFromInt(@as(i64, @intCast(p.tile.y)) + d),
+        .layers = ls,
+        .atlas = @ptrFromInt(p.atlasVa()),
+        .aw = s.w,
+        .origins = origins[0..n],
+    };
+    for (0..s.h) |index| {
+        comp.row(index, &buf);
+        row(ctx, index, buf[0..s.w]);
+    }
+    return true;
+}
+
 /// A row of the page's ground, `w` wide.
 var ground_buf: [4096]u32 = undefined;
 var ground_colour: ?u32 = null;
@@ -1080,7 +1130,8 @@ fn sayAsync(s: *Slot) void {
     p.catch_sum = 0;
     p.catch_worst = 0;
     host.lock.release();
-    webhost.logf(log_h, "page {s}: the window scrolled {d} px in {d} steps without the page: the tile moved in {d} us a step (worst {d}); the page caught up {d} ms later (worst {d}, {d} steps); {d} px shown as ground; {d} asked of a wheel listener ({d} not answered); {d} over a scroller, left to the page", .{ s.idText(), a.px, a.steps, if (a.moves > 0) a.move_us / a.moves else 0, a.worst_move_us, if (c[0] > 0) c[1] / c[0] else 0, c[2], c[0], a.ground_px, a.asked, a.timed_out, a.to_page });
+    webhost.logf(log_h, "page {s}: the window scrolled {d} px in {d} steps without the page: the tile moved in {d} us a step (worst {d}); the page caught up {d} ms later (worst {d}, {d} steps)", .{ s.idText(), a.px, a.steps, if (a.moves > 0) a.move_us / a.moves else 0, a.worst_move_us, if (c[0] > 0) c[1] / c[0] else 0, c[2], c[0] });
+    webhost.logf(log_h, "page {s}: that scroll's window frames: {d} composed with pinned layers held, {d} held where the page had them; {d} px shown as ground; {d} asked of a wheel listener ({d} not answered); {d} over a scroller, left to the page", .{ s.idText(), a.composed, a.held, a.ground_px, a.asked, a.timed_out, a.to_page });
 }
 
 /// A page's own state for the app: the state the broker last reported.

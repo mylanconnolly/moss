@@ -2683,10 +2683,10 @@ not fix, each verified by reading:
      raise a flag the page's interpreter reads without a new capability
      (a word of the pixel buffer the window owns, read by the hook every
      few million steps). Until then the window says "close the tab".
-  2. *rAF is a timer*: `requestAnimationFrame` callbacks run with the
-     tasks, not at the frame; HTML's order (rAF, then style and layout,
-     at the rendering opportunity) is approximated by rendering after
-     each slice.
+  2. ~~*rAF is a timer*~~ (2026-12-18: the callbacks run first in the
+     loop's rendering, before style, layout and paint, a frame's worth
+     each; the host's `tick` still runs them with the timers when it
+     wakes a page).
   3. *Parser-blocking scripts run on the whole parsed document*: one in
      the body blocks the paint of what is above it; a sheet in the body
      blocks the first paint (HTML blocks only those in the head). A
@@ -2697,21 +2697,25 @@ not fix, each verified by reading:
      each set is not ordered.
 - **Asynchronous scrolling, what is left (2026-12-18; DESIGN, "Scrolling
   that does not wait for the page").** Ranked:
-  1. *Fixed boxes move with the tile while the page is behind*: a fixed
-     header slides off and, scrolling back up, shows as a strip below
-     the top until the page's frame. Holding it still needs what is
-     under it: the page's pinned boxes as a second, small layer (their
-     rects and pixels with each frame) over a tile painted without them.
-     Sticky boxes likewise.
+  1. ~~*Fixed boxes move with the tile while the page is behind*~~
+     (2026-12-18: pinned layers, held still and composed by the window;
+     DESIGN, "Pinned content holds still while the window scrolls ahead
+     of the page"). What is left of it: a step's layers cost the page
+     2.6 ms on the heavy fixture (host), a frame's afresh 9 ms; a layer
+     set past the atlas (a translucent overlay over the whole view, a
+     sticky column taller than the atlas allows beside a header), a pin
+     painted under something, or one under an ancestor's effect moves
+     with the page, as before; a sticky box inside a scroll container is
+     content; a pin's part beyond the tile's sides is not held.
   2. *What the board will say*: `page t2: the window scrolled … the page
      caught up C ms later` and `webpage: that scroll's tile: … fills
      painted P px in U us` — the cost of keeping the sides on the Pi
      (each fill is up to two 273-row bands at 1920 wide, painted before a
      task starts) is to be read there; a page whose every task changes
      the document repaints its sides before each.
-  3. *Not counted for the non-passive rule*: `onwheel` handler
-     attributes and properties (a handler can cancel a wheel), and
-     `onkeydown`/`onkeypress` for the keys' fast path; listeners are
+  3. ~~*Not counted for the non-passive rule*: `onwheel` handler
+     attributes and properties~~ (2026-12-18: counted, attributes and
+     properties, and the window's own key handlers); listeners are still
      counted as added, never as removed.
   4. *Scroll containers are the page's*: a wheel over one (Reddit's
      carousel, a code block) waits for the page; sixteen are listed.

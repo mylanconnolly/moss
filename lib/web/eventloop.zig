@@ -65,6 +65,9 @@ pub const Work = struct {
     /// (`web.scroll.Overdraw`): the window could not scroll into them
     /// without the page.
     overdraw: bool = false,
+    /// Animation frame callbacks wait for the next rendering opportunity
+    /// (they run in it, before style and layout: `render`).
+    frames: bool = false,
 
     /// Some task or slice of the load waits: the loop must not block.
     pub fn busy(w: Work) bool {
@@ -109,7 +112,8 @@ pub const Loop = struct {
         // Input first: the queue is looked at before any work.
         if (!l.polled) return if (busy or w.render_owed) .poll else .wait;
         // A frame, when due — or now, when nothing else would run first.
-        if (w.render_owed and (l.frameDue(now) or !w.busy())) return .render;
+        if ((w.render_owed or w.frames) and l.frameDue(now)) return .render;
+        if (w.render_owed and !w.busy()) return .render;
         if (w.overdraw and !w.render_owed) return .overdraw;
         if (w.fonts) return .fonts;
         if (w.pictures_in_view) return .pictures;
@@ -261,6 +265,9 @@ test "eventloop: a frame waits for its due time while tasks run, not when they a
     try std.testing.expectEqual(Action.tasks, l.next(.{ .tasks_due = true, .idle_wanted = true }, 101));
     try std.testing.expectEqual(Action.idle, l.next(.{ .idle_wanted = true }, 101));
     try std.testing.expectEqual(Action.wait, l.next(.{}, 101));
+    // Animation frames wait for a frame's time, and render.
+    try std.testing.expectEqual(Action.render, l.next(.{ .frames = true }, 180));
+    try std.testing.expectEqual(Action.wait, l.next(.{ .frames = true }, 101));
     // The tile is painted before a task starts, after the frame.
     try std.testing.expectEqual(Action.overdraw, l.next(.{ .overdraw = true, .load_tasks = true }, 101));
     try std.testing.expectEqual(Action.render, l.next(.{ .overdraw = true, .render_owed = true, .load_tasks = true }, 300));

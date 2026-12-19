@@ -1218,37 +1218,69 @@ fn scrollBenchN(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, v
 /// against the page's frame at the same place.
 fn scrollBusyBench(l: *web.layout.Layout, vw: usize, vh: usize) !void {
     const Clock = std.Io.Clock;
-    const m: usize = @intCast(@min(vh / 2, (1 << 20) / (2 * vw)));
+    const us = struct {
+        fn since(t: std.Io.Timestamp) i64 {
+            return @intCast(@divTrunc(t.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_us));
+        }
+    };
+    // The window's sizes (`shared.web.tileRows`, `layerRows`): one shared
+    // buffer is a 1920x1200 scanout's pages at most.
+    const bound_rows = 1920 * 1200 / vw;
+    const m: usize = @min(@min(vh / 2, (1 << 20) / (2 * vw)), if (bound_rows > vh) (bound_rows - vh) / 2 else 0);
+    const arows: usize = @min(vh, bound_rows / 2);
     const th = vh + 2 * m;
     const bufs = [2][]u32{ try gpa.alloc(u32, vw * th), try gpa.alloc(u32, vw * th) };
+    const atlas = [2][]u32{ try gpa.alloc(u32, vw * arows), try gpa.alloc(u32, vw * arows) };
     const pins = try web.scroll.Pins.collect(gpa, l);
     const extent = l.get(l.root).h;
+    const ground: u32 = (web.paint.rootBackground(l) orelse 0xffffff) & 0xffffff;
     var o: web.scroll.Overdraw = .{ .m = m };
-    _ = try web.scroll.paintWhole(l, .{ .dst = bufs[0].ptr + m * vw, .src = bufs[0].ptr + m * vw, .w = vw, .h = vh }, 0, .{});
+    const t_frame = Clock.awake.now(io);
+    _ = try web.scroll.paintWhole(l, .{ .dst = bufs[0].ptr + m * vw, .src = bufs[0].ptr + m * vw, .w = vw, .h = vh, .ground = ground }, 0, .{});
+    const frame_us = us.since(t_frame);
+    // The frame's pinned layers, then the sides without them.
+    var built: web.scroll.Built = .{};
+    const t_lay = Clock.awake.now(io);
+    web.scroll.layersOf(l, &pins, vw, vh, m, 0, &built);
+    try web.scroll.paintLayers(l, &built, bufs[0].ptr + m * vw, vw, vh, 0, atlas[0].ptr, vw, arows, ground, .{});
+    const lay_us = us.since(t_lay);
     const t_fill0 = Clock.awake.now(io);
-    _ = try o.fill(l, bufs[0].ptr, vw, vh, 0, extent, 0xffffff, .{});
-    const fill0_us = @divTrunc(t_fill0.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us);
-    // The window: the viewport shown d rows on from the page's frame, a
-    // row at a time from the tile (as `guipage.blit` copies it).
+    _ = try o.fill(l, bufs[0].ptr, vw, vh, 0, extent, ground, .{ .skip = built.skip() });
+    const fill0_us = us.since(t_fill0);
+    // The window: the viewport shown d rows on, composed with the layers
+    // held (as `guipage.blit` does).
     const shown = try gpa.alloc(u32, vw * vh);
     const d: usize = @min(200, o.below -| 1);
+    const layers: []const web.scroll.Layer = if (built.state == .valid) built.slice() else &.{};
+    const comp: web.scroll.Compose = .{ .tile = bufs[0].ptr, .w = vw, .h = vh, .m = m, .above = o.above, .below = o.below, .ground = ground, .s0 = 0, .S = @floatFromInt(d), .layers = layers, .atlas = atlas[0].ptr, .aw = vw, .origins = built.origins[0..built.n_origins] };
     const t_move = Clock.awake.now(io);
-    for (0..vh) |row| @memcpy(shown[row * vw .. row * vw + vw], bufs[0][(m + row + d) * vw ..][0..vw]);
-    const move_us = @divTrunc(t_move.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us);
-    // The page, when its task is done: the step it was asked for.
+    for (0..vh) |row| comp.row(row, shown[row * vw ..][0..vw]);
+    const move_us = us.since(t_move);
+    // The page, when its task is done: the step it was asked for, its
+    // layers and sides with it.
     const t_step = Clock.awake.now(io);
-    const fd: web.scroll.Frame = .{ .dst = bufs[1].ptr + m * vw, .src = bufs[0].ptr + m * vw, .w = vw, .h = vh };
+    const fd: web.scroll.Frame = .{ .dst = bufs[1].ptr + m * vw, .src = bufs[0].ptr + m * vw, .w = vw, .h = vh, .ground = ground };
     const r = try web.scroll.scrollTo(l, &pins, fd, 0, @floatFromInt(d), .{});
-    const side_px = try o.step(l, bufs[1].ptr, bufs[0].ptr, vw, vh, 0, @floatFromInt(d), 0xffffff, .{});
-    const step_us = @divTrunc(t_step.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us);
-    const t_fill = Clock.awake.now(io);
-    const fill_px = try o.fill(l, bufs[1].ptr, vw, vh, @floatFromInt(d), extent, 0xffffff, .{});
-    const fill_us = @divTrunc(t_fill.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us);
+    const step_us = us.since(t_step);
+    const t_lstep = Clock.awake.now(io);
+    var built2: web.scroll.Built = .{};
+    web.scroll.layersOf(l, &pins, vw, vh, m, @floatFromInt(d), &built2);
+    // Moved from the frame's (as the page's step does), else afresh.
+    if ((try web.scroll.moveLayers(l, &built, atlas[0].ptr, &built2, 0, @floatFromInt(d), atlas[1].ptr, vw, arows, ground, .{})) == null)
+        try web.scroll.paintLayers(l, &built2, bufs[1].ptr + m * vw, vw, vh, @floatFromInt(d), atlas[1].ptr, vw, arows, ground, .{});
+    const lstep_us = us.since(t_lstep);
+    const side_px = try o.step(l, bufs[1].ptr, bufs[0].ptr, vw, vh, 0, @floatFromInt(d), ground, .{ .skip = built2.skip() });
     var differ: usize = 0;
-    for (shown, bufs[1][m * vw .. (m + vh) * vw]) |a, b| if (a != b) {
-        differ += 1;
-    };
-    std.debug.print("webshot: perf: scroll while busy: a tile of {d} rows each way (first filled in {d} us); the window moved it {d} px in {d} us, 0 px shown as ground; the page caught up in {d} us ({d} px into the viewport, {d} into the tile's side), then filled {d} px in {d} us; {d} px of the window's view differ from the page's frame (fixed boxes move with the tile until the page catches up)\n", .{ m, fill0_us, d, move_us, step_us, r.pixels, side_px, fill_px, fill_us, differ });
+    for (shown, bufs[1][m * vw .. (m + vh) * vw]) |a, b| {
+        inline for (.{ 16, 8, 0 }) |sh| {
+            const x = @as(i32, @intCast((a >> sh) & 0xff)) - @as(i32, @intCast((b >> sh) & 0xff));
+            if (@abs(x) > 3) {
+                differ += 1;
+                break;
+            }
+        }
+    }
+    std.debug.print("webshot: perf: scroll while busy: a tile of {d} rows each way, an atlas of {d} rows; the frame painted in {d} us, its {d} pinned layers ({s}{s}{s}) in {d} us ({d} px), its sides in {d} us; the window composed a move of {d} px in {d} us; the page's step {d} us ({d} px), its layers moved in {d} us ({d} px painted), its sides {d} px; {d} px of what the window composed differ from the page's own frame there\n", .{ m, arows, frame_us, built.n, @tagName(built.state), if (built.why.len > 0) ": " else "", built.why, lay_us, built.painted, fill0_us, d, move_us, step_us, r.pixels, lstep_us, built2.painted, side_px, differ });
 }
 
 // ------------------------------------------------------------ scripts

@@ -109,6 +109,11 @@ pub const PageReq = union(enum(u64)) {
     /// with work of its own (a load's deferred scripts, timers due,
     /// pictures) looks for input between its tasks without waiting.
     poll: void,
+    /// The atlas the page paints its pinned layers into (fixed boxes,
+    /// stuck sticky ones: `Event.layers`), `pixels` with `h` the rows of
+    /// each of its two halves (one a pixel buffer, by the buffer's
+    /// index), or `none`.
+    attach_layers: void,
 };
 
 pub const HostResp = union(enum(u64)) {
@@ -246,7 +251,56 @@ pub const Event = enum(u64) {
     /// 1 that a key listener may take a key (the window leaves the keys
     /// to the page).
     scrolling = 16,
+    /// The frame's pinned layers (`b` bits 0-7 a `PinnedState`, bit 63
+    /// set: of the frame shown, at once; else of the next commit's):
+    /// data[0..a] holds `a / layer_bytes` records (`packLayer`), painted
+    /// into the atlas half of the frame's buffer. The window composes the
+    /// tile under them when it moves it, and holds them still.
+    layers = 17,
 };
+
+/// A pinned layer on the wire (`Event.layers`): where it is on the
+/// frame's viewport, the window offsets it holds still over, and whether
+/// it is held as it was painted (a backdrop filter).
+pub const WireLayer = struct { x: i32, y: i32, w: u32, h: u32, lo: f64, hi: f64, still: bool };
+pub const layer_bytes = 40;
+
+pub fn packLayer(l: WireLayer, out: *[layer_bytes]u8) void {
+    std.mem.writeInt(i32, out[0..4], l.x, .little);
+    std.mem.writeInt(i32, out[4..8], l.y, .little);
+    std.mem.writeInt(u32, out[8..12], l.w, .little);
+    std.mem.writeInt(u32, out[12..16], l.h, .little);
+    std.mem.writeInt(u64, out[16..24], @bitCast(l.lo), .little);
+    std.mem.writeInt(u64, out[24..32], @bitCast(l.hi), .little);
+    std.mem.writeInt(u64, out[32..40], @intFromBool(l.still), .little);
+}
+
+pub fn unpackLayer(in: *const [layer_bytes]u8) WireLayer {
+    return .{ .x = std.mem.readInt(i32, in[0..4], .little), .y = std.mem.readInt(i32, in[4..8], .little), .w = std.mem.readInt(u32, in[8..12], .little), .h = std.mem.readInt(u32, in[12..16], .little), .lo = @bitCast(std.mem.readInt(u64, in[16..24], .little)), .hi = @bitCast(std.mem.readInt(u64, in[24..32], .little)), .still = std.mem.readInt(u64, in[32..40], .little) != 0 };
+}
+
+/// The rows of each half of a page's layer atlas: as many as the
+/// viewport, and both halves in one shared buffer
+/// (`display.shm_buffer_pages`): 600 rows at 1920 wide, 520 for a
+/// 1000x520 viewport.
+pub fn layerRows(w: u32, h: u32) u32 {
+    if (w == 0 or h == 0) return 0;
+    const fit = @import("display.zig").shm_buffer_pages * 4096 / (4 * @as(u64, w) * 2);
+    return @intCast(@min(@as(u64, h), fit));
+}
+
+test "a layer packs and unpacks; an atlas fits one shared buffer" {
+    const l: WireLayer = .{ .x = 3, .y = -40, .w = 1920, .h = 64, .lo = 150, .hi = 654.5, .still = true };
+    var b: [layer_bytes]u8 = undefined;
+    packLayer(l, &b);
+    try std.testing.expectEqual(l, unpackLayer(&b));
+    try std.testing.expectEqual(@as(u32, 600), layerRows(1920, 902));
+    try std.testing.expectEqual(@as(u32, 520), layerRows(1000, 520));
+    for ([_][2]u32{ .{ 1920, 1200 }, .{ 1920, 902 }, .{ 1000, 520 }, .{ 640, 2000 } }) |wh| {
+        const pages = (@as(u64, wh[0]) * layerRows(wh[0], wh[1]) * 2 * 4 + 4095) / 4096;
+        try std.testing.expect(pages <= @import("display.zig").shm_buffer_pages);
+    }
+}
 
 /// Rows above and below a `w` x `h` viewport a page's tile may have:
 /// half a view each way, at most `budget_px` pixels for both sides, and

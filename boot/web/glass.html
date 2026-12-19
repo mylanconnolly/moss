@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>moss fixture: glass</title>
+<style>
+  body { margin: 0; background: #ffffff; font: 16px sans-serif; }
+  header { position: fixed; top: 0; left: 0; right: 0; height: 40px; background: rgba(18, 52, 86, 0.55); color: #fff; z-index: 2; }
+  .page { display: flex; padding-top: 40px; }
+  .side { width: 120px; flex: none; }
+  .side div { position: sticky; top: 40px; height: 200px; background: rgba(255, 255, 255, 0.6); }
+  .main { flex: 1; }
+  .band { height: 200px; }
+  .b0 { background: #1f77b4; } .b1 { background: #ff7f0e; } .b2 { background: #2ca02c; }
+  .b3 { background: #d62728; } .b4 { background: #9467bd; }
+</style></head>
+<body>
+<header>a translucent fixed header</header>
+<div class="page"><div class="side"><div>a sticky column</div></div><div class="main" id="bands"></div></div>
+<script>
+  // A translucent fixed header over a translucent sticky column, both
+  // over coloured bands: the window must compose what moves under them.
+  var bands = document.getElementById('bands');
+  for (var i = 0; i < 30; i++) {
+    var d = document.createElement('div');
+    d.className = 'band b' + (i % 5);
+    bands.appendChild(d);
+  }
+  addEventListener('load', function () {
+    setTimeout(function () {
+      document.title = 'moss fixture: busy looping';
+      var t = performance.now();
+      while (performance.now() - t < 3000) {}
+      document.title = 'moss fixture: busy done';
+    }, 400);
+  });
+</script>
+</body></html>

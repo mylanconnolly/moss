@@ -162,6 +162,13 @@ pub const Options = struct {
     /// what scrolls (an asynchronous scroll's overdraw, painted with a
     /// clip outside the viewport). 0: the canvas is the viewport.
     view_top: f64 = 0,
+    /// Subtrees not painted (an asynchronous scroll's pinned layers: the
+    /// scrolling content is painted without them, they are painted
+    /// alone, `paintPinned`).
+    skip: []const BoxId = &.{},
+    /// Where the canvas's x = 0 is in the layout's x (a piece of a layer
+    /// painted into a strip of an atlas).
+    dx: f64 = 0,
 };
 
 /// Filtered surfaces kept from one paint to the next (a filter's output,
@@ -241,8 +248,16 @@ pub fn paint(l: *const Layout, canvas: *const Canvas, scroll_y: f64) Error!void 
     return paintWith(l, canvas, scroll_y, .{});
 }
 
+/// One pinned subtree (a fixed or sticky box) alone, as the whole paint
+/// paints it, over whatever the canvas holds: no canvas ground, nothing
+/// else of the page.
+pub fn paintPinned(l: *const Layout, canvas: *const Canvas, scroll_y: f64, opts: Options, id: BoxId) Error!void {
+    var p: Painter = .{ .l = l, .canvas = canvas.*, .scroll = scroll_y, .opts = opts, .dx = opts.dx };
+    try p.paintPositioned(id);
+}
+
 pub fn paintWith(l: *const Layout, canvas: *const Canvas, scroll_y: f64, opts: Options) Error!void {
-    var p: Painter = .{ .l = l, .canvas = canvas.*, .scroll = scroll_y, .opts = opts };
+    var p: Painter = .{ .l = l, .canvas = canvas.*, .scroll = scroll_y, .opts = opts, .dx = opts.dx };
     // The canvas background: the root element's, else the body's, as
     // CSS propagates it; else left as the caller filled it.
     // The canvas's background — inside the clip only: a band repaint that
@@ -491,6 +506,7 @@ const Painter = struct {
     }
 
     fn paintBox(p: *Painter, id: BoxId) Error!void {
+        for (p.opts.skip) |k| if (k == id) return;
         if (p.culled(id)) return;
         const b = p.l.get(id);
         if (b.style.visibility != .visible or b.style.opacity == 0) return;
@@ -2201,9 +2217,10 @@ const Painter = struct {
         // An odd bidi level reads right to left (layout cut the text at
         // level changes, so a fragment is one direction).
         font.rtl = f.level & 1 == 1;
-        // Outside the clip: nothing to draw, and no glyph to rasterize.
+        // Outside the clip: nothing to draw, and no glyph to rasterize
+        // (canvas x is the layout's less `dx`).
         if (!p.glyphRows(f)) return;
-        if (f.x >= @as(f64, @floatFromInt(p.canvas.clip_x1)) or f.x + f.w <= @as(f64, @floatFromInt(p.canvas.clip_x0))) return;
+        if (f.x - p.dx >= @as(f64, @floatFromInt(p.canvas.clip_x1)) or f.x - p.dx + f.w <= @as(f64, @floatFromInt(p.canvas.clip_x0))) return;
         // Text takes its box's visibility (a hidden header link inside a
         // visible heading).
         if (st.visibility != .visible) return;

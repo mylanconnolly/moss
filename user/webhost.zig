@@ -274,6 +274,12 @@ pub fn overRows(w: u32, h: u32) u32 {
 /// A scroll the window sent and the page has not acknowledged (its
 /// `tile` names the last serial it took): what the window shows past the
 /// page's own offset.
+pub const LayersNext = struct {
+    state: mosslib.web.scroll.PinnedState,
+    n: usize,
+    layers: [mosslib.web.scroll.max_layers]mosslib.web.scroll.Layer,
+};
+
 pub const PendingScroll = struct { serial: u32, dy: i64, shown: bool, at: u64 };
 const text_slots = 4; // 0: the queued load's URL, 1: the queued find's text, 2: a dump's selector, 3: a paste's text
 
@@ -351,6 +357,16 @@ pub const Page = struct {
     /// The focused element's kind, as the page last said (empty: none).
     focus_kind: [16]u8 = undefined,
     focus_kind_len: usize = 0,
+    /// The pinned layers' atlas (`wire.layerRows` rows a half, one half
+    /// a pixel buffer, by its index; 0: none), and the frame's layers:
+    /// those of the frame shown, and those the next commit shows.
+    lay_shm: u64 = 0,
+    lay_va: u64 = 0,
+    lay_rows: u32 = 0,
+    layers: [mosslib.web.scroll.max_layers]mosslib.web.scroll.Layer = undefined,
+    n_layers: usize = 0,
+    layer_state: mosslib.web.scroll.PinnedState = .none,
+    layers_next: ?LayersNext = null,
     /// Why its pixel buffers could not be had (empty: they were).
     buf_why: [96]u8 = undefined,
     buf_why_len: usize = 0,
@@ -425,6 +441,13 @@ pub const Page = struct {
         if (va == 0) return &.{};
         return @as([*]const u32, @ptrFromInt(va))[@as(usize, p.w) * p.over .. @as(usize, p.w) * (p.over + p.h)];
     }
+    /// The atlas half of the frame shown.
+    pub fn atlasVa(p: *const Page) u64 {
+        if (p.lay_va == 0) return 0;
+        const half: u64 = if (p.front == 1 and p.back_va != 0) 1 else 0;
+        return p.lay_va + half * @as(u64, p.w) * p.lay_rows * 4;
+    }
+
     /// The whole tile of the frame shown: `over` rows, the viewport,
     /// `over` rows.
     pub fn tilePixels(p: *const Page) []const u32 {
@@ -1158,6 +1181,9 @@ pub const Host = struct {
         p.back_shm = b[0];
         p.back_va = b[1];
         p.front = 0;
+        p.layer_state = .none;
+        p.n_layers = 0;
+        p.layers_next = null;
         if (h.relay) {
             const sh = mapPages(pages);
             if (sh == 0) {
@@ -1182,8 +1208,20 @@ pub const Host = struct {
         return .{ sh.data[0], m.data[0] };
     }
 
+    fn dropLayers(p: *Page) void {
+        if (p.lay_va != 0) _ = usys.shmUnmap(p.lay_va);
+        if (p.lay_shm != 0) _ = usys.capDrop(p.lay_shm);
+        p.lay_va = 0;
+        p.lay_shm = 0;
+        p.lay_rows = 0;
+        p.n_layers = 0;
+        p.layer_state = .none;
+        p.layers_next = null;
+    }
+
     fn dropPixels(h: *Host, p: *Page) void {
         _ = h;
+        dropLayers(p);
         if (p.px_va != 0) _ = usys.shmUnmap(p.px_va);
         if (p.px_shm != 0) _ = usys.capDrop(p.px_shm);
         if (p.back_va != 0) _ = usys.shmUnmap(p.back_va);
@@ -1221,6 +1259,7 @@ pub const Host = struct {
         if (p.back_va != 0) _ = usys.shmUnmap(p.back_va);
         if (p.back_shm != 0) _ = usys.capDrop(p.back_shm);
         if (p.shadow_va != 0) _ = usys.shmUnmap(p.shadow_va);
+        dropLayers(p);
         p.px_va = 0;
         p.px_shm = 0;
         p.back_va = 0;
@@ -1293,6 +1332,7 @@ pub const Host = struct {
         if (p.back_va != 0) _ = usys.shmUnmap(p.back_va);
         if (p.back_shm != 0) _ = usys.capDrop(p.back_shm);
         if (p.shadow_va != 0) _ = usys.shmUnmap(p.shadow_va);
+        dropLayers(p);
         if (p.twin_va != 0) _ = usys.shmUnmap(p.twin_va);
         if (p.out_va != 0) _ = usys.shmUnmap(p.out_va);
         if (p.ctl != 0) _ = usys.capDrop(p.ctl);
@@ -1589,6 +1629,22 @@ pub const Host = struct {
             .attach_data => h.reply(.{ .data_buf = .{ .pages = wire.data_pages } }, p.data_shm),
             .attach_pixels => if (p.px_shm != 0) h.reply(.{ .pixels = .{ .w = p.w, .h = p.h, .over = p.over } }, p.px_shm) else h.reply(.none, 0),
             .attach_back => if (p.back_shm != 0) h.reply(.{ .pixels = .{ .w = p.w, .h = p.h, .over = p.over } }, p.back_shm) else h.reply(.none, 0),
+            .attach_layers => {
+                // The pinned layers' atlas, made when a page with a tile
+                // first has pinned boxes (most pages never ask): its own
+                // buffer, two halves, one a frame. Without it the window
+                // moves pinned boxes with the page, as before, and says so.
+                if (p.lay_shm == 0 and p.over > 0 and p.px_va != 0) {
+                    const rows = wire.layerRows(p.w, p.h);
+                    const lp = (@as(u64, p.w) * rows * 2 * 4 + 4095) / 4096;
+                    if (mapPages2(lp)) |lb| {
+                        p.lay_shm = lb[0];
+                        p.lay_va = lb[1];
+                        p.lay_rows = rows;
+                    } else warnf(h.log, "webhost: page {d}: no atlas of {d}x{d} for its pinned layers; they move with the page", .{ p.badge, p.w, rows * 2 });
+                }
+                if (p.lay_shm != 0) h.reply(.{ .pixels = .{ .w = p.w, .h = p.lay_rows } }, p.lay_shm) else h.reply(.none, 0);
+            },
             .attach_fonts => if (h.fonts_shm != 0) h.reply(.{ .fonts = .{ .len = h.fonts_len } }, h.fonts_shm) else h.reply(.none, 0),
             .attach_face => |q| if (h.faceFor(q.face)) |f| h.reply(.{ .fonts = .{ .len = f.len } }, f.shm) else h.reply(.none, 0),
             .attach_family => |q| if (h.familyFor(q.face)) |f| h.reply(.{ .fonts = .{ .len = f.len } }, f.shm) else h.reply(.none, 0),
@@ -1870,6 +1926,10 @@ pub const Host = struct {
                     applyTile(p, t);
                     p.tile_next = null;
                 }
+                if (p.layers_next) |nx| {
+                    applyLayers(p, nx);
+                    p.layers_next = null;
+                }
                 p.commit_work_us = shared.unpackLo(a);
                 p.commit_at = usys.cycles();
                 // A page names the buffer its frame is in; a remote page's
@@ -1906,6 +1966,16 @@ pub const Host = struct {
                 const t = wire.unpackTile(a, b);
                 if (t.now) applyTile(p, t) else p.tile_next = t;
             },
+            .layers => {
+                var nx: LayersNext = .{ .state = std.enums.fromInt(mosslib.web.scroll.PinnedState, @as(u8, @truncate(b))) orelse .smear, .n = 0, .layers = undefined };
+                const n = @min(@min(a, d.len) / wire.layer_bytes, nx.layers.len);
+                for (0..n) |i| {
+                    const wl = wire.unpackLayer(d[i * wire.layer_bytes ..][0..wire.layer_bytes]);
+                    nx.layers[i] = .{ .x = wl.x, .y = wl.y, .w = wl.w, .h = wl.h, .lo = wl.lo, .hi = wl.hi, .still = wl.still };
+                }
+                nx.n = n;
+                if (b >> 63 != 0) applyLayers(p, nx) else p.layers_next = nx;
+            },
             .scrolling => {
                 const n = @min(@min(a, d.len) / 16, p.scrollers.len);
                 p.scrollers_cut = a / 16 > n;
@@ -1915,6 +1985,18 @@ pub const Host = struct {
                 p.keys_listened = b & 2 != 0;
             },
         }
+    }
+
+    /// The frame's layers, and where their strips lie in the atlas (the
+    /// page's own packing, `scroll.pack`): a layer list that does not fit
+    /// is not the page's, and the window moves everything.
+    fn applyLayers(p: *Page, nx: LayersNext) void {
+        p.layer_state = nx.state;
+        p.n_layers = nx.n;
+        @memcpy(p.layers[0..nx.n], nx.layers[0..nx.n]);
+        // Where their strips lie is the page's packing (`scroll.pack`),
+        // worked out again where they are composed.
+        if (nx.state == .valid and p.lay_va == 0) p.layer_state = .smear;
     }
 
     /// The page's tile, and with it what of the window's scrolls it took:
