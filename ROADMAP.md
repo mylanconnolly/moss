@@ -3043,12 +3043,59 @@ not fix, each verified by reading:
      script-inserted `async` one as soon as it is in; the engine does
      not keep "force async" apart from `async = false`, so all keep
      their order (fetched side by side).
-  6. *What a response says*: only its type of the headers; `Set-Cookie`
-     is not kept (there is no cookie jar at the host); a cross-origin
-     request keeps only the safelisted headers, as there is no preflight.
+  6. *What a response says*: only its type of the headers; ~~`Set-Cookie`
+     is not kept (there is no cookie jar at the host)~~ (the host's jar
+     keeps it since 2026-12-19: "Site storage and the cookie jar",
+     below); a cross-origin request keeps only the safelisted headers,
+     as there is no preflight.
   7. *Fairness is by turns, not by bytes*: a page holds at most four
      connections and twelve requests, so two greedy pages can hold the
      host's six connections between them.
+- **Site storage and the cookie jar, what is left (2026-12-19; DESIGN,
+  "Site storage and the cookie jar, owned by the host").** Ranked:
+  1. *`indexedDB`*: the next storage piece. A minimal one is the host's
+     too: an object store per (origin, database, store) kept as the
+     same checksummed log `localStorage` uses (lib/web/sitestore.zig),
+     keys ordered by IndexedDB's key comparison (numbers, dates,
+     strings, arrays) in a sorted index, values structured-cloned to
+     bytes in the page and opaque to the host; requests and
+     transactions as page-side promises over a few new storage
+     operations (open with a version and `upgradeneeded`, get, put,
+     delete, a cursor's next by key range), one transaction at a time
+     per origin. Indexes, `IDBKeyRange` beyond bounds, and blobs after.
+  2. *`cookieStore`* (the Cookie Store API): an asynchronous face on
+     the same jar — `get`, `getAll`, `set`, `delete` as the existing
+     `cookie_get`/`cookie_set` operations with a structured answer, and
+     `change` events as `storage` events are sent. Absent until then
+     (sites feature-test it).
+  3. *Partitioned cookies (CHIPS)*: `Partitioned` is parsed and
+     ignored; a third-party cookie is blocked or (Allow All) kept
+     unpartitioned. Keyed by the top-level site, a partitioned jar
+     would let embedded widgets keep state with third-party cookies
+     blocked, as Chrome does.
+  4. *The full Public Suffix List* (above): the jar refuses a `Domain`
+     that the partial table knows as a suffix, or any single label; a
+     multi-label suffix it does not know (`co.zz`) is accepted as a
+     site, so a cookie could be set for all of `*.co.zz`.
+  5. *Through another node*: a tab fetching through an exit (`webexit`)
+     sends and keeps no cookies (the exit's broker is not given the
+     jar); a page rendered on another node gets its storage but hears
+     no `storage` events, and its values longer than the relay's 16 KB
+     records are refused.
+  6. *A process per site*: a page domain is the tab's for its life, and
+     a compromised one can navigate itself anywhere, becoming that
+     origin's document as far as the host can tell; isolation by site
+     would spawn a fresh page domain for a cross-site navigation.
+     Same-site cross-origin and no-cors answers (pictures, scripts)
+     reach the page whole, as in a browser without ORB.
+  7. *Smaller*: `sessionStorage` is not copied into a tab opened from
+     another (the browser has no "opened from" yet); a `storage` event
+     whose values are longer than the page's data buffer (256 KB) is cut
+     there; the quota counts UTF-8 bytes, not UTF-16 units; a download
+     carries no cookies; a page's script setting megabyte values runs
+     the page's 48 MB cell heap out before the host's 5 MB quota (seen
+     with five 1 MB values after a 600 KB one: the engine's strings
+     and the bindings' conversions, not measured further).
 - **The web APIs a mainstream site may need that are absent
   (2026-12-17; DESIGN, "The globals a framework bundle expects"),
   ranked by how likely a site needs one.** (1) `indexedDB` (a site that

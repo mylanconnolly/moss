@@ -123,8 +123,13 @@ layout, brought up to date first), `scrollTo` and `scrollIntoView`,
 `fetch` and `XMLHttpRequest` (through the page's broker like everything
 else it loads, cross-origin when the answer's
 `Access-Control-Allow-Origin` allows it; a request blocks the page
-until its body is in), `localStorage` (per origin, kept by the host
-for as long as it runs) and `sessionStorage`, `<script type="module">` with `import` resolved
+until its body is in), `localStorage` (5 MB of keys and values per
+origin, kept by the window's broker on the disk; past it `setItem`
+throws a `QuotaExceededError` DOMException) and `sessionStorage` (the
+tab's, through its navigations, never written), the `storage` event
+another tab of the same site causes, `navigator.storage.estimate()`,
+cookies (`document.cookie`, and the `Cookie` header on every request
+the page makes, below), `<script type="module">` with `import` resolved
 against the module's URL, `location.href =` and `location.hash`,
 `history.pushState`/`back` with `popstate` (the address bar follows),
 forms with the `submit`, `input` and `change` events the page fires as
@@ -155,7 +160,20 @@ then the user's list, then the default. (The same file's `https:` is
 the HTTPS mode, below.) A page told scripts are off
 shows its `<noscript>` content and runs nothing. `localStorage`
 persists under `state/browser/storage/` in the home, one file per
-origin. Keys reach the script first (`keydown`, `keypress`, `keyup`;
+origin, and the cookies that last past the window in
+`state/browser/cookies.dat`; a session cookie goes when the window
+closes. The page never holds either: it asks its broker, which answers
+for the site of the document it served the page, never one the page
+names. A cookie is kept and sent as browsers do (RFC 6265bis: `Domain`,
+`Path`, `Secure`, `HttpOnly`, `SameSite`, `Max-Age` and `Expires`, the
+`__Secure-` and `__Host-` prefixes); a script never sees an `HttpOnly`
+one; `fetch`'s `credentials` and XMLHttpRequest's `withCredentials`
+decide whether a request carries them, and a cross-origin answer to a
+request with credentials needs `Access-Control-Allow-Credentials:
+true` and its own origin named. A cookie set or sent by another site
+than the page's (a picture, a script's request, a frame from an
+advertiser) is a third-party cookie: blocked unless Settings says
+otherwise. The Site panel says how many cookies the site has. Keys reach the script first (`keydown`, `keypress`, `keyup`;
 `preventDefault` keeps the page from acting), and
 `document.styleSheets` reads a `<style>`'s rules and changes them
 with `insertRule`/`deleteRule`. `MutationObserver` reports the tree,
@@ -547,8 +565,12 @@ removing your own); Privacy and security (HTTPS First, HTTPS Only or
 Off; whether sites run scripts unless one is blocked, under the
 administrator's rules and each site's own; Clear History, which deletes
 the pages visited and the suggestions made from them and keeps
-bookmarks; Clear Site Storage, which deletes what sites kept with
-localStorage; cookies, of which none are kept; known-bad sites, not
+bookmarks; Cookies: Block Third-Party (the default: a site a page
+loads from elsewhere may not keep or receive cookies), Block All, or
+Allow All; the sites that keep something on this machine, each with
+its storage and its cookie count, any one of them cleared with Clear
+SITE; Clear Site Storage, which deletes what every site kept with
+localStorage, and Clear Cookies, every cookie; known-bad sites, not
 available yet); and About (the build, and the user agent sites are
 told). Each takes effect at once: the next search, the next load. They
 are kept in `state/browser/settings.msh` in the home.

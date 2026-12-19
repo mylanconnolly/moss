@@ -26544,6 +26544,202 @@ value is the realm's and what is the evaluation's — the template
 objects were both. (4) The kernel charges CPU time per tick; a
 profiler on `ITIMER_PROF` samples at the tick whatever it asks.
 
+### Site storage and the cookie jar, owned by the host (as built, 2026-12-19)
+
+A heavy site on the board logged, on every load, `caught: Error:
+QuotaExceededError: the origin's storage is full` from its `setItem`.
+The origin was not full: the host copied a key and value into a 4 KB
+stack buffer and refused anything longer *as quota*, the page read a
+value back through a 4 KB buffer, the origin's share was 32 KB of one
+128 KB buffer for every origin of the host, scanned record by record,
+and the error was a plain `Error` with the name in its message. And
+`Set-Cookie` was dropped: the host had no jar, so no site could keep
+anyone signed in. Both are the host's now, built as a browser builds
+them, and the page holds no more than it did: one channel, over which
+it asks.
+
+**Who owns what.** Everything here is the page host's
+(`user/webhost.zig`, and `user/webstore.zig` beside it), in the
+browser app's domain and charged to its budget; the pure parts are
+host-tested libraries (`lib/web/sitestore.zig`, `lib/web/cookies.zig`).
+
+| Table or file | Owner | Bound |
+|---|---|---|
+| an origin's `localStorage` in memory (`sitestore.Store`: items in the order first set, a hash index of keys) | `webstore.Sites`, one per host | 5 MiB of keys and values (UTF-8 bytes) an origin; loaded origins past ¾ of the heap or past 48 dropped least recently used — written first, read again on the next touch |
+| a tab's `sessionStorage` | the same, keyed by page slot and page badge | the same quota; gone with the page domain, never written |
+| `storage` events waiting for a page | the same | 16 a page, the oldest dropped (said) |
+| the cookie jar (`cookies.Jar`) | the same | 4,096 bytes a name and value, 180 cookies a registrable domain, 3,000 and 2 MiB in all; the expired first, then the least recently used |
+| the heaps all of it is cut from | the host program: `lifeBlock`s mapped as sites need them, the first on the first page's need | three of 8 MB (a buffer is 2,250 pages at most, so 24 MB is three; 4 or 2 when the budget refuses; logged), an origin's items all in one: three mapping windows. The Web app's budget grew by 24 MB to 852 MB for them, the sessions' to 956 and init's to 1,044 |
+| `state/browser/storage/<hash>.dat`, an origin's log | the host, through a view of the browser's folder derived for it with a buffer of its own | 64 MB for the folder: past it a write that grows a site's data throws `QuotaExceededError`, and nothing of another site is deleted to make room |
+| `state/browser/cookies.dat` | the same | the jar's persistent cookies |
+
+The view is the browser's own (`state/browser`, its unit's `view`
+give); the host derives a second capability to it at
+`setStorageDir`, so the window's interpreter (`ls`, `rm`, settings
+files) and the serving thread never share a buffer. Nothing ambient,
+no new capability for the page, no kernel change.
+
+**The origin is the host's, never the page's.** Every storage and
+cookie answer is for `Page.doc`: the final URL of the last navigation
+the host itself opened for that page (`open` with `open_look`) and
+found to be a document; a navigation that failed leaves it empty (an
+error page: an opaque origin, no storage, no cookies). Until now the
+host took the origin from the page's `url` event — the page's own
+report, which `pushState` sends — so **a compromised page could name
+any origin it liked and read and write that origin's `localStorage`**
+(a security bug, fixed here). The page's report is still used for
+what depends on a path (`document.cookie`'s path matching, a `storage`
+event's `url`), and only when it is of the same origin as the
+document served (`cookies.documentUrl`; the host test "a compromised
+page that names another origin gets nothing of it" sends five such
+claims). The same held for CORS: a script's request carried the page's
+origin text, and a request with none was taken as same-origin and
+admitted unchecked — so a page could read any cross-origin answer by
+not saying it was cross-origin. That mattered little with no
+credentials; with a jar it would have been a credentialed read of any
+site. Now a script's request says only that it is one (`open_cors`)
+and its credentials mode; the host decides same-origin or not from
+`doc` on each hop, sends its own `Origin`, and applies the CORS check
+itself (`Access-Control-Allow-Origin` naming that origin, or `*`
+without credentials; `Access-Control-Allow-Credentials: true` for a
+request with them), in `openWith`, which both the blocking `open` and
+the fetch workers go through. What the host cannot check: a page that
+calls a request a subresource (no `open_cors`) gets the answer whole,
+as a picture or a script must be got; it carries cookies only when the
+target is same-site with `doc` (third-party ones are blocked), as in a
+browser without opaque-response blocking. And a compromised page may
+navigate itself anywhere, becoming that site's document as far as the
+host can tell — the per-site process is ROADMAP's.
+
+**Storage.** `getItem`, `setItem` and `removeItem` are a hash lookup;
+`key(n)` an array read; an overwrite keeps its place in the order, a
+removal closes the gap (HTML §12.2.1: the order is stable while the
+number of keys is). A value longer than the page's 256 KB data buffer
+goes by pieces (`set_more`, held by the host until the `set` that ends
+it; `get` answers with the length and the page reads `get_from` by
+offset). A quota is `QuotaExceededError`, a `DOMException` with code 22
+(`e instanceof DOMException`, `e.name`, `e.code`, as sites test).
+Named access, `in`, `delete`, `Object.keys` and `for…in` go through the
+bindings' Proxy as before (the test reads each back); `localStorage.n =
+1` reads back `"1"`, and a key named like a method does not shadow it.
+`sessionStorage` moved to the host too, keyed by the tab's page, so it
+survives the tab's navigations (it was the document's until now).
+When a page changes its origin's `localStorage`, every other page of
+the host whose document is of that origin gets a `storage_event`
+command, and its window a `StorageEvent` with `key`, `oldValue`,
+`newValue`, `url` and `storageArea` (HTML §12.2.4).
+`navigator.storage.estimate()` says the origin's usage and its 5 MiB;
+`persist()` and `persisted()` say true, because nothing here is ever
+evicted except by the user.
+
+The disk: each origin's file is a log (`sitestore`: a header naming the
+origin, then records of length, CRC-32, op, payload). A change is
+appended to the origin's pending records in memory and `setItem`
+returns; the records are written when a page next waits for a command
+(at the latest a second later, at the next message), and before a page
+or the host goes. When the file would outgrow twice its snapshot, the
+snapshot is written to `<hash>.new` and renamed over the `.dat`. A
+write torn by a crash leaves a tail whose checksum fails: replay stops
+at the last whole record, and the host cuts the tail before its next
+append (`sitestore`'s test tears the log at every byte, and flips the
+last byte of every cut). An origin is read on its first touch.
+
+The cost of a call, measured: the account fixture's 400 calls
+(`setItem` and `getItem` alternating) took 75-90 ms on aarch64 under
+emulation (about 0.2 ms a call, one round trip to the host each; the
+script's line counts 405 calls in 62-70 ms) — cheap
+enough that the page-side read cache the brief allowed for is not
+built: it would also have to be invalidated for two tabs of one
+origin.
+
+**The cookie jar** (RFC 6265bis). `Set-Cookie` is parsed per §5.6
+(name and value, `Expires` by the cookie-date algorithm, `Max-Age`
+winning, `Domain`, `Path`, `Secure`, `HttpOnly`, `SameSite`; a pair
+past 4,096 bytes or an attribute past 1,024 ignored) and stored per
+§5.7: host-only or domain cookies, a `Domain` that is a public suffix
+refused (the address bar's partial table, `urlbar.isSuffix`, plus any
+single label — partial, said in ROADMAP), `SameSite=None` only with
+`Secure`, `Secure` only from a secure origin (`https`, or loopback as
+browsers treat `localhost`), the `__Secure-` and `__Host-` prefixes,
+"leave secure cookies alone", the same cookie replaced keeping its
+creation time, expiry capped at 400 days. The `Cookie` header goes on
+every hop of every request the host makes for a page — navigations,
+subresources, a script's requests on both paths — each hop evaluated
+afresh, longer paths first then older (§5.8.3). The context comes from
+the host's record: a subresource or script request is same-site when
+its site is `doc`'s (schemeful); a navigation is same-site when the
+user asked for it (a `load` the window sent) or the document before it
+is of the same site, and a redirect chain that leaves the site stays
+cross-site. Strict cookies go only same-site, Lax (and unset) also on
+a cross-site top-level GET, None everywhere it may. `credentials:
+'omit'` sends and keeps none; `'same-origin'` (fetch's default, and
+XMLHttpRequest without `withCredentials`) only to `doc`'s origin;
+`'include'` everywhere CORS allows. `document.cookie` is two storage
+operations answered for `doc`: never an `HttpOnly` cookie, and the
+setter cannot set `HttpOnly`, overwrite one, or set `Secure` from an
+insecure page (each refusal logged with its reason).
+`navigator.cookieEnabled` says whether the browser keeps any.
+
+**Third-party cookies are blocked by default**: a cookie set or sent
+by a subresource or a script's request whose site is not the top-level
+document's is neither kept nor sent (`webhost: cookies: N from HOST not
+kept (a third-party context)`). Settings (Privacy and security) says
+it and offers Block All and Allow All; the setting rides the page
+leaves (`cookies`) to the host. Settings also lists the sites that keep
+something (storage bytes, cookie count, by registrable domain: the
+`site-data` command) and clears one site's, every site's storage
+(Clear Site Storage, now through the host, which holds the origins in
+memory as well as on disk) or every cookie (Clear Cookies:
+`site-data-clear`); the Site panel says how many cookies the site has.
+Persistent cookies are written to `cookies.new` and renamed over
+`cookies.dat` two seconds after a change and when the window closes;
+session cookies are never written.
+
+A page's own memory is what bounds a big value today: a script that
+set a 600,000-character value and then five 1 MB ones ran the page's
+48 MB cell heap out (`out of memory (the cell heap is full)`) before
+the host's quota was reached, so the drill's value is 300,000
+characters and the quota's `DOMException` is the bindings' host test.
+
+**Not done, recorded**: `indexedDB` (what a minimal one would take is
+in ROADMAP), `cookieStore`, partitioned cookies, the full public suffix
+list; through an exit node no cookies; a page rendered on another
+node hears no `storage` events and its relay refuses values past its
+16 KB records; `sessionStorage` is not copied into a tab opened from
+another; a download carries no cookies.
+
+*Tests.* Host: `sitestore` (order, quota, a 2,000-key store, the
+crash sweep, another origin's file, the snapshot), `cookies` (the
+cookie-date algorithm, parsing, RFC 6265bis §3.1's examples, paths,
+domains and suffixes, `Secure` and the prefixes, `SameSite` both ways,
+script and `HttpOnly`, `Max-Age` and the cap, the bound per site, the
+file torn at every byte, the compromised page), and the bindings'
+storage test (the `DOMException`, named access, `document.cookie`).
+The browser drill signs in on the fixture (`/signin.html` posts to
+`/login`, whose 303 sets an `HttpOnly` session cookie; `/account` says
+what the server was sent, and its script what it sees, sets, fetches
+with and without credentials, and how storage past one buffer and at
+the quota behaves), sees a cross-site picture's cookie refused as
+third-party, and, after the window closes, opens Web again: the
+lasting cookie is read back from `cookies.dat` and the session one is
+gone. The webbar drill sets Block All, Block Third-Party and clears
+the cookies from Settings.
+
+The page image: aarch64 5,039,208 → 5,043,160 bytes (+3,952), x86_64
+5,744,312 → 5,748,280 (+3,968): the bindings and the prelude's lines;
+the jar and the stores are all in the host.
+
+*Lessons.*
+- A refusal must say what refused it. The board's "storage is full"
+  was a copy buffer, and only reading the host's request path found
+  it.
+- "The host knows the URL it loaded" is only true if the host records
+  it where it loads it. An event the page sends is the page's word,
+  however much it looks like the host's record.
+- A check the page makes for itself (same-origin before CORS) is a
+  courtesy, not a check: the host must decide from its own state,
+  especially once the answer can carry credentials.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on
