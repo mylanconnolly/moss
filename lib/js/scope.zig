@@ -115,17 +115,22 @@ pub const Summary = struct {
         if (!r.found_existing) try k.free.append(k.a, name);
     }
 
-    /// The analysis's tables come from `a` and go back before it
-    /// returns (from an arena they were left behind each time a table
-    /// grew); a name it makes up comes from `strs`, the parser's arena.
-    /// The summary's own lists are `a`'s: `deinit` gives them back.
-    pub fn run(a: std.mem.Allocator, strs: std.mem.Allocator, f: *ast.Function, is_decl: bool, floor: depth.Floor) Error!Summary {
-        var k: Summary = .{ .a = a };
-        errdefer k.deinit();
-        var an = Analysis.initSplit(a, strs);
-        defer an.deinit();
+    /// The summary of `f`, everything in `arena` and freed by nothing:
+    /// the parser's chunk arena above a dropped body's mark, which the
+    /// drop resets (the summary must not be used after it, nor
+    /// `deinit`ed). From the bookkeeping heap, each table taken, grown
+    /// and given back, the summaries were half of a heavy load's front
+    /// end (2026-12-18).
+    pub fn runIn(arena: std.mem.Allocator, f: *ast.Function, is_decl: bool, floor: depth.Floor) Error!Summary {
+        var k: Summary = .{ .a = arena };
+        var an = Analysis.initSplit(arena, arena);
+        try k.analyse(&an, f, is_decl, floor);
+        return k;
+    }
+
+    fn analyse(k: *Summary, an: *Analysis, f: *ast.Function, is_decl: bool, floor: depth.Floor) Error!void {
         an.floor = floor;
-        an.free_sink = &k;
+        an.free_sink = k;
         const root_func = try an.newFunc(null, null);
         root_func.strict = f.strict;
         an.root_func = root_func;
@@ -138,7 +143,6 @@ pub const Summary = struct {
         k.uses_new_target = fi.uses_new_target or root_func.uses_new_target;
         k.uses_super = fi.uses_super or root_func.uses_super;
         k.uses_super_call = fi.uses_super_call or root_func.uses_super_call;
-        return k;
     }
 };
 

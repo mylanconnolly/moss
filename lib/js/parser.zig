@@ -1358,11 +1358,16 @@ pub const Parser = struct {
             stats.kept_called += 1;
             return;
         }
-        var sum = analysis.Summary.run(arena.child, p.a, f, is_decl, p.floor) catch |e| switch (e) {
+        // The summary's analysis in the arena, above the mark: the reset
+        // that drops the body takes its tables too, with no free of each
+        // (from the bookkeeping heap they were half of a heavy load's
+        // front end, 2026-12-18: a few small tables a function, each
+        // taken, grown and given back). So nothing of it is freed here,
+        // and nothing of it is touched after the reset.
+        const sum = analysis.Summary.runIn(p.a, f, is_decl, p.floor) catch |e| switch (e) {
             error.SyntaxError => return p.fail("too much nesting", f.start),
             else => return e,
         };
-        defer sum.deinit();
         if (sum.dynamic) {
             stats.kept_dynamic += 1;
             return;
@@ -1371,12 +1376,14 @@ pub const Parser = struct {
             stats.kept_super += 1;
             return;
         }
-        // The names mostly live in the source; a cooked one (escapes, a
-        // private name's '#') is copied out from under the reset and
-        // back in after it, the list with it.
+        // The names mostly live in the source; the list does not, and a
+        // cooked name (escapes, a private name's '#') neither: they are
+        // copied out from under the reset — onto the stack when they fit
+        // — and back in after it.
         const n = sum.free.items.len;
-        const held = try arena.child.alloc([]const u8, n);
-        defer arena.child.free(held);
+        var small: [32][]const u8 = undefined;
+        const held = if (n <= small.len) small[0..n] else try arena.child.alloc([]const u8, n);
+        defer if (n > small.len) arena.child.free(held);
         var copied: usize = 0;
         defer for (held[0..copied]) |h| if (!p.inSource(h)) arena.child.free(h);
         for (sum.free.items, 0..) |name, i| {
