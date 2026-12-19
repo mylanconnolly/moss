@@ -1885,6 +1885,15 @@ pub const Page = struct {
         p.frame_slots &= ~(@as(u16, 1) << s);
     }
 
+    /// The URL a node of the current document resolves against: a
+    /// frame's document's own; a document a script made (a DOMParser's)
+    /// has its maker's realm's document's, as it is now (WPT's
+    /// DOMParser tests push a state and read `document.URL`).
+    fn nodeBase(p: *const Page) []const u8 {
+        if (p.cur != 0 and p.cur < p.docs.items.len and p.docs.items[p.cur].owner != null) return p.docs.items[p.cur].url;
+        return p.docUrlOf(p.realmDocument());
+    }
+
     /// The URL of document `i` (the page's own is `url`).
     fn docUrlOf(p: *const Page, i: u32) []const u8 {
         return if (i == 0 or i >= p.docs.items.len) p.url else p.docs.items[i].url;
@@ -3630,7 +3639,7 @@ pub const Page = struct {
             var scratch = std.heap.ArenaAllocator.init(p.a);
             defer scratch.deinit();
             const sa = scratch.allocator();
-            const base = url.parse(sa, p.docUrlOf(p.cur), null) catch null;
+            const base = url.parse(sa, p.nodeBase(), null) catch null;
             const abs = blk: {
                 const u = url.parse(sa, src, if (base) |*b| b else null) catch break :blk src;
                 break :blk u.href(sa) catch src;
@@ -3710,7 +3719,7 @@ pub const Page = struct {
     /// not fetched (a `data:` or `blob:` URL is its own text).
     fn scriptSrcAbs(p: *Page, id: NodeId, sa: std.mem.Allocator) ?[]const u8 {
         const src = p.doc.getAttr(id, "src") orelse return null;
-        const base = url.parse(sa, p.docUrlOf(p.cur), null) catch null;
+        const base = url.parse(sa, p.nodeBase(), null) catch null;
         const u = url.parse(sa, src, if (base) |*b| b else null) catch return null;
         const abs = u.href(sa) catch return null;
         if (std.ascii.startsWithIgnoreCase(abs, "data:") or std.ascii.startsWithIgnoreCase(abs, "blob:")) return null;
@@ -6979,7 +6988,7 @@ fn getIsConnected(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value 
 fn getBaseURI(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     _ = try thisNode(vm, this);
     const p = pageOf(vm);
-    return jsStr(vm, p.docUrlOf(p.cur));
+    return jsStr(vm, p.nodeBase());
 }
 
 fn appendChild(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
@@ -7824,7 +7833,7 @@ fn getLinks(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
 fn getDocumentURL(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     _ = try thisNode(vm, this);
     const p = pageOf(vm);
-    return jsStr(vm, p.docUrlOf(p.cur));
+    return jsStr(vm, p.nodeBase());
 }
 
 fn getReadyState(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
@@ -8511,7 +8520,7 @@ fn urlAttrGetter(vm: *Vm, this: Value, name: []const u8) Error!Value {
     const raw = p.doc.getAttr(id, name) orelse return jsStr(vm, "");
     var sc = Scratch.init(vm);
     defer sc.deinit();
-    const base = url.parse(sc.a(), p.docUrlOf(p.cur), null) catch null;
+    const base = url.parse(sc.a(), p.nodeBase(), null) catch null;
     const u = url.parse(sc.a(), raw, if (base) |*b| b else null) catch return jsStr(vm, raw);
     return jsStr(vm, try u.href(sc.a()));
 }
@@ -8890,7 +8899,7 @@ fn getHref(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     // Resolved against the document, as the IDL attribute is.
     var sc = Scratch.init(vm);
     defer sc.deinit();
-    const base = url.parse(sc.a(), p.docUrlOf(p.cur), null) catch null;
+    const base = url.parse(sc.a(), p.nodeBase(), null) catch null;
     const u = url.parse(sc.a(), raw, if (base) |*b| b else null) catch return jsStr(vm, raw);
     return jsStr(vm, try u.href(sc.a()));
 }
@@ -12514,7 +12523,7 @@ fn sheetHref(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const raw = p.doc.getAttr(id, "href") orelse return Value.null_;
     var sc = Scratch.init(vm);
     defer sc.deinit();
-    const base = url.parse(sc.a(), p.docUrlOf(p.cur), null) catch null;
+    const base = url.parse(sc.a(), p.nodeBase(), null) catch null;
     const u = url.parse(sc.a(), raw, if (base) |*b| b else null) catch return jsStr(vm, raw);
     return jsStr(vm, try u.href(sc.a()));
 }

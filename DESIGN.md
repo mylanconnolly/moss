@@ -19359,6 +19359,14 @@ browsers give`. On the target, the webpage drill's step 11 loads
 navigation's `Referer` and Fetch Metadata as the fixture server
 received them, the three refused frames, a same-origin frame read, a
 removed frame closed; and the host's record of the widget's frame.
+WPT: `domparsing` 236 → 254 (a script-made document's URL is its
+maker's realm's document's as it is now, which the DOMParser tests
+read after a `pushState`); no directory of the pinned snapshot covers
+`html/browsers`, the iframe element or `webmessaging`, so none was
+added. The page image: aarch64 5,043,160 → 5,068,680 bytes (+25,520),
+x86_64 5,748,280 → 5,779,400 (+31,120): the frames' bindings, the
+cross-origin window natives and the prelude's proxy and message
+helpers.
 
 **Stage 12, a page on another node (as built, 2026-10-06).** The
 fabric decided the shape before a line was written: a remote channel

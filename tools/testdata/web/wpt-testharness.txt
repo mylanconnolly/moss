@@ -18,4 +18,4 @@ html/semantics/scripting-1/the-template-element     293     0
 html/webappapis/timers                              15      0
 html/webappapis/microtask-queuing                   7       0
 html/dom/elements/global-attributes                 73      0
-domparsing                                          236     0
+domparsing                                          254     0
