@@ -1070,6 +1070,52 @@ test "observers: a feed of web components loads page after page as it is scrolle
     try std.testing.expect(h.page.nextDue() == null);
 }
 
+test "observers: the feed's part in the cases the window's scroll makes (2026-12-18)" {
+    // The window scrolls ahead of the page now (the tile), so the page
+    // may next look at its layout thousands of pixels further on, and a
+    // part a reply inserted may already be above the view, or inside it,
+    // when it is first observed. Each case as IntersectionObserver §3.2.8
+    // "run the update intersection observations steps" has it: the first
+    // update of a target queues an entry whatever its state (its previous
+    // threshold index is -1), and every later one where the state changed.
+    const h = try Harness.open(
+        \\<body style="margin:0"><div id=top style="height:40px"></div><div style="height:6000px"></div><div id=bottom style="height:40px"></div>
+        \\<script>
+        \\  var log = function (tag) { return function (es) { console.log(tag + ' ' + es.map(function (e) { return e.target.id + ':' + e.isIntersecting; }).join(' ')); }; };
+        \\  // The site's: a root margin of twice the viewport, in pixels; and
+        \\  // the same as percentages; and the document as the root.
+        \\  var px = new IntersectionObserver(log('px'), { rootMargin: window.innerHeight * 2 + 'px' });
+        \\  var pc = new IntersectionObserver(log('pc'), { rootMargin: '200% 0px 200% 0px' });
+        \\  var doc = new IntersectionObserver(log('doc'), { root: document });
+        \\</script>
+    );
+    defer h.close();
+    h.frame();
+    try std.testing.expectEqualStrings("", try h.take());
+    // Observed while the view is 3,000 px down: `top` is above the root
+    // and its margin (600 px), `bottom` below: both told so, at once.
+    h.scrollTo(3000);
+    try h.run("px.observe(document.getElementById('top')); px.observe(document.getElementById('bottom')); doc.observe(document.getElementById('bottom'))");
+    h.frame();
+    try std.testing.expectEqualStrings("px top:false bottom:false\ndoc bottom:false\n", try h.take());
+    // A jump of thousands of pixels between two frames, past the margin
+    // in one step: the entry comes.
+    h.scrollTo(5600);
+    try std.testing.expectEqualStrings("px bottom:true\n", try h.take());
+    // The document as the root is the viewport: its edge, no margin.
+    h.scrollTo(5900);
+    try std.testing.expectEqualStrings("doc bottom:true\n", try h.take());
+    // A part inserted above the view, inside the margin: seen at once.
+    try h.run("var p = document.createElement('div'); p.id = 'part'; p.style.height = '40px'; document.body.insertBefore(p, document.getElementById('bottom')); px.observe(p); pc.observe(p)");
+    h.frame();
+    try std.testing.expectEqualStrings("px part:true\npc part:true\n", try h.take());
+    // Back past the top in one jump: the part and the bottom go out, the
+    // top comes in (it is inside the margin above a view at 300).
+    h.scrollTo(300);
+    // (Observers are told in the order they first observed a target.)
+    try std.testing.expectEqualStrings("px top:true bottom:false part:false\ndoc bottom:false\npc part:false\n", try h.take());
+}
+
 test "observers: a scroll container's own scroll is its event, not the document's" {
     const h = try Harness.open(
         \\<body style="margin:0"><div id=box style="height:100px;overflow:auto"><div style="height:1000px"></div></div>

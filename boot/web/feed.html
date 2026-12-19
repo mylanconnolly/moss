@@ -28,7 +28,13 @@
   };
   customElements.define("feed-part", class extends HTMLElement {
     async load() {
-      var r = await fetch(this.getAttribute("src"));
+      // As the site's part asks: its own type by `Accept`, and a reply of
+      // any other refused (the site's part throws then, and says nothing:
+      // a broker that sent its own Accept got plain HTML, 2026-12-18).
+      var r = await fetch(this.getAttribute("src"), { headers: { Accept: "text/vnd.moss.partial+html, text/html;q=0.9" } });
+      if (!r.ok) throw new Error("the part answered " + r.status);
+      var ct = (r.headers.get("content-type") || "").split(";")[0];
+      if (ct !== "text/vnd.moss.partial+html") throw new Error("the part is of type " + (ct || "none"));
       var t = document.createElement("template");
       t.innerHTML = await r.text();
       var frag = document.createDocumentFragment();

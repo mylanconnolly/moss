@@ -78,6 +78,16 @@ def page [req] {
     "/bytes.bin" => { status: 200, headers: { content-type: "application/octet-stream" }, body: { file: "bytes.bin", repeat: 60 } }
     "/submit" => { status: 200, headers: { content-type: "text/html; charset=utf-8" }, body: ("<!DOCTYPE html><title>moss fixture: submitted</title><h1>Submitted</h1><p>method " + $req.method + "</p><p>query " + $req.query + "</p><p>body " + $req.body + "</p>") }
     "/boom" => { status: 200, body: { file: "index.html", repeat: 40000 } }
+    # The feed's next part as a site of web components serves it: its own
+    # type when the request asks for it by `Accept`, else plain HTML,
+    # which the part refuses (the site's throws, and says nothing).
+    "/feedpart.html" => (match ($req.headers | keys | any { $it == "accept" }) {
+        true => (match (($req.headers | get "accept" | split "vnd.moss.partial" | len) > 1) {
+            true => { status: 200, headers: { content-type: "text/vnd.moss.partial+html; charset=utf-8" }, body: { file: "feedpart.html" } }
+            _ => { status: 200, headers: { content-type: "text/html; charset=utf-8" }, body: { file: "feedpart.html" } }
+          })
+        _ => { status: 200, headers: { content-type: "text/html; charset=utf-8" }, body: { file: "feedpart.html" } }
+      })
     _ => (match ($req.path | split "/acid3/") {
         # The Acid3 test, when fetched (tools/fetch-acid3.sh puts it in the
         # archive under web/acid3/): its files by name, the XML ones typed
