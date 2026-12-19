@@ -395,6 +395,7 @@ fn frontendFile(gpa: std.mem.Allocator, name: []const u8, src: []const u8, reps:
     var whole: Best = .{};
     var eager: Best = .{};
     var copy: Best = .{};
+    var unpack: Best = .{};
     var l_unpack: Best = .{};
     var l_parse: Best = .{};
     var l_analyse: Best = .{};
@@ -494,6 +495,13 @@ fn frontendFile(gpa: std.mem.Allocator, name: []const u8, src: []const u8, reps:
             for (c.data.functions) |f| own -|= f.data.end - f.data.start;
             lazy_own += own;
         }
+        // The whole packed text unpacked, block by block.
+        if (code.data.source) |source| if (source.blocks != null) {
+            const t2 = monoNs();
+            const v = try source.view(0, source.len, gpa);
+            unpack.take(monoNs() - t2);
+            gpa.free(v.buf);
+        };
         // The same text through the code cache: the first compile kept,
         // the second a copy of it (`compiler.CodeCache`).
         {
@@ -518,6 +526,7 @@ fn frontendFile(gpa: std.mem.Allocator, name: []const u8, src: []const u8, reps:
         .{ "compile: pre-parse", pre },
         .{ "compile: scope analysis", analyse },
         .{ "compile: pack source", pack },
+        .{ "unpack source (whole)", unpack },
         .{ "compile: emit", emit },
         .{ "compile (all)", whole },
         .{ "eager compile (all)", eager },

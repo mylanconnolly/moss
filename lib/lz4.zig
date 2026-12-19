@@ -204,8 +204,15 @@ pub fn decompress(src: []const u8, dst: []u8) DecodeError!usize {
             }
         }
         if (op + mlen > dst.len) return error.Malformed;
-        // Overlapping copy semantics: strictly byte-by-byte, forward.
-        for (0..mlen) |i| dst[op + i] = dst[op - offset + i];
+        if (offset >= mlen) {
+            // The match ends before the output does: one copy (a script's
+            // source packs into short matches far back, and this loop a
+            // byte at a time was its unpacking's cost).
+            @memcpy(dst[op .. op + mlen], dst[op - offset .. op - offset + mlen]);
+        } else {
+            // Overlapping copy semantics: strictly byte-by-byte, forward.
+            for (0..mlen) |i| dst[op + i] = dst[op - offset + i];
+        }
         op += mlen;
         if (op == dst.len) return op;
     }
