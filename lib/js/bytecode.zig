@@ -367,7 +367,7 @@ pub const Source = struct {
     /// 5 us a function whatever its size.
     ///
     /// The options measured on the heavy load (host): a cache of 8, 16,
-    /// 32 or 64 blocks hit 75, 80, 87 and 93% of 2,825 block reads; the
+    /// 32 or 64 blocks hit 70, 75, 81 and 87% of 2,825 block reads; the
     /// whole text of every source kept unpacked while compiles used it
     /// took the unpacking from 28.5 ms to 6 ms and cost 3.1 MB of
     /// bookkeeping at the peak; 32 blocks, 512 KB, took it to 11 ms for

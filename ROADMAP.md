@@ -2578,14 +2578,13 @@ not fix, each verified by reading:
   profiler, its benchmarks, and the round they paid for").** The heavy
   load's script time on the host, by the profiler's exact categories
   after this round, ranked by what it pays (shares of the sampled time):
-  1. *Parsing* — the script compiles (10%) and the lazy
+  1. ~~*Parsing* — the script compiles (10%) and the lazy
      compiles' second parse (18%, its parse 9%): about 25 MB/s on the host for
-     a parse that builds a tree it mostly drops. Next: a native-code
-     profile of the parser (a SIGPROF sampler in the host tools; there is
-     no `perf`), then the lexer's per-token costs; a preparse cache of
-     the inner functions' summaries, so a body compiled on call does not
-     parse its own inner functions again (each nesting level is parsed
-     once more today).
+     a parse that builds a tree it mostly drops.~~ (2026-12-18: the native
+     profiler, the front end's table, and a round that halved it — the
+     compile 28.5 -> 50 MB/s on the 1.6 MB bundle, the heavy load's
+     compiles and lazy compiles 296 -> 167 ms; DESIGN, "The front end at
+     tens of megabytes a second"; what is left is the next entry.)
   2. *Interpreting* (25%), spread over the bundles' functions;
      no single function is over 3%. Superinstructions for the commonest
      pairs, and a call sequence that copies fewer words, are the
@@ -2613,6 +2612,56 @@ not fix, each verified by reading:
   a page. Nothing measured here asks for one: the largest share is
   parsing, which a JIT does not touch, and the interpreter's own time is
   a quarter of the load.
+- **The script front end after its round (2026-12-18; DESIGN, "The
+  front end at tens of megabytes a second").** On the host the 1.6 MB
+  bundle lexes at 231 MB/s, parses whole at 84, compiles at 50; every
+  function's lazy compile runs at 20 MB/s of its own bytes. Ranked by
+  what the heavy load pays (host: compiles 58 ms, lazy compiles 110):
+  1. *Inner functions parsed again.* A lazily compiled function's parse
+     covers 1.48 bytes per byte of its own (React's bundle 1.8): every
+     inner function is pre-parsed — tree, summary, drop — once per
+     enclosing compile. The top-level pre-parse already made each
+     summary; a per-source table of them (start, end, flags, free names
+     as source offsets: about 40 bytes a function, kept as long as the
+     source) would let a lazy compile skip an inner body by its end. The
+     question is the kept memory (the 1.6 MB bundle has 5,112 such
+     functions: ~200 KB beside its 1.2 MB of code), so measure it
+     against the page's bookkeeping budget before building it.
+  2. *Lazy emit*: 4 us a function, 40 ms of the load; profile it.
+  3. *The summaries*: a scope analysis per dropped body, now in the
+     arena; a summary made by the parser from its own declaration
+     tracking would skip the walk.
+  4. *The parser's lists*: their growth still goes through
+     `Allocator.alloc` and fills in a safe build; a list stack (build on
+     one growable buffer, copy each finished list out once) would take
+     the fills and the arena's growth garbage both.
+  5. *Sharing one code between realms.* The code cache copies a
+     script's code per hit because its read caches, global sites and
+     template objects are filled per realm (and template objects per
+     evaluation); moving those into per-realm tables would let realms
+     share the bytecode itself, saving the copy's memory (one compile's
+     worth per frame that loads a bundle).
+  6. *For the layout and style code, not the engine*: `std.sort`'s
+     block sort declares its 512-element cache `undefined`, which a
+     safe build fills with 0xAA on every call — 5% of the heavy load
+     under `layoutFlexContents`; memset was 23% of the load's native
+     samples, most of it style and layout's (`style.push`,
+     `selectors.hasClass`). `WEBSHOT_NATIVE_PROFILE=1` with
+     `tools/nativeprof.py --callers memset` names them.
+  *A question for the user: a code cache beyond one page domain.* The
+  cache is the VM's: a page domain's realms (the page, its frames)
+  share it, and it dies with the VM. A cache shared between page
+  domains, or kept on disk across sessions, would save the 861 KB
+  bundle's compile on every site that embeds it — but it is a larger
+  design: which domain owns it (a service every page host talks to,
+  holding compiled code it hands to pages?); what a compromised page
+  could plant in it for another origin (bytecode is not validated when
+  loaded: a cache entry is trusted code for whoever reads it, so the
+  key must be the text and the reader must not trust the writer, or the
+  cache must be per origin); whether serialized bytecode becomes a
+  format with a version; and what a page learns from a hit's timing
+  (a cross-origin cache is a known side channel: the browsers partition
+  theirs by top-level site). Not built; the per-VM cache is.
 - **Style and layout that cost what changed: what is left (2026-12-18;
   DESIGN of that name).** Ranked by what the board pays.
   1. ~~*The incremental layout*~~ (built 2026-12-18: DESIGN, "Layout

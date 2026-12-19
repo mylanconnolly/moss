@@ -26319,6 +26319,228 @@ does not, what the part threw.
   browser on a desktop allows; a network service with sixteen for the
   whole system, shared with the servers the drills talk to, allows four.
 
+### The front end at tens of megabytes a second (as built, 2026-12-18)
+
+The board's profile lines after the last round put parsing first: an
+861 KB minified script compiled in 157-463 ms each time it was loaded —
+and it was loaded three times in one page, by the page and by its
+frames — a 449 KB one in 104 ms; on some tasks "native compile" was
+40-64% of the script's time and the lazy compiles' parse and unpack
+another 10-40%. That is 2-5 MB of source a second on the Pi, about 3x
+slower than the development host. This round found where it went and
+took most of it out.
+
+**Two instruments.** *A native profiler for the host tools*
+(`tools/nativeprof.zig`, `tools/nativeprof.py`): there is no `perf` on
+the host's account and the engine's own profiler stops at its
+categories. `ITIMER_PROF` sends `SIGPROF` per tick of CPU time (the
+kernel's tick caps it: asking 4,000 Hz gets ~920 here, and the report
+says what it got); the handler records the PC and, in a build with
+`-Dframe-pointers` (the host tools only), up to 31 callers by the frame
+chain, bounded by the interrupted stack pointer and the stack's top so
+a libc frame's stray `rbp` ends the walk; the samples go to a buffer
+mapped at start through an atomic index. At exit they are written as
+addresses with counts per stack; the script symbolises them with
+`llvm-addr2line -f -i` into self time (inlined frames named), total
+time, hot stacks, `--focus`, `--callers` (who called into a function,
+by source line) and flame-graph input. `JS_`, `WEBSHOT_` and
+`JSBENCH_NATIVE_PROFILE=1`. It is imported from `tools/` only, so no
+moss image can contain it; its cost is a signal and a short walk per
+sample, within the noise of best-of-five runs. *The front end's table*
+(`JS_FRONTEND=1 zig build js -- FILES`): each stage timed alone, the
+best of five, in ms and MB/s — lexing alone, a full parse, the
+compile's own parse (bodies that compile on first call summarised and
+dropped: the pre-parse), its analysis, packing, emitting, unpacking,
+an eager compile, a compile again through the code cache, and every
+function compiled as on its first call by phase, with the bytes the
+lexer covered against the functions' own. `compiler.phase_clock` times
+the phases when a tool sets a clock; `lexer.stats` counts tokens and
+bytes scanned, so a peek or a rescan shows. `tools/frontend-corpus.py`
+writes the shapes minifiers emit (comma and conditional chains, huge
+literals, nested IIFEs, long strings and templates, regexps beside
+divisions, thousands of small functions); the cached bundles and the
+TodoMVC builds are the real input.
+
+**What they showed** (the 1.6 MB cached bundle, host): lexing alone 122
+MB/s, a full parse 43, the pre-parse 32 — slower than keeping every
+body — the compile 28.5 MB/s; every function's lazy compile 9.2 MB/s of
+its own bytes, 29 us a function: 5 us unpacking 16 KB blocks whatever
+the function's size, 13 us parsing, the lexer covering 1.63 bytes per
+byte of the functions' own (each inner function is pre-parsed again by
+every enclosing compile). The native profile under that: memset — a
+safe build fills what `Allocator.alloc` returns and what `free` is given
+with 0xAA, and a compile's 64 KB scratch chunks and every lazy
+compile's unpacked view went through both — then `mem.eql` (every
+identifier compared with the 36 reserved words in turn), the Unicode
+tables' `isIdStart` per character, a token lexed twice behind each
+peek, a string cooked a byte at a time into the arena; and, on the
+heavy load itself (`webshot` with frame pointers), half of the front
+end under `maybeDrop`: a dropped body's summary, a scope analysis whose
+small tables came from the bookkeeping heap and went back one by one.
+
+**What was done, in the commits' order, each measured interleaved
+against the one before (best of three rounds of five on a host loaded
+with other builds):**
+- *Scratch chunks without fills*: `rawAlloc`/`rawFree` for the arena's
+  chunks (written before read, never read after), and one chunk kept
+  spare across a drop's reset. Every function's lazy compile on the
+  1.6 MB bundle 159 -> 127 ms; 29,250 small functions 338 -> 152.
+- *A lazy compile parses in place*: below.
+- *Keywords classified as scanned* (`lexer.Keyword`, a byte on the
+  token; `keywordOf` by length, then one integer compare per word of
+  that length; `isWord` takes its word at compile time) and identifiers
+  scanned by a 256-entry class table: full parse 33 -> 23 ms.
+- *A peeked token lexed once* (`Parser.peeked`; whatever moves the
+  lexer by hand drops it): the compile's lexer covered 1.04-1.29x its
+  source, now 0.95-0.99x; full parse -11%.
+- *Strings, template parts and integers read in place*: a slice of the
+  source when nothing needs cooking; an integer summed as scanned.
+  Lexing 10.0 -> 7.8 ms, the strings corpus 5.5 -> 3.4.
+- *A node without the fill* (`Parser.make`), a keyword by one integer
+  compare, an assignment's tail list on the stack: full parse -11%.
+- *The code cache*: below.
+- *A summary in the arena the drop resets* (`Summary.runIn`): its
+  tables taken from the parser's arena above the body's mark and never
+  freed one by one — the reset takes them. Pre-parse -10% on the host
+  tool, whose allocator is libc's; more on the page's heap.
+- *LZ4's decoder copies a match that does not overlap in one go*:
+  unpacking 908 -> 1,370 MB/s (the decoder is mossfs's too; its tests
+  pass unchanged).
+
+**The table, before -> after** (the 1.6 MB bundle, host, ms and MB/s;
+"own" is the lazily compiled functions' own bytes):
+
+| stage | before | after | MB/s after | the Pi (÷3) |
+|---|---|---|---|---|
+| lex alone | 13.1 | 6.9 | 231 | 77 |
+| full parse | 37.5 | 19.0 | 84 | 28 |
+| pre-parse (the compile's parse) | 50.0 | 26.2 | 61 | 20 |
+| scope analysis (top level) | 0.6 | 0.6 | — | — |
+| pack | 4.1 | 3.8 | 417 | 139 |
+| unpack (whole text) | 1.8 | 1.2 | 1,335 | 445 |
+| emit (top level) | 1.1 | 1.1 | — | — |
+| compile | 56.1 | 32.0 | 50 | 17 |
+| lazy: unpack | 30.3 | 4.3 | 350 own | — |
+| lazy: parse | 76.4 | 36.5 | 42 own | 14 |
+| lazy: analyse | 7.2 | 7.1 | 213 own | — |
+| lazy: emit | 24.1 | 23.8 | 64 own | 21 |
+| lazy, every function | 165.4 | 75.6 | 20 own | 7 |
+
+The 861 KB script at 17 MB/s compiles in about 50 ms on the Pi, from
+157-463. The TodoMVC bundles: compiles 1.5-1.8x faster (React 13.4 ->
+7.4 ms, Angular 16.2 -> 11.0, Vue 7.0 -> 4.1), every function's lazy
+compile 2.2-3.0x; the synthetic corpus 1.25-1.9x (regexps least: a
+literal's pattern is compiled at parse time for its early errors, the
+regexp compiler's cost; nested IIFEs next, compiled eagerly, emit-bound).
+
+**The heavy load** (Reddit's cached front page, every fetch blocked,
+interleaved, three rounds each): the compiles 111-118 -> 57-58 ms, the
+lazy compiles' phases 181-185 -> 107-112 ms (their parse 103 -> 51,
+unpacking 28 -> 7), together 296 -> 167 ms (-44%); the profiler's
+sampled time 1,163 -> 970 ms; the process's user CPU 1.35 -> 1.16 s;
+the bookkeeping heap's top 21.4 -> 21.1 MB.
+
+**A lazy compile parses in place.** A packed source's lazy compile
+unpacked the blocks around its function into its scratch every time —
+copied from a four-block cache per source when it could (64 KB a
+source) — 5 us a function whatever its size. The heap keeps one cache of
+unpacked 16 KB blocks for every packed source its code uses
+(`Source.BlockCache`, 32 slots, the least recently used out, a slot's
+bytes taken when a block first needs one, the whole cache given back
+at the first collection after which no compile used it; a slot holds a
+reference to its source). A function within one block — 95% of the
+heavy load's — is parsed from the slot in place; one that spans blocks
+is copied from it. The options measured on the heavy load: 8 / 16 / 32
+/ 64 slots found 70 / 75 / 81 / 87% of 2,825 block reads; keeping every
+source's whole text unpacked while compiles used it unpacked in 6.5 ms
+but cost 3.1 MB of bookkeeping at the peak (21.5 -> 24.6 MB), held to
+the end of the load; 32 slots unpack in 7 ms with the faster decoder and
+hold less than the per-source caches did. *And the view ends where the
+function does* (`viewFunction`): the old view promised a kilobyte past
+the function for the token after its brace, but an expression stub —
+`x = function(){…} || <anything>` — was parsed again by
+`parseAssignment`, which went on through the operator into whatever
+followed, past the margin into bytes outside the unpacked run. Now the
+lexer meets the end of the text at the function's end; nothing in a
+function's own parse depends on what follows it.
+
+**The code cache** (`compiler.CodeCache`, `Vm.code_cache`, passed by
+the page's `runSource` — the one place a script's text reaches the
+engine). A page's frames are realms of the page's one VM; a bundle the
+page and its frames each fetch was compiled once per realm. The key is
+a BLAKE3 digest of the text, its name and the compile's options, so
+texts that differ in a byte never share code and a script cannot
+arrange to be taken for another. A hit returns a *copy* of the code
+(`cloneCode`, breadth first by a work list, every code whole if it
+fails part way). What in a code is realm-bound was checked: its
+bytecode, constants and scopes are the VM's — atoms and numbers; a
+regexp literal is two string constants, an object literal is
+instructions — but its read caches and global sites are filled by the
+realm that runs it (a global site names an entry of the realm's lexical
+record by an epoch every realm starts at 1: shared, one realm would
+read another's `let`), and a template site's object is per realm and
+per parse (§13.2.8.4 — two loads of one text never share one, and
+frameworks key caches by them, so even a same-realm hit must not share
+the code). The copy has those three reset and everything else as the
+first compile left it, the functions compiled since included: a frame's
+copy does not compile them again either. Bounded: scripts of 4 KB or
+more, 16 of them and 8 MB of their text, the least recently used out;
+an entry keeps its code alive (a heap root). A copy of TodoMVC React's
+237 KB bundle takes 0.11 ms (its digest included) against an 8 ms
+compile. On the heavy load the frames' realms run the page's prelude
+scripts again: two hits of five scripts over 4 KB. Sharing one code
+between realms — the caches and template objects in per-realm tables —
+and a cache across page domains are ROADMAP's.
+
+**Bytes parsed twice.** The heavy load compiles 2,718 of its 10,021
+stubs on call (27%), parsing 2,947 KB of source a second time (2,963
+before: the code cache's copies take functions already compiled); a
+lazily compiled function's parse covers 1.48 bytes per byte of its own
+on the 1.6 MB bundle (1.63 before the peek fix), the rest its inner
+functions pre-parsed again. The eager heuristics stand as they were — a
+function called on the spot (`(function(){…})()`, `!function(){}()`,
+`.call(this)`) compiles with its script, class parts too — and were not
+widened: an arrow passed as an argument at the top level is not
+reliably called during the load (bundlers' module factories are called
+when required, often never), and every eager body is parsed whole into
+the compile's peak memory.
+
+**Correctness and safety.** The fast paths read the source in loops of
+their own, so a test parses every prefix of a corpus of eight small
+sources of every shape at every byte offset — lexed to its first error,
+pre-parsed and parsed in full — each a SyntaxError within the prefix or
+a tree, no leak, no token past the end; another compiles every function
+of a packed source on demand from views that end where they do,
+including expression stubs followed by an operator; the lazy
+compilation edge cases, the nesting tests (20,000-link chains,
+200,000-deep nests failing cleanly) and the code cache's own test (one
+text run twice in a realm and once in another: globals, fresh template
+objects, a byte's difference, a collection) pass. No runtime safety was
+turned off: the unchecked parts are allocations made without the 0xAA
+fill, each written whole before it is read.
+
+**What is left, ranked** (host, heavy load): the lazy compiles' parse
+(51 ms) — a third of it inner functions pre-parsed again; a per-source
+table of their summaries would make it one parse each, at about 40
+bytes a function of kept memory (ROADMAP); the lazy compiles' emit (40
+ms incl.), 4 us a function; the summaries' scope analysis per dropped
+body; the parser's lists, whose growth still fills in a safe build.
+*And a finding for the layout and style code*: the native profile of the
+whole load put 23% of its samples in memset, most of it not the
+engine's — `std.sort`'s block sort declares a 512-element cache
+`undefined`, which a safe build fills on every call (5% of the load
+under `layoutFlexContents`), and `style.push`, `selectors.hasClass` the
+same way.
+
+*Lessons.* (1) In a safe build `undefined` is a fill: an allocator's
+`alloc` and `free`, and a local array declared undefined, write every
+byte — profile before believing an allocation is cheap. (2) The parse
+of a piece of a text must end where the piece does; a margin is a
+guess about the grammar. (3) A cache keyed by text must ask what in its
+value is the realm's and what is the evaluation's — the template
+objects were both. (4) The kernel charges CPU time per tick; a
+profiler on `ITIMER_PROF` samples at the tick whatever it asks.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on
