@@ -24,6 +24,10 @@ pub const ChunkArena = struct {
     /// Bytes held from the child, now and at the most.
     held_now: usize = 0,
     peak: usize = 0,
+    /// One chunk of the usual size a reset gave up, kept for the next
+    /// allocation: a pre-parse drops a body's chunks and the next body
+    /// wants one at once (counted in `held_now` while kept).
+    spare: ?*Header = null,
 
     const Header = struct { prev: ?*Header, len: usize };
     const header_len: usize = 32;
@@ -38,11 +42,22 @@ pub const ChunkArena = struct {
         var cur = a.top;
         while (cur) |h| {
             const prev = h.prev;
-            const bytes: [*]align(16) u8 = @ptrCast(@alignCast(h));
-            a.child.free(bytes[0..h.len]);
+            a.giveBack(h);
             cur = prev;
         }
         a.top = null;
+        if (a.spare) |h| a.giveBack(h);
+        a.spare = null;
+    }
+
+    /// A chunk back to the child. Through `rawFree`: `Allocator.free`
+    /// first fills the bytes with 0xAA in a safe build, and a compile's
+    /// chunks are 64 KB each — the fills were a fifth of the front end's
+    /// time on the host (2026-12-18, the native profiler). Nothing reads
+    /// a chunk after it is given back, so the fill guards nothing here.
+    fn giveBack(a: *ChunkArena, h: *Header) void {
+        const bytes: [*]u8 = @ptrCast(h);
+        a.child.rawFree(bytes[0..h.len], .@"16", @returnAddress());
     }
 
     pub fn allocator(a: *ChunkArena) Allocator {
@@ -60,9 +75,12 @@ pub const ChunkArena = struct {
         while (a.top != m.top) {
             const h = a.top.?;
             const prev = h.prev;
-            const bytes: [*]align(16) u8 = @ptrCast(@alignCast(h));
-            a.held_now -= h.len;
-            a.child.free(bytes[0..h.len]);
+            if (a.spare == null and h.len == a.chunk_size) {
+                a.spare = h;
+            } else {
+                a.held_now -= h.len;
+                a.giveBack(h);
+            }
             a.top = prev;
         }
         a.end = m.end;
@@ -73,6 +91,7 @@ pub const ChunkArena = struct {
         var n: usize = 0;
         var cur = a.top;
         while (cur) |h| : (cur = h.prev) n += h.len;
+        if (a.spare) |h| n += h.len;
         return n;
     }
 
@@ -93,13 +112,23 @@ pub const ChunkArena = struct {
             }
         }
         const need = header_len + n + alignment.toByteUnits();
+        if (a.spare) |h| if (need <= h.len) {
+            a.spare = null;
+            h.prev = a.top;
+            a.top = h;
+            const start = alignment.forward(@intFromPtr(h) + header_len) - @intFromPtr(h);
+            a.end = start + n;
+            return chunkBytes(h) + start;
+        };
         var size = @max(a.chunk_size, need);
         // A heap a long-lived page has fragmented may have no run of the
         // usual chunk's size but many smaller ones: halve down to what
         // this allocation needs before giving up (Reddit's front page
         // refused a 64 KB chunk with 10 MB free in runs of 2 to 4 KB).
+        // `rawAlloc`, not `alignedAlloc`: the latter fills the chunk with
+        // 0xAA in a safe build (see `giveBack`).
         const chunk = while (true) {
-            if (a.child.alignedAlloc(u8, .@"16", size)) |c| break c else |_| {}
+            if (a.child.rawAlloc(size, .@"16", @returnAddress())) |c| break c[0..size];
             if (size == need) return null;
             size = @max(need, size / 2);
         };
@@ -173,8 +202,15 @@ test "scratch: a reset gives back what came after the mark, chunks and all" {
     _ = try al.alloc(u8, 10_000); // a chunk of its own
     try std.testing.expect(arena.held() > 16_000);
     arena.reset(m);
-    try std.testing.expectEqual(@as(usize, 4096), arena.held());
+    // The chunk the mark was in, and one of the usual size kept spare.
+    try std.testing.expectEqual(@as(usize, 2 * 4096), arena.held());
+    try std.testing.expect(arena.spare != null);
     const again = try al.alloc(u8, 100);
     try std.testing.expectEqual(@intFromPtr(keep.ptr) + 100, @intFromPtr(again.ptr)); // right after what was kept
     try std.testing.expectEqual(@as(u8, 1), keep[0]);
+    // The spare serves the next chunk.
+    const spare = arena.spare.?;
+    _ = try al.alloc(u8, 4000);
+    try std.testing.expectEqual(spare, arena.top.?);
+    try std.testing.expect(arena.spare == null);
 }
