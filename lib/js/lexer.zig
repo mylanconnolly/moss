@@ -120,6 +120,11 @@ pub const Token = struct {
     }
 };
 
+/// Tokens scanned and the bytes they covered (trivia included), for the
+/// front end's table (`JS_FRONTEND`): a token scanned twice — a peek, a
+/// rescan — counts twice.
+pub var stats: struct { tokens: u64 = 0, bytes: u64 = 0 } = .{};
+
 pub const Lexer = struct {
     src: []const u8,
     pos: u32 = 0,
@@ -234,6 +239,11 @@ pub const Lexer = struct {
 
     /// The next token under the InputElementDiv goal.
     pub fn next(l: *Lexer) Error!Token {
+        const from = l.pos;
+        defer {
+            stats.tokens += 1;
+            stats.bytes += l.pos - from;
+        }
         const newline = try l.skipTrivia();
         const start = l.pos;
         if (l.pos >= l.src.len) return .{ .kind = .eof, .start = start, .end = start, .newline_before = newline };

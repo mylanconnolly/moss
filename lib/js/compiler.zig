@@ -56,9 +56,29 @@ pub const Options = struct {
 /// compile at 2 MB).
 pub const scratch_chunk: usize = 64 << 10;
 
+/// The front end's phases timed, for a tool's table (`JS_FRONTEND`):
+/// set `phase_clock` to a nanosecond clock and the compiles add each
+/// phase's time to `phase_ns`. Off (null), a branch per phase.
+pub var phase_clock: ?*const fn () u64 = null;
+pub var phase_ns: struct {
+    parse: u64 = 0,
+    analyse: u64 = 0,
+    pack: u64 = 0,
+    emit: u64 = 0,
+    lazy_unpack: u64 = 0,
+    lazy_parse: u64 = 0,
+    lazy_analyse: u64 = 0,
+    lazy_emit: u64 = 0,
+} = .{};
+
+inline fn phaseNow() u64 {
+    return if (phase_clock) |f| f() else 0;
+}
+
 pub fn compile(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings, src: []const u8, opts: Options) Error!*Code {
     const pg = @import("profile.zig").enter(h.prof, "compile", true);
     defer pg.leave();
+    var t = phaseNow();
     // No collection while the code cells made here sit in scratch lists.
     h.hold += 1;
     defer h.hold -= 1;
@@ -87,6 +107,11 @@ pub fn compile(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings, sr
         last_error_at = p.err_at;
         return e;
     };
+    if (phase_clock != null) {
+        const t1 = phaseNow();
+        phase_ns.parse += t1 - t;
+        t = t1;
+    }
     stats.parse_peak = arena.peak;
     stats.parse_held = arena.held_now;
     var an = scope.Analysis.initSplit(arena.child, scratch);
@@ -97,7 +122,20 @@ pub fn compile(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings, sr
     an.floor = p.floor;
     an.analyzeProgram(prog) catch |e| return analysisFailed(e, prog.pos);
     stats.analysis_held = arena.held_now;
+    if (phase_clock != null) {
+        const t1 = phaseNow();
+        phase_ns.analyse += t1 - t;
+        t = t1;
+    }
     const source = try bytecode.Source.init(a, src, opts.name);
+    if (phase_clock != null) {
+        const t1 = phaseNow();
+        phase_ns.pack += t1 - t;
+        t = t1;
+    }
+    defer if (phase_clock != null) {
+        phase_ns.emit += phaseNow() - t;
+    };
     var c = Compiler{ .a = a, .scratch = scratch, .lists = arena.child, .heap = h, .strings = strings, .an = &an, .source = source, .text = src, .eval_env = opts.eval_env, .eval_mode = an.eval_mode, .module_record = opts.module_record, .lazy = opts.lazy };
     defer c.env_stack.deinit(scratch);
     defer c.pending_labels.deinit(scratch);
@@ -131,8 +169,14 @@ pub fn compileLazy(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings
     const prof = @import("profile.zig");
     // The text around the function, unpacked (a big script's is packed).
     const g_unpack = prof.enter(h.prof, "lazy compile: unpack", false);
+    var t = phaseNow();
     const view = try src.viewCached(d.start, d.end, scratch, a);
     g_unpack.leave();
+    if (phase_clock != null) {
+        const t1 = phaseNow();
+        phase_ns.lazy_unpack += t1 - t;
+        t = t1;
+    }
     const g_parse = prof.enter(h.prof, "lazy compile: parse", false);
     var parsed = false;
     defer if (!parsed) g_parse.leave();
@@ -176,6 +220,11 @@ pub fn compileLazy(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings
     };
     parsed = true;
     g_parse.leave();
+    if (phase_clock != null) {
+        const t1 = phaseNow();
+        phase_ns.lazy_parse += t1 - t;
+        t = t1;
+    }
     const f = if (is_decl) fnode.data.function_decl else fnode.data.function;
     const name_text: ?[]const u8 = if (d.name) |n| n.latin1() else null;
     // The analysis and the emitter want a program at the root: one
@@ -200,6 +249,14 @@ pub fn compileLazy(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings
         defer g.leave();
         an.analyzeProgram(prog) catch |e| return analysisFailed(e, prog.pos);
     }
+    if (phase_clock != null) {
+        const t1 = phaseNow();
+        phase_ns.lazy_analyse += t1 - t;
+        t = t1;
+    }
+    defer if (phase_clock != null) {
+        phase_ns.lazy_emit += phaseNow() - t;
+    };
     // A declaration's name is the enclosing scope's binding, on the
     // runtime chain: the root's own goes.
     if (is_decl) if (f.name) |n| {
