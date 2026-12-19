@@ -3307,6 +3307,8 @@ not fix, each verified by reading:
   sprite's `<use>` across `<svg>`s: done); ~~a search field's
   placeholder off its middle~~ (a form control along a flex line was
   scaled by a ratio; `line-height` and textarea `rows`/`cols`: done).
+  ~~"3.0k" for "3K"~~ (`Intl.NumberFormat` failed the site's own check:
+  scientific notation and unit names: done).
   Left: a text field's default width is `size` × 0.5 em, about 40 %
   narrower than Chrome's (the font's average character width); page CSS that styles an
   inline SVG's insides (`.icon path { fill: … }`) does not reach the

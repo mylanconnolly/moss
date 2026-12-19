@@ -27049,6 +27049,25 @@ Chrome to the pixel in height. A text field's default width is still
 `size` × 0.5 em (Chrome's is the font's average character width, about
 40 % wider: 139 against 205 px for `size=20`).
 
+**"3.0k" where Firefox says "3K".** The site's number element does not
+trust `Intl` blindly: it formats 10 000 as a long-named unit in
+scientific notation and expects `1E4 bits`; anything else and it falls
+back to its own `(n / 1000).toFixed(1) + "k"`. The English `Intl` chunk
+(`script_lazy.zig`) had no scientific or engineering notation and no
+unit names, so the test failed and every count read "3.0k". The
+NumberFormat core is rewritten from ECMA-402 §16: rounding works on the
+number's shortest decimal digits (a scaled double rounded 1.2345 down),
+half away from zero, by significant or fraction digits with
+`roundingPriority`; compact notation's default is the more precise of
+a whole number and two significant digits, its magnitude chosen after
+rounding (999 950 is "1M"); scientific and engineering notation with
+their exponent parts; CLDR en's 45 sanctioned units in short, narrow
+and long forms with plurals and `-per-` compounds; currency codes,
+names and accounting signs; `signDisplay` on NaN and zero; an unknown
+unit or malformed currency is a RangeError. Checked against node's ICU
+(Chrome's) on 46 option sets × 25 values: 1153 of 1153 agree; the test
+keeps 20 of those lines.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

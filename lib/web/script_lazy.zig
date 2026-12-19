@@ -224,77 +224,174 @@ pub const intl_source =
     \\  var group = function (s) { return s.replace(/\B(?=(\d{3})+(?!\d))/g, ','); };
     \\  // ---- NumberFormat (§16)
     \\  var symbols = { USD: '$', EUR: '€', GBP: '£', JPY: '¥', INR: '₹', CNY: 'CN¥', KRW: '₩', CAD: 'CA$', AUD: 'A$', MXN: 'MX$', BRL: 'R$', HKD: 'HK$', NZD: 'NZ$', ILS: '₪', VND: '₫', TWD: 'NT$', PHP: '₱' };
+    \\  var cnames = { USD: 'US dollar', EUR: 'euro', GBP: 'British pound', JPY: 'Japanese yen', INR: 'Indian rupee', CNY: 'Chinese yuan', CAD: 'Canadian dollar', AUD: 'Australian dollar' };
+    \\  // CLDR en's sanctioned units: short (one/other), narrow, long (one,
+    \\  // other), and the form after a "per" when it is not the short one.
+    \\  var UNITS = {};
+    \\  ('acre:ac:ac:acre:acres;bit:bit:bit:bit:bits;byte:byte:B:byte:bytes;celsius:°C:°C:degree Celsius:degrees Celsius;centimeter:cm:cm:centimeter:centimeters;' +
+    \\   'day:day/days:d:day:days:d;degree:deg:°:degree:degrees;fahrenheit:°F:°:degree Fahrenheit:degrees Fahrenheit;fluid-ounce:fl oz:fl oz:fluid ounce:fluid ounces;' +
+    \\   'foot:ft:′:foot:feet;gallon:gal:gal:gallon:gallons;gigabit:Gb:Gb:gigabit:gigabits;gigabyte:GB:GB:gigabyte:gigabytes;gram:g:g:gram:grams;hectare:ha:ha:hectare:hectares;' +
+    \\   'hour:hr:h:hour:hours:h;inch:in:″:inch:inches;kilobit:kb:kb:kilobit:kilobits;kilobyte:kB:kB:kilobyte:kilobytes;kilogram:kg:kg:kilogram:kilograms;kilometer:km:km:kilometer:kilometers;' +
+    \\   'liter:L:L:liter:liters;megabit:Mb:Mb:megabit:megabits;megabyte:MB:MB:megabyte:megabytes;meter:m:m:meter:meters;microsecond:μs:μs:microsecond:microseconds;mile:mi:mi:mile:miles;' +
+    \\   'mile-scandinavian:smi:smi:mile-scandinavian:miles-scandinavian;milliliter:mL:mL:milliliter:milliliters;millimeter:mm:mm:millimeter:millimeters;millisecond:ms:ms:millisecond:milliseconds;' +
+    \\   'minute:min:m:minute:minutes:min;month:mth/mths:m:month:months:m;nanosecond:ns:ns:nanosecond:nanoseconds;ounce:oz:oz:ounce:ounces;percent:%:%:percent:percent;petabyte:PB:PB:petabyte:petabytes;' +
+    \\   'pound:lb:#:pound:pounds;second:sec:s:second:seconds:s;stone:st:st:stone:stones;terabit:Tb:Tb:terabit:terabits;terabyte:TB:TB:terabyte:terabytes;week:wk/wks:w:week:weeks:w;yard:yd:yd:yard:yards;year:yr/yrs:y:year:years:y').split(';').forEach(function (e) {
+    \\    var f = e.split(':'), s = f[1].split('/'); UNITS[f[0]] = { s1: s[0], sn: s[1] || s[0], n: f[2], l1: f[3], ln: f[4], per: f[5] || s[0] };
+    \\  });
+    \\  var unitOk = function (u) { var p = u.split('-per-'); return p.length === 1 ? UNITS.hasOwnProperty(u) : p.length === 2 && UNITS.hasOwnProperty(p[0]) && UNITS.hasOwnProperty(p[1]); };
+    \\  // A unit's words after a formatted number (`one`: CLDR en's plural
+    \\  // "one"): [the space before, the words].
+    \\  var unitWords = function (r, one) {
+    \\    var p = r.unit.split('-per-'), u = UNITS[p[0]], d = r.unitDisplay;
+    \\    if (r.unit === 'kilometer-per-hour') return d === 'long' ? [' ', one ? 'kilometer per hour' : 'kilometers per hour'] : [d === 'narrow' ? '' : ' ', 'km/h'];
+    \\    if (r.unit === 'mile-per-hour') return d === 'long' ? [' ', one ? 'mile per hour' : 'miles per hour'] : [d === 'narrow' ? '' : ' ', 'mph'];
+    \\    if (p.length === 2) return d === 'long' ? [' ', (one ? u.l1 : u.ln) + ' per ' + UNITS[p[1]].l1] : [d === 'narrow' ? '' : ' ', (d === 'narrow' ? u.n : one ? u.s1 : u.sn) + '/' + UNITS[p[1]].per];
+    \\    if (d === 'long') return [' ', one ? u.l1 : u.ln];
+    \\    if (d === 'narrow') return [u.n === 'fl oz' || u.n === 'bit' ? ' ' : '', u.n];
+    \\    return [u.s1 === '%' || u.s1 === '°C' || u.s1 === '°F' ? '' : ' ', one ? u.s1 : u.sn];
+    \\  };
     \\  var NF = function NumberFormat(locales, options) {
     \\    if (!(this instanceof NF)) return new NF(locales, options);
     \\    var o = options === undefined ? {} : Object(options);
     \\    var r = { locale: locale(locales), numberingSystem: 'latn' };
     \\    r.style = opt(o, 'style', ['decimal', 'percent', 'currency', 'unit'], 'decimal');
     \\    r.currency = o.currency === undefined ? undefined : String(o.currency).toUpperCase();
+    \\    if (r.currency !== undefined && !/^[A-Z]{3}$/.test(r.currency)) throw new RangeError('Invalid currency code : ' + o.currency);
     \\    if (r.style === 'currency' && !r.currency) throw new TypeError('Currency code is required with currency style.');
     \\    r.currencyDisplay = opt(o, 'currencyDisplay', ['symbol', 'narrowSymbol', 'code', 'name'], 'symbol');
+    \\    r.currencySign = opt(o, 'currencySign', ['standard', 'accounting'], 'standard');
     \\    r.unit = o.unit === undefined ? undefined : String(o.unit);
+    \\    if (r.unit !== undefined && !unitOk(r.unit)) throw new RangeError('Invalid unit argument for Intl.NumberFormat() \'' + r.unit + '\'');
     \\    if (r.style === 'unit' && !r.unit) throw new TypeError('Unit is required with unit style.');
     \\    r.unitDisplay = opt(o, 'unitDisplay', ['short', 'narrow', 'long'], 'short');
+    \\    if (r.style !== 'currency') { delete r.currency; delete r.currencyDisplay; delete r.currencySign; }
+    \\    if (r.style !== 'unit') { delete r.unit; delete r.unitDisplay; }
     \\    r.notation = opt(o, 'notation', ['standard', 'scientific', 'engineering', 'compact'], 'standard');
-    \\    r.compactDisplay = opt(o, 'compactDisplay', ['short', 'long'], 'short');
+    \\    if (r.notation === 'compact') r.compactDisplay = opt(o, 'compactDisplay', ['short', 'long'], 'short');
     \\    r.signDisplay = opt(o, 'signDisplay', ['auto', 'never', 'always', 'exceptZero', 'negative'], 'auto');
     \\    var ug = o.useGrouping; r.useGrouping = ug === undefined ? (r.notation === 'compact' ? 'min2' : 'auto') : ug === false || ug === 'false' ? false : ug === true || ug === 'true' ? 'always' : String(ug);
+    \\    if (r.useGrouping !== false && ['always', 'auto', 'min2'].indexOf(r.useGrouping) < 0) throw new RangeError('Value ' + r.useGrouping + ' out of range for Intl.NumberFormat options property useGrouping');
     \\    r.minimumIntegerDigits = num(o, 'minimumIntegerDigits', 1, 21, 1);
     \\    var cd = r.style === 'currency' ? (r.currency === 'JPY' || r.currency === 'KRW' || r.currency === 'VND' ? 0 : 2) : 0;
-    \\    var mnfdDefault = cd, mxfdDefault = r.style === 'currency' ? cd : r.style === 'percent' ? 0 : (r.notation === 'compact' ? 0 : 3);
-    \\    if (o.minimumSignificantDigits !== undefined || o.maximumSignificantDigits !== undefined) {
+    \\    var mnfdDefault = r.notation === 'compact' ? 0 : cd, mxfdDefault = r.notation === 'compact' ? 0 : r.style === 'currency' ? cd : r.style === 'percent' ? 0 : 3;
+    \\    var hasSd = o.minimumSignificantDigits !== undefined || o.maximumSignificantDigits !== undefined;
+    \\    var hasFd = o.minimumFractionDigits !== undefined || o.maximumFractionDigits !== undefined;
+    \\    r.roundingPriority = opt(o, 'roundingPriority', ['auto', 'morePrecision', 'lessPrecision'], 'auto');
+    \\    if (hasSd) {
     \\      r.minimumSignificantDigits = num(o, 'minimumSignificantDigits', 1, 21, 1);
     \\      r.maximumSignificantDigits = num(o, 'maximumSignificantDigits', r.minimumSignificantDigits, 21, 21);
-    \\    } else {
+    \\    }
+    \\    if (!hasSd || r.roundingPriority !== 'auto') {
     \\      r.minimumFractionDigits = num(o, 'minimumFractionDigits', 0, 100, undefined);
     \\      r.maximumFractionDigits = num(o, 'maximumFractionDigits', 0, 100, undefined);
     \\      if (r.minimumFractionDigits === undefined) r.minimumFractionDigits = Math.min(mnfdDefault, r.maximumFractionDigits === undefined ? mnfdDefault : r.maximumFractionDigits);
     \\      if (r.maximumFractionDigits === undefined) r.maximumFractionDigits = Math.max(mxfdDefault, r.minimumFractionDigits);
     \\      if (r.minimumFractionDigits > r.maximumFractionDigits) throw new RangeError('maximumFractionDigits value is out of range.');
     \\    }
+    \\    // Compact notation with no digit options rounds to the more precise of
+    \\    // a whole number and two significant digits (§16.1.1 SetNumberFormatDigitOptions).
+    \\    if (r.notation === 'compact' && !hasSd && !hasFd && r.roundingPriority === 'auto') { r.minimumSignificantDigits = 1; r.maximumSignificantDigits = 2; r.roundingPriority = 'morePrecision'; }
     \\    def(this, '__r', r);
     \\  };
-    \\  // The digits of |x| under the rounding options, as a string.
-    \\  var digits = function (r, x) {
-    \\    var s;
-    \\    if (r.maximumSignificantDigits !== undefined) {
-    \\      if (x === 0) s = '0'; else { s = String(Number(x.toPrecision(r.maximumSignificantDigits))); if (/e/.test(s)) s = x.toFixed(0); }
-    \\      var need = r.minimumSignificantDigits, have = s.replace(/^0\.?0*|\./g, '').length;
-    \\      if (have < need) s = (s.indexOf('.') < 0 && need > have ? s + '.' : s) + '0'.repeat(need - have);
-    \\    } else {
-    \\      s = x.toFixed(Math.min(r.maximumFractionDigits, 100));
-    \\      if (s.indexOf('.') >= 0) { var min = r.minimumFractionDigits; var p = s.split('.'), f = p[1]; while (f.length > min && f[f.length - 1] === '0') f = f.slice(0, -1); s = f.length ? p[0] + '.' + f : p[0]; }
+    \\  // Rounding works on decimal digits, never on a scaled double: |x| as
+    \\  // its shortest digits `ds` with the first at place `e` (x = d.ddd × 10^e).
+    \\  var dec = function (x) { if (x === 0) return { ds: '0', e: 0 }; var s = x.toExponential(), i = s.indexOf('e'); return { ds: s.slice(0, i).replace('.', ''), e: Number(s.slice(i + 1)) }; };
+    \\  // Keep the places from v.e down to m, rounding half away from zero.
+    \\  var roundAt = function (v, m) {
+    \\    var n = v.e - m + 1;
+    \\    if (v.ds === '0') return { ds: '0', e: m > 0 ? m : 0, z: true };
+    \\    if (n >= v.ds.length) return v;
+    \\    if (n < 0) return { ds: '0', e: m, z: true };
+    \\    var keep = v.ds.slice(0, n), up = v.ds.charCodeAt(n) >= 53;
+    \\    if (n === 0) return up ? { ds: '1', e: m } : { ds: '0', e: m, z: true };
+    \\    if (up) {
+    \\      var a = keep.split(''), i = a.length - 1;
+    \\      while (i >= 0 && a[i] === '9') { a[i] = '0'; i--; }
+    \\      if (i < 0) return { ds: '1' + a.join(''), e: v.e + 1 };
+    \\      a[i] = String.fromCharCode(a[i].charCodeAt(0) + 1); keep = a.join('');
     \\    }
-    \\    var parts = s.split('.'); while (parts[0].length < r.minimumIntegerDigits) parts[0] = '0' + parts[0];
-    \\    return parts;
+    \\    return { ds: keep, e: v.e };
     \\  };
+    \\  // A rounded decimal as [integer, fraction?], at least `minFrac`
+    \\  // fraction digits and no trailing zeros past them.
+    \\  var toParts = function (v, minFrac) {
+    \\    var ip, fp;
+    \\    if (v.z || v.ds === '0') { ip = '0'; fp = ''; }
+    \\    else if (v.e >= 0) { var ds = v.ds; while (ds.length < v.e + 1) ds += '0'; ip = ds.slice(0, v.e + 1); fp = ds.slice(v.e + 1); }
+    \\    else { ip = '0'; fp = '0'.repeat(-v.e - 1) + v.ds; }
+    \\    while (fp.length > minFrac && fp[fp.length - 1] === '0') fp = fp.slice(0, -1);
+    \\    while (fp.length < minFrac) fp += '0';
+    \\    return fp.length ? [ip, fp] : [ip];
+    \\  };
+    \\  // The digits of a decimal under the rounding options (§16.5.3).
+    \\  var digits = function (r, v) {
+    \\    var sd = r.maximumSignificantDigits !== undefined, fd = r.maximumFractionDigits !== undefined, out;
+    \\    var sig = function () { var w = roundAt(v, v.e - r.maximumSignificantDigits + 1); return toParts(w, Math.max(0, r.minimumSignificantDigits - 1 - (w.z ? 0 : w.e))); };
+    \\    var frac = function () { return toParts(roundAt(v, -r.maximumFractionDigits), r.minimumFractionDigits); };
+    \\    if (sd && fd && r.roundingPriority !== 'auto') {
+    \\      var ms = v.e - r.maximumSignificantDigits + 1, mf = -r.maximumFractionDigits;
+    \\      out = (r.roundingPriority === 'morePrecision' ? ms <= mf : ms >= mf) ? sig() : frac();
+    \\    } else out = sd ? sig() : frac();
+    \\    while (out[0].length < r.minimumIntegerDigits) out[0] = '0' + out[0];
+    \\    return out;
+    \\  };
+    \\  var shift = function (v, k) { return { ds: v.ds, e: v.ds === '0' ? 0 : v.e + k }; };
     \\  var compact = [[1e12, 'T', ' trillion'], [1e9, 'B', ' billion'], [1e6, 'M', ' million'], [1e3, 'K', ' thousand']];
     \\  var nfParts = function (r, v) {
     \\    var out = [], x = typeof v === 'bigint' ? Number(v) : Number(v);
     \\    var neg = x < 0 || Object.is(x, -0);
-    \\    if (isNaN(x)) return [{ type: 'nan', value: 'NaN' }];
     \\    x = Math.abs(x);
-    \\    if (r.style === 'percent') x *= 100;
-    \\    var suffix = null;
-    \\    if (r.notation === 'compact' && isFinite(x)) {
-    \\      for (var i = 0; i < compact.length; i++) if (x >= compact[i][0] * 0.9995) { x /= compact[i][0]; suffix = r.compactDisplay === 'long' ? compact[i][2] : compact[i][1]; break; }
-    \\      if (r.maximumSignificantDigits === undefined && r.minimumFractionDigits === 0 && r.maximumFractionDigits === 0) { r = Object.assign({}, r, { maximumSignificantDigits: 2, minimumSignificantDigits: 1 }); if (x >= 100) r.maximumSignificantDigits = 3; }
-    \\    }
-    \\    var showSign = r.signDisplay === 'always' || (r.signDisplay === 'exceptZero' && x !== 0) ? (neg ? '-' : '+') : (neg && r.signDisplay !== 'never' && (r.signDisplay !== 'negative' || x !== 0) && x !== 0) || (neg && x === 0 && r.signDisplay === 'auto') ? '-' : '';
-    \\    if (neg && x === 0 && r.signDisplay === 'auto') showSign = '-';
-    \\    if (showSign) out.push({ type: showSign === '-' ? 'minusSign' : 'plusSign', value: showSign });
-    \\    if (r.style === 'currency' && r.currencyDisplay !== 'name') out.push({ type: 'currency', value: r.currencyDisplay === 'code' ? r.currency + ' ' : (r.currencyDisplay === 'narrowSymbol' ? (symbols[r.currency] || '$').replace(/^[A-Z]+/, '') : symbols[r.currency] || r.currency + ' ') });
-    \\    if (!isFinite(x)) out.push({ type: 'infinity', value: '∞' });
+    \\    var suffix = null, exp = null, d = null, v10 = isFinite(x) ? dec(x) : null;
+    \\    if (r.style === 'percent' && v10) v10 = shift(v10, 2);
+    \\    if (isNaN(x)) neg = false;
+    \\    else if (r.notation === 'compact' && isFinite(x)) {
+    \\      // The magnitude is chosen after rounding: 999,950 is "1M".
+    \\      var k = compact.length, mag = function (k) { return k === compact.length ? 0 : 3 * (compact.length - k); };
+    \\      while (k > 0 && v10.ds !== '0' && v10.e >= mag(k - 1)) k--;
+    \\      d = digits(r, shift(v10, -mag(k)));
+    \\      if (k > 0 && d[0].length > 3) { k--; d = digits(r, shift(v10, -mag(k))); }
+    \\      if (k < compact.length) suffix = r.compactDisplay === 'long' ? compact[k][2] : compact[k][1];
+    \\    } else if ((r.notation === 'scientific' || r.notation === 'engineering') && isFinite(x)) {
+    \\      var eng = r.notation === 'engineering', e = v10.ds === '0' ? 0 : v10.e;
+    \\      if (eng) e = Math.floor(e / 3) * 3;
+    \\      d = digits(r, shift(v10, -e));
+    \\      // Rounding may carry the mantissa to the next power.
+    \\      if (d[0].length > (eng ? 3 : 1)) { e += eng ? 3 : 1; d = digits(r, shift(v10, -e)); }
+    \\      exp = e;
+    \\    } else if (isFinite(x)) d = digits(r, v10);
+    \\    var zero = d !== null && /^0*$/.test(d.join(''));
+    \\    var sd = r.signDisplay, sign = '';
+    \\    if (isNaN(x)) sign = sd === 'always' ? '+' : '';
     \\    else {
-    \\      var d = digits(r, x), ip = d[0];
+    \\      if (sd === 'always') sign = neg ? '-' : '+';
+    \\      else if (sd === 'exceptZero') sign = zero ? '' : neg ? '-' : '+';
+    \\      else if (sd === 'negative') sign = neg && !zero ? '-' : '';
+    \\      else if (sd === 'auto') sign = neg ? '-' : '';
+    \\    }
+    \\    var acct = r.style === 'currency' && r.currencySign === 'accounting' && sign === '-';
+    \\    if (acct) out.push({ type: 'literal', value: '(' });
+    \\    else if (sign) out.push({ type: sign === '-' ? 'minusSign' : 'plusSign', value: sign });
+    \\    if (r.style === 'currency' && r.currencyDisplay !== 'name') {
+    \\      var sym = r.currencyDisplay === 'code' ? r.currency : r.currencyDisplay === 'narrowSymbol' ? (symbols[r.currency] || r.currency).replace(/^[A-Z]+(?=\W)/, '') : symbols[r.currency] || r.currency;
+    \\      out.push({ type: 'currency', value: sym });
+    \\      if (/[A-Za-z]$/.test(sym) && isFinite(x)) out.push({ type: 'literal', value: ' ' });
+    \\    }
+    \\    if (isNaN(x)) out.push({ type: 'nan', value: 'NaN' });
+    \\    else if (!isFinite(x)) out.push({ type: 'infinity', value: '∞' });
+    \\    else {
+    \\      var ip = d[0];
     \\      var grouped = r.useGrouping === false ? ip : r.useGrouping === 'min2' && ip.length < 5 ? ip : group(ip);
     \\      grouped.split(',').forEach(function (part, i) { if (i) out.push({ type: 'group', value: ',' }); out.push({ type: 'integer', value: part }); });
     \\      if (d.length > 1) { out.push({ type: 'decimal', value: '.' }); out.push({ type: 'fraction', value: d[1] }); }
+    \\      if (exp !== null) { out.push({ type: 'exponentSeparator', value: 'E' }); if (exp < 0) out.push({ type: 'exponentMinusSign', value: '-' }); out.push({ type: 'exponentInteger', value: String(Math.abs(exp)) }); }
     \\    }
-    \\    if (suffix) out.push({ type: 'compact', value: suffix.trim() === suffix ? suffix : suffix.trim() }), suffix.charAt(0) === ' ' && out.splice(out.length - 1, 0, { type: 'literal', value: ' ' });
+    \\    if (suffix) { if (suffix.charAt(0) === ' ') out.push({ type: 'literal', value: ' ' }); out.push({ type: 'compact', value: suffix.trim() }); }
     \\    if (r.style === 'percent') out.push({ type: 'percentSign', value: '%' });
-    \\    if (r.style === 'currency' && r.currencyDisplay === 'name') out.push({ type: 'literal', value: ' ' }, { type: 'currency', value: r.currency });
-    \\    if (r.style === 'unit') out.push({ type: 'literal', value: r.unitDisplay === 'narrow' ? '' : ' ' }, { type: 'unit', value: r.unit });
+    \\    // CLDR en's plural "one": the number shown is exactly 1.
+    \\    var one = d !== null && (exp === null || exp === 0) && !suffix && d.length === 1 && Number(d[0]) === 1;
+    \\    if (r.style === 'currency' && r.currencyDisplay === 'name') { var cn = cnames[r.currency]; out.push({ type: 'literal', value: ' ' }, { type: 'currency', value: cn ? (one ? cn : cn === 'Japanese yen' ? cn : cn + 's') : r.currency }); }
+    \\    if (r.style === 'unit') { var w = unitWords(r, one); if (w[0]) out.push({ type: 'literal', value: w[0] }); out.push({ type: 'unit', value: w[1] }); }
+    \\    if (acct) out.push({ type: 'literal', value: ')' });
     \\    return out;
     \\  };
     \\  def(NF.prototype, 'formatToParts', function formatToParts(v) { return nfParts(this.__r, v); });

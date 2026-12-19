@@ -15200,6 +15200,51 @@ test "script: an SVG element's attributes keep their case; an HTML element's are
     , tp.host.lines.items);
 }
 
+// A site checks `Intl` before trusting compact notation (2026-12-19:
+// "3.0k" where Firefox said "3K"): the option matrix, its expected lines
+// node's ICU (what Chrome ships).
+test "script: Intl.NumberFormat's notations, styles, units, signs and rounding as ICU's English" {
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  // Each case: [locale, options, values], one line of formats each.
+        \\  var cases = [["en",{"notation":"compact"},[684,999,3012,1234,12345,999950,1234567,-2500,7500000000000]],["en",{"notation":"compact","compactDisplay":"long"},[3012,1200000000]],["en",{"notation":"compact","maximumFractionDigits":1},[3012,12345]],["en",{"notation":"scientific"},[12345,0.000123,999950]],["en",{"notation":"engineering"},[12345,0.5]],["en",{"style":"percent","minimumFractionDigits":1},[0.256]],["en",{"style":"currency","currency":"USD","currencySign":"accounting"},[-1234.5]],["en",{"style":"currency","currency":"EUR","currencyDisplay":"code"},[12]],["en",{"style":"currency","currency":"USD","currencyDisplay":"name"},[1,2]],["en",{"style":"currency","currency":"USD","notation":"compact"},[1234567]],["en",{"style":"unit","unit":"kilometer-per-hour"},[50]],["en",{"style":"unit","unit":"day","unitDisplay":"long"},[1,3]],["en",{"style":"unit","unit":"megabyte","unitDisplay":"narrow"},[12.5]],["en",{"style":"unit","unit":"bit","unitDisplay":"long","notation":"scientific"},[10000]],["en",{"signDisplay":"exceptZero"},[0,5,-5]],["en",{"useGrouping":false,"minimumIntegerDigits":3},[12345,7]],["en",{"maximumSignificantDigits":2},[1.2345,98765]],["en",{"maximumFractionDigits":1,"maximumSignificantDigits":2,"roundingPriority":"lessPrecision"},[1.2345]]];
+        \\  cases.forEach(function (c) { console.log(c[2].map(function (v) { return new Intl.NumberFormat(c[0], c[1]).format(v); }).join(' | ')); });
+        \\  console.log(JSON.stringify(new Intl.NumberFormat('en', { notation: 'compact' }).formatToParts(-1234)));
+        \\  console.log((3012).toLocaleString('en', { notation: 'compact', compactDisplay: 'short' }));
+        \\  // A site's feature test before it trusts compact notation.
+        \\  console.log(new Intl.NumberFormat('en', { style: 'unit', unit: 'bit', unitDisplay: 'long', notation: 'scientific' }).format(1e4) === '1E4 bits');
+        \\  try { new Intl.NumberFormat('en', { style: 'unit', unit: 'furlong' }); } catch (e) { console.log(e instanceof RangeError); }
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    try std.testing.expectEqualStrings(
+        \\log:684 | 999 | 3K | 1.2K | 12K | 1M | 1.2M | -2.5K | 7.5T
+        \\log:3 thousand | 1.2 billion
+        \\log:3K | 12.3K
+        \\log:1.235E4 | 1.23E-4 | 1E6
+        \\log:12.345E3 | 500E-3
+        \\log:25.6%
+        \\log:($1,234.50)
+        \\log:EUR 12.00
+        \\log:1.00 US dollars | 2.00 US dollars
+        \\log:$1.2M
+        \\log:50 km/h
+        \\log:1 day | 3 days
+        \\log:12.5MB
+        \\log:1E4 bits
+        \\log:0 | +5 | -5
+        \\log:12345 | 007
+        \\log:1.2 | 99,000
+        \\log:1.2
+        \\log:[{"type":"minusSign","value":"-"},{"type":"integer","value":"1"},{"type":"decimal","value":"."},{"type":"fraction","value":"2"},{"type":"compact","value":"K"}]
+        \\log:3K
+        \\log:true
+        \\log:true
+        \\
+    , tp.host.lines.items);
+}
+
 test "script: a date's age in words, from the wall clock and Intl.RelativeTimeFormat's English" {
     const tp = try TestPage.open(
         \\<body><script>
