@@ -116,7 +116,7 @@ pub const suffixes = [_][]const u8{
     "cloudfront.net", "s3.amazonaws.com", "fly.dev",      "glitch.me",       "neocities.org", "wordpress.com",
 };
 
-fn isSuffix(s: []const u8) bool {
+pub fn isSuffix(s: []const u8) bool {
     for (suffixes) |x| if (std.ascii.eqlIgnoreCase(x, s)) return true;
     return false;
 }

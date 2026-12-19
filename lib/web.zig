@@ -22,7 +22,9 @@
 //! key, code and modifiers; `eventloop` is the page domain's turn: input
 //! between every two tasks, rendering at a frame rate, then tasks;
 //! `netqueue` is the page host's order and bounds for the requests its
-//! pages start without waiting.
+//! pages start without waiting; `sitestore` is a site's `localStorage`
+//! (its table and its log file) and `cookies` the cookie jar, both the
+//! page host's, never a page's.
 pub const url = @import("web/url.zig");
 pub const encoding = @import("web/encoding.zig");
 pub const dom = @import("web/dom.zig");
@@ -57,11 +59,15 @@ pub const keys = @import("web/keys.zig");
 pub const invalidate = @import("web/invalidate.zig");
 pub const eventloop = @import("web/eventloop.zig");
 pub const netqueue = @import("web/netqueue.zig");
+pub const sitestore = @import("web/sitestore.zig");
+pub const cookies = @import("web/cookies.zig");
 
 test {
     _ = url;
     _ = eventloop;
     _ = netqueue;
+    _ = sitestore;
+    _ = cookies;
     _ = keys;
     _ = invalidate;
     _ = sorted;
