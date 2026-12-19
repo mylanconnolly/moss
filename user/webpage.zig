@@ -4364,7 +4364,11 @@ fn sayScrollStats() void {
                 return p_.ticks[@intFromEnum(c)] / hz_ / n_;
             }
         };
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll's paint a step, us: text {d}, pictures {d} ({d} px resampled), rounded {d}, gradients {d}, layers {d}, fills {d}, borders {d}; the walk and the rest {d}", .{ us.of(pr, .text, hz, n), us.of(pr, .pictures, hz, n), pr.scaled_px / n, us.of(pr, .rounded, hz, n), us.of(pr, .gradients, hz, n), us.of(pr, .layers, hz, n), us.of(pr, .fills, hz, n), us.of(pr, .borders, hz, n), (st.paint_us -| pr.total() / hz) / n }) catch "webpage: that scroll's paint");
+        // Each kind exclusive (`Profile`): they add up, and the walk is
+        // what is left of the step less its commit. Two lines (a log
+        // line is at most 256 bytes).
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll's paint a step, us: text {d}, pictures {d} ({d} px resampled), rounded {d}, gradients {d}, layers {d} ({d} of {d} px), filters {d}, fills {d}, borders {d}", .{ us.of(pr, .text, hz, n), us.of(pr, .pictures, hz, n), pr.scaled_px / n, us.of(pr, .rounded, hz, n), us.of(pr, .gradients, hz, n), us.of(pr, .layers, hz, n), pr.layer_n / n, pr.layer_px / n, us.of(pr, .filters, hz, n), us.of(pr, .fills, hz, n), us.of(pr, .borders, hz, n) }) catch "webpage: that scroll's paint");
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll's step, us: the paint above, gathering {d}, rows moved {d}, pinned layers {d}, the tile's sides {d}, the commit {d}; the walk {d}", .{ us.of(pr, .gather, hz, n), us.of(pr, .moves, hz, n), us.of(pr, .pinned, hz, n), us.of(pr, .sides, hz, n), st.commit_us / n, (st.paint_us -| st.commit_us -| pr.total() / hz) / n }) catch "webpage: that scroll's step");
     }
     // What made the first relayout between its steps, and which box
     // makes every step whole: "whole: layout" and a count of relayouts
@@ -4423,6 +4427,8 @@ fn scrollBy(dy: f64) void {
         // when it next moves ahead of the page.
         if (hasPins()) {
             const t_l = usys.cycles();
+            const psp = web.paint.Profile.begin(&step_prof, .pinned);
+            defer psp.end();
             stepLayers(before);
             scroll_stats.layer_us += usSince(t_l);
             scroll_stats.layer_px += pinned.painted;
@@ -4431,6 +4437,8 @@ fn scrollBy(dy: f64) void {
         var oopts = paintOptsWith(true);
         oopts.visits = null;
         oopts.skip = pinned.skip();
+        const ssp = web.paint.Profile.begin(&step_prof, .sides);
+        defer ssp.end();
         scroll_stats.over_px += overdraw.step(l, tileOf(paintTarget()), tileOf(shownBuffer()), vw, vh, before, page.scroll_y, pageGround(), oopts) catch outOfMemory();
         // The side the scroll goes toward, filled in this frame: the
         // window moves into it at the next notch, and the loop's fill

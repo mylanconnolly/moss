@@ -2004,6 +2004,9 @@ pub fn build(b: *std.Build) void {
         const wrun = b.addRunArtifact(wexe);
         if (b.args) |args| wrun.addArgs(args);
         b.step("webshot", "Render a URL on the host with moss's web engine into a PPM").dependOn(&wrun.step);
+        // `zig build webshot-bin`: the tool installed (zig-out/bin), for
+        // runs of it side by side without the build's lock.
+        b.step("webshot-bin", "Install the webshot tool into zig-out/bin").dependOn(&b.addInstallArtifact(wexe, .{}).step);
         // perf: the standing performance fixture for style and layout
         // (tools/testdata/web/perf/heavy.html) loaded with its scripts at
         // 1920x902 and its scenarios timed (`WEBSHOT_PERF`); offline.
@@ -2027,7 +2030,7 @@ pub fn build(b: *std.Build) void {
         // window's moves ahead of a busy page.
         const pstep = b.step("perf", "Time style and layout on the standing heavy page (tools/testdata/web/perf/heavy.html), and scrolling on the pinned fixture");
         pstep.dependOn(&prun.step);
-        for ([_][]const u8{ "", "opaque" }) |open_class| {
+        for ([_][]const u8{ "", "opaque", "effects" }) |open_class| {
             const r = b.addRunArtifact(wexe);
             r.setEnvironmentVariable("WEBSHOT_SCRIPTS", "1");
             r.setEnvironmentVariable("WEBSHOT_SCROLLBENCH", "1");
@@ -2035,7 +2038,7 @@ pub fn build(b: *std.Build) void {
             r.setEnvironmentVariable("WEBSHOT_ALLOW_HOSTS", "none.invalid");
             if (open_class.len > 0) r.setEnvironmentVariable("WEBSHOT_OPEN", open_class);
             r.addArg(b.fmt("file://{s}", .{b.pathFromRoot("tools/testdata/web/perf/pinned.html")}));
-            r.addArg(b.pathJoin(&.{ b.install_prefix, if (open_class.len > 0) "perf-pinned-opaque.ppm" else "perf-pinned.ppm" }));
+            r.addArg(b.pathJoin(&.{ b.install_prefix, if (open_class.len > 0) b.fmt("perf-pinned-{s}.ppm", .{open_class}) else "perf-pinned.ppm" }));
             r.addArgs(&.{ "1920", "902" });
             r.step.dependOn(&prun.step);
             pstep.dependOn(&r.step);

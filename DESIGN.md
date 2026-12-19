@@ -27381,6 +27381,49 @@ The three rounds of 2026-12-19 above together grew the page image by
 about 6 KB (aarch64 5,103,464 → 5,109,848 bytes, x86_64 5,823,272 →
 5,829,624): the header and realm routing, the hyperlink utils, opaque
 responses, and these log lines.
+### The page's own paint, named and cut (as built, 2026-12-19)
+
+The board, on a heavy feed at 1920x902 (build d9fb19b), said a scroll
+step of the page's own repaint cost 80-165 ms, of which "the walk and
+the rest" 44-72 ms and layers 18-70 ms; the fixture had predicted 12.
+
+**What "the walk and the rest" was.** Three things, none of them the
+walk. (1) The page's number was the whole of `scrollBy` less the named
+kinds: it held the frame's pinned layers (`stepLayers`), the tile's two
+side bands (`Overdraw.step`, `fillSide`) and the commit to the host —
+none of them profiled. (2) `layers` was inclusive and left out of the
+sum, so a layer's own work (its two surfaces made and cleared, the
+premultiply, the composite) and the filter run on it fell into the
+rest. (3) The bench that predicted 12 ms painted the band alone and
+with no layer scratch: no translucent layer, no rounded clip, no filter
+was ever drawn, and the sides and pins were not counted.
+`paint.Profile` is exclusive now (a span inside another is its own
+kind's; the kinds add up) with `filters`, `gather` (a unit's positioned
+boxes collected and sorted), `moves` (rows moved), and the host's
+`pinned` and `sides`; the page says two lines a scroll, the paint's and
+the step's (`gathering …, rows moved …, pinned layers …, the tile's
+sides …, the commit …; the walk …`). webshot's scroll bench
+(`WEBSHOT_SCROLLBENCH`, `zig build perf`) makes each step as `scrollBy`
+does — band, pinned layers moved or built, sides — with the page's
+scratch, kept surfaces and inks, and checks each step's viewport
+against a whole paint; `WEBSHOT_LAYERS=1` counts what the boxes ask of
+the painter (layers by why, rounded clips, rounded boxes), and
+`WEBSHOT_BENCH_REPEAT=N` repeats the 100 px pass for the native
+profiler. On the host the walk proper (entering boxes, culling, clips)
+is 1-2% of a step on both workloads.
+
+*The fixture made honest.* The saved feed's boxes ask for layers the
+fixture never did: per post with a picture, a rounded box that clips
+over a blurred copy of the picture, avatars cut by `clip-path`,
+translucent badges. `pinned.html?effects` adds those per card in the
+saved page's proportions, and `zig build perf` runs it as a third
+variant. Before (host, ReleaseSafe, a 100 px step): plain fixture 4.6
+ms (band 2.4, pinned 0.75, sides 1.5), `effects` 14.9 ms (band 8.4,
+pinned 1.0, sides 5.5; of the paint: pictures 2.3, filters 2.2, layers
+1.9, moves 0.8, rounded 0.5, gather 0.3; 247k px resampled), a 300 px
+step 29 ms; the saved page 9.3 ms (pinned 2.1, sides 2.3, rounded 1.6,
+layers 0.8, fills 0.6, gather 0.3, walk 0.2). At the board's 3x the
+`effects` fixture predicts 45-87 ms: the order of what the board said.
 
 ## Distribution: the fabric
 

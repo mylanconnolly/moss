@@ -177,18 +177,30 @@ pub const Options = struct {
 /// A paint's time by kind of work, in the embedder's clock ticks: what a
 /// scroll step's paint spent on text, pictures, rounded shapes and clips,
 /// gradients, layers (a translucent, transformed, filtered or clipped
-/// box painted into its own buffer and composited: inclusive of what is
-/// painted in it), plain fills and borders. What the walk itself costs
-/// (culling, the lists it gathers, the boxes it enters) is the rest.
+/// box's own buffer: made, cleared, premultiplied and composited),
+/// filters, plain fills, borders, the lists a unit gathers before it
+/// paints (its positioned boxes, sorted) and rows moved; a host adds what
+/// it does around the paint (`pinned`: the held layers it moves or
+/// builds; `sides`: the tile's rows). Each kind is *exclusive*: a span
+/// inside another (a picture in a layer) is its own kind's, not the outer
+/// one's, so the kinds add up and what is left of the time is the walk
+/// itself (entering boxes, culling, clips). Until 2026-12-19 layers were
+/// inclusive and left out of the sum, so a layer's composite, surfaces
+/// and filter were counted as "the walk and the rest".
 pub const Profile = struct {
     clock: *const fn () u64,
     ticks: [cats]u64 = @splat(0),
     calls: [cats]u32 = @splat(0),
     /// Pixels a picture was resampled for (drawn at a size not its own).
     scaled_px: u64 = 0,
+    /// Layers' surfaces made, and their pixels.
+    layer_n: u64 = 0,
+    layer_px: u64 = 0,
+    /// The time of the spans that ended inside the open one.
+    inner: u64 = 0,
 
-    pub const Cat = enum(u3) { text, pictures, rounded, gradients, layers, fills, borders };
-    pub const cats = 7;
+    pub const Cat = enum(u4) { text, pictures, rounded, gradients, layers, filters, fills, borders, gather, moves, pinned, sides };
+    pub const cats = @typeInfo(Cat).@"enum".fields.len;
 
     pub fn add(a: *Profile, b: Profile) void {
         for (0..cats) |k| {
@@ -196,25 +208,34 @@ pub const Profile = struct {
             a.calls[k] += b.calls[k];
         }
         a.scaled_px += b.scaled_px;
+        a.layer_n += b.layer_n;
+        a.layer_px += b.layer_px;
     }
     pub fn total(a: *const Profile) u64 {
         var t: u64 = 0;
-        // Layers are inclusive: not added again.
-        for (a.ticks, 0..) |v, k| if (k != @intFromEnum(Cat.layers)) {
-            t += v;
-        };
+        for (a.ticks) |v| t += v;
         return t;
+    }
+    /// A span of `cat` begun (`end` it); nothing when `pr` is null.
+    pub fn begin(pr_: ?*Profile, cat: Cat) Span {
+        const pr = pr_ orelse return .{};
+        const saved = pr.inner;
+        pr.inner = 0;
+        return .{ .prof = pr, .cat = cat, .t0 = pr.clock(), .saved = saved };
     }
 };
 
-const Span = struct {
+pub const Span = struct {
     prof: ?*Profile = null,
     cat: Profile.Cat = .fills,
     t0: u64 = 0,
-    fn end(sp: Span) void {
+    saved: u64 = 0,
+    pub fn end(sp: Span) void {
         const pr = sp.prof orelse return;
-        pr.ticks[@intFromEnum(sp.cat)] += pr.clock() -% sp.t0;
+        const el = pr.clock() -% sp.t0;
+        pr.ticks[@intFromEnum(sp.cat)] += el -| pr.inner;
         pr.calls[@intFromEnum(sp.cat)] += 1;
+        pr.inner = sp.saved + el;
     }
 };
 
@@ -310,7 +331,11 @@ pub fn paintWith(l: *const Layout, canvas: *const Canvas, scroll_y: f64, opts: O
     // The canvas's background — inside the clip only: a band repaint that
     // filled the whole viewport erased the rows a scroll had just moved
     // (the page went page-background grey as it scrolled, 2026-09-24).
-    if (rootBackground(l)) |bg| p.canvas.fillRect(0, 0, p.canvas.w, p.canvas.h, bg);
+    if (rootBackground(l)) |bg| {
+        const sp_ = p.timed(.fills);
+        defer sp_.end();
+        p.canvas.fillRect(0, 0, p.canvas.w, p.canvas.h, bg);
+    }
     // The root's content paints the positioned boxes around its flow
     // (`paintContent`): the negative z-index ones beneath it, the rest
     // above, in tree order within a z-index.
@@ -468,8 +493,7 @@ const Painter = struct {
     }
 
     fn timed(p: *const Painter, cat: Profile.Cat) Span {
-        const pr = p.opts.profile orelse return .{};
-        return .{ .prof = pr, .cat = cat, .t0 = pr.clock() };
+        return Profile.begin(p.opts.profile, cat);
     }
 
     /// A rectangle in document coordinates, clipped by the canvas.
@@ -800,6 +824,10 @@ const Painter = struct {
         const lw: usize = @intFromFloat(sx1 - sx0);
         const lh: usize = @intFromFloat(sy1 - sy0);
         if (lw == 0 or lh == 0 or lw * lh > layer_max_pixels) return p.plainFallback(id, lw * lh);
+        if (p.opts.profile) |pr| {
+            pr.layer_n += 1;
+            pr.layer_px += lw * lh;
+        }
         const black = scratch.alloc(u32, lw * lh) catch return p.plainFallback(id, lw * lh);
         defer scratch.free(black);
         var white: ?[]u32 = scratch.alloc(u32, lw * lh) catch return p.plainFallback(id, lw * lh);
@@ -820,9 +848,13 @@ const Painter = struct {
             for (black, white.?) |*bl, wh| bl.* = premultiplied(bl.*, wh);
             scratch.free(white.?);
             white = null;
-            filter.apply(scratch, .{ .px = black, .w = lw, .h = lh }, fl, b.style.color, .transparent) catch {
-                if (p.opts.notes) |n| n.filters_dropped += 1;
-            };
+            {
+                const fsp = p.timed(.filters);
+                defer fsp.end();
+                filter.apply(scratch, .{ .px = black, .w = lw, .h = lh }, fl, b.style.color, .transparent) catch {
+                    if (p.opts.notes) |n| n.filters_dropped += 1;
+                };
+            }
             if (keep) |k| if (p.opts.surfaces) |sf| if (sf.take(lw * lh)) |kept| {
                 @memcpy(kept, black);
                 sf.entries[sf.n] = .{ .node = k.node, .key = k.key, .x = sx0, .y = sy0 + p.scroll, .w = lw, .h = lh, .px = kept };
@@ -934,10 +966,14 @@ const Painter = struct {
         for (0..h) |r| for (0..w) |k| {
             surf[r * w + k] = 0xff000000 | (c.px[(y0 + r) * c.w + x0 + k] & 0xffffff);
         };
-        filter.apply(scratch, .{ .px = surf, .w = w, .h = h }, fl, b.style.color, .clamp) catch {
-            if (p.opts.notes) |n| n.filters_dropped += 1;
-            return;
-        };
+        {
+            const fsp = p.timed(.filters);
+            defer fsp.end();
+            filter.apply(scratch, .{ .px = surf, .w = w, .h = h }, fl, b.style.color, .clamp) catch {
+                if (p.opts.notes) |n| n.filters_dropped += 1;
+                return;
+            };
+        }
         const radii = p.radiiOf(b);
         const rounded = radii[0] > 0 or radii[1] > 0 or radii[2] > 0 or radii[3] > 0;
         const op = b.style.opacity;
@@ -1110,6 +1146,7 @@ const Painter = struct {
         defer p.dx = saved_dx;
         p.dx += b.scroll_left;
         var layer: std.ArrayList(Layered) = .empty;
+        const gsp = p.timed(.gather);
         try p.collectLayer(id, &layer);
         // An absolutely positioned box no clip holds paints in the
         // stacking context it is in (CSS 2.1 Appendix E): a positioned
@@ -1128,6 +1165,7 @@ const Painter = struct {
             }
         }
         sorted.stable(Layered, layer.items, {}, layerBelow);
+        gsp.end();
         var i: usize = 0;
         while (i < layer.items.len and layer.items[i].z < 0) : (i += 1) try p.paintPositioned(layer.items[i].box);
         try p.paintFlow(id, .backgrounds);

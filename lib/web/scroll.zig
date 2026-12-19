@@ -760,6 +760,7 @@ pub fn scrollTo(l: *const Layout, pins: *const Pins, f: Frame, old_y: f64, new_y
     // kept rects; those are copied as they are.
     const nm: usize = @intFromFloat(@abs(moved_f));
     const keep_rows = f.h - nm;
+    const msp = paint.Profile.begin(opts.profile, .moves);
     if (keeps.len == 0) {
         if (moved_f > 0) {
             std.mem.copyForwards(u32, f.dst[0 .. keep_rows * f.w], f.src[nm * f.w .. f.h * f.w]);
@@ -779,6 +780,7 @@ pub fn scrollTo(l: *const Layout, pins: *const Pins, f: Frame, old_y: f64, new_y
             while (y < c.y1) : (y += 1) @memcpy(f.dst[y * f.w + c.x0 .. y * f.w + c.x1], f.src[y * f.w + c.x0 .. y * f.w + c.x1]);
         };
     }
+    msp.end();
     var kept: usize = 0;
     for (keeps) |c| kept += c.area();
     var canvas = ui.Canvas.init(f.dst, f.w, f.h);
@@ -787,7 +789,9 @@ pub fn scrollTo(l: *const Layout, pins: *const Pins, f: Frame, old_y: f64, new_y
         canvas.clip_x1 = r.x1;
         canvas.clip_y0 = r.y0;
         canvas.clip_y1 = r.y1;
+        const gsp = paint.Profile.begin(opts.profile, .fills);
         canvas.fillRect(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, f.ground);
+        gsp.end();
         try paint.paintWith(l, &canvas, new_y, opts);
     }
     return .{ .pixels = painted, .rects = rs.n, .kept = kept, .moved = (f.w * f.h) -| painted -| kept };

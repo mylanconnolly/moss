@@ -6,7 +6,13 @@
   column 272 px wide and a sticky right column 316 px wide, both as tall
   as the view below the header, and a feed of cards with pictures,
   rounded corners and shadows between them, about 10,000 nodes. `?opaque`
-  gives the columns solid grounds. `zig build perf` scrolls it (the
+  gives the columns solid grounds. `?effects` (or the body's class
+  `effects`) gives each card the effects a heavy feed's cards carry, in
+  the numbers its saved page has: a picture in a rounded box that clips,
+  over a blurred copy of itself (`filter: blur`), an avatar cut by a
+  `clip-path`, a translucent badge and a transformed button — the paint
+  of layers and rounded clips the plain fixture never asked for (it
+  predicted 12 ms a step on the board where the page took 80-165). `zig build perf` scrolls it (the
   page's steps, the window's moves, the paint's profile).
 -->
 <html><head><meta charset="utf-8"><title>moss perf: pinned</title>
@@ -32,6 +38,12 @@
   .card img { display: block; width: 100%; height: 280px; object-fit: cover; border-radius: 8px; }
   .card .bar { display: flex; gap: 12px; margin-top: 8px; }
   .card .bar span { padding: 4px 10px; border-radius: 14px; background: #eef1f3; font-size: 12px; }
+  .effects .card .media { position: relative; height: 280px; border-radius: 8px; overflow: hidden; }
+  .effects .card .media .blur { position: absolute; left: 0; top: 0; width: 100%; height: 100%; object-fit: cover; filter: blur(24px); border-radius: 0; }
+  .effects .card .media .fg { position: relative; width: 100%; height: 280px; object-fit: contain; border-radius: 0; }
+  .effects .card .avatar { clip-path: circle(50%); border-radius: 0; }
+  .effects .card .badge { opacity: 0.8; background: #0079d3; color: #fff; border-radius: 9px; padding: 0 6px; }
+  .effects .card .join { margin-left: auto; transform: translateY(1px); background: #0079d3; color: #fff; border-radius: 14px; padding: 2px 10px; }
 </style></head>
 <body>
 <header><div class="logo"></div><input placeholder="Search"></header>
@@ -44,7 +56,9 @@
   // A picture base: the perf fixture's own path, or the browser's fixture
   // server's when it is served from there.
   var base = (document.currentScript && document.currentScript.getAttribute('data-img')) || '../../../../boot/web/img/';
-  if (location.search.indexOf('opaque') >= 0) document.body.className = 'opaque';
+  if (location.search.indexOf('opaque') >= 0) document.body.classList.add('opaque');
+  if (location.search.indexOf('effects') >= 0) document.body.classList.add('effects');
+  var effects = document.body.classList.contains('effects');
   var pics = ['grad.jpg', 'prog.jpg', 'solid.png'];
   function links(id, n) {
     var el = document.getElementById(id);
@@ -72,11 +86,32 @@
       s.textContent = ['r/topic' + (c % 17), 'Posted by u/someone' + c, (c % 23) + 'h ago'][m];
       meta.appendChild(s);
     }
+    if (effects) {
+      var badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.textContent = 'OC';
+      meta.appendChild(badge);
+      var join = document.createElement('span');
+      join.className = 'join';
+      join.textContent = 'Join';
+      meta.appendChild(join);
+    }
     card.appendChild(meta);
     var h = document.createElement('h3');
     h.textContent = 'A card in the feed, number ' + c + ', with a title long enough to wrap on a narrow view';
     card.appendChild(h);
-    if (c % 2 === 0) {
+    if (c % 2 === 0 && effects) {
+      var media = document.createElement('div');
+      media.className = 'media';
+      for (var k = 0; k < 2; k++) {
+        var im = document.createElement('img');
+        im.className = k === 0 ? 'blur' : 'fg';
+        im.src = base + pics[c % pics.length];
+        im.alt = '';
+        media.appendChild(im);
+      }
+      card.appendChild(media);
+    } else if (c % 2 === 0) {
       var img = document.createElement('img');
       img.src = base + pics[c % pics.length];
       img.alt = '';
