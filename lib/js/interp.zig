@@ -3082,6 +3082,73 @@ test "interp: a second realm has its own globals and intrinsics, and calls switc
     try std.testing.expectEqual(@as(f64, 12), again.asNumber());
 }
 
+test "interp: a script's text compiled again is a copy of its first code, in any realm" {
+    const gpa = std.testing.allocator;
+    const region = try gpa.alloc(u8, 8 << 20);
+    defer gpa.free(region);
+    const vm = try gpa.create(Vm);
+    defer gpa.destroy(vm);
+    try vm.init(region, gpa);
+    defer vm.deinit();
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    // Past the cache's floor, then: a counter of runs, a template site, a
+    // function compiled on its first call.
+    try src.appendSlice(gpa, "/*");
+    try src.appendNTimes(gpa, 'x', compiler.CodeCache.min_bytes);
+    try src.appendSlice(gpa, "*/\n" ++
+        \\var runs = (typeof runs === 'number' ? runs : 0) + 1;
+        \\function tag(s) { return s; }
+        \\function site() { return tag`a${runs}b`; }
+        \\var first = typeof first === 'object' ? first : site();
+        \\var fresh = site() !== first;
+        \\function lazy(x) { return x * 2; }
+        \\var r = runs * 1000 + (fresh ? 100 : 0) + lazy(21);
+        \\r
+    );
+    const Run = struct {
+        fn go(v: *Vm, text: []const u8) !struct { code: *bytecode.Code, r: f64 } {
+            const code = try compiler.compile(v.meta, &v.heap, &v.strings, text, .{ .name = "cached.js", .cache = &v.code_cache });
+            const got = try runScript(v, code, v.global.asValue(), null, null, Value.undefined_);
+            return .{ .code = code, .r = got.asNumber() };
+        }
+    };
+    const a = vm.realm;
+    const one = try Run.go(vm, src.items);
+    try std.testing.expectEqual(@as(f64, 1042), one.r);
+    try std.testing.expectEqual(@as(usize, 1), vm.code_cache.misses);
+    // Again in the same realm: a copy, not the first code; its template
+    // site is new (each parse of a script makes its sites anew), and
+    // `lazy` comes already compiled.
+    const two = try Run.go(vm, src.items);
+    try std.testing.expect(two.code != one.code);
+    try std.testing.expectEqual(@as(f64, 2142), two.r);
+    try std.testing.expectEqual(@as(usize, 1), vm.code_cache.hits);
+    // In another realm: a copy too, its own globals and template objects.
+    const b = try vm.createRealm();
+    const three = try Run.go(vm, src.items);
+    try std.testing.expect(three.code != one.code and three.code != two.code);
+    try std.testing.expectEqual(@as(f64, 1042), three.r);
+    const b_global = vm.global;
+    vm.switchRealm(a);
+    try vm.defineValue(vm.global, "B", b_global.asValue(), .default);
+    const cross = try evalIn(vm, "(B.first !== first && B.runs === 1 && runs === 2) ? 1 : 0");
+    try std.testing.expectEqual(@as(f64, 1), cross.asNumber());
+    try std.testing.expectEqual(@as(usize, 2), vm.code_cache.hits);
+    // A byte different: compiled afresh. And the cache keeps its code
+    // through a collection.
+    src.items[5] = 'y';
+    const four = try Run.go(vm, src.items);
+    try std.testing.expectEqual(@as(f64, 3142), four.r);
+    try std.testing.expectEqual(@as(usize, 2), vm.code_cache.misses);
+    vm.heap.collect();
+    vm.switchRealm(b);
+    src.items[5] = 'x';
+    const five = try Run.go(vm, src.items);
+    try std.testing.expectEqual(@as(f64, 2142), five.r);
+    try std.testing.expectEqual(@as(usize, 3), vm.code_cache.hits);
+}
+
 fn evalIn(vm: *Vm, src: []const u8) !Value {
     const code = compiler.compile(std.testing.allocator, &vm.heap, &vm.strings, src, .{}) catch |e| {
         std.debug.print("compile failed: {s}: {s}\n", .{ src, compiler.last_error });

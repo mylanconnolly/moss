@@ -3056,7 +3056,9 @@ pub const Page = struct {
         // a big bundle's compile ran it out on the device (2026-09-28).
         vm.compile_scratch = null;
         const t_compile = p.clockMs();
-        const code = js.compiler.compile(vm.meta, &vm.heap, &vm.strings, source, .{ .name = name }) catch |e| switch (e) {
+        // The same text in this page again — its frames fetch a bundle
+        // the page has — is compiled once (`compiler.CodeCache`).
+        const code = js.compiler.compile(vm.meta, &vm.heap, &vm.strings, source, .{ .name = name, .cache = &vm.code_cache }) catch |e| switch (e) {
             error.OutOfMemory => {
                 p.log(.err, "script: out of memory compiling");
                 return;

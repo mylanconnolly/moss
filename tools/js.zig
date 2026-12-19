@@ -394,6 +394,7 @@ fn frontendFile(gpa: std.mem.Allocator, name: []const u8, src: []const u8, reps:
     var emit: Best = .{};
     var whole: Best = .{};
     var eager: Best = .{};
+    var copy: Best = .{};
     var l_unpack: Best = .{};
     var l_parse: Best = .{};
     var l_analyse: Best = .{};
@@ -493,6 +494,14 @@ fn frontendFile(gpa: std.mem.Allocator, name: []const u8, src: []const u8, reps:
             for (c.data.functions) |f| own -|= f.data.end - f.data.start;
             lazy_own += own;
         }
+        // The same text through the code cache: the first compile kept,
+        // the second a copy of it (`compiler.CodeCache`).
+        {
+            _ = try js.compiler.compile(vm.meta, &vm.heap, &vm.strings, src, .{ .name = name, .module = module, .cache = &vm.code_cache });
+            const t2 = monoNs();
+            _ = try js.compiler.compile(vm.meta, &vm.heap, &vm.strings, src, .{ .name = name, .module = module, .cache = &vm.code_cache });
+            if (vm.code_cache.hits > 0) copy.take(monoNs() - t2);
+        }
         // An eager compile, for comparison.
         {
             const t2 = monoNs();
@@ -512,6 +521,7 @@ fn frontendFile(gpa: std.mem.Allocator, name: []const u8, src: []const u8, reps:
         .{ "compile: emit", emit },
         .{ "compile (all)", whole },
         .{ "eager compile (all)", eager },
+        .{ "compile again (cached)", copy },
     };
     for (rows) |r| std.debug.print("  {s:<28} {d:>7.2} {d:>8.1}\n", .{ r[0], r[1].ms(), r[1].mbs(n) });
     std.debug.print("  compile's lexer: {d} tokens, {d} bytes ({d:.2}x the source; peeks and rescans count again)\n", .{ toks_top, lex_top, @as(f64, @floatFromInt(lex_top)) / @as(f64, @floatFromInt(@max(n, 1))) });

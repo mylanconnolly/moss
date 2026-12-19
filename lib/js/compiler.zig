@@ -45,7 +45,229 @@ pub const Options = struct {
     /// Functions compile on their first call (`compileLazy`); off, every
     /// function compiles with its script (tests of the emitter, mostly).
     lazy: bool = true,
+    /// A classic script's code, kept by its text (`CodeCache`): the same
+    /// text compiled again is a copy of the code made the first time.
+    /// Null: no cache.
+    cache: ?*CodeCache = null,
 };
+
+/// Compiled classic scripts by their text, for a page and its frames:
+/// one bundle fetched by a page and again by each of its frames was
+/// compiled once per realm — three times in one load, 157-463 ms each on
+/// the board for an 861 KB script (2026-12-18).
+///
+/// The key is a BLAKE3 digest of the text, its name (an error's stack
+/// says where a function came from) and the compile's options: two
+/// texts that differ in a byte never share code, and a script cannot
+/// arrange to be taken for another. A hit returns a copy of the code
+/// (`cloneCode`), in any realm. A code's bytecode, constants and scopes
+/// are the VM's (atoms and numbers, never a realm's objects), but three
+/// things in it are not: its read caches and global sites are filled by
+/// the realm that runs it (a global site names an entry of the realm's
+/// lexical record by an epoch every realm starts at 1), and a template
+/// site's object is the realm's and the evaluation's (§13.2.8.4: each
+/// parse of a script makes its sites anew, so two loads of one text
+/// never share a template object — a framework keys its caches by
+/// them). The copy has those reset, and everything else as the first
+/// compile left it — the functions compiled since included, so they
+/// are not compiled again either. (Sharing one code between realms
+/// would need those three moved out of the code into per-realm tables:
+/// ROADMAP.)
+///
+/// Bounded: scripts of `min_bytes` or more, `max_entries` of them and
+/// `max_bytes` of their text, the least recently used out. An entry
+/// keeps its code alive (a root of the heap) after its realm's last
+/// closure is gone, within that bound.
+pub const CodeCache = struct {
+    entries: std.ArrayList(Entry) = .empty,
+    bytes: usize = 0,
+    tick: u64 = 0,
+    rooted: bool = false,
+    /// What it did, for a tool's report.
+    hits: usize = 0,
+    misses: usize = 0,
+
+    pub const Entry = struct { key: [32]u8, code: *Code, bytes: usize, used: u64 };
+    pub const min_bytes: usize = 4 << 10;
+    pub const max_entries: usize = 16;
+    pub const max_bytes: usize = 8 << 20;
+
+    pub fn deinit(cc: *CodeCache, a: std.mem.Allocator) void {
+        cc.entries.deinit(a);
+    }
+
+    fn trace(ctx: *anyopaque, m: *heap.Marker) void {
+        const cc: *CodeCache = @ptrCast(@alignCast(ctx));
+        for (cc.entries.items) |e| m.markCell(e.code.cell());
+    }
+
+    fn keyOf(src: []const u8, opts: Options) [32]u8 {
+        var h = std.crypto.hash.Blake3.init(.{});
+        const flags = [_]u8{ @intFromBool(opts.strict), @intFromBool(opts.lazy) };
+        h.update(&flags);
+        h.update(opts.name);
+        h.update(&.{0});
+        h.update(src);
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+
+    /// Whether a compile with these options may use the cache: a classic
+    /// script's, compiled lazily, not eval code, big enough to matter.
+    fn applies(src: []const u8, opts: Options) bool {
+        return src.len >= min_bytes and !opts.module and opts.eval_env == null and !opts.eval_ctx.eval and opts.module_record == null and opts.lazy;
+    }
+
+    fn find(cc: *CodeCache, key: *const [32]u8) ?*Entry {
+        for (cc.entries.items) |*e| if (std.mem.eql(u8, &e.key, key)) return e;
+        return null;
+    }
+
+    fn insert(cc: *CodeCache, a: std.mem.Allocator, h: *heap.Heap, key: [32]u8, code: *Code, bytes: usize) void {
+        if (bytes > max_bytes) return;
+        if (!cc.rooted) {
+            h.addRoot(.{ .ctx = cc, .trace = trace }) catch return;
+            cc.rooted = true;
+        }
+        while (cc.entries.items.len > 0 and (cc.entries.items.len >= max_entries or cc.bytes + bytes > max_bytes)) {
+            var oldest: usize = 0;
+            for (cc.entries.items, 0..) |e, i| if (e.used < cc.entries.items[oldest].used) {
+                oldest = i;
+            };
+            cc.bytes -= cc.entries.items[oldest].bytes;
+            _ = cc.entries.swapRemove(oldest);
+        }
+        cc.tick += 1;
+        cc.entries.append(a, .{ .key = key, .code = code, .bytes = bytes, .used = cc.tick }) catch return;
+        cc.bytes += bytes;
+    }
+};
+
+/// A copy of `root` and every function under it for another realm: the
+/// tables copied, each site's cache and each template's object reset,
+/// the source shared (a reference per code). Built breadth first with a
+/// work list, not by recursion (a script may nest functions deeper than
+/// the native stack would like). A failure part way leaves every code
+/// made so far whole (its functions not yet linked): the collector
+/// takes them.
+pub fn cloneCode(a: std.mem.Allocator, h: *heap.Heap, root: *Code) Error!*Code {
+    h.hold += 1;
+    defer h.hold -= 1;
+    var olds: std.ArrayList(*Code) = .empty;
+    defer olds.deinit(a);
+    var news: std.ArrayList(*Code) = .empty;
+    defer news.deinit(a);
+    try olds.append(a, root);
+    var i: usize = 0;
+    while (i < olds.items.len) : (i += 1) {
+        const old = olds.items[i];
+        try olds.ensureUnusedCapacity(a, old.data.functions.len);
+        try news.ensureUnusedCapacity(a, 1);
+        const d = try cloneData(a, old.data);
+        const cell = h.alloc(.code, @sizeOf(Code)) catch |e| {
+            d.deinit(a);
+            a.destroy(d);
+            return e;
+        };
+        const code = cell.as(Code);
+        code.data = d;
+        news.appendAssumeCapacity(code);
+        olds.appendSliceAssumeCapacity(old.data.functions);
+    }
+    // Link each copy's functions to the copies (breadth first: a code's
+    // children follow every code before it, in order).
+    var next: usize = 1;
+    for (news.items, olds.items) |n, o| {
+        const fs = try a.alloc(*Code, o.data.functions.len);
+        for (fs, 0..) |*f, k| f.* = news.items[next + k];
+        next += fs.len;
+        n.data.functions = fs;
+    }
+    return news.items[0];
+}
+
+/// One code's record copied for another realm (its functions empty:
+/// `cloneCode` links them). Every table is the record's as soon as it
+/// is made, so a failure part way frees what was copied (`deinit`).
+fn cloneData(a: std.mem.Allocator, d: *const CodeData) Error!*CodeData {
+    const n = try a.create(CodeData);
+    n.* = d.*;
+    n.insns = &.{};
+    n.consts = &.{};
+    n.functions = &.{};
+    n.props = &.{};
+    n.globals = &.{};
+    n.scopes = &.{};
+    n.templates = &.{};
+    n.positions = &.{};
+    n.param_slots = &.{};
+    n.eval_vars = &.{};
+    n.eval_funcs = &.{};
+    n.function_scope = null;
+    n.source = null;
+    errdefer {
+        n.deinit(a);
+        a.destroy(n);
+    }
+    n.insns = try a.dupe(Insn, d.insns);
+    n.consts = try a.dupe(Value, d.consts);
+    n.positions = try a.dupe(bytecode.Position, d.positions);
+    n.param_slots = try a.dupe(u32, d.param_slots);
+    n.eval_vars = try a.dupe(*String, d.eval_vars);
+    n.eval_funcs = try a.dupe(*String, d.eval_funcs);
+    // Sites with their caches empty.
+    const props = try a.alloc(bytecode.PropSite, d.props.len);
+    for (props, d.props) |*x, y| x.* = .{ .key = y.key };
+    n.props = props;
+    const globals = try a.alloc(bytecode.GlobalSite, d.globals.len);
+    for (globals, d.globals) |*x, y| x.* = .{ .name = y.name };
+    n.globals = globals;
+    // Templates with no object made yet.
+    const templates = try a.alloc(bytecode.TemplateSite, d.templates.len);
+    for (templates) |*t| t.* = .{ .cooked = &.{}, .raw = &.{} };
+    n.templates = templates;
+    for (templates, d.templates) |*t, y| {
+        t.cooked = try a.dupe(?*String, y.cooked);
+        t.raw = try a.dupe(*String, y.raw);
+    }
+    // Scopes: each made whole into a list, the list the record's last.
+    var scopes: std.ArrayList(*bytecode.ScopeInfo) = .empty;
+    errdefer {
+        for (scopes.items) |si| freeScopeInfo(a, si);
+        scopes.deinit(a);
+    }
+    try scopes.ensureTotalCapacityPrecise(a, d.scopes.len);
+    for (d.scopes) |si| {
+        const c = try a.create(bytecode.ScopeInfo);
+        c.* = si.*;
+        c.names = &.{};
+        c.consts = &.{};
+        c.lexical = &.{};
+        c.imports = &.{};
+        scopes.appendAssumeCapacity(c);
+        c.names = try a.dupe(*String, si.names);
+        c.consts = try a.dupe(bool, si.consts);
+        c.lexical = try a.dupe(bool, si.lexical);
+        c.imports = try a.dupe(bool, si.imports);
+        if (d.function_scope == si) n.function_scope = c;
+    }
+    n.scopes = try scopes.toOwnedSlice(a);
+    // Nothing fails from here: the source's reference is taken last.
+    if (d.source) |src| {
+        src.refs += 1;
+        n.source = src;
+    }
+    return n;
+}
+
+fn freeScopeInfo(a: std.mem.Allocator, si: *bytecode.ScopeInfo) void {
+    a.free(si.names);
+    a.free(si.consts);
+    a.free(si.lexical);
+    a.free(si.imports);
+    a.destroy(si);
+}
 
 /// Compile a program; the result is the script's top-level code.
 /// The compile's scratch arena: chunks of this size, freed together.
@@ -78,6 +300,26 @@ inline fn phaseNow() u64 {
 pub fn compile(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings, src: []const u8, opts: Options) Error!*Code {
     const pg = @import("profile.zig").enter(h.prof, "compile", true);
     defer pg.leave();
+    const cache = if (opts.cache) |cc| (if (CodeCache.applies(src, opts)) cc else null) else null;
+    var key: [32]u8 = undefined;
+    if (cache) |cc| {
+        key = CodeCache.keyOf(src, opts);
+        if (cc.find(&key)) |e| {
+            cc.tick += 1;
+            e.used = cc.tick;
+            if (cloneCode(a, h, e.code)) |copy| {
+                cc.hits += 1;
+                return copy;
+            } else |_| {}
+        }
+        cc.misses += 1;
+    }
+    const code = try compileText(a, h, strings, src, opts);
+    if (cache) |cc| cc.insert(a, h, key, code, src.len);
+    return code;
+}
+
+fn compileText(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings, src: []const u8, opts: Options) Error!*Code {
     var t = phaseNow();
     // No collection while the code cells made here sit in scratch lists.
     h.hold += 1;

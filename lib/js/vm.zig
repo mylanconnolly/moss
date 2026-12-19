@@ -364,6 +364,10 @@ pub const Vm = struct {
     /// the transient half of a compile — the AST, the analysis, the
     /// tables while they grow — off the bookkeeping heap.
     compile_scratch: ?std.mem.Allocator = null,
+    /// Classic scripts' code by their text, for an embedder that passes
+    /// it to `compiler.compile` (`compiler.CodeCache`: the same text
+    /// compiled again is a copy of the first compile's code).
+    code_cache: compiler.CodeCache = .{},
     /// The megamorphic read cache (`interp.getPropSlow`): what a site
     /// past its four entries finds, by (shape, name), shared by every
     /// site; a holder entry carries the prototypes' epoch.
@@ -478,6 +482,7 @@ pub const Vm = struct {
 
     pub fn deinit(vm: *Vm) void {
         vm.heap.deinit();
+        vm.code_cache.deinit(vm.meta);
         vm.objects.deinit();
         vm.strings.deinit();
         vm.global_lex.deinit(vm.meta);
