@@ -4131,6 +4131,50 @@ test "compiler: a script compiles to code with the expected shape" {
     try std.testing.expect(saw_add);
 }
 
+test "compiler: every function of a packed source compiles lazily from a view that ends where it does" {
+    const gpa = std.testing.allocator;
+    const region = try gpa.alloc(u8, 16 << 20);
+    defer gpa.free(region);
+    var h = heap.Heap.init(region, gpa, testTrace);
+    h.finalizer = testFinalize;
+    defer h.deinit();
+    var strings = string.Strings.init(&h, gpa);
+    defer strings.deinit();
+    // The fuzz corpus's texts (class bodies aside: their private names
+    // come from a closure's chain at run time), each in functions of
+    // its own, repeated past several 16 KB blocks so the source packs
+    // and functions land across block edges.
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    var n: usize = 0;
+    while (src.items.len < 5 * bytecode.Source.block) : (n += 1) {
+        for (parser.fuzz_corpus) |t| {
+            if (std.mem.indexOf(u8, t, "class ") != null) continue;
+            try src.print(gpa, "var w{d} = function () {{ {s}\n}} || function () {{ return 1 }} + 2;\nfunction d{d}(x) {{ return x ? w{d} : (y) => y + x; }}\n", .{ n, t, n, n });
+        }
+    }
+    const code = try compile(gpa, &h, &strings, src.items, .{ .name = "packed.js" });
+    try std.testing.expect(code.data.source.?.blocks != null);
+    var queue: std.ArrayList(*Code) = .empty;
+    defer queue.deinit(gpa);
+    try queue.append(gpa, code);
+    var lazies: usize = 0;
+    var i: usize = 0;
+    while (i < queue.items.len) : (i += 1) {
+        const c = queue.items[i];
+        if (c.data.lazy) {
+            lazies += 1;
+            compileLazy(gpa, &h, &strings, c, null, &.{}, null) catch |e| {
+                std.debug.print("lazy compile failed at {d}: {s}\n", .{ c.data.start, last_error });
+                return e;
+            };
+            try std.testing.expect(!c.data.lazy);
+        }
+        try queue.appendSlice(gpa, c.data.functions);
+    }
+    try std.testing.expect(lazies > 3 * n);
+}
+
 fn testTrace(_: *heap.Heap, c: *heap.Cell, m: *heap.Marker) void {
     switch (c.kind) {
         .string => string.Strings.trace(c.as(String), m),

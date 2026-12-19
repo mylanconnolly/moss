@@ -3029,3 +3029,63 @@ test "parser: modules" {
     var p2 = Parser.init(a, "var await = 1", .{ .module = true });
     try std.testing.expectError(error.SyntaxError, p2.parseProgram());
 }
+
+/// Small sources of every shape the lexer and the pre-parse take apart:
+/// strings and templates with and without escapes, regexps beside
+/// divisions, numbers in every form, comments, non-ASCII names, and
+/// nested functions the pre-parse drops.
+pub const fuzz_corpus = [_][]const u8{
+    "var a = 'x\\'y\\u0041', b = \"q\\n\", c = `t${a}u${`v${b}w`}x`, d = /re[/]g\\/x/gi, e = a / b / 2;",
+    "x = 0x1F + 0o17 + 0b101 + 1_000.5e-3 + .5 + 017 + 12n + 0xffn; /* c\n */ // line\ny = 1",
+    "function f(a, {b, c: [d = 1]}, ...e) { return function g(h) { 'use strict'; return a + b + d + e.length + this.x + h; }; }",
+    "const h = async (p) => { for await (const q of p) { yield_: { break yield_; } } }; let k = x => x?.y ?? z;",
+    "class C extends D { #p = 1; static s = 2; constructor() { super(); } get q() { return this.#p; } static { this.t = 3; } *m() { yield 1; } }",
+    "ünï = 1; \\u0061b = 2; label: for (;;) { if (a) continue label; else break; } switch (x) { case 1: default: }",
+    "(function () { var n = 0; function inner(a) { return () => a + n++; } return inner; })()(1)(); !function(){}();",
+    "try { throw new Error(`m${1}`) } catch ({ message }) { } finally { } with (o) { p } <!-- html\n--> more\n",
+};
+
+test "lexer and pre-parse: every prefix of the corpus fails cleanly or parses" {
+    const gpa = std.testing.allocator;
+    for (fuzz_corpus) |text| {
+        // The whole text parses (the corpus is valid script code).
+        {
+            var arena = ChunkArena.init(gpa, 4096);
+            defer arena.deinit();
+            var p = Parser.init(arena.allocator(), text, .{ .lazy = true, .scratch_arena = &arena });
+            _ = p.parseProgram() catch |e| {
+                std.debug.print("corpus text failed: {s} at {d}: {s}\n", .{ p.err, p.err_at, text });
+                return e;
+            };
+        }
+        for (0..text.len + 1) |cut| {
+            const prefix = text[0..cut];
+            // The lexer alone, to the end or its first error.
+            {
+                var arena = ChunkArena.init(gpa, 4096);
+                defer arena.deinit();
+                var l = lexer.Lexer.init(arena.allocator(), prefix);
+                var n: usize = 0;
+                while (n <= prefix.len + 1) : (n += 1) {
+                    const t = l.next() catch |e| {
+                        try std.testing.expectEqual(error.SyntaxError, e);
+                        break;
+                    };
+                    try std.testing.expect(t.end <= prefix.len and t.start <= t.end);
+                    if (t.kind == .eof) break;
+                } else return error.TestUnexpectedResult; // no progress
+            }
+            // The pre-parse (bodies summarised and dropped) and a full
+            // parse: a SyntaxError or a tree, nothing else, nothing leaked.
+            for ([_]bool{ true, false }) |lazy| {
+                var arena = ChunkArena.init(gpa, 4096);
+                defer arena.deinit();
+                var p = Parser.init(arena.allocator(), prefix, .{ .lazy = lazy, .scratch_arena = &arena });
+                _ = p.parseProgram() catch |e| {
+                    try std.testing.expectEqual(error.SyntaxError, e);
+                    try std.testing.expect(p.err.len > 0 and p.err_at <= prefix.len);
+                };
+            }
+        }
+    }
+}
