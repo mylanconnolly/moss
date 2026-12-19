@@ -2093,6 +2093,17 @@ fn settleTo(c: *ScriptCtx, end: f64, max_ticks: usize, ticks: *usize, frame_ms: 
     }
 }
 
+/// A picture's natural size, as the page domain answers it
+/// (`scriptNatural`): the store's, or the decoded bitmap's.
+fn scriptNatural(_: *anyopaque, id: dom.NodeId) ?[2]f64 {
+    for (pictures.items) |p| if (p.node == id) {
+        if (p.pic) |i| return if (store) |*st| st.pics[i].size else null;
+        const bm = p.bm orelse return null;
+        return bm.size orelse .{ @as(f64, @floatFromInt(bm.w)) / bm.density, @as(f64, @floatFromInt(bm.h)) / bm.density };
+    };
+    return null;
+}
+
 fn scriptComputed(ctx: *anyopaque, id: dom.NodeId, name: []const u8, buf: []u8) ?[]const u8 {
     const c = ctxOf(ctx);
     c.layoutNow();
@@ -2205,7 +2216,7 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
         p.deinit();
         prof = null;
     };
-    page.init(&vm, doc, meta, .{ .ctx = @ptrCast(&ctx), .log = scriptLog, .fetch = scriptFetch, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .boxes = scriptBoxes, .request = scriptRequest, .navigate = scriptNavigate, .element_scroll = scriptElementScroll, .element_scroll_x = scriptElementScrollX, .scroll_size = scriptScrollSize, .ua_sheet = ua, .scratch = scriptScratch, .clock = hostClock, .ran = scriptRan }) catch {
+    page.init(&vm, doc, meta, .{ .ctx = @ptrCast(&ctx), .log = scriptLog, .fetch = scriptFetch, .rect = scriptRect, .natural = scriptNatural, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .boxes = scriptBoxes, .request = scriptRequest, .navigate = scriptNavigate, .element_scroll = scriptElementScroll, .element_scroll_x = scriptElementScrollX, .scroll_size = scriptScrollSize, .ua_sheet = ua, .scratch = scriptScratch, .clock = hostClock, .ran = scriptRan }) catch {
         std.debug.print("webshot: the bindings did not fit\n", .{});
         return;
     };

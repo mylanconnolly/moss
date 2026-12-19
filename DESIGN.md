@@ -27537,10 +27537,78 @@ spread thin: list growth in the DOM, the script heap's own blocks, the
 glyph rasterizer's edge sort (`lib/font.zig`, `std.mem.sort`) — none
 over 1% of the load.
 
+**Forced layouts from getters.** The saved feed's load on the host
+(`WEBSHOT_PROFILE`, `WEBSHOT_WHY`): 16 layouts for script reads, 250 ms
+in all — 2 from scratch (the first, and one whose changes were too many
+to list), 9 restyled and laid out again, 3 restyled and kept, 2 with
+nothing to do; the restyles cascaded 9,152 of 28,828 elements. By
+getter: `getBoundingClientRect` 40 reads, 54 ms; `get position` 1, 39
+ms; `get naturalWidth` 8, 35 ms; `get borderRadius` 9, 34 ms — each the
+layout it forced, not the read. Done: `naturalWidth` and
+`naturalHeight` read the host's decoded size (`Host.natural`: the page's
+picture store, webshot's the same), needing neither style nor layout;
+a picture with none decoded (not yet, broken, just inserted) has no
+image available and reads 0, as HTML says (it read the box's width
+before, forcing a layout to find it). With the safe-build fills gone
+from the layout's scratch and the token lists, the same load makes 14
+layouts for script reads in 186-198 ms. Not done, and why: a computed
+style read of a property that needs no layout (`position`,
+`border-radius`: most of them) still lays out, because the page's
+restyle and relayout are one step (`restyleIncremental` takes the
+script's changes, restyles, and lays out what moved); splitting it
+means a layout owed after a style-only restyle that every reader of
+the layout (paint, hit tests, scroll, the observers, the rects) must
+settle first — the next round's work, with the compare switch to check
+it. The cascade is most of a forced layout's time here (styles 142 of
+233 ms over the load), so a style-only read would save the layout part
+(38 ms) at most on this page.
+
 *The paint lists.* `paintContent` gathered each unit's positioned boxes
 into a list in the layout's arena and never gave it back: every paint
 grew the arena. It is given back (last in, first out: the arenas take
 back their latest block).
+
+**Where it stands** (host, ReleaseSafe, alternating runs; the Pi at the
+3x the benchmarks give it):
+
+| | before | after | Pi (after) |
+|---|---|---|---|
+| plain fixture, 100 / 300 px step | 4.6 / 5.4 ms | 4.6 / 5.6 ms | 14 / 17 ms |
+| `effects` fixture, 100 / 300 px step | 13.7-14.1 / 26.2 ms | 9.4 / 13.1-13.9 ms | 28 / 40 ms |
+| saved feed, 100 / 300 px step | 9.1 / 7.9-8.2 ms | 8.2-8.4 / 7.2-7.4 ms | 25 / 22 ms |
+| `effects` 100 px step's walk | (unnamed) | 0.06-0.08 ms | |
+| memset, heavy fixture / feed load | 26.2% / 15.3% | 13.5% / 10-11% | |
+| forced layouts on the feed's load | 16, 250 ms | 14, 186-198 ms | |
+
+The `effects` 100 px step after, by kind (exclusive, ms): pictures 2.6
+(280k px resampled), layers 2.0 (4 surfaces, 181k px), filters 1.9
+(the reduced blurs' stretch), rounded 1.1, moves 0.7, gather 0.6, text
+0.3, fills 0.3, pinned 0.3, sides 0.2, the walk under 0.1. The layer
+path end to end is about 20 ns a pixel on the host exclusive of what is
+painted in it (two clears, the composite with three float divisions a
+translucent pixel), against the blend benchmark's 1 ns: what is left
+of it is the double render and that arithmetic (ROADMAP). The page
+image: x86_64 5,823,272 -> 5,843,608 bytes; aarch64 5,141,160 built
+with `-Dweb-check` (its checks included). Checked: `zig build test`
+(the scroll equality tests, the new layered one among them, the
+incremental sweeps, TodoMVC's eleven at 0 differences), `zig build
+wpt` at or above every floor, the `browser`, `browser+1x` and `webpage`
+drills on aarch64 under `-Dweb-check` (0 mismatched) and on x86_64.
+
+*Lessons.*
+- A profile's remainder is a measurement's blind spot, not a cost: the
+  "walk" was the work the profile did not wrap (the host's pinned
+  layers, sides and commit) and an inclusive kind left out of the sum.
+  Make kinds exclusive, so they add up, and wrap the caller's work too.
+- A fixture that predicts a twelfth of the device is missing what the
+  device paints: count what the real page's boxes ask for (layers by
+  why, rounded clips) and give the fixture those, in proportion.
+- A cache that drops everything when one entry does not fit is a
+  cache that misses every time once the working set is one too many;
+  keep what this step used, and keep big entries small (a reduced blur
+  is a sixteenth of the whole).
+- A new equality test over a new shape found a bug the old ones could
+  not: the test face's glyph cut at a canvas edge.
 
 ## Distribution: the fabric
 

@@ -2645,8 +2645,11 @@ not fix, each verified by reading:
      block sort declares its 512-element cache `undefined`, which a
      safe build fills with 0xAA on every call — 5% of the heavy load
      under `layoutFlexContents`; memset was 23% of the load's native
-     samples, most of it style and layout's (`style.push`,
-     `selectors.hasClass`). `WEBSHOT_NATIVE_PROFILE=1` with
+     samples, most of it style and layout's ~~(`style.push`,
+     `selectors.hasClass`)~~ (2026-12-19: those, the long sorts, the
+     layout's scratch, the box and fragment chunks and the CSS token
+     list no longer fill: DESIGN, "The page's own paint, named and
+     cut"). `WEBSHOT_NATIVE_PROFILE=1` with
      `tools/nativeprof.py --callers memset` names them.
   *A question for the user: a code cache beyond one page domain.* The
   cache is the VM's: a page domain's realms (the page, its frames)
@@ -3394,7 +3397,23 @@ not fix, each verified by reading:
   reduced ones do. The walk itself (1-2% of a step) does not yet ask for
   a display list (the decision is in DESIGN). The board's next scroll
   lines (`that scroll's step, us: …`) say how much of its 44-72 ms of
-  "the walk and the rest" was the commit.
+  "the walk and the rest" was the commit. Not reached this round, in
+  the order the measurements rank them: (a) a computed-style read that
+  needs no layout still forces one — the page's restyle and relayout
+  are one step, and splitting them needs a layout owed that every
+  reader settles first (cascade 142 of 233 ms of the feed's forced
+  layouts, so the split saves the layout part); the whole restyles
+  during a load ("too many changes to list", a shadow tree's sheet
+  joining) and flex items measured twice are unchanged; (b)
+  `getBoundingClientRect` finds an element's boxes by a scan of every
+  box, and an inline's fragments by a scan of every fragment (a
+  node-to-box index per layout would make it the element's own); (c)
+  pictures kept at the size drawn (above, (3)); (d) the first paint's
+  sheets, style and layout were not profiled natively (the token list's
+  fill, 7 MB for a 700 KB sheet, is gone; the rest is the next round's);
+  (e) the safe build's remaining fills are spread thin (DOM list growth,
+  the script heap, the glyph rasterizer's `std.mem.sort` in
+  `lib/font.zig`).
 - **Reddit's gallery, what is left (2026-12-18; DESIGN, "Reddit's
   gallery: clips, stacking, filters and scrollers").** Built: the clip
   of absolute boxes by the overflow boxes above their containing block,

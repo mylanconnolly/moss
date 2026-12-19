@@ -62,6 +62,10 @@ pub const Host = struct {
     /// An element's box in CSS pixels relative to the viewport (x, y, w,
     /// h), laid out fresh if the document changed; null when it has no box.
     rect: ?*const fn (ctx: *anyopaque, id: NodeId) ?[4]f64 = null,
+    /// A picture's natural size in CSS pixels (its density applied), from
+    /// what the host decoded — no style or layout asked; null when the
+    /// host has none decoded for it (HTML: no image available, so 0).
+    natural: ?*const fn (ctx: *anyopaque, id: NodeId) ?[2]f64 = null,
     /// A computed property's value as CSS text, into `buf`; null when the
     /// property is not one the cascade computes.
     computed: ?*const fn (ctx: *anyopaque, id: NodeId, name: []const u8, buf: []u8) ?[]const u8 = null,
@@ -751,8 +755,8 @@ pub const interfaces = [_]Iface{
     .{ .name = "HTMLImageElement", .parent = "HTMLElement", .attrs = &.{
         .{ .name = "width", .get = imageWidth, .set = setWidthAttr },
         .{ .name = "height", .get = imageHeight, .set = setHeightAttr },
-        .{ .name = "naturalWidth", .get = imageWidth },
-        .{ .name = "naturalHeight", .get = imageHeight },
+        .{ .name = "naturalWidth", .get = naturalWidth },
+        .{ .name = "naturalHeight", .get = naturalHeight },
         .{ .name = "complete", .get = trueNative },
     } },
     // Media elements: the interfaces, whose members the prelude gives
@@ -11330,6 +11334,28 @@ fn imageSize(vm: *Vm, this: Value, axis: u8) Error!Value {
 }
 fn imageWidth(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     return imageSize(vm, this, 0);
+}
+/// `naturalWidth` / `naturalHeight` (HTML §4.8.4.3): the picture's own
+/// size, which needs neither style nor layout — the host's decoded size.
+/// Until 2026-12-19 it was the box's (`width`), which forced a style and
+/// a layout whenever anything was dirty: 8 reads were 57 ms of a feed's
+/// load on the host. A picture the host has not decoded (or does not
+/// know: just inserted) has no image available, and reads 0. A frame's
+/// document, or a host without the hook, reads as before.
+fn naturalSize(vm: *Vm, this: Value, axis: u8) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    if (p.cur == 0) if (p.host.natural) |f| {
+        const s = f(p.host.ctx, id) orelse return Value.fromInt(0);
+        return Value.fromF64(@round(s[axis]));
+    };
+    return imageSize(vm, this, axis);
+}
+fn naturalWidth(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    return naturalSize(vm, this, 0);
+}
+fn naturalHeight(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    return naturalSize(vm, this, 1);
 }
 fn imageHeight(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     return imageSize(vm, this, 1);
