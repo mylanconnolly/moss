@@ -391,8 +391,24 @@ fn repl() noreturn {
                 failed = interp.err_msg;
             },
         }
-        longCommandDone(src, usys.nowMs() -| began, failed);
+        const took = usys.nowMs() -| began;
+        sayTook(took);
+        longCommandDone(src, took, failed);
     }
+}
+
+/// How long the line took, said under its output when it was long enough
+/// to wonder about: a second or more. The prompt itself stays `msh> `
+/// (scripts and drills read it); this is the wall time between Enter and
+/// the prompt's return, the one measure a person at the prompt has.
+fn sayTook(ms: u64) void {
+    if (ms < 1000) return;
+    var buf: [48]u8 = undefined;
+    const text = if (ms < 60_000)
+        std.fmt.bufPrint(&buf, "took {d}.{d} s\r\n", .{ ms / 1000, (ms % 1000) / 100 })
+    else
+        std.fmt.bufPrint(&buf, "took {d} min {d} s\r\n", .{ ms / 60_000, (ms % 60_000) / 1000 });
+    tty.out(text catch return);
 }
 
 // ------------------------------------------------------------ long commands
