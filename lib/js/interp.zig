@@ -142,6 +142,50 @@ fn notAFunction(vm: *Vm, f: Value) Error {
     return vm.throwTypeErrorFmt("{s} is not a function", .{what});
 }
 
+/// A slow path's nullish result, into the ring (`vmod.NullOrigin`).
+noinline fn noteNullish(vm: *Vm, kind: vmod.NullOrigin.Kind, v: Value, reg: u16, obj: Value, aux: Value, key: ?*String) void {
+    vm.null_ring[vm.null_next] = .{ .kind = kind, .is_null = v.isNull(), .depth = @intCast(vm.frames.items.len), .reg = reg, .obj = obj, .aux = aux, .key = key };
+    vm.null_next = @intCast((vm.null_next + 1) % vmod.null_ring_len);
+}
+
+/// A read or call on the nullish value in register `reg0` is about to
+/// throw: find where the value came from. The register is followed
+/// back through the moves that filled it (a local the result was
+/// stored in), a few instructions up the straight line before `pc`;
+/// then the ring's newest record for that register in this frame is
+/// the hit, or failing that the frame's newest nullish of the same
+/// kind, marked inexact.
+noinline fn matchNullish(vm: *Vm, code: *bytecode.CodeData, pc: u32, reg0: u16, v: Value) void {
+    vm.null_hit = null;
+    var reg = reg0;
+    var i: u32 = pc -| 1;
+    var steps: u32 = 0;
+    var hops: u32 = 0;
+    while (i > 0 and steps < 48 and hops < 4) : (steps += 1) {
+        i -= 1;
+        const in = code.insns[i];
+        if (in.a != reg) continue;
+        if (in.op != .mov) break;
+        reg = in.b;
+        hops += 1;
+    }
+    const depth: u32 = @intCast(vm.frames.items.len);
+    var guess: ?vmod.NullOrigin = null;
+    var k: u32 = 0;
+    while (k < vmod.null_ring_len) : (k += 1) {
+        const at = (vm.null_next + vmod.null_ring_len - 1 - k) % vmod.null_ring_len;
+        var o = vm.null_ring[at];
+        if (o.kind == .none or o.depth != depth or o.is_null != v.isNull()) continue;
+        if (o.reg == reg or o.reg == reg0) {
+            o.exact = true;
+            vm.null_hit = o;
+            return;
+        }
+        if (guess == null) guess = o;
+    }
+    vm.null_hit = guess;
+}
+
 /// Construct with arguments from Zig.
 pub fn constructValue(vm: *Vm, f: Value, args: []const Value, new_target: Value) Error!Value {
     const o = asObject(f);
@@ -1080,7 +1124,10 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     }
                 }
                 frame.pc = pc;
-                regs[insn.a] = try getPropSlow(vm, obj, site);
+                if (obj.isNullish()) matchNullish(vm, code, pc, insn.b, obj);
+                const got = try getPropSlow(vm, obj, site);
+                regs[insn.a] = got;
+                if (got.isNullish()) noteNullish(vm, .prop, got, insn.a, obj, Value.undefined_, site.key);
                 if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
@@ -1145,7 +1192,10 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                     };
                 }
                 frame.pc = pc;
-                regs[insn.a] = try getElem(vm, obj, key);
+                if (obj.isNullish()) matchNullish(vm, code, pc, insn.b, obj);
+                const got = try getElem(vm, obj, key);
+                regs[insn.a] = got;
+                if (got.isNullish()) noteNullish(vm, .elem, got, insn.a, obj, key, null);
                 if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
@@ -1497,7 +1547,11 @@ fn step(vm: *Vm, frame_p: **Frame, code_p: **bytecode.CodeData, regs_p: *[*]Valu
                         continue :sw insn.op;
                     };
                 }
-                regs[insn.a] = try callSlow(vm, f, regs[insn.b + 1], vm.stack[args_base .. args_base + argc], pc);
+                if (f.isNullish()) matchNullish(vm, code, pc, insn.b, f);
+                const recv = regs[insn.b + 1];
+                const got = try callSlow(vm, f, recv, vm.stack[args_base .. args_base + argc], pc);
+                regs[insn.a] = got;
+                if (got.isNullish()) noteNullish(vm, .call, got, insn.a, f, recv, null);
                 if (comptime builtin.os.tag != .freestanding) if (slow_dispatch) continue;
                 insn = code.insns[pc];
                 pc += 1;
@@ -2417,7 +2471,7 @@ fn getElem(vm: *Vm, obj: Value, key: Value) Error!Value {
         // The key named when it is a string (a number is what an index
         // usually is; a symbol has no cheap name).
         var buf: [96]u8 = undefined;
-        const name: []const u8 = if (key.isString()) @import("builtins.zig").utf8Clip(vm, Vm.asString(key), &buf) else "?";
+        const name: []const u8 = if (key.isString()) @import("builtins.zig").utf8Clip(vm, Vm.asString(key), &buf) else if (key.isNumber()) (std.fmt.bufPrint(&buf, "{d}", .{key.asNumber()}) catch "?") else "?";
         return vm.throwTypeErrorFmt("Cannot read properties of {s} (reading '{s}')", .{ if (obj.isNull()) "null" else "undefined", name });
     }
     const pg = profile.enter(vm.heap.prof, "element get (slow)", false);

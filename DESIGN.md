@@ -25655,6 +25655,30 @@ navigator, the document, an element, an interface's prototype:
 (read as undefined) at …`. An ordinary miss is never said, and an `in`
 test is not a read.
 
+*Where a null came from (2026-12-19).* A third-party widget on the
+board failed with `Cannot read properties of null (reading '?')` and
+nothing else to go on. The interpreter now notes, in a ring of eight
+(`Vm.null_ring`, `js.vm.NullOrigin`), each nullish result of its slow
+paths: a native's call (callee and receiver), a property read that
+missed its cache (holder and name), an element read (holder and key) —
+with the register it landed in and the frame's depth. A read or call on
+a nullish base matches its register, followed back through the `mov`s
+that filled it, against the ring (`matchNullish`, only on the path that
+is about to throw), and `engineThrow` adds the clause: `caught:
+TypeError: Cannot read properties of null (reading '1'); the null came
+from String.prototype.match (no match) on a 35-byte string, the user
+agent: "Mozilla/5.0 (moss; aarch64) Moss/0.1"`; `…the undefined came
+from property 'ancestorOrigins' of Location, which it lacks`; `…from
+Document.querySelector`; `…from element [3] of an Array of length 1`.
+A string is quoted (60 bytes at most) only when it equals one the
+engine supplied — the user agent, the platform, a document's URL or
+referrer — and is otherwise only measured: page strings hold private
+data. A stored null read on a cache hit is not noted; the match then
+falls back to the frame's latest nullish and says "not certain". The
+ring is no root: a collection clears it (a record holding a wrapper kept
+a dropped tree alive, which the reclaim test caught at once). The
+integer key of an element read is now named (`reading '1'`, not `'?'`).
+
 *Events.* `unhandledrejection` is fired at the window as a
 `PromiseRejectionEvent` (HTML §8.1.4.7; it had only been logged): a
 listener that cancels it has handled the rejection, and the log says so

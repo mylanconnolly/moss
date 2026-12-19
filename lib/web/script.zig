@@ -1051,6 +1051,8 @@ const DocEntry = struct {
     /// for a window when the document has no realm of its own).
     view: Value,
     url: []const u8,
+    /// `document.referrer` (empty: none), by the referrer policy.
+    referrer: []const u8 = "",
     /// A frame's document runs its scripts in a realm of its own, with
     /// its own interface objects; null for the page's document (whose
     /// table is the page's) and for documents made by scripts (a
@@ -3346,6 +3348,19 @@ pub const Page = struct {
             p.logf(.log, "caught: {s} (a rejection the page's unhandledrejection listener handled)", .{text});
         }
         return !go_on;
+    }
+
+    /// Which value the engine supplied `text` is, if any: only these are
+    /// quoted in a log line (`describeNullOrigin`).
+    fn engineStringName(p: *Page, text: []const u8) ?[]const u8 {
+        if (std.mem.eql(u8, text, @import("agent.zig").user_agent)) return "the user agent";
+        if (std.mem.eql(u8, text, "moss")) return "the platform";
+        if (std.mem.eql(u8, text, p.url)) return "the page's URL";
+        for (p.docs.items) |d| {
+            if (d.url.len > 0 and std.mem.eql(u8, text, d.url)) return "a document's URL";
+            if (d.referrer.len > 0 and std.mem.eql(u8, text, d.referrer)) return "a document's referrer";
+        }
+        return null;
     }
 
     /// One line in the log for an exception the engine or a binding
@@ -11716,10 +11731,131 @@ fn u8Native(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
 /// Most distinct exceptions the caught-exception log says a page.
 const caught_limit = 40;
 
-/// `Vm.on_throw`: an error the engine raised.
+/// `Vm.on_throw`: an error the engine raised. A read or call on null
+/// or undefined says where that value came from, when the interpreter
+/// matched it (`js.vm.NullOrigin`): "…; the null came from
+/// String.prototype.match (no match) on a 37-byte string, the user
+/// agent: "Mozilla/5.0 …"".
 fn engineThrow(vm: *Vm, kind: js.vm.ErrorKind, msg: []const u8) void {
     const p: *Page = @ptrCast(@alignCast(vm.host_data orelse return));
+    const hit = vm.null_hit;
+    vm.null_hit = null;
+    if (hit) |o| if (p.quiet == 0 and p.log_caught) {
+        var buf: [640]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        w.writeAll(msg) catch {};
+        describeNullOrigin(p, o, &w) catch {};
+        p.noteCaught(@tagName(kind), w.buffered());
+        return;
+    };
     p.noteCaught(@tagName(kind), msg);
+}
+
+/// The clause `engineThrow` adds: what produced the nullish base. Page
+/// strings may hold private data, so a string is quoted (its first 60
+/// bytes at most) only when it is one the engine itself supplied — the
+/// user agent, the platform, a document's URL or referrer — and is
+/// otherwise only measured.
+fn describeNullOrigin(p: *Page, o: js.vm.NullOrigin, w: *std.Io.Writer) !void {
+    const vm = p.vm;
+    p.quiet += 1;
+    defer p.quiet -= 1;
+    try w.print("; the {s} came from ", .{if (o.is_null) "null" else "undefined"});
+    var nb: [64]u8 = undefined;
+    switch (o.kind) {
+        .none => return,
+        .call => {
+            const fname: []const u8 = if (o.obj.isObject()) blk: {
+                const own = (vm.objects.getOwn(Vm.asObject(o.obj), .{ .atom = vm.atoms.name }) catch null) orelse break :blk "a function";
+                break :blk if (own.val.isString()) js.builtins.utf8Clip(vm, Vm.asString(own.val), &nb) else "a function";
+            } else "a function";
+            const is_native = o.obj.isObject() and Vm.asObject(o.obj).class == .function and Vm.asObject(o.obj).internal(js.vm.FunctionData).code == null;
+            if (o.aux.isString()) {
+                try w.print("String.prototype.{s}", .{fname});
+                if (std.mem.eql(u8, fname, "match") or std.mem.eql(u8, fname, "exec")) try w.writeAll(" (no match)");
+                try w.writeAll(" on ");
+                try describeString(p, Vm.asString(o.aux), w);
+            } else if (o.aux.isObject()) {
+                var cb: [64]u8 = undefined;
+                try w.print("{s}.{s}{s}", .{ className(p, Vm.asObject(o.aux), &cb), fname, if (is_native) "" else " (the page's own function)" });
+                if (std.mem.eql(u8, fname, "exec") and Vm.asObject(o.aux).class == .regexp) try w.writeAll(" (no match)");
+            } else try w.print("a call of {s}{s}", .{ fname, if (is_native) " (native)" else "" });
+        },
+        .prop => {
+            var kb: [64]u8 = undefined;
+            const name: []const u8 = if (o.key) |k| js.builtins.utf8Clip(vm, k, &kb) else "?";
+            var cb: [64]u8 = undefined;
+            const holder: []const u8 = if (o.obj.isObject()) className(p, Vm.asObject(o.obj), &cb) else "a primitive";
+            const present = if (o.obj.isObject() and o.key != null) hasOnChain(vm, Vm.asObject(o.obj), o.key.?) else true;
+            try w.print("property '{s}' of {s}{s}", .{ name, holder, if (present) "" else ", which it lacks" });
+        },
+        .elem => {
+            var cb: [64]u8 = undefined;
+            const holder: []const u8 = if (o.obj.isObject()) className(p, Vm.asObject(o.obj), &cb) else "a primitive";
+            if (o.aux.isNumber()) {
+                try w.print("element [{d}] of {s}", .{ o.aux.asNumber(), holder });
+                if (o.obj.isObject() and Vm.asObject(o.obj).class == .array) try w.print(" of length {d}", .{Vm.arrayLength(Vm.asObject(o.obj))});
+            } else if (o.aux.isString()) {
+                var kb: [64]u8 = undefined;
+                try w.print("element ['{s}'] of {s}", .{ js.builtins.utf8Clip(vm, Vm.asString(o.aux), &kb), holder });
+            } else try w.print("an element of {s}", .{holder});
+        },
+    }
+    if (!o.exact) try w.writeAll(" (the frame's latest; not certain)");
+}
+
+/// Whether `key` is anywhere on `o`'s chain of ordinary objects.
+fn hasOnChain(vm: *Vm, o: *Object, key: *js.vm.String) bool {
+    var cur = o;
+    var n: u32 = 0;
+    while (n < 64) : (n += 1) {
+        if ((vm.objects.getOwn(cur, .{ .atom = key }) catch return true) != null) return true;
+        const pr = cur.shape.proto;
+        if (!pr.isObject()) return false;
+        cur = Vm.asObject(pr);
+    }
+    return true;
+}
+
+/// An object's class for a log line: its `Symbol.toStringTag` as a data
+/// property up its chain (the interfaces have one), else its kind.
+fn className(p: *Page, o: *Object, buf: []u8) []const u8 {
+    const vm = p.vm;
+    if (o == vm.global) return "Window";
+    var cur = o;
+    var n: u32 = 0;
+    while (n < 32) : (n += 1) {
+        if (vm.objects.getOwn(cur, .{ .symbol = vm.symbols.to_string_tag }) catch null) |own| {
+            if (!own.attrs.accessor and own.val.isString()) return js.builtins.utf8Clip(vm, Vm.asString(own.val), buf);
+        }
+        const pr = cur.shape.proto;
+        if (!pr.isObject()) break;
+        cur = Vm.asObject(pr);
+    }
+    return switch (o.class) {
+        .array => "an Array",
+        .function => "a function",
+        .regexp => "a RegExp",
+        else => "an Object",
+    };
+}
+
+/// A string for a log line: its length, and its start when the engine
+/// supplied it (`engineStringName`).
+fn describeString(p: *Page, s: *js.vm.String, w: *std.Io.Writer) !void {
+    var b: [2048]u8 = undefined;
+    const text = js.builtins.utf8Clip(p.vm, s, &b);
+    try w.print("a {d}-byte string", .{text.len});
+    if (text.len == b.len) return;
+    if (p.engineStringName(text)) |what| try w.print(", {s}: \"{s}{s}\"", .{ what, text[0..clipUtf8(text, 60)], if (text.len > 60) "…" else "" });
+}
+
+/// The longest prefix of `t` within `n` bytes that ends on a character.
+fn clipUtf8(t: []const u8, n: usize) usize {
+    if (t.len <= n) return t.len;
+    var i = n;
+    while (i > 0 and (t[i] & 0xc0) == 0x80) i -= 1;
+    return i;
 }
 
 /// Web APIs a mainstream page may read that this engine does not have:
@@ -15562,6 +15698,42 @@ test "script: the caught-exception log says what failed even when the page swall
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "(reading 'x')"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "missing: navigator.userAgentData"));
     try std.testing.expect(std.mem.indexOf(u8, out, "ReferenceError: nope") == null);
+}
+
+test "script: a read of null says where the null came from" {
+    // A third-party widget on a Pi failed with "Cannot read properties of
+    // null (reading '1')" and nothing else (2026-12-19): the log now names
+    // the expression that produced the null, quoting a string only when
+    // the engine supplied it.
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  try { var m = navigator.userAgent.match(/Chrome\/(\d+)/); m[1]; } catch (e) {}
+        \\  try { var secret = 'private-' + 'token-value'; secret.match(/zz(z)/)[1]; } catch (e) {}
+        \\  try { location.ancestorOriginz.slice(0); } catch (e) {}
+        \\  try { document.querySelector('#nope').id; } catch (e) {}
+        \\  try { var a = [1]; a[3].x; } catch (e) {}
+        \\  try { var o = {}; o.notHere(); } catch (e) {}
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.log_caught = true;
+    tp.page.runScripts();
+    const out = tp.host.lines.items;
+    const want = [_][]const u8{
+        "(reading '1'); the null came from String.prototype.match (no match) on a ",
+        "-byte string, the user agent: \"Mozilla/5.0 (moss; ",
+        "(reading '1'); the null came from String.prototype.match (no match) on a 19-byte string at",
+        "(reading 'slice'); the undefined came from property 'ancestorOriginz' of Location, which it lacks",
+        "(reading 'id'); the null came from Document.querySelector",
+        "(reading 'x'); the undefined came from element [3] of an Array of length 1",
+        "undefined is not a function; the undefined came from property 'notHere' of an Object, which it lacks",
+    };
+    for (want) |w| if (std.mem.indexOf(u8, out, w) == null) {
+        std.debug.print("missing {s} in:\n{s}\n", .{ w, out });
+        return error.TestUnexpectedResult;
+    };
+    // A page's own string is measured, never quoted.
+    try std.testing.expect(std.mem.indexOf(u8, out, "private-token") == null);
 }
 
 test "script: the APIs a feed's partial loader uses on a reply, each as a browser answers" {

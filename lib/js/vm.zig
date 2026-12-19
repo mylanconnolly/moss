@@ -242,6 +242,35 @@ pub const Realm = struct {
 
 pub const ErrorKind = enum { Error, TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError, AggregateError };
 
+/// Where a null or undefined came from: the interpreter notes the
+/// nullish results of its slow paths (a native's call, a property read
+/// that missed its cache, an element read) in a small ring, and when a
+/// read or call on a nullish base throws it matches the base's register
+/// against the ring (`Vm.null_hit`), so the embedder's log can say "the
+/// null came from String.prototype.match" (2026-12-19: a third-party
+/// widget failed with only "Cannot read properties of null (reading
+/// '1')" to go on). Nothing is noted on a cache hit: a stored null
+/// that a hit read is not named, and the match then says it is a guess.
+pub const NullOrigin = struct {
+    kind: Kind = .none,
+    is_null: bool = false,
+    /// The register it landed in, and how deep the frame was.
+    depth: u32 = 0,
+    reg: u16 = 0,
+    /// .call: the callee; .prop and .elem: the object read.
+    obj: Value = Value.undefined_,
+    /// .call: the receiver; .elem: the key.
+    aux: Value = Value.undefined_,
+    /// .prop: the property's name.
+    key: ?*String = null,
+    /// On a hit: the base's register was this record's (through moves),
+    /// not only the latest nullish value of the frame.
+    exact: bool = false,
+
+    pub const Kind = enum(u8) { none, call, prop, elem };
+};
+pub const null_ring_len = 8;
+
 pub const Vm = struct {
     meta: std.mem.Allocator,
     heap: Heap,
@@ -328,6 +357,12 @@ pub const Vm = struct {
     /// The native function object being called (so a native reads the
     /// data it closed over).
     current_native: ?*Object = null,
+    /// The latest nullish results (`NullOrigin`), and the one matched to
+    /// the base of the error being thrown now (cleared by the embedder's
+    /// `on_throw`, or by the next match).
+    null_ring: [null_ring_len]NullOrigin = [_]NullOrigin{.{}} ** null_ring_len,
+    null_next: u8 = 0,
+    null_hit: ?NullOrigin = null,
     /// A host's work owed when a native returns (HTML's custom element
     /// reactions, §4.13.6 [CEReactions]: what a DOM operation queued
     /// runs after the operation and before the script sees its result).
@@ -656,6 +691,10 @@ pub const Vm = struct {
             m.markCell(&e.value_ptr.*.header);
         }
         m.markValue(vm.exception);
+        // The nullish-origin records are not roots (one would keep a
+        // dropped tree's wrapper alive): a collection forgets them.
+        for (&vm.null_ring) |*o| o.* = .{};
+        vm.null_hit = null;
         // Frames and their register windows.
         for (vm.frames.items) |f| {
             m.markCell(f.code.cell());
