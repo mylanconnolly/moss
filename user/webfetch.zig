@@ -490,7 +490,7 @@ fn freeLocked(fx: *Fetches, i: usize) void {
 
 fn hasNews(fx: *const Fetches, i: usize) bool {
     const s = &fx.slots[i];
-    if (fx.entries[i].state == .free or s.detached) return false;
+    if (fx.entries[i].state == .free or s.detached or s.cancelled) return false;
     return (s.head and !s.head_sent) or s.ring.len > 0 or s.end != .more;
 }
 

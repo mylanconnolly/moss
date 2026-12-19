@@ -4301,7 +4301,7 @@ pub const Page = struct {
     /// When the next task is due (a timer, a message, an inserted script;
     /// not an animation frame), or null.
     pub fn nextTaskDue(p: *Page) ?f64 {
-        if (p.pending_loads.items.len > 0 or p.pending_scripts.items.len > 0 or p.posted.items.len > 0) return p.now();
+        if (p.pending_loads.items.len > 0 or p.pendingScriptReady() or p.importsDue() or p.posted.items.len > 0) return p.now();
         if (p.scroll_owed or p.resize_owed or p.scrolled_elements.items.len > 0) return p.now();
         var best: ?f64 = p.scrollend_at;
         for (p.timers.items) |t| if (!t.raf and (best == null or t.when < best.?)) {
