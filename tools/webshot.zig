@@ -76,8 +76,15 @@
 //! for box against a cascade and a layout from scratch. WEBSHOT_PERF=1
 //! times the scenarios of a page with a `perf` object
 //! (tools/testdata/web/perf/heavy.html; `zig build perf`).
+//!
+//! WEBSHOT_NATIVE_PROFILE=1 samples where the whole run's native code
+//! spends its CPU time (`tools/nativeprof.zig`: 1,000 Hz, or
+//! WEBSHOT_NATIVE_PROFILE_HZ; written to WEBSHOT_NATIVE_PROFILE_OUT or
+//! native-profile.txt, read with `tools/nativeprof.py`; build with
+//! `-Dframe-pointers` for whole stacks).
 const std = @import("std");
 const mosslib = @import("mosslib");
+const nativeprof = @import("nativeprof.zig");
 const web = mosslib.web;
 const font = mosslib.font;
 const ui = mosslib.ui;
@@ -412,6 +419,11 @@ fn decodePicture(bytes: []const u8, href: []const u8) ?web.layout.Bitmap {
 
 pub fn main(init: std.process.Init) !u8 {
     io = init.io;
+    // WEBSHOT_NATIVE_PROFILE=1: the native sampling profiler over the whole
+    // run (tools/nativeprof.zig; _HZ, _OUT; build with -Dframe-pointers
+    // for callers).
+    const native = nativeprof.startFromEnv("WEBSHOT");
+    defer if (native) nativeprof.stopFromEnv("WEBSHOT", init.gpa, io);
     web.layout.clock = clockNs;
     gpa = init.arena.allocator();
     const cwd = std.Io.Dir.cwd();

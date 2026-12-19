@@ -24,6 +24,9 @@ pub fn build(b: *std.Build) void {
     const host_tests = b.option(bool, "host-tests", "check: run the host unit tests first (default: yes for the whole gate, no with -Donly)") orelse (only == null);
     const force_tcg = b.option(bool, "tcg", "check (x86_64): software emulation even where KVM exists — QEMU's full `max` CPU (PCIDs) instead of the host's") orelse false;
     const require_kvm = b.option(bool, "require-kvm", "check (x86_64): require KVM; fail instead of falling back to TCG") orelse false;
+    // Host tools only (js, jsbench, webshot): keep frame pointers so the
+    // native profiler (tools/nativeprof.zig) can walk the callers.
+    const host_fp: ?bool = if (b.option(bool, "frame-pointers", "host tools (js, jsbench, webshot): keep frame pointers, for the native profiler's stacks (JS_NATIVE_PROFILE, WEBSHOT_NATIVE_PROFILE)") orelse false) false else null;
     const force_hvf = b.option(bool, "hvf", "check (aarch64): Hypervisor.framework instead of TCG (-cpu host, no EL2: skip the hypervisor drills with -Donly)") orelse false;
     const user_optimize = b.option(
         std.builtin.OptimizeMode,
@@ -1991,8 +1994,8 @@ pub fn build(b: *std.Build) void {
     // into a PPM (`zig build webshot -- URL OUT.ppm [W] [H] [ZOOM%]`);
     // resources cached under zig-out/webshot-cache.
     {
-        const wlib = b.createModule(.{ .root_source_file = b.path("lib/lib.zig"), .target = host_target, .optimize = .ReleaseSafe });
-        const wmod = b.createModule(.{ .root_source_file = b.path("tools/webshot.zig"), .target = host_target, .optimize = .ReleaseSafe, .link_libc = true });
+        const wlib = b.createModule(.{ .root_source_file = b.path("lib/lib.zig"), .target = host_target, .optimize = .ReleaseSafe, .omit_frame_pointer = host_fp });
+        const wmod = b.createModule(.{ .root_source_file = b.path("tools/webshot.zig"), .target = host_target, .optimize = .ReleaseSafe, .link_libc = true, .omit_frame_pointer = host_fp });
         wmod.addImport("mosslib", wlib);
         const wexe = b.addExecutable(.{ .name = "webshot", .root_module = wmod });
         const wrun = b.addRunArtifact(wexe);
@@ -2094,8 +2097,8 @@ pub fn build(b: *std.Build) void {
 
     // js: run JavaScript files on the host with the engine: `zig build js -- file.js`.
     {
-        const jlib = b.createModule(.{ .root_source_file = b.path("lib/lib.zig"), .target = host_target, .optimize = .ReleaseSafe });
-        const jmod = b.createModule(.{ .root_source_file = b.path("tools/js.zig"), .target = host_target, .optimize = .ReleaseSafe, .link_libc = true });
+        const jlib = b.createModule(.{ .root_source_file = b.path("lib/lib.zig"), .target = host_target, .optimize = .ReleaseSafe, .omit_frame_pointer = host_fp });
+        const jmod = b.createModule(.{ .root_source_file = b.path("tools/js.zig"), .target = host_target, .optimize = .ReleaseSafe, .link_libc = true, .omit_frame_pointer = host_fp });
         jmod.addImport("mosslib", jlib);
         const jexe = b.addExecutable(.{ .name = "js", .root_module = jmod });
         const jinstall = b.addInstallArtifact(jexe, .{});
@@ -2109,8 +2112,8 @@ pub fn build(b: *std.Build) void {
     // ReleaseSafe as the page domain is built: `zig build jsbench --
     // [NAME...]`, JSBENCH_SAVE/JSBENCH_BASE to compare two runs.
     {
-        const jlib = b.createModule(.{ .root_source_file = b.path("lib/lib.zig"), .target = host_target, .optimize = .ReleaseSafe });
-        const jmod = b.createModule(.{ .root_source_file = b.path("tools/jsbench.zig"), .target = host_target, .optimize = .ReleaseSafe, .link_libc = true });
+        const jlib = b.createModule(.{ .root_source_file = b.path("lib/lib.zig"), .target = host_target, .optimize = .ReleaseSafe, .omit_frame_pointer = host_fp });
+        const jmod = b.createModule(.{ .root_source_file = b.path("tools/jsbench.zig"), .target = host_target, .optimize = .ReleaseSafe, .link_libc = true, .omit_frame_pointer = host_fp });
         jmod.addImport("mosslib", jlib);
         const jexe = b.addExecutable(.{ .name = "jsbench", .root_module = jmod });
         const jinstall = b.addInstallArtifact(jexe, .{});

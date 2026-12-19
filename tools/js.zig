@@ -7,10 +7,13 @@
 //! (`JS_EAGER=1` too: every function compiled with its script;
 //! `JS_MEM_STATS=1` adds the compiler's and parser's counters and the
 //! scratch's peak by phase; `JS_MEM_TRACE=1` prints every allocation,
-//! resize and free of 32 KB or more).
+//! resize and free of 32 KB or more). `JS_NATIVE_PROFILE=1` samples
+//! where the native code spends its time (`tools/nativeprof.zig`, read
+//! with `tools/nativeprof.py`; build with `-Dframe-pointers`).
 const std = @import("std");
 const mosslib = @import("mosslib");
 const js = mosslib.js;
+const nativeprof = @import("nativeprof.zig");
 const Vm = js.vm.Vm;
 const Value = js.vm.Value;
 
@@ -109,6 +112,10 @@ const Counting = struct {
 
 pub fn main(init: std.process.Init) !u8 {
     io = init.io;
+    // JS_NATIVE_PROFILE=1: the native sampling profiler over the whole
+    // run (tools/nativeprof.zig; JS_NATIVE_PROFILE_HZ, _OUT).
+    const native = nativeprof.startFromEnv("JS");
+    defer if (native) nativeprof.stopFromEnv("JS", init.gpa, io);
     if (std.c.getenv("JS_MEM") != null) return memMain(init);
     const gpa = init.gpa;
     var args: std.ArrayList([]const u8) = .empty;

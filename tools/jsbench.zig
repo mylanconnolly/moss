@@ -8,9 +8,11 @@
 //! `JSBENCH_SAVE=FILE` writes the results, `JSBENCH_BASE=FILE` compares
 //! with ones written before (the ratio column: under 1 is faster), and
 //! `JSBENCH_PROFILE=1` prints the engine's profile of each benchmark's
-//! last run (DESIGN, "The engine's profiler").
+//! last run (DESIGN, "The engine's profiler"); `JSBENCH_NATIVE_PROFILE=1`
+//! samples the native code (`tools/nativeprof.zig`).
 const std = @import("std");
 const mosslib = @import("mosslib");
+const nativeprof = @import("nativeprof.zig");
 const js = mosslib.js;
 const web = mosslib.web;
 const heapalloc = mosslib.heapalloc;
@@ -196,6 +198,11 @@ fn readBase(path: []const u8, map: *std.StringHashMapUnmanaged(f64)) !void {
 
 pub fn main(init: std.process.Init) !u8 {
     io = init.io;
+    // JSBENCH_NATIVE_PROFILE=1: the native sampling profiler over the whole
+    // run (tools/nativeprof.zig; _HZ, _OUT; build with -Dframe-pointers
+    // for callers).
+    const native = nativeprof.startFromEnv("JSBENCH");
+    defer if (native) nativeprof.stopFromEnv("JSBENCH", init.gpa, io);
     gpa = init.gpa;
     var names: std.ArrayList([]const u8) = .empty;
     var ait = std.process.Args.Iterator.init(init.minimal.args);

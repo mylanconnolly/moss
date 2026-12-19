@@ -649,6 +649,20 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   beside the UCD. `zig build test262 -- test/language test/built-ins
   test/annexB` asserts the floors in `tools/test262.zig`.
 
+- Where the host tools' native code spends its time, without `perf`
+  (the account's `perf_event_paranoid` is 2): `JS_NATIVE_PROFILE=1 zig
+  build js -Dframe-pointers -- FILES` (also `WEBSHOT_` and `JSBENCH_`)
+  samples the process on `ITIMER_PROF` (1,000 Hz, `*_NATIVE_PROFILE_HZ`)
+  into `native-profile.txt` (`*_NATIVE_PROFILE_OUT`), and
+  `tools/nativeprof.py FILE` symbolises it with `llvm-addr2line -f -i`:
+  self time (inlined frames named, `inner < outer`), total time and the
+  hottest stacks; `--focus NAME` keeps the samples with NAME on the
+  stack, `--callers NAME` says who called into NAME by source line
+  (`memset` found the safe build's 0xAA fills), `--folded OUT` writes
+  flame-graph input. `-Dframe-pointers` keeps frame pointers in the host
+  tools only (without it a sample is its PC alone). Host tools only:
+  `tools/nativeprof.zig` is imported from `tools/`, never `lib/`.
+
 - The page engine's DOM-and-script layer (`lib/web/script.zig` and the
   DOM, parser and selectors under it) against WPT's testharness tests:
   `tools/fetch-wpt.sh testharness` fetches them once (a sparse, shallow
