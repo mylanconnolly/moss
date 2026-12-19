@@ -44,6 +44,32 @@ pub const Net = struct {
     /// A line typed at the host's console and not shown, into `out`:
     /// its length. For a passphrase; a host with no console has none.
     ask_hidden: ?*const fn (prompt: []const u8, out: []u8) usize = null,
+    /// A view used from more than one thread (a page host's fetch
+    /// workers, each a `Net` of its own over this view with a bell of its
+    /// own): the view has one buffer, so every operation that writes or
+    /// reads it holds this lock across its call, and a receive copies
+    /// what came into `stash` before letting go — the bytes are the
+    /// caller's until its own next receive. Null: one thread, as ever.
+    buf_lock: ?*std.atomic.Value(bool) = null,
+    stash: ?[*]u8 = null,
+
+    pub fn lockBuf(n: *Net) void {
+        const l = n.buf_lock orelse return;
+        while (l.cmpxchgWeak(false, true, .acquire, .monotonic) != null) usys.yield();
+    }
+    pub fn unlockBuf(n: *Net) void {
+        const l = n.buf_lock orelse return;
+        l.store(false, .release);
+    }
+    /// What a receive brought, `len` bytes in the view's buffer: the
+    /// caller's copy (under the lock, still held).
+    fn received(n: *Net, len: usize) []const u8 {
+        if (n.stash) |st| {
+            @memcpy(st[0..len], n.buf[0..len]);
+            return st[0..len];
+        }
+        return n.buf[0..len];
+    }
 
     pub const WifiStore = struct {
         /// The file's text into `out` (none yet: ""); null when it
@@ -113,6 +139,8 @@ pub const Net = struct {
     /// One interface's status; null when there is no such interface.
     pub fn ifaceStatus(n: *Net, i: u64) ?shared.IfaceStatus {
         if (!n.attach()) return null;
+        n.lockBuf();
+        defer n.unlockBuf();
         switch (usys.callTyped(shared.NetReq, shared.NetResp, n.chan, .{ .iface_status = .{ .iface = i } }, 0)) {
             .ok => |rep| if (rep != .ok) return null,
             .err => return null,
@@ -227,8 +255,11 @@ pub const Net = struct {
         var off: usize = 0;
         while (off < data.len) {
             const len = @min(piece, data.len - off);
+            n.lockBuf();
             @memcpy(n.buf[0..len], data[off .. off + len]);
-            const rep = ncall(n, .{ .tcp_send = .{ .sock = s, .len = len } }) orelse return "the network service did not answer";
+            const rep_or = ncall(n, .{ .tcp_send = .{ .sock = s, .len = len } });
+            n.unlockBuf();
+            const rep = rep_or orelse return "the network service did not answer";
             switch (rep) {
                 .num => |x| off += x.n,
                 .net_err => |e| {
@@ -247,14 +278,18 @@ pub const Net = struct {
     /// next operation, so copy it out.
     pub fn recvSome(n: *Net, s: u64) Recv {
         while (true) {
-            const rep = ncall(n, .{ .tcp_recv = .{ .sock = s, .len = shared.net_max_recv } }) orelse return .{ .failed = "the network service did not answer" };
-            switch (rep) {
-                .num => |x| return .{ .data = n.buf[0..x.n] },
-                .net_err => |e| {
-                    if (e.code == @intFromEnum(shared.NetErr.closed)) return .closed;
-                    if (e.code != @intFromEnum(shared.NetErr.would_block)) return .{ .failed = errName(e.code) };
-                },
-                .ok => {},
+            {
+                n.lockBuf();
+                defer n.unlockBuf();
+                const rep = ncall(n, .{ .tcp_recv = .{ .sock = s, .len = shared.net_max_recv } }) orelse return .{ .failed = "the network service did not answer" };
+                switch (rep) {
+                    .num => |x| return .{ .data = n.received(x.n) },
+                    .net_err => |e| {
+                        if (e.code == @intFromEnum(shared.NetErr.closed)) return .closed;
+                        if (e.code != @intFromEnum(shared.NetErr.would_block)) return .{ .failed = errName(e.code) };
+                    },
+                    .ok => {},
+                }
             }
             n.wait();
         }
@@ -280,14 +315,22 @@ pub const Net = struct {
         const start = syscmds.nowMs();
         const limit_ms: i64 = @intCast(ms);
         while (true) {
-            const rep = ncall(n, .{ .tcp_recv = .{ .sock = s, .len = want } }) orelse return .{ .failed = "the network service did not answer" };
+            n.lockBuf();
+            const rep = ncall(n, .{ .tcp_recv = .{ .sock = s, .len = want } }) orelse {
+                n.unlockBuf();
+                return .{ .failed = "the network service did not answer" };
+            };
             switch (rep) {
-                .num => |x| return .{ .data = n.buf[0..x.n] },
+                .num => |x| {
+                    defer n.unlockBuf();
+                    return .{ .data = n.received(x.n) };
+                },
                 .net_err => |e| {
+                    n.unlockBuf();
                     if (e.code == @intFromEnum(shared.NetErr.closed)) return .closed;
                     if (e.code != @intFromEnum(shared.NetErr.would_block)) return .{ .failed = errName(e.code) };
                 },
-                .ok => {},
+                .ok => n.unlockBuf(),
             }
             const w = usys.notifyWait(n.bell);
             if (w.err == .ok and (w.data[0] & bit_timeout) != 0 and syscmds.nowMs() - start >= limit_ms) return .timeout;
@@ -316,6 +359,8 @@ pub const Net = struct {
     /// Send one datagram; null on success, else the reason.
     pub fn udpSendRaw(n: *Net, s: u64, to: [2]u64, port: u64, data: []const u8) ?[]const u8 {
         if (data.len > shared.udp_max) return "a datagram is at most 1452 bytes";
+        n.lockBuf();
+        defer n.unlockBuf();
         putWords(n.buf[0..16], to);
         @memcpy(n.buf[shared.udp_hdr .. shared.udp_hdr + data.len], data);
         const rep = ncall(n, .{ .udp_send = .{ .sock = s, .port = port, .len = data.len } }) orelse return "the network service did not answer";
@@ -383,8 +428,11 @@ pub const Net = struct {
     pub fn resolveRaw(n: *Net, name: []const u8) ResolveOut {
         if (!n.attach()) return .{ .failed = "cannot attach a buffer to the network view" };
         if (name.len == 0 or name.len > 255) return .{ .failed = "bad" };
+        n.lockBuf();
         @memcpy(n.buf[0..name.len], name);
-        const started = ncall(n, .{ .resolve = .{ .len = name.len } }) orelse return .{ .failed = "the network service did not answer" };
+        const started_or = ncall(n, .{ .resolve = .{ .len = name.len } });
+        n.unlockBuf();
+        const started = started_or orelse return .{ .failed = "the network service did not answer" };
         const id = switch (started) {
             .num => |x| x.n,
             .net_err => |e| return .{ .failed = errName(e.code) },
@@ -392,17 +440,21 @@ pub const Net = struct {
         };
         n.watch(id);
         while (true) {
-            const rep = ncall(n, .{ .resolve_check = .{ .lookup = id } }) orelse return .{ .failed = "the network service did not answer" };
-            switch (rep) {
-                .num => |x| {
-                    var out = Resolved{ .n = @min(x.n, shared.resolve_max) };
-                    for (0..out.n) |i| out.words[i] = getWords(n.buf[i * 16 .. i * 16 + 16]);
-                    const t = n.buf[x.n * 16 .. x.n * 16 + 4];
-                    out.ttl = (@as(u32, t[0]) << 24) | (@as(u32, t[1]) << 16) | (@as(u32, t[2]) << 8) | t[3];
-                    return .{ .addresses = out };
-                },
-                .net_err => |e| if (e.code != @intFromEnum(shared.NetErr.would_block)) return .{ .failed = errName(e.code) },
-                .ok => {},
+            {
+                n.lockBuf();
+                defer n.unlockBuf();
+                const rep = ncall(n, .{ .resolve_check = .{ .lookup = id } }) orelse return .{ .failed = "the network service did not answer" };
+                switch (rep) {
+                    .num => |x| {
+                        var out = Resolved{ .n = @min(x.n, shared.resolve_max) };
+                        for (0..out.n) |i| out.words[i] = getWords(n.buf[i * 16 .. i * 16 + 16]);
+                        const t = n.buf[x.n * 16 .. x.n * 16 + 4];
+                        out.ttl = (@as(u32, t[0]) << 24) | (@as(u32, t[1]) << 16) | (@as(u32, t[2]) << 8) | t[3];
+                        return .{ .addresses = out };
+                    },
+                    .net_err => |e| if (e.code != @intFromEnum(shared.NetErr.would_block)) return .{ .failed = errName(e.code) },
+                    .ok => {},
+                }
             }
             n.wait();
         }
@@ -721,14 +773,18 @@ fn nextSocketByte(ctx: *anyopaque, it: *mshl.Interp, arg: Value) mshl.Error!?Val
 fn moreFromSocket(ctx: *anyopaque, id: u64) More {
     const n: *Net = @ptrCast(@alignCast(ctx));
     while (true) {
-        const rep = ncall(n, .{ .tcp_recv = .{ .sock = id, .len = carry_max } }) orelse return .{ .failed = "the network service did not answer" };
-        switch (rep) {
-            .num => |x| return if (x.n == 0) .closed else .{ .data = n.buf[0..x.n] },
-            .net_err => |e| {
-                if (e.code == @intFromEnum(shared.NetErr.closed)) return .closed;
-                if (e.code != @intFromEnum(shared.NetErr.would_block)) return .{ .failed = errName(e.code) };
-            },
-            .ok => {},
+        {
+            n.lockBuf();
+            defer n.unlockBuf();
+            const rep = ncall(n, .{ .tcp_recv = .{ .sock = id, .len = carry_max } }) orelse return .{ .failed = "the network service did not answer" };
+            switch (rep) {
+                .num => |x| return if (x.n == 0) .closed else .{ .data = n.received(x.n) },
+                .net_err => |e| {
+                    if (e.code == @intFromEnum(shared.NetErr.closed)) return .closed;
+                    if (e.code != @intFromEnum(shared.NetErr.would_block)) return .{ .failed = errName(e.code) };
+                },
+                .ok => {},
+            }
         }
         n.wait();
     }
@@ -1363,8 +1419,11 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
         var off: usize = 0;
         while (off < data.len) {
             const len = @min(piece, data.len - off);
+            n.lockBuf();
             @memcpy(n.buf[0..len], data[off .. off + len]);
-            const rep = ncall(n, .{ .tcp_send = .{ .sock = s, .len = len } }) orelse return it.fail("send: the network service did not answer", .{});
+            const rep_or = ncall(n, .{ .tcp_send = .{ .sock = s, .len = len } });
+            n.unlockBuf();
+            const rep = rep_or orelse return it.fail("send: the network service did not answer", .{});
             switch (rep) {
                 .num => |x| off += x.n,
                 .net_err => |e| {
@@ -1382,11 +1441,22 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
         if (try carried(it, carryKey(false, s))) |v| return v; // what `recv-lines` read past its last line
         const max: u64 = if (args.len > 1 and args[1] == .int and args[1].int > 0) @min(@as(u64, @intCast(args[1].int)), shared.net_max_recv) else shared.net_max_recv;
         while (true) {
-            const rep = ncall(n, .{ .tcp_recv = .{ .sock = s, .len = max } }) orelse return it.fail("recv: the network service did not answer", .{});
+            n.lockBuf();
+            const rep = ncall(n, .{ .tcp_recv = .{ .sock = s, .len = max } }) orelse {
+                n.unlockBuf();
+                return it.fail("recv: the network service did not answer", .{});
+            };
             switch (rep) {
-                .num => |x| return try okResult(it, .{ .bytes = try it.arena.dupe(u8, n.buf[0..x.n]) }),
-                .net_err => |e| if (e.code != @intFromEnum(shared.NetErr.would_block)) return try errResult(it, errName(e.code)),
-                .ok => {},
+                .num => |x| {
+                    const got = n.received(x.n);
+                    n.unlockBuf();
+                    return try okResult(it, .{ .bytes = try it.arena.dupe(u8, got) });
+                },
+                .net_err => |e| {
+                    n.unlockBuf();
+                    if (e.code != @intFromEnum(shared.NetErr.would_block)) return try errResult(it, errName(e.code));
+                },
+                .ok => n.unlockBuf(),
             }
             n.wait();
         }

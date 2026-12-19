@@ -20,7 +20,9 @@
 //! `https_first` decides which `http://` navigations a browser tries
 //! over https first; `keys` makes a key event word a `KeyboardEvent`'s
 //! key, code and modifiers; `eventloop` is the page domain's turn: input
-//! between every two tasks, rendering at a frame rate, then tasks.
+//! between every two tasks, rendering at a frame rate, then tasks;
+//! `netqueue` is the page host's order and bounds for the requests its
+//! pages start without waiting.
 pub const url = @import("web/url.zig");
 pub const encoding = @import("web/encoding.zig");
 pub const dom = @import("web/dom.zig");
@@ -53,10 +55,12 @@ pub const https_first = @import("web/https_first.zig");
 pub const keys = @import("web/keys.zig");
 pub const invalidate = @import("web/invalidate.zig");
 pub const eventloop = @import("web/eventloop.zig");
+pub const netqueue = @import("web/netqueue.zig");
 
 test {
     _ = url;
     _ = eventloop;
+    _ = netqueue;
     _ = keys;
     _ = invalidate;
     _ = encoding;

@@ -114,7 +114,78 @@ pub const PageReq = union(enum(u64)) {
     /// each of its two halves (one a pixel buffer, by the buffer's
     /// index), or `none`.
     attach_layers: void,
+    /// Start a request and go on without waiting for it: the URL, body
+    /// and origin as `open` lays them out (a script's own headers after
+    /// them: `fetchHeadersLen`), `flags` as `open`'s plus a
+    /// `netqueue.Priority` in bits 48..50 and `fetch_detached` (bit 51).
+    /// Reply `started` with the request's id; `refused` with `busy` when
+    /// the page has as many at the host as it may (it keeps the rest and
+    /// starts them as these end), or with why; `none` from a host that
+    /// serves no request this way (a relay, an exit's client, a host's
+    /// own addresses: the page opens and reads as before). What comes of
+    /// it is news the page hears in answer to `poll` or `next`
+    /// (`HostResp.fetches`) and takes with `fetch_take`.
+    fetch_start: struct { off: u64, len: u64, flags: u64 },
+    /// What request `id` has that the page has not taken: its head the
+    /// first time (the final URL, then the content type), then up to `max`
+    /// body bytes after it in data[0..], and whether it is over. `wait` =
+    /// 1: park the call until there is something (a script that must have
+    /// the answer now: a synchronous XMLHttpRequest, a script element
+    /// whose turn it is). Reply `taken`.
+    fetch_take: struct { id: u64, max: u64, wait: u64 },
+    /// The page is done with request `id` (an abort, a response dropped
+    /// unread, a navigation): the host closes its connection and forgets
+    /// it. `keep` = 1: the request goes on to its end at the host, the
+    /// answer thrown away there (a `keepalive` fetch past a navigation).
+    fetch_drop: struct { id: u64, keep: u64 },
 };
+
+/// `fetch_start`'s flag: nobody will take the answer (a beacon, a
+/// `keepalive` request the page let go): the host reads it to its end
+/// and keeps none of it.
+pub const fetch_detached: u64 = 1 << 51;
+
+pub fn fetchPriority(flags: u64) u3 {
+    return @truncate(flags >> 48);
+}
+
+/// `fetch_start`'s bits 52..63: the length of a script's own request
+/// headers ("name: value" lines, CRLF between), after the origin in the
+/// data buffer. The host keeps only what a page may set.
+pub fn fetchHeadersLen(flags: u64) u12 {
+    return @truncate(flags >> 52);
+}
+
+/// `HostResp.taken`'s `info`: the head's lengths when it rides in this
+/// answer, how the request stands, why it failed, how long it waited in
+/// the host's queue before going on the wire.
+pub const Taken = struct {
+    head: bool = false,
+    url_len: u16 = 0,
+    type_len: u12 = 0,
+    end: End = .more,
+    /// For `failed`: a `RefuseCode`.
+    code: u8 = 0,
+    /// The final URL is not the one asked for (a redirect led there).
+    redirected: bool = false,
+    queued_ms: u16 = 0,
+
+    pub const End = enum(u2) { more = 0, done = 1, failed = 2 };
+
+    pub fn pack(t: Taken) u64 {
+        return @as(u64, t.url_len) | (@as(u64, t.type_len) << 16) | (@as(u64, @intFromEnum(t.end)) << 28) | (@as(u64, @intFromBool(t.head)) << 30) | (@as(u64, @intFromBool(t.redirected)) << 31) | (@as(u64, t.code) << 32) | (@as(u64, t.queued_ms) << 48);
+    }
+
+    pub fn unpack(v: u64) Taken {
+        return .{ .url_len = @truncate(v), .type_len = @truncate(v >> 16), .end = std.enums.fromInt(End, @as(u2, @truncate(v >> 28))) orelse .failed, .head = (v >> 30) & 1 != 0, .redirected = (v >> 31) & 1 != 0, .code = @truncate(v >> 32), .queued_ms = @truncate(v >> 48) };
+    }
+};
+
+test "a take's word packs and unpacks" {
+    const t: Taken = .{ .head = true, .url_len = 4000, .type_len = 300, .end = .failed, .code = 9, .redirected = true, .queued_ms = 1234 };
+    try std.testing.expectEqual(t, Taken.unpack(t.pack()));
+    try std.testing.expectEqual(@as(u3, 5), fetchPriority(@as(u64, 5) << 48 | fetch_detached | 1));
+}
 
 pub const HostResp = union(enum(u64)) {
     ok: void,
@@ -187,6 +258,16 @@ pub const HostResp = union(enum(u64)) {
     /// the page answers with a `url` event (`UrlKind.traverse`), or with
     /// none when it has no entry there.
     traverse: struct { delta: u64 },
+    /// `fetch_start`'s answer: the request's id.
+    started: struct { id: u64 },
+    /// `fetch_take`'s answer: `len` body bytes at data[0..] (after the
+    /// head's URL and type when `info` says the head rides here), `info`
+    /// a packed `Taken`, `status` the HTTP status with the head.
+    taken: struct { len: u64, info: u64, status: u64 },
+    /// In answer to `poll` or `next` when no command waits: the page's
+    /// requests with news (a head, bytes, their end) by slot, bit `id &
+    /// 0xff`: the page takes each with `fetch_take`.
+    fetches: struct { mask: u64 },
 };
 
 pub const Event = enum(u64) {

@@ -20,6 +20,7 @@ const usys = @import("usys.zig");
 const netcmds = @import("netcmds.zig");
 const tlscmds = @import("tlscmds.zig");
 const fsc = @import("fsclient.zig");
+const webfetch = @import("webfetch.zig");
 const http = mosslib.http;
 const web = mosslib.web;
 const wire = shared.web;
@@ -67,7 +68,7 @@ comptime {
     std.debug.assert(page_user_kb << 10 >= mosslib.web.budget.arenas + (1 << 20) + (6 << 20));
 }
 /// A connection key: scheme|host|port, a host name's worst case.
-const conn_key_max = 320;
+pub const conn_key_max = 320;
 pub const page_kobj_kb: u64 = 2 << 10;
 /// The storage buffer per host and each origin's share of it.
 pub const storage_bytes: usize = 128 << 10;
@@ -98,11 +99,11 @@ const head_max = 16 << 10;
 /// The longest URL fetched: a site's bundle loader names a few hundred
 /// chunks in one query (Reddit, 2026-12-17: one over 2 KB came back
 /// refused and its components never ran).
-const url_max = 8 << 10;
+pub const url_max = 8 << 10;
 const request_max = url_max + (4 << 10);
 const url_work = 8 << 10;
 
-const Conn = union(enum) {
+pub const Conn = union(enum) {
     plain: u64,
     tls: tlscmds.Conn,
 
@@ -126,7 +127,7 @@ const Conn = union(enum) {
             .tls => |t| tlscmds.recvSomeFor(t, ms),
         };
     }
-    fn close(c: Conn, n: *Net) void {
+    pub fn close(c: Conn, n: *Net) void {
         switch (c) {
             .plain => |s| n.closeRaw(s),
             .tls => |t| tlscmds.close(t),
@@ -496,7 +497,7 @@ pub const Page = struct {
     pub fn dumped(p: *const Page) []const u8 {
         return @as([*]const u8, @ptrFromInt(p.data_va))[0..p.dumped_len];
     }
-    fn data(p: *const Page) []u8 {
+    pub fn data(p: *const Page) []u8 {
         return @as([*]u8, @ptrFromInt(p.data_va))[0..p.data_len];
     }
     fn outBuf(p: *const Page) []u8 {
@@ -709,7 +710,6 @@ pub const Host = struct {
     /// HTTPS first's working URLs: the http URL an https try falls back
     /// to, and the https URL being made of it.
     plain_buf: [url_max]u8 = undefined,
-    plain_len: usize = 0,
     up_buf: [url_max]u8 = undefined,
     /// The hosts whose https try failed while this host lives (a
     /// browser window's session): the next navigation to one goes to
@@ -796,6 +796,9 @@ pub const Host = struct {
     posted: [64]Posted = undefined,
     posted_head: usize = 0,
     posted_tail: usize = 0,
+    /// The requests the pages start without waiting (`webfetch`): the
+    /// table and its workers, made with the first.
+    fx: ?*webfetch.Fetches = null,
 
     /// Set up in place: a Host is a few hundred KB (each page keeps a
     /// receive stash), so it lives in a program's static memory, never
@@ -1312,6 +1315,7 @@ pub const Host = struct {
         h.dropParked(&p.client);
         h.clearExitLocked(&p.client);
         h.broker_lock.release();
+        webfetch.dropPage(h, id);
         if (p.ctl != 0) {
             _ = usys.domainDestroy(p.ctl);
             // Its memory comes back when the kernel reaps it, which is
@@ -1341,6 +1345,7 @@ pub const Host = struct {
 
     pub fn deinit(h: *Host) void {
         for (0..max_pages) |i| h.destroy(@intCast(i));
+        webfetch.stop(h);
         h.pump_stop.store(true, .release);
         if (h.pump_up) while (!h.pump_done.load(.acquire)) usys.sleepMs(10);
         if (h.fonts_va != 0) _ = usys.shmUnmap(h.fonts_va);
@@ -1361,7 +1366,7 @@ pub const Host = struct {
         if (h.chan_b != 0) _ = usys.capDrop(h.chan_b);
         if (h.chan != 0) _ = usys.capDrop(h.chan);
         if (h.notif != 0) _ = usys.capDrop(h.notif);
-        h.* = .{ .log = h.log, .spawner = h.spawner, .net = h.net };
+        h.* = .{ .log = h.log, .spawner = h.spawner, .net = h.net, .fx = null };
     }
 
     pub fn page(h: *Host, id: PageId) *Page {
@@ -1570,7 +1575,7 @@ pub const Host = struct {
 
     /// Every reply names its caller: with a page parked on `next`, a
     /// reply without a token would answer the wrong call.
-    fn reply(h: *Host, rep: wire.HostResp, cap: u64) void {
+    pub fn reply(h: *Host, rep: wire.HostResp, cap: u64) void {
         _ = usys.replyTypedTo(wire.HostResp, h.chan, rep, cap, h.cur_token);
     }
 
@@ -1606,6 +1611,7 @@ pub const Host = struct {
             h.brokerCancel(&h.pages[id].client);
             h.dropParked(&h.pages[id].client); // a dead page keeps no socket open
             h.broker_lock.release();
+            webfetch.dropPage(h, id);
             return .{ .dead = id };
         }
         if (r.err != .ok) {
@@ -1652,14 +1658,18 @@ pub const Host = struct {
                 h.flush_ready = true;
                 p.busy_since = 0;
                 p.asked_ms = p.heard_ms;
-                if (p.qlen > 0) h.answerNext(id, r.token) else p.parked = r.token;
+                if (p.qlen > 0) h.answerNext(id, r.token) else if (webfetch.news(h, id)) |m| {
+                    h.reply(.{ .fetches = .{ .mask = m } }, 0);
+                } else p.parked = r.token;
             },
             // The page looks for input between its own tasks: a command
             // if one waits, else `none` at once. It is working, not
             // waiting: the watchdog counts from here.
             .poll => {
                 p.asked_ms = p.heard_ms;
-                if (p.qlen > 0) h.answerNext(id, r.token) else {
+                if (p.qlen > 0) h.answerNext(id, r.token) else if (webfetch.news(h, id)) |m| {
+                    h.reply(.{ .fetches = .{ .mask = m } }, 0);
+                } else {
                     p.busy_since = p.heard_ms;
                     p.busy_cmd = "its own tasks";
                     h.reply(.none, 0);
@@ -1684,6 +1694,9 @@ pub const Host = struct {
                 h.reply(.ok, 0);
             },
             .storage => |s| if (h.relay) h.relayStorage(p, s.op, s.key_len, s.value_len) else h.storageReq(p, s.op, s.key_len, s.value_len),
+            .fetch_start => |q| webfetch.start(h, id, q.off, q.len, q.flags),
+            .fetch_take => |q| webfetch.take(h, id, q.id, q.max, q.wait),
+            .fetch_drop => |q| webfetch.drop(h, id, q.id, q.keep),
             .event => |e| {
                 const kind = std.enums.fromInt(wire.Event, e.kind) orelse {
                     h.reply(.ok, 0);
@@ -2044,6 +2057,7 @@ pub const Host = struct {
         const now = usys.nowMs();
         for (&h.pages, 0..) |*p, i| {
             if (!p.used or p.dead or p.remote != null or p.ctl == 0 or p.busy_since == 0) continue;
+            if (webfetch.waiting(h, @intCast(i))) continue;
             const quiet = now -| @max(p.busy_since, p.heard_ms);
             if (quiet < limit_ms) continue;
             const why = std.fmt.bufPrint(&p.end_reason, "it stopped answering: {d} s on a {s} command without a word, so it was stopped", .{ quiet / 1000, p.busy_cmd }) catch "it stopped answering, so it was stopped";
@@ -2912,18 +2926,20 @@ pub const Host = struct {
     }
 
     /// A connection's identity for reuse: scheme, host and port.
-    fn connKey(buf: []u8, target: anytype) []const u8 {
+    pub fn connKey(buf: []u8, target: anytype) []const u8 {
         return std.fmt.bufPrint(buf, "{s}|{s}|{d}", .{ if (target.tls) "https" else "http", target.host, target.port }) catch buf[0..0];
     }
 
     /// How long a parked connection is trusted before being dropped
     /// unused (servers close idle ones after a few seconds).
-    const park_ms: u64 = 8_000;
+    pub const park_ms: u64 = 8_000;
 
     pub fn dropParked(h: *Host, c: *Client) void {
-        if (c.kept) |k| k.close(h.net);
-        c.kept = null;
-        c.kept_key_len = 0;
+        dropParkedOn(h.net, c);
+    }
+
+    fn mainWork(h: *Host) Work {
+        return .{ .net = h.net, .url_buf = &h.url_buf, .scratch = &h.scratch, .plain_buf = &h.plain_buf, .up_buf = &h.up_buf };
     }
 
     /// OpenOut/ReadOut: what the broker answers, for the caller to put on
@@ -2943,6 +2959,17 @@ pub const Host = struct {
     /// only if its `Access-Control-Allow-Origin` names it or is `*` —
     /// the simple CORS case (no credentials, no preflight).
     pub fn brokerOpenFrom(h: *Host, c: *Client, url_in: []const u8, post_in: bool, body_in: []const u8, origin: []const u8, tag: []const u8) OpenOut {
+        var w = h.mainWork();
+        return h.openWith(&w, c, url_in, post_in, body_in, origin, &.{}, tag);
+    }
+
+    /// `brokerOpenFrom` over a network view and work buffers of the
+    /// caller's (`Work`): the serving thread's own (`mainWork`), or a
+    /// fetch worker's (`webfetch`), so requests go on side by side.
+    /// `extra`: a script's own request headers, checked already
+    /// (`netqueue.pageHeaders`): its `Accept` or `Content-Type` in place
+    /// of the broker's.
+    pub fn openWith(h: *Host, w: *Work, c: *Client, url_in: []const u8, post_in: bool, body_in: []const u8, origin: []const u8, extra: []const http.Header, tag: []const u8) OpenOut {
         c.local_left = null;
         // A look is for this open only: whoever wants one sets it each time.
         const look = c.look;
@@ -2961,31 +2988,31 @@ pub const Host = struct {
         }
         if (local) |serve| if (serve(url_in)) |l| {
             if (c.open) |*res| {
-                res.conn.close(h.net);
+                res.conn.close(w.net);
                 c.open = null;
             }
             c.local_left = l.bytes;
             // The URL is copied: the caller's buffer may carry the answer.
-            if (url_in.len > h.url_buf.len) return .{ .refused = .bad_url };
-            @memcpy(h.url_buf[0..url_in.len], url_in);
-            return .{ .opened = .{ .status = l.status, .url = h.url_buf[0..url_in.len], .ct = l.ct } };
+            if (url_in.len > w.url_buf.len) return .{ .refused = .bad_url };
+            @memcpy(w.url_buf[0..url_in.len], url_in);
+            return .{ .opened = .{ .status = l.status, .url = w.url_buf[0..url_in.len], .ct = l.ct } };
         };
         c.over = false;
         if (c.exit) |*x| {
             // Through an exit the try is the first hop's only: the exit
             // follows the redirects with its own broker.
-            if (upgrading and url_in.len <= h.plain_buf.len) switch (web.https_first.decideFor(mode, exact, url_in, &h.up_buf)) {
+            if (upgrading and url_in.len <= w.plain_buf.len) switch (web.https_first.decideFor(mode, exact, url_in, w.up_buf)) {
                 .upgrade => |u| if (!h.fell_back.has(web.https_first.hostOf(url_in))) {
-                    @memcpy(h.plain_buf[0..url_in.len], url_in);
-                    h.plain_len = url_in.len;
-                    const plain = h.plain_buf[0..url_in.len];
+                    @memcpy(w.plain_buf[0..url_in.len], url_in);
+                    w.plain_len = url_in.len;
+                    const plain = w.plain_buf[0..url_in.len];
                     logf(h.log, "webhost: {s}: {s}: trying {s} first", .{ tag, plain, u });
                     switch (h.exitOpen(x, u, false, "", "", look, tag)) {
                         .opened => |op| return .{ .opened = op },
                         .refused => |code| switch (code) {
                             .connect, .protocol => {
-                                h.noteFallback(c, tag, u, "the exit could not reach it over TLS");
-                                return h.exitOpen(x, h.plain_buf[0..h.plain_len], false, "", "", look, tag);
+                                h.noteFallback(w, c, tag, u, "the exit could not reach it over TLS");
+                                return h.exitOpen(x, w.plain_buf[0..w.plain_len], false, "", "", look, tag);
                             },
                             else => return .{ .refused = code },
                         },
@@ -2996,16 +3023,16 @@ pub const Host = struct {
             return h.exitOpen(x, url_in, post_in, body_in, origin, look, tag);
         }
         if (c.open) |*res| {
-            res.conn.close(h.net);
+            res.conn.close(w.net);
             c.open = null;
         }
         // The URL is copied: the caller's buffer may carry the answer.
-        if (url_in.len == 0 or url_in.len > h.url_buf.len) return .{ .refused = .bad_url };
-        @memcpy(h.url_buf[0..url_in.len], url_in);
-        var url: []const u8 = h.url_buf[0..url_in.len];
+        if (url_in.len == 0 or url_in.len > w.url_buf.len) return .{ .refused = .bad_url };
+        @memcpy(w.url_buf[0..url_in.len], url_in);
+        var url: []const u8 = w.url_buf[0..url_in.len];
         var post = post_in;
         var body: []const u8 = body_in;
-        var fba = std.heap.FixedBufferAllocator.init(&h.scratch);
+        var fba = std.heap.FixedBufferAllocator.init(w.scratch);
         var hops: usize = 0;
         // HTTPS first: this hop is the https try of the http URL in
         // `plain_buf` (`trying`), or its try already failed (`fell`).
@@ -3020,25 +3047,25 @@ pub const Host = struct {
             if (hops > max_redirects) return .{ .refused = .redirects };
             fba.reset();
             const a = fba.allocator();
-            if (upgrading and !trying and !fell) switch (web.https_first.decideFor(mode, hops == 0 and exact, url, &h.up_buf)) {
+            if (upgrading and !trying and !fell) switch (web.https_first.decideFor(mode, hops == 0 and exact, url, w.up_buf)) {
                 .upgrade => |u| if (!h.fell_back.has(web.https_first.hostOf(url))) {
-                    @memcpy(h.plain_buf[0..url.len], url);
-                    h.plain_len = url.len;
-                    @memcpy(h.url_buf[0..u.len], u);
-                    url = h.url_buf[0..u.len];
+                    @memcpy(w.plain_buf[0..url.len], url);
+                    w.plain_len = url.len;
+                    @memcpy(w.url_buf[0..u.len], u);
+                    url = w.url_buf[0..u.len];
                     trying = true;
-                    logf(h.log, "webhost: {s}: {s}: trying {s} first", .{ tag, h.plain_buf[0..h.plain_len], url });
+                    logf(h.log, "webhost: {s}: {s}: trying {s} first", .{ tag, w.plain_buf[0..w.plain_len], url });
                 },
                 .exempt => {},
             };
             const target = http.parseUrl(url) orelse return .{ .refused = if (std.mem.indexOf(u8, url, "://") == null) .bad_url else .scheme };
-            if (!h.net.attach()) return .{ .refused = .connect };
+            if (!w.net.attach()) return .{ .refused = .connect };
             var key_buf: [conn_key_max]u8 = undefined;
             const key = connKey(&key_buf, target);
             var reused = false;
             if (c.kept != null and !retry_fresh and usys.nowMs() - c.kept_ms < park_ms and std.mem.eql(u8, c.kept_key[0..c.kept_key_len], key)) {
                 reused = true;
-            } else h.dropParked(c);
+            } else dropParkedOn(w.net, c);
             retry_fresh = false;
             // A failure to reach the site says why in the log: the word
             // is the network service's or the TLS client's, and a page
@@ -3049,19 +3076,19 @@ pub const Host = struct {
                 c.kept = null;
                 c.kept_key_len = 0;
                 break :blk kept;
-            } else if (target.tls) switch (tlscmds.openFor(h.net, target.host, target.port, target.host, if (trying) https_try_ms else null)) {
+            } else if (target.tls) switch (tlscmds.openFor(w.net, target.host, target.port, target.host, if (trying) https_try_ms else null)) {
                 .conn => |tc| .{ .tls = tc },
                 .failed => |why| {
                     logf(h.log, "webhost: {s}: {s}: {s}", .{ tag, url, why });
                     // A name that does not resolve is the same name over
                     // http: no fallback, no second wait.
                     if (trying and !isResolveFailure(why)) {
-                        url = h.fallBack(c, tag, url, &trying, &fell, why);
+                        url = h.fallBack(w, c, tag, url, &trying, &fell, why);
                         continue;
                     }
                     return .{ .refused = if (isResolveFailure(why)) .resolve else .connect };
                 },
-            } else switch (h.net.connectHost(target.host, target.port)) {
+            } else switch (w.net.connectHost(target.host, target.port)) {
                 .sock => |s| .{ .plain = s },
                 .failed => |why| {
                     logf(h.log, "webhost: {s}: {s}: {s}", .{ tag, url, why });
@@ -3081,25 +3108,54 @@ pub const Host = struct {
             };
             const headers_post = headers_get ++ [_]http.Header{.{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" }};
             const origin_hdr = [_]http.Header{.{ .name = "Origin", .value = origin }};
-            const hdrs: []const http.Header = if (origin.len == 0) (if (post) &headers_post else &headers_get) else if (post) &(headers_post ++ origin_hdr) else &(headers_get ++ origin_hdr);
+            var with_extra: [24]http.Header = undefined;
+            const hdrs: []const http.Header = if (extra.len == 0)
+                (if (origin.len == 0) (if (post) &headers_post else &headers_get) else if (post) &(headers_post ++ origin_hdr) else &(headers_get ++ origin_hdr))
+            else blk: {
+                // The script's headers, its Accept and Content-Type over the
+                // broker's (a redirected POST goes on as a GET: no type).
+                var n: usize = 0;
+                const own = struct {
+                    fn has(xs: []const http.Header, name: []const u8) bool {
+                        for (xs) |x| if (std.ascii.eqlIgnoreCase(x.name, name)) return true;
+                        return false;
+                    }
+                };
+                for (if (post) &headers_post else &headers_get) |d| {
+                    if (own.has(extra, d.name)) continue;
+                    with_extra[n] = d;
+                    n += 1;
+                }
+                if (origin.len > 0) {
+                    with_extra[n] = origin_hdr[0];
+                    n += 1;
+                }
+                for (extra) |x| {
+                    if (n == with_extra.len) break;
+                    if (!post and std.ascii.eqlIgnoreCase(x.name, "content-type")) continue;
+                    with_extra[n] = x;
+                    n += 1;
+                }
+                break :blk with_extra[0..n];
+            };
             http.formatRequest(a, &req, if (post) "POST" else "GET", target.path, host_text, hdrs, body, true) catch {
-                logf(h.log, "webhost: {s}: {s}: the request does not fit the scratch ({d} of {d} used at hop {d})", .{ tag, url, fba.end_index, h.scratch.len, hops });
+                logf(h.log, "webhost: {s}: {s}: the request does not fit the scratch ({d} of {d} used at hop {d})", .{ tag, url, fba.end_index, w.scratch.len, hops });
                 return .{ .refused = .memory };
             };
-            if (conn.send(h.net, req.items)) |_| {
-                conn.close(h.net);
+            if (conn.send(w.net, req.items)) |_| {
+                conn.close(w.net);
                 if (reused) {
                     retry_fresh = true;
                     continue;
                 }
                 if (trying) {
-                    url = h.fallBack(c, tag, url, &trying, &fell, "the request could not be sent");
+                    url = h.fallBack(w, c, tag, url, &trying, &fell, "the request could not be sent");
                     continue;
                 }
                 return .{ .refused = .connect };
             }
             // The head, from as many receives as it takes.
-            var head_buf = h.scratch[request_max..];
+            var head_buf = w.scratch[request_max..];
             var got: usize = 0;
             var head: http.Head = undefined;
             var closed = false;
@@ -3108,10 +3164,10 @@ pub const Host = struct {
                 // head and the start of its body were queued together (a
                 // slow first receive under load) once came in one 32 KB
                 // receive and read as a head longer than 24 KB.
-                switch (conn.recvUpTo(h.net, head_buf.len - got, stall_ms)) {
+                switch (conn.recvUpTo(w.net, head_buf.len - got, stall_ms)) {
                     .data => |bytes| {
                         if (got + bytes.len > head_buf.len) {
-                            conn.close(h.net);
+                            conn.close(w.net);
                             logf(h.log, "webhost: {s}: {s}: the head is longer than {f}; it began \"{s}\"", .{ tag, url, shared.sizes.fmt(head_buf.len), std.mem.trimEnd(u8, head_buf[0..@min(got, 48)], "\r\n") });
                             return .{ .refused = .protocol };
                         }
@@ -3120,7 +3176,7 @@ pub const Host = struct {
                     },
                     .closed => closed = true,
                     .failed => {
-                        conn.close(h.net);
+                        conn.close(w.net);
                         if (reused and got == 0) {
                             logf(h.log, "webhost: {s}: the parked connection failed after {d} ms; a fresh one", .{ tag, usys.nowMs() - t_open });
                             retry_fresh = true;
@@ -3128,14 +3184,14 @@ pub const Host = struct {
                         }
                         logf(h.log, "webhost: {s}: {s}: no head after {d} bytes (the connection failed)", .{ tag, url, got });
                         if (trying) {
-                            url = h.fallBack(c, tag, url, &trying, &fell, "the connection failed before an answer");
+                            url = h.fallBack(w, c, tag, url, &trying, &fell, "the connection failed before an answer");
                             retry_fresh = true;
                             break;
                         }
                         return .{ .refused = .connect };
                     },
                     .timeout => {
-                        conn.close(h.net);
+                        conn.close(w.net);
                         // A parked connection that answers nothing is retried
                         // on a fresh one for a GET; a POST is not — after a
                         // stall the server may have taken the form, and it
@@ -3147,7 +3203,7 @@ pub const Host = struct {
                         }
                         logf(h.log, "webhost: {s}: {s}: no head after {d} bytes (the connection stalled)", .{ tag, url, got });
                         if (trying) {
-                            url = h.fallBack(c, tag, url, &trying, &fell, "no answer in time");
+                            url = h.fallBack(w, c, tag, url, &trying, &fell, "no answer in time");
                             retry_fresh = true;
                             break;
                         }
@@ -3156,20 +3212,20 @@ pub const Host = struct {
                 }
                 if (closed and got == 0 and reused) {
                     // The server had let the parked connection go.
-                    conn.close(h.net);
+                    conn.close(w.net);
                     logf(h.log, "webhost: {s}: the parked connection was closed, seen after {d} ms; a fresh one", .{ tag, usys.nowMs() - t_open });
                     retry_fresh = true;
                     break;
                 }
                 const parsed = http.parseHead(a, head_buf[0..got]) catch |e| {
-                    conn.close(h.net);
+                    conn.close(w.net);
                     // What came instead, its first bytes made printable.
                     var seen: [48]u8 = undefined;
                     const sn = @min(got, seen.len);
                     for (head_buf[0..sn], seen[0..sn]) |b, *o| o.* = if (b >= 0x20 and b < 0x7f) b else '.';
                     logf(h.log, "webhost: {s}: {s}: the head does not parse: {s} ({d} bytes{s}, starting \"{s}\")", .{ tag, url[0..@min(url.len, 100)], @errorName(e), got, if (reused) " on a reused connection" else "", seen[0..sn] });
                     if (trying) {
-                        url = h.fallBack(c, tag, url, &trying, &fell, "the answer was not HTTP");
+                        url = h.fallBack(w, c, tag, url, &trying, &fell, "the answer was not HTTP");
                         retry_fresh = true;
                         break;
                     }
@@ -3180,10 +3236,10 @@ pub const Host = struct {
                     break;
                 }
                 if (closed) {
-                    conn.close(h.net);
+                    conn.close(w.net);
                     logf(h.log, "webhost: {s}: {s}: closed before the head ({d} bytes)", .{ tag, url, got });
                     if (trying) {
-                        url = h.fallBack(c, tag, url, &trying, &fell, "the connection closed before an answer");
+                        url = h.fallBack(w, c, tag, url, &trying, &fell, "the connection closed before an answer");
                         retry_fresh = true;
                         break;
                     }
@@ -3193,7 +3249,7 @@ pub const Host = struct {
             if (retry_fresh) continue;
             if (head.status >= 300 and head.status < 400) if (http.headerValue(head.headers, "location")) |loc| {
                 // A redirect's body is left unread: the connection goes.
-                conn.close(h.net);
+                conn.close(w.net);
                 const base = web.url.parse(a, url, null) catch {
                     logf(h.log, "webhost: {s}: {s}: redirect from a URL that does not parse", .{ tag, url });
                     return .{ .refused = .bad_url };
@@ -3203,26 +3259,26 @@ pub const Host = struct {
                     return .{ .refused = .bad_url };
                 };
                 const text = next.href(a) catch {
-                    logf(h.log, "webhost: {s}: {s}: the redirect's URL does not fit the scratch ({d} of {d} used at hop {d})", .{ tag, url, fba.end_index, h.scratch.len, hops });
+                    logf(h.log, "webhost: {s}: {s}: the redirect's URL does not fit the scratch ({d} of {d} used at hop {d})", .{ tag, url, fba.end_index, w.scratch.len, hops });
                     return .{ .refused = .memory };
                 };
-                if (text.len > h.url_buf.len) {
-                    logf(h.log, "webhost: {s}: {s}: redirect to a {d}-byte URL (the most is {d})", .{ tag, url, text.len, h.url_buf.len });
+                if (text.len > w.url_buf.len) {
+                    logf(h.log, "webhost: {s}: {s}: redirect to a {d}-byte URL (the most is {d})", .{ tag, url, text.len, w.url_buf.len });
                     return .{ .refused = .bad_url };
                 }
                 // An https try sent back over http to the host it was
                 // made for is a site without working HTTPS (Chrome's loop
                 // rule): the http URL, as it was asked for.
                 if (trying and std.ascii.startsWithIgnoreCase(text, "http://") and
-                    std.ascii.eqlIgnoreCase(web.https_first.hostOf(text), web.https_first.hostOf(h.plain_buf[0..h.plain_len])))
+                    std.ascii.eqlIgnoreCase(web.https_first.hostOf(text), web.https_first.hostOf(w.plain_buf[0..w.plain_len])))
                 {
-                    url = h.fallBack(c, tag, url, &trying, &fell, "it redirects back to http");
+                    url = h.fallBack(w, c, tag, url, &trying, &fell, "it redirects back to http");
                     continue;
                 }
                 trying = false;
                 fell = false;
-                @memcpy(h.url_buf[0..text.len], text);
-                url = h.url_buf[0..text.len];
+                @memcpy(w.url_buf[0..text.len], text);
+                url = w.url_buf[0..text.len];
                 // A redirected POST is followed as a GET, as browsers do.
                 post = false;
                 body = "";
@@ -3237,7 +3293,7 @@ pub const Host = struct {
             if (head.framing == .length and head.framing.length > c.limit and
                 !(look and !wire.isDocumentType(http.headerValue(head.headers, "content-type") orelse "")))
             {
-                conn.close(h.net);
+                conn.close(w.net);
                 logf(h.log, "webhost: {s}: {s}: refused: the site says {d} bytes, past the {d} this fetch may take", .{ tag, url, head.framing.length, c.limit });
                 return .{ .refused = .too_large };
             }
@@ -3245,7 +3301,7 @@ pub const Host = struct {
                 const allow = http.headerValue(head.headers, "access-control-allow-origin") orelse "";
                 const trimmed = std.mem.trim(u8, allow, " \t");
                 if (!std.mem.eql(u8, trimmed, "*") and !std.mem.eql(u8, trimmed, origin)) {
-                    conn.close(h.net);
+                    conn.close(w.net);
                     logf(h.log, "webhost: {s}: {s}: cross-origin answer not allowed for {s} (Access-Control-Allow-Origin: \"{s}\")", .{ tag, url, origin, trimmed });
                     return .{ .refused = .policy };
                 }
@@ -3255,7 +3311,8 @@ pub const Host = struct {
             if (reused) {
                 logf(h.log, "webhost: {s}: {s}: reused connection, head {d} ms", .{ tag, url, usys.nowMs() - t_open });
             } else if (target.tls) {
-                logf(h.log, "webhost: {s}: {s}: resolve+connect {d} ms, handshake {d} ms, head {d} ms", .{ tag, url, tlscmds.last_open_ms.resolve_connect, tlscmds.last_open_ms.handshake, usys.nowMs() - t_open - tlscmds.last_open_ms.resolve_connect - tlscmds.last_open_ms.handshake });
+                const ot = tlscmds.openTimes(conn.tls);
+                logf(h.log, "webhost: {s}: {s}: resolve+connect {d} ms, handshake {d} ms, head {d} ms", .{ tag, url, ot.resolve_connect, ot.handshake, usys.nowMs() -| t_open -| ot.resolve_connect -| ot.handshake });
             } else {
                 logf(h.log, "webhost: {s}: {s}: connect+head {d} ms", .{ tag, url, usys.nowMs() - t_open });
             }
@@ -3282,18 +3339,18 @@ pub const Host = struct {
     /// so in the log, remember the host, leave it for the app, and go
     /// back to the http URL in `plain_buf` — the same hop, never
     /// upgraded again (`fell`).
-    fn fallBack(h: *Host, c: *Client, tag: []const u8, tried: []const u8, trying: *bool, fell: *bool, why: []const u8) []const u8 {
-        h.noteFallback(c, tag, tried, why);
+    fn fallBack(h: *Host, w: *Work, c: *Client, tag: []const u8, tried: []const u8, trying: *bool, fell: *bool, why: []const u8) []const u8 {
+        h.noteFallback(w, c, tag, tried, why);
         trying.* = false;
         fell.* = true;
-        @memcpy(h.url_buf[0..h.plain_len], h.plain_buf[0..h.plain_len]);
-        return h.url_buf[0..h.plain_len];
+        @memcpy(w.url_buf[0..w.plain_len], w.plain_buf[0..w.plain_len]);
+        return w.url_buf[0..w.plain_len];
     }
 
     /// The fallback's word: the log line that says why, the host kept
     /// for the session, the host left on the client for its app.
-    fn noteFallback(h: *Host, c: *Client, tag: []const u8, tried: []const u8, why: []const u8) void {
-        const plain = h.plain_buf[0..h.plain_len];
+    fn noteFallback(h: *Host, w: *Work, c: *Client, tag: []const u8, tried: []const u8, why: []const u8) void {
+        const plain = w.plain_buf[0..w.plain_len];
         const host = web.https_first.hostOf(plain);
         warnf(h.log, "webhost: {s}: {s} failed ({s}); loading {s} without HTTPS", .{ tag, tried, why, plain });
         h.fell_back.add(host);
@@ -3374,37 +3431,42 @@ pub const Host = struct {
             return .{ .len = n, .end = if (n == left.len) .done else .more };
         }
         if (c.exit) |*x| return h.exitRead(x, out, tag);
-        return h.readBody(c, out, tag, false);
+        return h.readBody(h.net, c, out, tag, .fill);
     }
 
-    /// The body of `c`'s open resource into `out`. `ready_only`: never
-    /// wait for the wire — receive only when a poll says the connection
-    /// has something (or has closed), at most once, and stop when what
-    /// is in hand is spent (`brokerReadReady`).
-    fn readBody(h: *Host, c: *Client, out: []u8, tag: []const u8, ready_only: bool) ReadOut {
+    /// How a read waits: `fill` the chunk (a page reading a document in
+    /// 256 KB pieces makes a hundred calls for a large one, not ten
+    /// thousand); `ready`: never wait for the wire — receive only when a
+    /// poll says the connection has something (or has closed), at most
+    /// once, and stop when what is in hand is spent (`brokerReadReady`);
+    /// `some`: wait for the first receive, then stop when what is in hand
+    /// is spent (a fetch worker, whose page hears every arrival).
+    pub const ReadMode = enum { fill, ready, some };
+
+    /// The body of `c`'s open resource into `out`, over `net`.
+    pub fn readBody(h: *Host, net: *Net, c: *Client, out: []u8, tag: []const u8, mode: ReadMode) ReadOut {
         const res: *Resource = if (c.open) |*r| r else return .{ .len = 0, .end = .failed };
         var produced: usize = 0;
         var received = false;
-        // Fill the chunk: a page reading a document in 256 KB pieces
-        // makes a hundred calls for a large one, not ten thousand.
         while (produced < out.len and !res.done) {
             // Bytes in hand first, then the wire.
             var in: []const u8 = res.stash[res.stash_off..res.stash_len];
-            if (in.len == 0 and ready_only) {
+            if (in.len == 0 and mode == .some and received) break;
+            if (in.len == 0 and mode == .ready) {
                 if (received) break;
                 const ready = switch (res.conn) {
-                    .plain => |s| h.net.pollRaw(s),
+                    .plain => |s| net.pollRaw(s),
                     .tls => |t| tlscmds.poll(t),
                 } orelse {
                     logf(h.log, "webhost: {s}: the body's connection is gone", .{tag});
-                    h.finish(c);
+                    finishOn(net, c);
                     return .{ .len = 0, .end = .failed };
                 };
                 if (!ready.readable and !ready.closed) break;
             }
             if (in.len == 0) {
                 received = true;
-                switch (res.conn.recvFor(h.net, stall_ms)) {
+                switch (res.conn.recvFor(net, stall_ms)) {
                     .data => |bytes| {
                         @memcpy(res.stash[0..bytes.len], bytes);
                         res.stash_off = 0;
@@ -3418,17 +3480,17 @@ pub const Host = struct {
                             break;
                         }
                         logf(h.log, "webhost: {s}: the body was cut short (closed, {s} framing)", .{ tag, @tagName(res.framing) });
-                        h.finish(c);
+                        finishOn(net, c);
                         return .{ .len = 0, .end = .failed };
                     },
                     .failed => {
                         logf(h.log, "webhost: {s}: the body's connection failed", .{tag});
-                        h.finish(c);
+                        finishOn(net, c);
                         return .{ .len = 0, .end = .failed };
                     },
                     .timeout => {
                         logf(h.log, "webhost: {s}: the body stalled for {d} ms", .{ tag, stall_ms });
-                        h.finish(c);
+                        finishOn(net, c);
                         return .{ .len = 0, .end = .failed };
                     },
                 }
@@ -3462,7 +3524,7 @@ pub const Host = struct {
                     res.stash_off += fed.consumed;
                     produced += fed.produced;
                     if (fed.failed) {
-                        h.finish(c);
+                        finishOn(net, c);
                         return .{ .len = 0, .end = .failed };
                     }
                     if (res.chunks.done) res.done = true;
@@ -3472,12 +3534,12 @@ pub const Host = struct {
             if (res.served > c.limit) {
                 logf(h.log, "webhost: {s}: the body passed the {d} bytes this fetch may take", .{ tag, c.limit });
                 c.over = true;
-                h.finish(c);
+                finishOn(net, c);
                 return .{ .len = 0, .end = .failed };
             }
         }
         const end: wire.ChunkEnd = if (res.done) .done else .more;
-        if (res.done) h.finish(c);
+        if (res.done) finishOn(net, c);
         return .{ .len = produced, .end = end };
     }
 
@@ -3502,7 +3564,7 @@ pub const Host = struct {
     /// `brokerRead` holds: the framing, the size cap, a cut-short body.
     pub fn brokerReadReady(h: *Host, c: *Client, out: []u8, tag: []const u8) ReadOut {
         if (c.local_left != null or c.exit != null) return h.brokerRead(c, out, tag);
-        return h.readBody(c, out, tag, true);
+        return h.readBody(h.net, c, out, tag, .ready);
     }
 
     /// A finished response: its connection is parked for the next
@@ -3699,20 +3761,46 @@ pub const Host = struct {
         return .{ .len = 0, .end = .failed };
     }
 
-    fn finish(h: *Host, c: *Client) void {
-        if (c.open) |*res| {
-            if (res.done and res.keep and res.framing != .none) {
-                if (c.kept) |k| k.close(h.net);
-                c.kept = res.conn;
-                c.kept_ms = usys.nowMs();
-            } else {
-                res.conn.close(h.net);
-                c.kept_key_len = 0;
-            }
-        }
-        c.open = null;
-    }
 };
+
+/// A finished response: its connection is parked for the next request
+/// when it may be (read to its end, and the server said keep-alive),
+/// else closed.
+pub fn finishOn(net: *Net, c: *Client) void {
+    if (c.open) |*res| {
+        if (res.done and res.keep and res.framing != .none) {
+            if (c.kept) |k| k.close(net);
+            c.kept = res.conn;
+            c.kept_ms = usys.nowMs();
+        } else {
+            res.conn.close(net);
+            c.kept_key_len = 0;
+        }
+    }
+    c.open = null;
+}
+
+pub fn dropParkedOn(net: *Net, c: *Client) void {
+    if (c.kept) |k| k.close(net);
+    c.kept = null;
+    c.kept_key_len = 0;
+}
+
+/// What an open works in: the network view it goes over, the URL and
+/// its redirects, the head and request, HTTPS first's two URLs. The
+/// serving thread's are the host's own (`Host.mainWork`); a fetch
+/// worker has its own (`webfetch`), so its open needs no lock but the
+/// view's buffer's.
+pub const Work = struct {
+    net: *Net,
+    url_buf: []u8,
+    scratch: []u8,
+    plain_buf: []u8,
+    up_buf: []u8,
+    plain_len: usize = 0,
+};
+
+pub const work_scratch = head_max + request_max + url_work;
 
 /// A line that does not fit is cut at the buffer, not dropped.
 pub fn logf(log: u64, comptime fmt: []const u8, args: anytype) void {

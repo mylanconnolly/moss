@@ -58,8 +58,49 @@ const State = struct {
     slots: [max_sessions]Slot,
 };
 var state: ?*State = null;
+/// Sessions past the first `max_sessions`, for a program that holds many
+/// connections at once (a page host's fetch workers and the connections
+/// they park): mapped by `reserve`, numbered after the first block's.
+var more_slots: []Slot = &.{};
+
+/// The module's state is shared by every thread of the program that
+/// opens connections (a page host's fetch workers): taking a slot, the
+/// roots' check and the first mapping are made under this lock. A
+/// session's own traffic is its thread's alone.
+var lock: std.atomic.Value(bool) = .init(false);
+fn acquire() void {
+    while (lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) usys.yield();
+}
+fn release() void {
+    lock.store(false, .release);
+}
+
+/// Room for `total` sessions at once (more than the `max_sessions` every
+/// program has): the rest mapped now, once; false when memory refused.
+pub fn reserve(total: usize) bool {
+    acquire();
+    defer release();
+    if (total <= max_sessions + more_slots.len) return true;
+    if (more_slots.len > 0) return false; // one extra block, sized once
+    const n = total - max_sessions;
+    const block = usys.lifeBlock(n * @sizeOf(Slot)) orelse return false;
+    const slots: [*]Slot = @ptrCast(@alignCast(block.ptr));
+    for (slots[0..n]) |*sl| {
+        sl.used = false;
+        sl.gen = 0;
+        sl.wait_ms = wire_wait_ms;
+    }
+    more_slots = slots[0..n];
+    return true;
+}
+
+fn slotAt(st: *State, idx: usize) *Slot {
+    return if (idx < max_sessions) &st.slots[idx] else &more_slots[idx - max_sessions];
+}
 
 fn stateNow() ?*State {
+    acquire();
+    defer release();
     if (state) |st| return st;
     const pages = (@sizeOf(State) + 4095) / 4096;
     const sh = usys.shmCreate(pages);
@@ -175,7 +216,11 @@ const Slot = struct {
         server: tls.Server,
     },
     recv_buf: [4096]u8,
+    /// What its open spent connecting and shaking hands (`openTimes`).
+    opened: OpenTimes,
 };
+
+pub const OpenTimes = struct { resolve_connect: u64 = 0, handshake: u64 = 0 };
 const max_sessions = 4;
 /// How long the wire is waited on under a handshake or a `recv`.
 const wire_wait_ms: u64 = 30_000;
@@ -202,22 +247,31 @@ fn wireRecv(ctx: *anyopaque, buf: []u8) tls.RecvOut {
 pub const Conn = u64;
 
 fn connOf(st: *State, idx: usize) Conn {
-    return @as(u64, st.slots[idx].gen) << 8 | idx;
+    return @as(u64, slotAt(st, idx).gen) << 8 | idx;
 }
 
 fn slotOf(c: Conn) ?*Slot {
     const st = state orelse return null;
     const idx: usize = @intCast(c & 0xff);
-    if (idx >= max_sessions) return null;
-    const sl = &st.slots[idx];
+    if (idx >= max_sessions + more_slots.len) return null;
+    const sl = slotAt(st, idx);
     if (!sl.used or sl.gen != c >> 8) return null;
     return sl;
 }
 
-fn freeSlot(st: *State) ?usize {
+/// A free slot, taken (marked used, its generation moved on) under the
+/// lock: two threads never get the same one.
+fn takeSlot(st: *State) ?usize {
+    acquire();
+    defer release();
     var idx: usize = 0;
-    while (idx < max_sessions and st.slots[idx].used) idx += 1;
-    return if (idx == max_sessions) null else idx;
+    const total = max_sessions + more_slots.len;
+    while (idx < total and slotAt(st, idx).used) idx += 1;
+    if (idx == total) return null;
+    const sl = slotAt(st, idx);
+    sl.used = true;
+    sl.gen +%= 1;
+    return idx;
 }
 
 pub const OpenOut = union(enum) { conn: Conn, failed: []const u8 };
@@ -226,13 +280,30 @@ pub const OpenOut = union(enum) { conn: Conn, failed: []const u8 };
 /// the name the certificate must carry (and the server is told, SNI).
 /// How long the last `open` spent resolving and connecting, then
 /// shaking hands: a host that logs its timings reads this.
-pub var last_open_ms: struct { resolve_connect: u64 = 0, handshake: u64 = 0 } = .{};
+pub var last_open_ms: OpenTimes = .{};
+
+/// What connection `c`'s own open spent: `last_open_ms` is the program's
+/// last, which another thread's open may have changed since.
+pub fn openTimes(c: Conn) OpenTimes {
+    const sl = slotOf(c) orelse return .{};
+    return sl.opened;
+}
+
+/// Connection `c` goes on in another thread with its own view of the
+/// network (`n`, a bell of its own): its socket rings that bell now.
+pub fn rebind(c: Conn, n: *Net) void {
+    const sl = slotOf(c) orelse return;
+    sl.net = n;
+    n.watch(sl.sock);
+}
 
 /// Parse the trust roots now rather than at the first `open`: the
 /// public bundle costs the first https page 400 ms under emulation.
 pub fn warmRoots() void {
     const st = stateNow() orelse return;
     const now = usys.wallMs() orelse return;
+    acquire();
+    defer release();
     _ = rootsNow(st, now);
 }
 
@@ -247,21 +318,26 @@ pub fn open(n: *Net, host: []const u8, port: u64, name: []const u8) OpenOut {
 pub fn openFor(n: *Net, host: []const u8, port: u64, name: []const u8, ms: ?u64) OpenOut {
     const st = stateNow() orelse return .{ .failed = "no_memory" };
     const now = usys.wallMs() orelse return .{ .failed = "no_clock" };
-    const rt = switch (rootsNow(st, now)) {
-        .roots => |r| r,
-        .failed => |m| return .{ .failed = m },
+    const rt = blk: {
+        acquire();
+        defer release();
+        break :blk switch (rootsNow(st, now)) {
+            .roots => |r| r,
+            .failed => |m| return .{ .failed = m },
+        };
     };
-    const idx = freeSlot(st) orelse return .{ .failed = "too_many" };
-    const sl = &st.slots[idx];
+    const idx = takeSlot(st) orelse return .{ .failed = "too_many" };
+    const sl = slotAt(st, idx);
     const t_connect = usys.nowMs();
     sl.sock = switch (n.connectHostFor(host, port, ms)) {
         .sock => |s| s,
-        .failed => |m| return .{ .failed = m },
+        .failed => |m| {
+            sl.used = false;
+            return .{ .failed = m };
+        },
     };
     const t_connected = usys.nowMs();
     sl.net = n;
-    sl.used = true;
-    sl.gen +%= 1;
     sl.wait_ms = ms orelse wire_wait_ms;
     sl.role = .client;
     sl.conn = .{ .client = .{} };
@@ -278,6 +354,7 @@ pub fn openFor(n: *Net, host: []const u8, port: u64, name: []const u8, ms: ?u64)
         return .{ .failed = why };
     };
     last_open_ms = .{ .resolve_connect = t_connected - t_connect, .handshake = usys.nowMs() - t_connected };
+    sl.opened = .{ .resolve_connect = t_connected - t_connect, .handshake = usys.nowMs() - t_connected };
     sl.wait_ms = wire_wait_ms;
     return .{ .conn = connOf(st, idx) };
 }
@@ -291,15 +368,16 @@ pub fn accept(n: *Net, listener: u64) OpenOut {
         .id => |x| x,
         .failed => |m| return .{ .failed = m },
     };
-    const idx = freeSlot(st) orelse return .{ .failed = "too_many" };
-    const sl = &st.slots[idx];
+    const idx = takeSlot(st) orelse return .{ .failed = "too_many" };
+    const sl = slotAt(st, idx);
     sl.sock = switch (n.acceptRaw(listener)) {
         .sock => |s| s,
-        .failed => |m| return .{ .failed = m },
+        .failed => |m| {
+            sl.used = false;
+            return .{ .failed = m };
+        },
     };
     sl.net = n;
-    sl.used = true;
-    sl.gen +%= 1;
     sl.wait_ms = wire_wait_ms;
     sl.role = .server;
     sl.conn = .{ .server = .{} };
