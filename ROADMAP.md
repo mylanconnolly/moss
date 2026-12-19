@@ -3312,7 +3312,13 @@ not fix, each verified by reading:
   window's foot~~ (a bottom bar's `translateY(100%)` undone by its
   inset, the `translate` property, `clip: rect()`, `content-visibility:
   hidden`, closed popovers: done; a shown popover has no top layer, and
-  `translate` does not transition).
+  `translate` does not transition). ~~An accordion open that should be
+  shut~~ (a `0fr` grid row over an `overflow: hidden` body; `details.open`,
+  summary clicks, `toggle`, `name` groups, disclosure triangles: done;
+  `toggle` is not fired for an `open` set by `setAttribute` or the
+  parser, two in one task are not coalesced, `::details-content` is not
+  parsed, and a summary whose content is block-level keeps its marker on
+  the same line, where Chrome gives it one of its own).
   Left: a text field's default width is `size` × 0.5 em, about 40 %
   narrower than Chrome's (the font's average character width); page CSS that styles an
   inline SVG's insides (`.icon path { fill: … }`) does not reach the

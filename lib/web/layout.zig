@@ -970,6 +970,8 @@ fn appendCounter(l: *Layout, out: *std.ArrayList(u8), n: usize, st: style.ListSt
         .disc => try out.appendSlice(l.a, "\u{2022}"),
         .circle => try out.appendSlice(l.a, "\u{25e6}"),
         .square => try out.appendSlice(l.a, "\u{25aa}"),
+        .disclosure_closed => try out.appendSlice(l.a, "\u{25ba}"),
+        .disclosure_open => try out.appendSlice(l.a, "\u{25bc}"),
         .lower_alpha, .upper_alpha => if (n >= 1) {
             const base: usize = if (st == .upper_alpha) 'A' else 'a';
             try out.append(l.a, @intCast(base + (n - 1) % 26));
@@ -1053,6 +1055,10 @@ fn markerText(l: *Layout, id: NodeId, st: *const Computed) Error![]const u8 {
         .disc => return "\u{2022} ",
         .circle => return "\u{25e6} ",
         .square => return "\u{25aa} ",
+        // A summary's disclosure triangle (CSS Lists 3 §3.1), in the
+        // shapes the system faces have (WGL4's).
+        .disclosure_closed => return "\u{25ba} ",
+        .disclosure_open => return "\u{25bc} ",
         else => {},
     }
     // The item's ordinal among its list-item siblings (a `start`
@@ -3144,11 +3150,35 @@ fn placeGridItems(l: *Layout, id: BoxId, cols: *const Axis, rows: *const Axis) E
 /// over what they span; free space grows tracks to their limits, then
 /// `fr` tracks share what is left (with no `fr` track, `auto` tracks
 /// stretch to fill it). `avail` null sizes for max-content.
+/// An item's minimum contribution to an `auto` minimum track (CSS Grid
+/// §11.5): its min size when one is given, else its automatic minimum —
+/// none for a scroll container (§6.6), else its content's min-content
+/// size. An accordion's `grid-template-rows: 0fr` over an
+/// `overflow: hidden` body is a collapsed row, not the body's height.
+/// (A `min-width: 0` reads as `auto` here, as for flex items: the cascade
+/// keeps no `auto` for min sizes.)
+fn gridMinContribution(l: *Layout, it: GridItem, rows: bool, content_min: f64) f64 {
+    const b = l.get(it.box);
+    const st = b.style;
+    const min = if (rows) st.min_height else st.min_width;
+    const pb = if (rows) verticalExtras(b) else horizontalExtras(b);
+    const margins = if (rows) b.margin[0] + b.margin[2] else b.margin[1] + b.margin[3];
+    const extras = pb + margins;
+    if (min == .px and min.px > 0) return min.px + margins + (if (st.box_sizing == .border_box) 0 else pb);
+    const overflow = if (rows) st.overflow_y else st.overflow_x;
+    if (overflow != .visible) return extras;
+    return content_min;
+}
+
 fn sizeTracks(l: *Layout, tracks_in: []const style.Track, count: u32, auto_track: style.Track, items: []const GridItem, rows: bool, avail: ?f64, gap: f64, contrib: *const fn (l: *Layout, it: GridItem) Error!Widths, stretch_auto: bool) Error![]f64 {
     const n: usize = count;
     const base = try l.a.alloc(f64, n);
     const limit = try l.a.alloc(f64, n);
     const tracks = try l.a.alloc(style.Track, n);
+    // A flexible track's items' max-content contributions: what an fr
+    // is when the room is indefinite (§12.7.1).
+    const want = try l.a.alloc(f64, n);
+    @memset(want, 0);
     for (0..n) |k| tracks[k] = if (k < tracks_in.len) tracks_in[k] else auto_track;
     for (tracks, 0..) |t, k| {
         base[k] = fixedTrackSize(t.min, avail) orelse 0;
@@ -3178,10 +3208,12 @@ fn sizeTracks(l: *Layout, tracks_in: []const style.Track, count: u32, auto_track
             const k = a0;
             const t = tracks[k];
             switch (t.min) {
-                .auto, .min_content => base[k] = @max(base[k], cw.min),
+                .auto => base[k] = @max(base[k], gridMinContribution(l, it, rows, cw.min)),
+                .min_content => base[k] = @max(base[k], cw.min),
                 .max_content => base[k] = @max(base[k], cw.max),
                 else => {},
             }
+            if (isFlex(t)) want[k] = @max(want[k], cw.max);
             // A flexible track's automatic minimum is the content's.
             switch (t.max) {
                 .auto, .max_content => limit[k] = @max(limit[k], cw.max),
@@ -3276,7 +3308,9 @@ fn sizeTracks(l: *Layout, tracks_in: []const style.Track, count: u32, auto_track
             // its content.
             var unit: f64 = 0;
             for (0..n) |k| if (isFlex(tracks[k]) and tracks[k].max.fr > 0) {
-                unit = @max(unit, base[k] / tracks[k].max.fr);
+                const f = tracks[k].max.fr;
+                unit = @max(unit, if (f > 1) base[k] / f else base[k]);
+                unit = @max(unit, want[k] / @max(1, f));
             };
             for (0..n) |k| if (isFlex(tracks[k])) {
                 base[k] = @max(base[k], unit * tracks[k].max.fr);
@@ -3459,7 +3493,13 @@ fn layoutGridContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
                 .percent => |pc| want = @min(want, area_h * pc / 100 + bs),
                 .calc => |m| want = @min(want, m.of(area_h) + bs),
             }
-            const h = @max(cb.h, want);
+            // Not below its content, its automatic minimum — unless it is
+            // a scroll container, whose automatic minimum is none (CSS
+            // Grid §6.6): an accordion's `overflow: hidden` body in a
+            // `0fr` row is 0 tall and clips what it holds.
+            const min_px: f64 = if (cb.style.min_height == .px) cb.style.min_height.px else 0;
+            const floor_h = if (cb.style.overflow_y != .visible) @max(verticalExtras(cb), min_px + bs) else cb.h;
+            const h = @max(floor_h, want);
             if (h != cb.h) {
                 // Definite at that height for its contents: a column of
                 // flex items grows into it, percentages resolve.
@@ -7126,6 +7166,24 @@ fn hasBox(l: *const Layout, doc: *const dom.Document, sel_text: []const u8) bool
     const id = sel.queryFirst(doc, dom.document_id).?;
     for (0..l.boxes.len) |i| if (l.boxes.get(i).node == id) return true;
     return false;
+}
+
+// A site's accordion (2026-12-19): a grid whose one row is `0fr` while
+// closed and `1fr` open, over an `overflow: hidden` body. The row took
+// the body's min-content height and the body was not stretched below
+// its content, so a closed item showed its body.
+test "layout: a 0fr grid row over an overflow-hidden body is closed, a 1fr one is the body's height" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0;font-size:16px;line-height:20px'><div id=c style='display:grid;grid-template-rows:0fr'><div id=cb style='overflow:hidden;min-height:0'>one<br>two</div></div><div id=o style='display:grid;grid-template-rows:1fr'><div id=ob style='overflow:hidden'>one<br>two</div></div><div id=v style='display:grid;grid-template-rows:0fr'><div id=vb>one<br>two</div></div>", 400);
+    const doc = l.doc;
+    try std.testing.expectEqual(@as(f64, 0), boxOf(l, doc, "#c").h);
+    try std.testing.expectEqual(@as(f64, 0), boxOf(l, doc, "#cb").h);
+    try std.testing.expectEqual(@as(f64, 40), boxOf(l, doc, "#o").h);
+    try std.testing.expectEqual(@as(f64, 40), boxOf(l, doc, "#ob").h);
+    // Not a scroll container: its content is its minimum.
+    try std.testing.expectEqual(@as(f64, 40), boxOf(l, doc, "#v").h);
 }
 
 test "layout: blocks stack, margins collapse, widths fill" {

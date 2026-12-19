@@ -23,6 +23,10 @@ joins, a sprite's `<use>`): not a reftest (the reftest harness draws no
 inline SVG), but compared with Chrome by `tools/webref
 file://…/svg-icons.html --size 640x200 --no-scripts`.
 
+`accordion.html` is the ways an accordion is built (details, a name
+group, a `0fr` grid row, `max-height: 0`, until-found), compared with
+Chrome the same way, scripts on.
+
 ## Reftests
 
 `reftests/` holds the layout engine's own tests in the WPT style: each

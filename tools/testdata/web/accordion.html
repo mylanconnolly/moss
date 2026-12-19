@@ -1,0 +1,33 @@
+<!doctype html>
+<style>
+body { margin: 8px; font: 14px sans-serif; width: 360px }
+details { border-bottom: 1px solid #ccc; padding: 4px 0 }
+summary { font-weight: 600 }
+.g { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .2s }
+.g > div { overflow: hidden; min-height: 0 }
+.g.open { grid-template-rows: 1fr }
+.m { max-height: 0; overflow: hidden; transition: max-height .3s ease }
+.m[aria-expanded=true] { max-height: 200px }
+.h { height: 0; overflow: hidden; transition: height .2s; interpolate-size: allow-keywords }
+.x { display: flex; align-items: center; gap: 6px; font-weight: 600 }
+.x svg { width: 16px; height: 16px; flex: none }
+details.c::details-content { block-size: 0; overflow: hidden }
+details.c[open]::details-content { block-size: auto }
+</style>
+<details id=d1><summary>Closed details</summary><p>BODY1 hidden</p></details>
+<details id=d2 open><summary>Open details</summary><p>BODY2 shown</p></details>
+<details id=d3 name=acc><summary>Exclusive A</summary><p>BODYA</p></details>
+<details id=d4 name=acc><summary>Exclusive B</summary><p>BODYB</p></details>
+<details id=d5><summary><span class=x><svg viewBox="0 0 20 20"><circle cx=10 cy=10 r=8 /></svg>With icon</span></summary><p>BODY5</p></details>
+<details id=d6><summary style="list-style:none">No marker</summary><p>BODY6</p></details>
+<details class=c id=d7><summary>details-content collapsed</summary><p>BODY7</p></details>
+<div class=g id=g1><div>GRID0FR hidden</div></div>
+<div class="m" aria-expanded=false>MAXH hidden</div>
+<div class=h>HEIGHT0 hidden</div>
+<div hidden=until-found>UNTILFOUND</div>
+<button id=b>Show More</button>
+<script>
+document.getElementById('d3').open = true;
+document.getElementById('d4').open = true; // closes d3 (exclusive)
+document.getElementById('d4').addEventListener('toggle', function (e) { document.getElementById('b').textContent = 'toggled ' + e.newState; });
+</script>

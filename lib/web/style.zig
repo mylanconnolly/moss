@@ -118,7 +118,7 @@ pub const TextTransform = enum { none, uppercase, lowercase, capitalize };
 pub const Direction = enum { ltr, rtl };
 pub const UnicodeBidi = enum { normal, embed, isolate, bidi_override, isolate_override, plaintext };
 pub const WhiteSpace = enum { normal, nowrap, pre, pre_wrap, pre_line, break_spaces };
-pub const ListStyleType = enum { disc, circle, square, decimal, lower_alpha, upper_alpha, lower_roman, upper_roman, none };
+pub const ListStyleType = enum { disc, circle, square, decimal, lower_alpha, upper_alpha, lower_roman, upper_roman, disclosure_open, disclosure_closed, none };
 pub const ListStylePosition = enum { inside, outside };
 pub const Overflow = enum { visible, hidden, scroll, auto, clip };
 pub const ClipBox = enum { content_box, padding_box, border_box };
@@ -6139,6 +6139,8 @@ pub const ua_sheet =
     \\[popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 0.25em; overflow: auto; color: #000000; background-color: #ffffff; z-index: 2147483647 }
     \\dialog { position: absolute; left: 0; right: 0; margin: auto; border: solid; padding: 1em; background-color: #ffffff; color: #000000 }
     \\details:not([open]) > :not(summary:first-of-type) { display: none }
+    \\details > summary:first-of-type { display: list-item; list-style-type: disclosure-closed; list-style-position: inside }
+    \\details[open] > summary:first-of-type { list-style-type: disclosure-open }
     \\textarea { white-space: pre-wrap; font-family: monospace }
     \\center { text-align: -webkit-center }
     \\iframe { border: 2px inset }

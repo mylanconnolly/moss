@@ -15291,6 +15291,46 @@ test "script: a popover shows and hides, :popover-open says which, toggle events
     , tp.host.lines.items);
 }
 
+test "script: details open by property and by its summary, toggle events, a name group shut" {
+    const tp = try TestPage.open(
+        \\<body><details id=a name=g><summary id=sa>A</summary>a</details><details id=b name=g><summary id=sb>B</summary><summary id=s2>second</summary>b</details><div id=d></div><script>
+        \\  var a = document.getElementById('a'), b = document.getElementById('b'), log = [];
+        \\  [a, b].forEach(function (el) { el.addEventListener('toggle', function (e) { log.push(el.id + ':' + e.oldState + '>' + e.newState); }); });
+        \\  console.log(a.open, 'open' in a, document.getElementById('d').open);
+        \\  a.open = true;
+        \\  console.log(a.open, a.hasAttribute('open'));
+        \\  b.open = true;
+        \\  console.log(a.open, b.open);
+        \\  document.getElementById('d').open = 5; console.log(document.getElementById('d').open, document.getElementById('d').hasAttribute('open'));
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    _ = tp.page.runDue(10);
+    tp.page.runSource("console.log(log.join(' '))", "check");
+    // A click on the first summary toggles; on a second one, nothing.
+    var w = tp.doc.walk(dom.document_id);
+    var sa: NodeId = 0;
+    var s2: NodeId = 0;
+    while (w.next()) |id| if (tp.doc.getAttr(id, "id")) |v| {
+        if (std.mem.eql(u8, v, "sa")) sa = id;
+        if (std.mem.eql(u8, v, "s2")) s2 = id;
+    };
+    _ = tp.page.click(s2);
+    _ = tp.page.click(sa);
+    _ = tp.page.runDue(20);
+    tp.page.runSource("console.log(a.open, b.open, log.join(' '))", "check");
+    try std.testing.expectEqualStrings(
+        \\log:false true undefined
+        \\log:true true
+        \\log:false true
+        \\log:5 false
+        \\log:a:closed>open a:open>closed b:closed>open
+        \\log:true false a:closed>open a:open>closed b:closed>open b:open>closed a:closed>open
+        \\
+    , tp.host.lines.items);
+}
+
 test "script: a date's age in words, from the wall clock and Intl.RelativeTimeFormat's English" {
     const tp = try TestPage.open(
         \\<body><script>

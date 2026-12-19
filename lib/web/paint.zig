@@ -1637,6 +1637,15 @@ const Painter = struct {
         const x = if (f.level & 1 == 1) @round(@min(f.x + f.w - size, f.x + st.font_size * 0.5)) else @round(@max(f.x, f.x + f.w - st.font_size * 0.5 - size));
         const y = @round(f.baseline - st.font_size * 0.32 - size / 2);
         const r = size / 2;
+        if (kind == 'r' or kind == 'v') {
+            // A summary's disclosure triangle, as Chrome draws it: about
+            // half an em, on the text's middle, half an em before it.
+            const t = @round(st.font_size * 0.5);
+            const tx = if (f.level & 1 == 1) f.x + f.w - t else f.x;
+            const ty = @round(f.baseline - st.font_size * 0.36 - t / 2);
+            if (kind == 'r') p.triangle(.{ tx, ty }, .{ tx + t * 0.87, ty + t / 2 }, .{ tx, ty + t }, st.color) else p.triangle(.{ tx, ty + t * 0.07 }, .{ tx + t, ty + t * 0.07 }, .{ tx + t / 2, ty + t * 0.94 }, st.color);
+            return true;
+        }
         switch (kind) {
             'd' => p.roundRect(x, y, size, size, .{ r, r, r, r }, null, st.color),
             'c' => p.roundRect(x, y, size, size, .{ r, r, r, r }, .{ x + 1, y + 1, size - 2, size - 2, r - 1, r - 1, r - 1, r - 1 }, st.color),
@@ -1698,6 +1707,42 @@ const Painter = struct {
             .x0 = @max(@as(f64, @floatFromInt(p.canvas.clip_x0)), @floor(x - p.dx)),
             .x1 = @min(@as(f64, @floatFromInt(@min(p.canvas.w, p.canvas.clip_x1))), @ceil(x + w - p.dx)),
         };
+    }
+
+    /// A filled triangle in page coordinates, its edges covered by a 4×4
+    /// sample of each pixel.
+    fn triangle(p: *const Painter, a: [2]f64, b: [2]f64, c_: [2]f64, c: color.Color) void {
+        if (c.a <= 0) return;
+        const minx = @min(a[0], @min(b[0], c_[0]));
+        const miny = @min(a[1], @min(b[1], c_[1]));
+        const maxx = @max(a[0], @max(b[0], c_[0]));
+        const maxy = @max(a[1], @max(b[1], c_[1]));
+        const cb = p.clipBounds(minx, miny, maxx - minx, maxy - miny);
+        const edge = struct {
+            fn f(p0: [2]f64, p1: [2]f64, x: f64, y: f64) f64 {
+                return (p1[0] - p0[0]) * (y - p0[1]) - (p1[1] - p0[1]) * (x - p0[0]);
+            }
+        }.f;
+        const area = edge(a, b, c_[0], c_[1]);
+        if (area == 0) return;
+        const word = c.word();
+        var sy = cb.y0;
+        while (sy < cb.y1) : (sy += 1) {
+            var sx = cb.x0;
+            while (sx < cb.x1) : (sx += 1) {
+                var hits: u32 = 0;
+                for (0..4) |j| for (0..4) |i| {
+                    const qx = sx + p.dx + (@as(f64, @floatFromInt(i)) + 0.5) / 4;
+                    const qy = sy + p.scroll + (@as(f64, @floatFromInt(j)) + 0.5) / 4;
+                    const e0 = edge(a, b, qx, qy) * area;
+                    const e1 = edge(b, c_, qx, qy) * area;
+                    const e2 = edge(c_, a, qx, qy) * area;
+                    if (e0 >= 0 and e1 >= 0 and e2 >= 0) hits += 1;
+                };
+                if (hits == 0) continue;
+                p.canvas.blend(@intFromFloat(sx), @intFromFloat(sy), word, @intFromFloat(@round(@as(f64, @floatFromInt(hits)) / 16 * c.a * 255)));
+            }
+        }
     }
 
     /// Fill a rounded rect (minus `hole`, another, for a border ring).
@@ -2392,6 +2437,8 @@ fn bulletKind(text: []const u8) ?u8 {
     if (std.mem.startsWith(u8, text, "\u{2022}")) return 'd';
     if (std.mem.startsWith(u8, text, "\u{25e6}")) return 'c';
     if (std.mem.startsWith(u8, text, "\u{25aa}")) return 's';
+    if (std.mem.startsWith(u8, text, "\u{25ba}")) return 'r';
+    if (std.mem.startsWith(u8, text, "\u{25bc}")) return 'v';
     return null;
 }
 

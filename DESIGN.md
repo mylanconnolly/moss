@@ -27094,6 +27094,30 @@ top layer. `clip: rect(0 0 0 0)` with a 1 px `overflow: hidden` box,
 `opacity: 0`, `overflow: clip`, a closed `dialog`, `hidden` and
 `hidden="until-found"` already agreed.
 
+**An accordion open that should be shut.** The right rail's first item
+was expanded in moss, its body clipped under a "Show More". A reduction
+of the ways accordions are built (`details` closed, open, by `name`,
+with an icon, without a marker, `::details-content`; a grid row of
+`0fr`; `max-height: 0`; `height: 0` with `interpolate-size`;
+`hidden="until-found"`) against Chrome found four faults. A grid row
+of `0fr` over an `overflow: hidden` body — the common animatable
+accordion — took the body's min-content height: an `auto` minimum
+track's base is now the item's *minimum contribution* (its min size, or
+none for a scroll container, CSS Grid §6.6/§11.5), and the fr unit of
+an indefinite axis is the items' max-content contribution over
+`max(1, flex)` (§12.7.1), so `0fr` is 0 and `1fr` the body's height;
+and a stretched grid item was never made shorter than its content —
+a scroll container now is, so the body clips. `details.open` did not
+exist, nor did a click on the first `summary` toggle it, nor the
+`toggle` event, nor a `name` group's exclusivity: the prelude reflects
+`open` on `details` and `dialog` (an ordinary property elsewhere),
+toggles from a capture listener after the click's default is known,
+fires `toggle` as a task and shuts the group. A summary has its
+disclosure triangle (`list-style-type: disclosure-closed/open`), drawn
+as a shape like the other bullets (no system face has U+25B8). The
+reduction is `tools/testdata/web/accordion.html`. Not seen here: the
+body "bold" in the photo, which the saved page does not reproduce.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on
