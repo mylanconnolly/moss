@@ -82,6 +82,10 @@ pub const Slot = struct {
     status: u16 = 0,
     ct: [ct_max]u8 = undefined,
     ct_len: usize = 0,
+    /// The answer's headers a script may read, as the host decided them
+    /// (`netqueue.exposedHeaders`): "name: value" lines.
+    hdrs: [nq.exposed_max]u8 = undefined,
+    hdrs_len: usize = 0,
     redirected: bool = false,
     head: bool = false,
     head_sent: bool = false,
@@ -349,6 +353,12 @@ fn run(w: *Worker, i: usize) void {
                 s.ct_len = @min(op.ct.len, s.ct.len);
                 @memcpy(s.ct[0..s.ct_len], op.ct[0..s.ct_len]);
                 s.status = @intCast(@min(op.status, 999));
+                // What of the head the page's script may read: the host's
+                // decision, by its own record of the document's origin.
+                var hs: [64]nq.Header = undefined;
+                const nh2 = @min(op.headers.len, hs.len);
+                for (op.headers[0..nh2], hs[0..nh2]) |x, *y| y.* = .{ .name = x.name, .value = x.value };
+                s.hdrs_len = nq.exposedHeaders(hs[0..nh2], op.cross, op.creds, &s.hdrs);
                 s.head = true;
             },
         }
@@ -587,6 +597,7 @@ pub fn start(h: *Host, pg: u8, off_word: u64, len: u64, flags: u64) void {
     s.client.jar = Host.jarReqFor(p, flags & ~wire.open_look, origin_len > 0, .{ .doc = req.doc, .policy = req.policy, .dest = req.dest });
     s.status = 0;
     s.ct_len = 0;
+    s.hdrs_len = 0;
     s.redirected = false;
     s.head = false;
     s.head_sent = false;
@@ -646,12 +657,19 @@ fn replyTake(fx: *Fetches, h: *Host, pg: u8, i: usize, max: u64, token: u64) voi
     const limit: usize = @intCast(@min(max, d.len));
     var t: wire.Taken = .{ .queued_ms = @intCast(@min(s.queued_ms, 0xffff)) };
     var at: usize = 0;
+    var hdr_len: usize = 0;
     if (s.head and !s.head_sent) {
         const ul = @min(s.url_len, @min(limit, 0xffff));
         @memcpy(d[0..ul], s.url[0..ul]);
         const cl = @min(s.ct_len, limit - ul);
         @memcpy(d[ul .. ul + cl], s.ct[0..cl]);
         at = ul + cl;
+        // The headers after the type, their length in the status word's
+        // high bits (`wire.takenHeadersLen`).
+        const hl = @min(s.hdrs_len, limit - at);
+        @memcpy(d[at .. at + hl], s.hdrs[0..hl]);
+        at += hl;
+        hdr_len = hl;
         t.head = true;
         t.url_len = @intCast(ul);
         t.type_len = @intCast(cl);
@@ -667,7 +685,7 @@ fn replyTake(fx: *Fetches, h: *Host, pg: u8, i: usize, max: u64, token: u64) voi
         fx.entries[i].state = .resumable;
         wakeOne(fx);
     }
-    _ = usys.replyTypedTo(wire.HostResp, h.chan, .{ .taken = .{ .len = n, .info = t.pack(), .status = s.status } }, 0, token);
+    _ = usys.replyTypedTo(wire.HostResp, h.chan, .{ .taken = .{ .len = n, .info = t.pack(), .status = @as(u64, s.status) | (@as(u64, hdr_len) << 16) } }, 0, token);
 }
 
 /// `fetch_drop`: holding the host's lock.

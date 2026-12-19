@@ -36,7 +36,9 @@ pub const held_max = 16 << 20;
 
 /// What the script layer hears of a `stream` request.
 pub const Delivery = union(enum) {
-    head: struct { status: u16, url: []const u8, ct: []const u8, redirected: bool },
+    /// `headers`: what of the answer's head the host lets the script
+    /// read ("name: value" lines, CRLF after each).
+    head: struct { status: u16, url: []const u8, ct: []const u8, redirected: bool, headers: []const u8 = "" },
     chunk: []const u8,
     /// The end: null when the body is all in, else why it failed.
     end: ?[]const u8,
@@ -78,6 +80,7 @@ pub const Req = struct {
     status: u16 = 0,
     final_url: []u8 = &.{},
     ct: []u8 = &.{},
+    hdrs: []u8 = &.{},
     redirected: bool = false,
     acc: std.ArrayList(u8) = .empty,
     end: wire.Taken.End = .more,
@@ -290,7 +293,7 @@ pub const Net = struct {
         const a = n.cb.alloc();
         if (info.head) {
             r.head = true;
-            r.status = @intCast(@min(t.status, 999));
+            r.status = @intCast(@min(wire.takenStatus(t.status), 999));
             r.redirected = info.redirected;
             // In the page's queue, then in the host's.
             r.queued_ms = (r.t_hosted -| r.t_start) + info.queued_ms;
@@ -298,7 +301,9 @@ pub const Net = struct {
             const cl = @min(@as(usize, info.type_len), d.len - ul);
             r.final_url = a.dupe(u8, d[0..ul]) catch &.{};
             r.ct = a.dupe(u8, d[ul .. ul + cl]) catch &.{};
-            at = ul + cl;
+            const hl = @min(wire.takenHeadersLen(t.status), d.len - ul - cl);
+            r.hdrs = a.dupe(u8, d[ul + cl .. ul + cl + hl]) catch &.{};
+            at = ul + cl + hl;
         }
         const len: usize = @intCast(@min(t.len, d.len - at));
         const bytes = d[at .. at + len];
@@ -310,7 +315,7 @@ pub const Net = struct {
             const gen = r.gen;
             const copy: ?[]u8 = if (len > 0) (a.dupe(u8, bytes) catch null) else null;
             defer if (copy) |c| a.free(c);
-            if (info.head) n.cb.deliver(r.js, .{ .head = .{ .status = r.status, .url = r.final_url, .ct = r.ct, .redirected = r.redirected } });
+            if (info.head) n.cb.deliver(r.js, .{ .head = .{ .status = r.status, .url = r.final_url, .ct = r.ct, .redirected = r.redirected, .headers = r.hdrs } });
             if (!r.used or r.gen != gen) return;
             if (copy) |c| n.cb.deliver(r.js, .{ .chunk = c });
             if (!r.used or r.gen != gen) return;
@@ -457,6 +462,7 @@ pub const Net = struct {
         a.free(r.headers);
         if (r.final_url.len > 0) a.free(r.final_url);
         if (r.ct.len > 0) a.free(r.ct);
+        if (r.hdrs.len > 0) a.free(r.hdrs);
         r.acc.deinit(a);
         r.* = .{ .gen = r.gen };
     }

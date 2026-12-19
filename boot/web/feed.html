@@ -7,6 +7,7 @@
   body { margin: 0; font-family: sans-serif }
   .post { height: 300px; box-sizing: border-box; border-bottom: 1px solid rgb(200, 200, 200); padding: 8px }
   feed-part { display: block; height: 40px }
+  #more { display: block; height: 40px; width: 200px; margin: 0; border: 0; background: rgb(220, 230, 250) }
 </style>
 <script>
   // An infinite feed built as a site of web components builds one
@@ -15,25 +16,62 @@
   // after" part; when the slot's assigned part changes (`slotchange`)
   // an intersection observer watches the new one, and when it comes
   // within 200 px of the viewport the part fetches its source (an HTML
-  // reply: four posts and the next part), parses it in a template,
-  // serializes it as the site's library does (`XMLSerializer`), and
-  // puts the posts and the next part in its own place. And a post far
-  // down that a lazy loader asks about: nothing below the viewport may
-  // be called visible, so the feed loads nothing until it is scrolled;
-  // the document's `scroll` listener says when it was.
-  var loads = 0, far = "unknown", scrolled = false, failure = "";
+  // reply of ~300 KB: four posts, hidden padding and the next part),
+  // parses it in a template, serializes it as the site's library does
+  // (`XMLSerializer`), and puts the posts and the next part in its own
+  // place. And a post far down that a lazy loader asks about: nothing
+  // below the viewport may be called visible, so the feed loads nothing
+  // until it is scrolled; the document's `scroll` listener says when it
+  // was. A button above the feed loads a thread's "more replies" the
+  // same way, on a click.
+  //
+  // The app wraps `fetch` as the site's does (2026-12-19): a Proxy that
+  // adds a header to a partial request and holds its answer back until
+  // the app's first analytics POST comes back `ok`, of type "basic",
+  // with a header of the server's own. Only the content type of an
+  // answer's headers reached scripts then, so nothing was ever let
+  // through: every partial reply came in at the host and was not read.
+  var loads = 0, far = "unknown", scrolled = false, failure = "", replies = 0;
   var say = function () {
     var feed = document.getElementById("feed");
-    document.title = "moss fixture: feed loads=" + loads + " posts=" + feed.querySelectorAll(".post").length + " far=" + far + (scrolled ? " scrolled" : "") + failure;
+    document.title = "moss fixture: feed loads=" + loads + " posts=" + feed.querySelectorAll(".post").length + " far=" + far + " replies=" + replies + (scrolled ? " scrolled" : "") + failure;
   };
-  customElements.define("feed-part", class extends HTMLElement {
-    async load() {
-      // As the site's part asks: its own type by `Accept`, and a reply of
-      // any other refused (the site's part throws then, and says nothing:
-      // a broker that sent its own Accept got plain HTML, 2026-12-18).
-      // A long query, as a real feed's cursor and session parameters make:
-      // the host once judged a same-origin request with one cross-origin.
-      var r = await fetch(this.getAttribute("src") + "?after=" + "c".repeat(1500) + "&distance=4", { headers: { Accept: "text/vnd.moss.partial+html, text/html;q=0.9" } });
+  (function () {
+    var held = [], open = false;
+    window.fetch = new Proxy(window.fetch, {
+      apply: function (target, self, args) {
+        var input = args[0], init = args[1];
+        var h = new Headers(init && init.headers ? init.headers : (input instanceof Request ? input.headers : undefined));
+        var partial = (h.get("Accept") || "").includes("text/vnd.moss.partial+html");
+        if (partial) { h.set("X-Moss-Client", "fixture"); init = Object.assign({}, init, { headers: h }); }
+        if (open || !partial) return target(input, init);
+        var p = target(input, init);
+        return new Promise(function (res) { held.push([res, p]); });
+      }
+    });
+    var release = function () { open = true; held.forEach(function (e) { e[0](e[1]); }); held = []; };
+    window.addEventListener("DOMContentLoaded", function () {
+      fetch("/events", { method: "post", body: "{}", headers: { "Content-Type": "text/plain" }, keepalive: true, credentials: "same-origin" }).then(function (r) {
+        if (r.headers.has("set-cookie")) failure = " failed: a cookie header reached the script";
+        if (r.ok && r.type === "basic" && r.headers.has("x-moss-verified")) release();
+        else { failure = " failed: the analytics answer had no x-moss-verified header"; say(); }
+      });
+    });
+  })();
+  // A partial request as the site's library makes it: an async generator
+  // of request events read with `for await`, the answer checked for `ok`
+  // and the partial type, read with `text()`, parsed in a template.
+  async function* partialEvents(url) {
+    yield { type: "request" };
+    try {
+      yield { type: "response", response: await fetch(url, { method: "get", headers: { "X-Retry": "attempt=0, max=3", Accept: "text/vnd.moss.partial+html, text/html;q=0.9" }, credentials: "include" }) };
+    } catch (e) { yield { type: "error", error: e }; }
+  }
+  async function partial(url) {
+    for await (const ev of partialEvents(location.origin + "/" + url)) {
+      if (ev.type === "error") throw ev.error;
+      if (ev.type !== "response") continue;
+      var r = ev.response;
       if (!r.ok) throw new Error("the part answered " + r.status);
       var ct = (r.headers.get("content-type") || "").split(";")[0];
       if (ct !== "text/vnd.moss.partial+html") throw new Error("the part is of type " + (ct || "none"));
@@ -41,6 +79,14 @@
       t.innerHTML = await r.text();
       var frag = document.createDocumentFragment();
       Array.from(t.content.children).forEach(function (c) { frag.appendChild(c); });
+      return frag;
+    }
+  }
+  customElements.define("feed-part", class extends HTMLElement {
+    async load() {
+      // A long query, as a real feed's cursor and session parameters make:
+      // the host once judged a same-origin request with one cross-origin.
+      var frag = await partial(this.getAttribute("src") + "?after=" + "c".repeat(1500) + "&distance=4");
       var text = new XMLSerializer().serializeToString(frag).replace(/xmlns="[^"]*html[^"]*"/g, "");
       if (text.indexOf("<feed-part") < 0) throw new Error("the serialized reply has no next part");
       this.parentNode.insertBefore(frag, this);
@@ -80,10 +126,19 @@
       if (far === "unknown") far = String(es[0].isIntersecting);
       say();
     }).observe(document.getElementById("far"));
+    document.getElementById("more").addEventListener("click", function () {
+      partial("replies.html").then(function (frag) {
+        document.getElementById("thread").appendChild(frag);
+        replies = document.querySelectorAll("#thread .reply").length;
+        say();
+      }, function (err) { failure = " failed: " + err; say(); });
+    });
   });
 </script>
 </head>
 <body>
+<button id="more">more replies</button>
+<div id="thread"></div>
 <feed-list id="feed">
 <div class="post">Post 1</div>
 <div class="post">Post 2</div>

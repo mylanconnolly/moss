@@ -699,7 +699,7 @@ fn netLog(text: []const u8) void {
 fn netDeliver(js_id: u32, d: pagenet.Delivery) void {
     if (!scripts_up) return;
     const sd: script.NetDelivery = switch (d) {
-        .head => |h| .{ .head = .{ .status = h.status, .url = h.url, .ct = h.ct, .redirected = h.redirected } },
+        .head => |h| .{ .head = .{ .status = h.status, .url = h.url, .ct = h.ct, .redirected = h.redirected, .headers = h.headers } },
         .chunk => |c| .{ .chunk = c },
         .end => |e| .{ .end = e },
     };

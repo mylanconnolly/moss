@@ -332,7 +332,8 @@ fn writeResponse(n: *Net, it: *mshl.Interp, c: Conn, v: Value, keep: bool) mshl.
 }
 
 /// A handler's reply on the wire: a file body streamed from the view
-/// (`body: { file: PATH, repeat: N }`), or the record rendered whole;
+/// (`body: { file: PATH, repeat: N }`, with an optional `prefix` and
+/// `suffix` string around the copies), or the record rendered whole;
 /// the head alone for a HEAD request, its Content-Length intact.
 fn sendReply(n: *Net, it: *mshl.Interp, c: Conn, v: Value, keep: bool, head_only: bool) mshl.Error!?[]const u8 {
     if (fileBody(v)) |fb| return sendFile(n, it, c, v, fb, keep, head_only);
@@ -345,7 +346,7 @@ fn sendReply(n: *Net, it: *mshl.Interp, c: Conn, v: Value, keep: bool, head_only
     return c.send(n, out.items);
 }
 
-const FileBody = struct { path: []const u8, repeat: u64 };
+const FileBody = struct { path: []const u8, repeat: u64, prefix: []const u8 = "", suffix: []const u8 = "" };
 
 fn fileBody(v: Value) ?FileBody {
     if (v != .record) return null;
@@ -357,7 +358,14 @@ fn fileBody(v: Value) ?FileBody {
     if (b.record.get("repeat")) |r| if (r == .int and r.int > 0) {
         repeat = @intCast(r.int);
     };
-    return .{ .path = f.str, .repeat = repeat };
+    var fb: FileBody = .{ .path = f.str, .repeat = repeat };
+    if (b.record.get("prefix")) |x| if (x == .str) {
+        fb.prefix = x.str;
+    };
+    if (b.record.get("suffix")) |x| if (x == .str) {
+        fb.suffix = x.str;
+    };
+    return fb;
 }
 
 /// The response for a file body: the head with the file's length
@@ -399,7 +407,7 @@ fn sendFile(n: *Net, it: *mshl.Interp, c: Conn, v: Value, fb: FileBody, keep: bo
     var date_buf: [32]u8 = undefined;
     const date: ?[]const u8 = if (usys.wallMs()) |ms| shared.civil.imfText(&date_buf, @intCast(ms / 1000)) else null;
     var out: std.ArrayList(u8) = .empty;
-    const total: u64 = st.size * fb.repeat;
+    const total: u64 = st.size * fb.repeat + fb.prefix.len + fb.suffix.len;
     try http.formatHead(it.arena, &out, status, headers.items, @intCast(total), keep, date);
     if (c.send(n, out.items)) |m| return m;
     if (head_only) return null;
@@ -408,6 +416,7 @@ fn sendFile(n: *Net, it: *mshl.Interp, c: Conn, v: Value, fb: FileBody, keep: bo
         .err => |e| return it.fail("http: cannot open {s}: {t}", .{ fb.path, e }),
     };
     defer fsc.fsClose(t.chan, fd);
+    if (fb.prefix.len > 0) if (c.send(n, fb.prefix)) |m| return m;
     var round: u64 = 0;
     while (round < fb.repeat) : (round += 1) {
         var off: u64 = 0;
@@ -419,6 +428,7 @@ fn sendFile(n: *Net, it: *mshl.Interp, c: Conn, v: Value, fb: FileBody, keep: bo
             off += got;
         }
     }
+    if (fb.suffix.len > 0) if (c.send(n, fb.suffix)) |m| return m;
     return null;
 }
 

@@ -329,6 +329,77 @@ pub fn pageHeaders(raw: []const u8, cross_origin: bool, out: []Header) usize {
     return n;
 }
 
+/// The room a response's headers have on their way to the page.
+pub const exposed_max = 4096;
+
+/// The response headers a script's request may read (`Response.headers`,
+/// XMLHttpRequest's `getResponseHeader`), decided by the host, which
+/// alone sees the head and knows whether the request was cross-origin:
+/// never `Set-Cookie` or `Set-Cookie2` (Fetch §2.2.6 "forbidden response-
+/// header name"); for a cross-origin answer only the CORS-safelisted
+/// names (Fetch §2.2.6: `Cache-Control`, `Content-Language`,
+/// `Content-Length`, `Content-Type`, `Expires`, `Last-Modified`,
+/// `Pragma`) and those its `Access-Control-Expose-Headers` lists — `*`
+/// meaning all of them unless the request carried credentials (Fetch
+/// §3.2.3; §4.1 main fetch step 14's "CORS filtered response"). As
+/// "name: value" lines, CRLF after each, names lowercased, into `out`;
+/// a line that does not fit is left out. The length written.
+pub fn exposedHeaders(headers: []const Header, cross_origin: bool, with_creds: bool, out: []u8) usize {
+    const safelisted = [_][]const u8{ "cache-control", "content-language", "content-length", "content-type", "expires", "last-modified", "pragma" };
+    var expose: []const u8 = "";
+    if (cross_origin) for (headers) |h| if (std.ascii.eqlIgnoreCase(h.name, "access-control-expose-headers")) {
+        expose = h.value;
+    };
+    var at: usize = 0;
+    each: for (headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "set-cookie") or std.ascii.eqlIgnoreCase(h.name, "set-cookie2")) continue;
+        if (h.name.len == 0 or h.name.len > 128) continue;
+        for (h.value) |c| if (c == '\r' or c == '\n' or c == 0) continue :each;
+        if (cross_origin) {
+            var ok = false;
+            for (safelisted) |s| ok = ok or std.ascii.eqlIgnoreCase(h.name, s);
+            var it = std.mem.tokenizeAny(u8, expose, ", \t");
+            while (!ok) {
+                const tok = it.next() orelse break;
+                ok = std.ascii.eqlIgnoreCase(tok, h.name) or (std.mem.eql(u8, tok, "*") and !with_creds);
+            }
+            if (!ok) continue;
+        }
+        const need = h.name.len + 2 + h.value.len + 2;
+        if (at + need > out.len) continue;
+        for (h.name, out[at .. at + h.name.len]) |c, *o| o.* = std.ascii.toLower(c);
+        at += h.name.len;
+        @memcpy(out[at .. at + 2], ": ");
+        at += 2;
+        @memcpy(out[at .. at + h.value.len], h.value);
+        at += h.value.len;
+        @memcpy(out[at .. at + 2], "\r\n");
+        at += 2;
+    }
+    return at;
+}
+
+test "a response's headers: what a script may read, the host deciding" {
+    const hs = [_]Header{
+        .{ .name = "Content-Type", .value = "text/vnd.x.partial+html" },
+        .{ .name = "Set-Cookie", .value = "a=b" },
+        .{ .name = "X-Verified-Res", .value = "1" },
+        .{ .name = "X-Other", .value = "2" },
+        .{ .name = "Access-Control-Expose-Headers", .value = "x-other" },
+    };
+    var buf: [512]u8 = undefined;
+    // Same-origin: all of them but the cookies.
+    try std.testing.expectEqualStrings("content-type: text/vnd.x.partial+html\r\nx-verified-res: 1\r\nx-other: 2\r\naccess-control-expose-headers: x-other\r\n", buf[0..exposedHeaders(&hs, false, false, &buf)]);
+    // Cross-origin: the safelisted, and what the answer exposes.
+    try std.testing.expectEqualStrings("content-type: text/vnd.x.partial+html\r\nx-other: 2\r\n", buf[0..exposedHeaders(&hs, true, false, &buf)]);
+    const star = [_]Header{ .{ .name = "X-A", .value = "1" }, .{ .name = "Access-Control-Expose-Headers", .value = "*" } };
+    try std.testing.expectEqualStrings("x-a: 1\r\naccess-control-expose-headers: *\r\n", buf[0..exposedHeaders(&star, true, false, &buf)]);
+    // `*` is a name, not a wildcard, for a request with credentials.
+    try std.testing.expectEqualStrings("", buf[0..exposedHeaders(&star, true, true, &buf)]);
+    // What does not fit is left out.
+    try std.testing.expectEqualStrings("x-a: 1\r\n", buf[0..exposedHeaders(&star, false, false, buf[0..12])]);
+}
+
 test "a page's request headers: what it may set, and nothing smuggled" {
     var out: [8]Header = undefined;
     const raw = "accept: text/vnd.example.partial+html, text/html;q=0.9\r\nx-retry: attempt=0, max=3\r\nhost: elsewhere\r\ncookie: a=b\r\nsec-fetch-mode: cors\r\nbad name: x\r\ncontent-type: application/json";

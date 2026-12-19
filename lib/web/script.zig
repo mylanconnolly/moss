@@ -1244,6 +1244,10 @@ pub const Page = struct {
     sheets_dirty: bool = false,
     /// A synchronous XMLHttpRequest was said in the log (once a page).
     sync_xhr_said: bool = false,
+    /// A script's request started without waiting, by id: the document
+    /// whose realm started it (`__netStart` ran there), so its answer is
+    /// delivered to that realm's `fetch` and nobody else's.
+    net_realms: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     ready_state: ReadyState = .loading,
     /// The page's own document's load after its parser-blocking scripts
     /// (`beginScripts`), as tasks the embedder runs one at a time
@@ -1444,6 +1448,7 @@ pub const Page = struct {
         };
         for (p.docs.items) |*d| d.write_buf.deinit(p.a);
         p.docs.deinit(p.a);
+        p.net_realms.deinit(p.a);
         p.wrappers.deinit(p.a);
         p.gc_detached.deinit(p.a);
         p.timers.deinit(p.a);
@@ -5234,10 +5239,22 @@ pub const Page = struct {
         const vm = p.vm;
         const task_was = p.task;
         defer p.task = task_was;
-        if (!nested) {
-            p.resetDoc();
-            p.task = .network;
+        // The realm that started it: its own `__netDeliver` holds the
+        // request's sink (each realm's prelude has its own). Delivered in
+        // whatever realm the loop was in, a frame's answer was lost in
+        // the page's, and the page's in a frame's (2026-12-19).
+        const owner: u32 = p.net_realms.get(id) orelse 0;
+        if (std.meta.activeTag(d) == .end) _ = p.net_realms.remove(id);
+        if (owner >= p.docs.items.len or (owner != 0 and (p.docs.items[owner].gone or p.docs.items[owner].realm == null))) return;
+        const saved_realm = vm.realm;
+        const saved_doc = p.cur;
+        defer {
+            vm.switchRealm(saved_realm);
+            p.switchTo(saved_doc);
         }
+        if (owner == 0) vm.switchRealm(vm.realms.items[0]) else vm.switchRealm(p.docs.items[owner].realm.?);
+        p.switchTo(owner);
+        if (!nested) p.task = .network;
         const f = vm.get(vm.global, .{ .atom = vm.atom("__netDeliver") catch return }, vm.global.asValue()) catch return;
         if (!vm.isCallable(f)) return;
         const mark = vm.heap.tempMark();
@@ -5253,9 +5270,12 @@ pub const Page = struct {
                 args[4] = Value.fromBool(h.redirected);
                 const ct = vm.str(h.ct) catch return;
                 vm.heap.tempPush(ct.asCell());
-                var all: [6]Value = undefined;
+                const hs = vm.str(h.headers) catch return;
+                vm.heap.tempPush(hs.asCell());
+                var all: [7]Value = undefined;
                 @memcpy(all[0..5], &args);
                 all[5] = ct;
+                all[6] = hs;
                 _ = vm.callRooted(f, vm.global.asValue(), &all) catch |e| p.reportError(e, "a network answer");
             },
             .chunk => |bytes| {
@@ -12444,6 +12464,11 @@ fn netStartNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value 
     // `withCredentials`).
     const creds: Creds = if (flags & 4 != 0) .omit else if (flags & 8 != 0) .include else .same_origin;
     const id = start(p.host.ctx, req.url, req.post, req.body, req.origin, headers, flags & 1 != 0, flags & 2 != 0, creds) orelse return Value.fromInt(-1);
+    // Its answer goes to the realm that asked (a frame's `fetch` is the
+    // frame's: HTML §8.1.3.4's relevant settings object of the `fetch`
+    // called), not to whichever realm the loop happens to be in. A
+    // beacon's answer goes nowhere.
+    if (flags & 2 == 0) p.net_realms.put(p.a, id, p.realmDocument()) catch {};
     return Value.fromInt(@intCast(id));
 }
 
@@ -12488,7 +12513,9 @@ fn netNoteNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
 
 /// What the host delivers of a script's request (`Page.netDeliver`).
 pub const NetDelivery = union(enum) {
-    head: struct { status: u16, url: []const u8, ct: []const u8, redirected: bool },
+    /// `headers`: the answer's headers the host lets the script read,
+    /// "name: value" lines (`netqueue.exposedHeaders`).
+    head: struct { status: u16, url: []const u8, ct: []const u8, redirected: bool, headers: []const u8 = "" },
     chunk: []const u8,
     /// The end: null when the body is all in, else why it failed.
     end: ?[]const u8,
@@ -12948,6 +12975,13 @@ fn engineThrow(vm: *Vm, kind: js.vm.ErrorKind, msg: []const u8) void {
     const p: *Page = @ptrCast(@alignCast(vm.host_data orelse return));
     const hit = vm.null_hit;
     vm.null_hit = null;
+    // A script asking whether it runs in another environment (Node's
+    // `Buffer`, `process`, …) reads a global the web never has: a probe,
+    // not a fault, and said nowhere.
+    if (hit) |o| if (o.kind == .prop and o.key != null and o.obj.isObject() and isGlobalObject(p, Vm.asObject(o.obj))) {
+        var kb: [64]u8 = undefined;
+        if (nonWebGlobal(js.builtins.utf8Clip(vm, o.key.?, &kb))) return;
+    };
     if (hit) |o| if (p.quiet == 0 and p.log_caught) {
         var buf: [640]u8 = undefined;
         var w = std.Io.Writer.fixed(&buf);
@@ -12957,6 +12991,23 @@ fn engineThrow(vm: *Vm, kind: js.vm.ErrorKind, msg: []const u8) void {
         return;
     };
     p.noteCaught(@tagName(kind), msg);
+}
+
+/// Globals of other JavaScript environments that scripts probe for to
+/// learn where they run (Node, Deno, Bun, CommonJS and AMD loaders, web
+/// workers' scope): never web APIs, so a read of one that finds nothing
+/// is not this engine lacking anything.
+fn nonWebGlobal(name: []const u8) bool {
+    const names = [_][]const u8{ "Buffer", "process", "global", "require", "module", "exports", "define", "Deno", "Bun", "__dirname", "__filename", "setImmediate", "clearImmediate", "importScripts", "WorkerGlobalScope", "Packages", "java" };
+    for (names) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
+/// Whether `o` is a realm's global (the page's window or a frame's).
+fn isGlobalObject(p: *Page, o: *Object) bool {
+    if (o == p.vm.global) return true;
+    for (p.vm.realms.items) |r| if (r.global == o) return true;
+    return false;
 }
 
 /// The clause `engineThrow` adds: what produced the nullish base. Page
@@ -14571,22 +14622,47 @@ fn xhrAbort(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     return Value.undefined_;
 }
 
+/// The headers the host let a request's script read (`__hdrs`, "name:
+/// value" lines from the head), or null from a host that sends none.
+fn xhrHeaderLines(vm: *Vm, o: *Object, this: Value, a: std.mem.Allocator) Error!?[]const u8 {
+    const v = try vm.get(o, .{ .atom = try vm.atom("__hdrs") }, this);
+    if (!v.isString() or Vm.asString(v).len == 0) return null;
+    return try strArg(vm, v, a);
+}
+
+/// XHR §3.6.5: the named header's values, joined by ", "; null when the
+/// answer has none (or the host did not let the script see it).
 fn xhrGetResponseHeader(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const o = try thisXhr(vm, this);
     var sc = Scratch.init(vm);
     defer sc.deinit();
     const name = try strArg(vm, arg(args, 0), sc.a());
+    if (try xhrHeaderLines(vm, o, this, sc.a())) |lines| {
+        var out: std.ArrayList(u8) = .empty;
+        var found = false;
+        var it = std.mem.splitSequence(u8, lines, "\r\n");
+        while (it.next()) |l| {
+            const c = std.mem.indexOfScalar(u8, l, ':') orelse continue;
+            if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, l[0..c], " "), name)) continue;
+            if (found) try out.appendSlice(sc.a(), ", ");
+            found = true;
+            try out.appendSlice(sc.a(), std.mem.trim(u8, l[c + 1 ..], " \t"));
+        }
+        return if (found) jsStr(vm, out.items) else Value.null_;
+    }
     if (!std.ascii.eqlIgnoreCase(name, "content-type")) return Value.null_;
     const ct = try vm.get(o, .{ .atom = try vm.atom("__ctype") }, this);
     return if (ct.isString() and Vm.asString(ct).len > 0) ct else Value.null_;
 }
 
+/// XHR §3.6.5: every header the script may see, "name: value" lines.
 fn xhrGetAllResponseHeaders(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const o = try thisXhr(vm, this);
-    const ct = try vm.get(o, .{ .atom = try vm.atom("__ctype") }, this);
-    if (!ct.isString() or Vm.asString(ct).len == 0) return jsStr(vm, "");
     var sc = Scratch.init(vm);
     defer sc.deinit();
+    if (try xhrHeaderLines(vm, o, this, sc.a())) |lines| return jsStr(vm, lines);
+    const ct = try vm.get(o, .{ .atom = try vm.atom("__ctype") }, this);
+    if (!ct.isString() or Vm.asString(ct).len == 0) return jsStr(vm, "");
     return jsStr(vm, try std.fmt.allocPrint(sc.a(), "content-type: {s}\r\n", .{try strArg(vm, ct, sc.a())}));
 }
 
@@ -15538,6 +15614,128 @@ test "script: fetch resolves with the head, its body streams, XHR moves through 
     try std.testing.expect(std.mem.indexOf(u8, tp.host.notes.items, "1:read:a stream;") != null);
     try std.testing.expect(std.mem.indexOf(u8, tp.host.notes.items, "3:json: the body (text/html, 5 bytes) is not JSON") != null);
     try std.testing.expect(std.mem.indexOf(u8, tp.host.notes.items, "4:threw: consumer;") != null);
+}
+
+test "script: a site's partial loader through its fetch wrapper: released by a response header, a large reply in many chunks, each realm's answer its own" {
+    // The shape of a large site's feed loader (2026-12-19, from the
+    // sequence of platform calls only): the app wraps `window.fetch` in
+    // a Proxy that adds headers to a partial request and holds its
+    // promise back until the app's first analytics POST comes back
+    // `ok`, `type` "basic", with a header of the server's own; the
+    // partial element asks through an async generator read by `for
+    // await`, checks `ok` and the type, reads `text()` of ~600 KB, parses
+    // it in a template, serializes and inserts it. Only the content type
+    // of a response's headers reached scripts, so the header was never
+    // there, nothing was released, and every partial reply completed at
+    // the host and was never read. And a frame's request is answered in
+    // the frame's realm, not whichever realm the loop was in.
+    const tp = try TestPage.open(
+        \\<body><div id=feed></div><script>
+        \\  var out = [];
+        \\  var held = [], open = false;
+        \\  window.fetch = new Proxy(window.fetch, { apply: function (t, self, args) {
+        \\    var i = args[0], a = args[1];
+        \\    var h = new Headers(a && a.headers ? a.headers : (i instanceof Request ? i.headers : undefined));
+        \\    var partial = (h.get('Accept') || '').includes('text/vnd.x.partial+html');
+        \\    if (partial) { h.set('x-client-version', 'v1'); a = Object.assign({}, a, { headers: h }); }
+        \\    if (open || !partial) return t(i, a);
+        \\    var p = t(i, a);
+        \\    return new Promise(function (res) { held.push([res, p]); });
+        \\  } });
+        \\  function release() { open = true; held.forEach(function (e) { e[0](e[1]); }); held = []; }
+        \\  fetch('/svc/events', { method: 'post', body: '{}', headers: { 'Content-Type': 'text/plain' }, keepalive: true, credentials: 'same-origin' }).then(function (r) {
+        \\    out.push('events:' + r.type + ':' + r.headers.has('x-verified') + ':' + r.headers.has('set-cookie'));
+        \\    if (r.ok && r.type === 'basic' && r.headers.has('x-verified')) release();
+        \\  });
+        \\  async function* req(url, init) { yield { type: 'request' }; try { yield { type: 'response', response: await fetch(url, init) }; } catch (e) { yield { type: 'error', e: e }; } }
+        \\  async function load(el) {
+        \\    for await (const ev of req(location.origin + '/svc/feed', { method: 'get', headers: { 'X-Retry': 'attempt=0', Accept: 'text/vnd.x.partial+html, text/html;q=0.9' }, credentials: 'include' })) {
+        \\      if (ev.type !== 'response') continue;
+        \\      var r = ev.response;
+        \\      if (!r.ok) return 'not ok';
+        \\      var t = (r.headers.get('content-type') || '').split(';')[0];
+        \\      if (t !== 'text/vnd.x.partial+html') throw new Error('type ' + t);
+        \\      var text = await r.text();
+        \\      var tpl = document.createElement('template'); tpl.innerHTML = text;
+        \\      var frag = document.createDocumentFragment(); Array.from(tpl.content.children).forEach(function (c) { frag.appendChild(c); });
+        \\      el.insertAdjacentHTML('beforeend', new XMLSerializer().serializeToString(frag).replace(/xmlns="[^"]*html[^"]*"/g, ''));
+        \\      return 'loaded:' + text.length;
+        \\    }
+        \\  }
+        \\  var f = document.createElement('iframe');
+        \\  f.src = 'http://other.test:9090/w/anchor.html';
+        \\  document.body.appendChild(f);
+        \\  window.go = function () { load(document.getElementById('feed')).then(function (v) { out.push(v + ':' + document.querySelectorAll('#feed article').length); }, function (e) { out.push('err:' + e.message); }); };
+        \\  window.done = function () { console.log('out:', out.join(' ')); };
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.host.page = &tp.page;
+    tp.host.mpage = &tp.page;
+    tp.page.host.start = TestHost.start;
+    tp.page.host.abort = TestHost.abortReq;
+    tp.page.host.note = TestHost.noteReq;
+    tp.host.frame_doc =
+        \\<html><body><script>
+        \\  fetch('/w/clr', { method: 'POST', body: 'x' }).then(function (r) { return r.text(); }).then(function (t) { parent.postMessage('frame:' + t, '*'); });
+        \\</script></body></html>
+    ;
+    try tp.evalOk("window.addEventListener('message', function (e) { out.push(e.data); })");
+    tp.page.runScripts();
+    var t: f64 = 0;
+    while (t < 100) : (t += 10) _ = tp.page.runDue(t);
+    try tp.evalOk("go()");
+    while (t < 200) : (t += 10) _ = tp.page.runDue(t);
+    const p = &tp.page;
+    try std.testing.expectEqualStrings("0:POST http://example.test:8080/svc/events {} keepalive | content-type: text/plain;1:POST http://other.test:9090/w/clr x | content-type: text/plain;charset=UTF-8;2:GET http://example.test:8080/svc/feed  | x-retry: attempt=0\r\naccept: text/vnd.x.partial+html, text/html;q=0.9\r\nx-client-version: v1;", tp.host.started.items);
+    // The feed's answer first, the head then ~600 KB in 16 KB chunks, as
+    // the page's host takes them: it is held back by the wrapper.
+    p.netDeliver(2, .{ .head = .{ .status = 200, .url = "http://example.test:8080/svc/feed", .ct = "text/vnd.x.partial+html; charset=utf-8", .redirected = false, .headers = "content-type: text/vnd.x.partial+html; charset=utf-8\r\ncache-control: private\r\n" } }, false);
+    var chunk: [16 * 1019]u8 = undefined;
+    for (0..16) |k| {
+        const one = chunk[k * 1019 ..][0..1019];
+        @memcpy(one[0..9], "<article>");
+        @memset(one[9..1009], 'p');
+        @memcpy(one[1009..1019], "</article>");
+    }
+    for (0..38) |_| p.netDeliver(2, .{ .chunk = &chunk }, false);
+    p.netDeliver(2, .{ .end = null }, false);
+    p.netDeliver(1, .{ .head = .{ .status = 200, .url = "http://other.test:9090/w/clr", .ct = "text/plain", .redirected = false } }, false);
+    p.netDeliver(1, .{ .chunk = "ok" }, false);
+    p.netDeliver(1, .{ .end = null }, false);
+    // Then the analytics answer, with the server's header: the wrapper
+    // lets the feed's promise go.
+    p.netDeliver(0, .{ .head = .{ .status = 200, .url = "http://example.test:8080/svc/events", .ct = "text/plain", .redirected = false, .headers = "content-type: text/plain\r\nx-verified: 1\r\n" } }, false);
+    p.netDeliver(0, .{ .chunk = "{}" }, false);
+    p.netDeliver(0, .{ .end = null }, false);
+    while (t < 400) : (t += 10) _ = tp.page.runDue(t);
+    try tp.evalOk("done()");
+    const last = std.mem.lastIndexOf(u8, tp.host.lines.items, "out:").?;
+    try std.testing.expectEqualStrings("out: events:basic:true:false loaded:619552:608 frame:ok\n", tp.host.lines.items[last..]);
+    // The feed's body was read as text: its line says so.
+    try std.testing.expect(std.mem.indexOf(u8, tp.host.notes.items, "2:read:text;") != null);
+}
+
+test "script: an anchor parses URLs (the hyperlink element utils), and a probe for Node's globals is no fault" {
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  var a = document.createElement('a');
+        \\  a.href = '/svc/x/y?q=1#f';
+        \\  var o = [a.href, a.origin, a.protocol, a.host, a.hostname, a.port, a.pathname, a.search, a.hash, String(a), a.pathname.split('/')[1]];
+        \\  a.pathname = '/other'; a.search = 'k=v'; a.hash = ''; o.push(a.getAttribute('href'));
+        \\  a.href = 'https://u:p@example.org:8443/p'; o.push(a.username, a.password, a.port, a.origin);
+        \\  var area = document.createElement('area'); area.href = 'rel'; o.push(area.pathname);
+        \\  var none = document.createElement('a'); o.push(JSON.stringify(none.pathname), none.protocol);
+        \\  try { window.Buffer.from('x'); } catch (e) { o.push('probe'); }
+        \\  console.log(o.join(' '));
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.log_caught = true;
+    tp.page.runScripts();
+    const last = std.mem.lastIndexOf(u8, tp.host.lines.items, "log:").?;
+    try std.testing.expectEqualStrings("log:http://example.test:8080/svc/x/y?q=1#f http://example.test:8080 http: example.test:8080 example.test 8080 /svc/x/y ?q=1 #f http://example.test:8080/svc/x/y?q=1#f svc http://example.test:8080/other?k=v u p 8443 https://example.org:8443 /dir/rel \"\" : probe\n", tp.host.lines.items[last..]);
+    try std.testing.expect(std.mem.indexOf(u8, tp.host.lines.items, "Buffer") == null);
 }
 
 test "script: a feed part's reply as a site's partial renders it: shadow roots in it stay templates, a redirect changes nothing" {

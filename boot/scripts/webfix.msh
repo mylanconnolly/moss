@@ -91,6 +91,18 @@ def meta-of [req] {
   "referer=" + (header-of $req "referer") + ";site=" + (header-of $req "sec-fetch-site") + ";mode=" + (header-of $req "sec-fetch-mode") + ";dest=" + (header-of $req "sec-fetch-dest")
 }
 
+# Whether a request asks for the feed's own partial type by `Accept`.
+def wants-partial [req] {
+  ((header-of $req "accept") | split "vnd.moss.partial" | len) > 1
+}
+
+# The feed's next part: four posts, ~300 KB of hidden padding (a
+# kilobyte's paragraph, feedpad.html, sent 300 times: the server streams
+# it, a string that size would not fit the script's heap), and the part
+# after it.
+let feed_posts = "<div class=\"post\">Post</div><div class=\"post\">Post</div><div class=\"post\">Post</div><div class=\"post\">Post</div>"
+let feed_next = "<feed-part slot=\"load-after\" src=\"feedpart.html\" loading=\"programmatic\"></feed-part>"
+
 def page [req] {
   match $req.path {
     "/login" => { status: 303, headers: { location: "/account", set-cookie: "sid=test-session-42; Path=/; HttpOnly; SameSite=Lax" }, body: "signed in" }
@@ -125,13 +137,22 @@ def page [req] {
     # The feed's next part as a site of web components serves it: its own
     # type when the request asks for it by `Accept`, else plain HTML,
     # which the part refuses (the site's throws, and says nothing).
-    "/feedpart.html" => (match ($req.headers | keys | any { $it == "accept" }) {
-        true => (match (($req.headers | get "accept" | split "vnd.moss.partial" | len) > 1) {
-            true => { status: 200, headers: { content-type: "text/vnd.moss.partial+html; charset=utf-8" }, body: { file: "feedpart.html" } }
-            _ => { status: 200, headers: { content-type: "text/html; charset=utf-8" }, body: { file: "feedpart.html" } }
-          })
+    # The partial reply is ~300 KB (a real feed page's is twice that): four posts,
+    # hidden padding, the next part (it reaches the page in many chunks,
+    # past the 64 KB the host holds for a request at a time).
+    "/feedpart.html" => (match (wants-partial $req) {
+        true => { status: 200, headers: { content-type: "text/vnd.moss.partial+html; charset=utf-8" }, body: { prefix: $feed_posts, file: "feedpad.html", repeat: 300, suffix: $feed_next } }
         _ => { status: 200, headers: { content-type: "text/html; charset=utf-8" }, body: { file: "feedpart.html" } }
       })
+    # A thread's "more replies", loaded by a click, the same way.
+    "/replies.html" => (match (wants-partial $req) {
+        true => { status: 200, headers: { content-type: "text/vnd.moss.partial+html; charset=utf-8" }, body: "<div class=\"reply\">Reply</div><div class=\"reply\">Reply</div>" }
+        _ => { status: 200, headers: { content-type: "text/html; charset=utf-8" }, body: "<p>not a partial</p>" }
+      })
+    # The feed's analytics: its answer carries a header of the server's
+    # own, which the page's fetch wrapper waits for before it lets the
+    # partial requests' answers through (as a large site's does).
+    "/events" => { status: 200, headers: { content-type: "text/plain; charset=utf-8", x-moss-verified: "1" }, body: "{}" }
     _ => (match ($req.path | split "/acid3/") {
         # The Acid3 test, when fetched (tools/fetch-acid3.sh puts it in the
         # archive under web/acid3/): its files by name, the XML ones typed

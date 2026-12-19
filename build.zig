@@ -1106,6 +1106,7 @@ pub fn build(b: *std.Build) void {
         "web/portal.html",                   "web/portal.js",
         "web/img/sprite.svg",                "web/scripts.html",
         "web/families.html",                "web/feedpart.html",
+        "web/feedpad.html",
         "web/frames.html",                   "web/widget.html",
         "conf/units/svc-pub.msh",            "scripts/svc-pub.msh",
         "conf/units/doubler.msh",            "scripts/doubler.msh",
@@ -2147,7 +2148,9 @@ pub fn build(b: *std.Build) void {
     // The unit file table (shared/units.zig) is read with the interpreter:
     // its tests are lib/units_test.zig's, which has both.
     lib_test_mod.addImport("shared", shared_test_mod);
-    const lib_tests = b.addTest(.{ .root_module = lib_test_mod });
+    // `-Dlib-filter=text`: only lib/'s tests whose names hold it (a fast loop).
+    const lib_filter = b.option([]const u8, "lib-filter", "Run only lib/ tests whose names contain this text");
+    const lib_tests = b.addTest(.{ .root_module = lib_test_mod, .filters = if (lib_filter) |f| b.dupeStrings(&.{f}) else &.{} });
     const mossfs_test_mod = b.createModule(.{
         .root_source_file = b.path("user/mossfs.zig"),
         .target = host_target,

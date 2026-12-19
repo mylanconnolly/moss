@@ -3018,11 +3018,13 @@ not fix, each verified by reading:
   multipart.
 - **Requests that do not block the page, what is left (2026-12-18;
   DESIGN, "Requests that do not block the page").** Ranked:
-  1. *The board's feed*: the next log should show the feed's request
-     coming back with the partial's own type now that a script's
-     `Accept` reaches the server (`webpage: fetch GET …/svc/… → 200
-     text/vnd…`); if it does not, the line after it says what the part
-     threw or that its body was never read.
+  1. ~~*The board's feed*: the next log should show the feed's request
+     coming back with the partial's own type~~ (it did, and was never
+     read: the app's fetch wrapper held every partial's promise until a
+     response header the engine did not expose; fixed 2026-12-19,
+     DESIGN "A reply nobody read"). The next board run should show the
+     partials `read as text` and the feed, a thread's more replies and
+     the right rail loading.
   2. *The page image has about 60 KB left on x86_64* (5.70 of 5.77 MB):
      the next growth needs the stage raised or the prelude's chunks
      compressed.
@@ -3043,7 +3045,10 @@ not fix, each verified by reading:
      script-inserted `async` one as soon as it is in; the engine does
      not keep "force async" apart from `async = false`, so all keep
      their order (fetched side by side).
-  6. *What a response says*: only its type of the headers; ~~`Set-Cookie`
+  6. *What a response says*: ~~only its type of the headers~~ (2026-12-19:
+     every header the host lets through, `netqueue.exposedHeaders`;
+     DESIGN, "A reply nobody read"; still the type alone from a host
+     that makes requests whole); ~~`Set-Cookie`
      is not kept (there is no cookie jar at the host)~~ (the host's jar
      keeps it since 2026-12-19: "Site storage and the cookie jar",
      below); a cross-origin request keeps only the safelisted headers,

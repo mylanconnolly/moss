@@ -2884,14 +2884,21 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     const feed_done = countOccurrences(readLog(log_path), "page t2: load done") + 1;
     if (!q.typeText("http://www.moss.test:8080/feed.html") or !q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "page t2: load done", feed_done, "the feed page never finished loading", spec, polls)) return false;
-    if (!try waitLogN(log_path, "page t2: title \"moss fixture: feed loads=0 posts=8 far=false\"", 1, "the feed's observers were not told what is out of view at load (or it loaded more before it was scrolled)", spec, polls)) return false;
+    if (!try waitLogN(log_path, "page t2: title \"moss fixture: feed loads=0 posts=8 far=false replies=0\"", 1, "the feed's observers were not told what is out of view at load (or it loaded more before it was scrolled)", spec, polls)) return false;
     const feed_rect = pageRect(readLog(log_path), "t2") orelse return sfail(spec, log_path, "parse the feed page's rect");
+    // A thread's "more replies" (the button at the page's top left): a
+    // click fetches a partial through the page's fetch wrapper, which
+    // lets it through only once the analytics answer's own header was
+    // seen (2026-12-19: only the content type of an answer's headers
+    // reached scripts, and every partial was held back for ever).
+    if (!clickScanout(&q, feed_rect[0] + 100, feed_rect[1] + 20)) return sfail(spec, log_path, "click the feed page's more-replies button");
+    if (!try waitLogN(log_path, "page t2: title \"moss fixture: feed loads=0 posts=8 far=false replies=2\"", 1, "a click's partial was never read (its answer held back by the page's fetch wrapper, or not put in place)", spec, polls)) return false;
     if (!moveScanout(&q, feed_rect[0] + feed_rect[2] / 2, feed_rect[1] + feed_rect[3] / 2)) return false;
     var feed_loaded = false;
     for (0..150) |_| {
         if (!q.sendButton("wheel-down", true) or !q.sendButton("wheel-down", false)) return false;
         sleepMs(100);
-        if (std.mem.indexOf(u8, readLog(log_path), "page t2: title \"moss fixture: feed loads=2 posts=16 far=false scrolled\"") != null) {
+        if (std.mem.indexOf(u8, readLog(log_path), "page t2: title \"moss fixture: feed loads=2 posts=16 far=false replies=2 scrolled\"") != null) {
             feed_loaded = true;
             break;
         }

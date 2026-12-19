@@ -181,6 +181,13 @@ pub const Taken = struct {
     }
 };
 
+pub fn takenStatus(status: u64) u16 {
+    return @truncate(status);
+}
+pub fn takenHeadersLen(status: u64) usize {
+    return @intCast((status >> 16) & 0xffff);
+}
+
 test "a take's word packs and unpacks" {
     const t: Taken = .{ .head = true, .url_len = 4000, .type_len = 300, .end = .failed, .code = 9, .redirected = true, .queued_ms = 1234 };
     try std.testing.expectEqual(t, Taken.unpack(t.pack()));
@@ -261,8 +268,11 @@ pub const HostResp = union(enum(u64)) {
     /// `fetch_start`'s answer: the request's id.
     started: struct { id: u64 },
     /// `fetch_take`'s answer: `len` body bytes at data[0..] (after the
-    /// head's URL and type when `info` says the head rides here), `info`
-    /// a packed `Taken`, `status` the HTTP status with the head.
+    /// head's URL, type and headers when `info` says the head rides
+    /// here), `info` a packed `Taken`, `status` the HTTP status in its
+    /// low 16 bits with the head and the headers' length above
+    /// (`takenStatus`, `takenHeadersLen`): the answer's headers the
+    /// host lets the script read, "name: value" lines.
     taken: struct { len: u64, info: u64, status: u64 },
     /// In answer to `poll` or `next` when no command waits: the page's
     /// requests with news (a head, bytes, their end) by slot, bit `id &

@@ -27190,6 +27190,100 @@ it. The reductions are kept beside the reftests (`svg-icons.html`,
 `accordion.html`) and as unit tests in each module; the saved page and
 its replies stay the owner's and out of the tree.
 
+### A reply nobody read: response headers, and the realm that asked (as built, 2026-12-19)
+
+The board's log after the asynchronous requests landed was unusual:
+every script request — the feed's next page, a thread's more replies,
+the right rail — came back `200 text/vnd…+html 613 KB` with the type
+the partial asks for, and every one ended `not read in 10 s`. No
+`threw:`, no `caught:` naming a response. The engine's own path was
+right in a host test (head, many chunks, `text()`), so the cause was in
+what the site does between `fetch` and the read; reading the cached
+bundles in place, for the sequence of platform calls only, found it.
+
+*The cause.* The app wraps `window.fetch` in a Proxy. A request that
+asks for the partial type by `Accept` goes out at once, but the
+promise the caller gets is held back — kept in a list — until the app
+releases them all. It releases them when its first analytics POST
+comes back `ok`, of `type` "basic", and `headers.has(<a header of the
+server's own>)`. Our `Response.headers` held the content type and
+nothing else (the residual the last round recorded: "only its type of
+the headers"). So the analytics answer never looked verified, nothing
+was ever released, and every partial's body sat in the page unread
+until the sweep said so. The wrapper swallows nothing visibly — the
+held promises simply never settle — which is why the log could not
+name it. Feed, replies and rail are one fault.
+
+*The fix: the host decides what a script may read of a head.* The host
+alone sees the response and alone knows, from its own record of the
+document, whether the request was cross-origin (`Page.doc`,
+`open_cors`); so it decides (`netqueue.exposedHeaders`, host-tested):
+never `Set-Cookie`/`Set-Cookie2` (Fetch §2.2.6, forbidden response-
+header names); for a same-origin answer every other header; for a
+cross-origin one the CORS-safelisted names (`Cache-Control`,
+`Content-Language`, `Content-Length`, `Content-Type`, `Expires`,
+`Last-Modified`, `Pragma`) and what `Access-Control-Expose-Headers`
+lists, `*` being every name only for a request without credentials
+(Fetch §3.2.3, §4.1 step 14's CORS-filtered response). `webfetch` keeps
+the result per request (4 KB, a line that does not fit is left out)
+and `fetch_take`'s head carries it after the URL and type, its length
+in the `status` word's high bits (`wire.takenHeadersLen`); `pagenet`
+hands it on; `Response.headers` is built from it with `append` (the
+site's Proxy on `Headers.prototype.set` drops its own header name, as a
+guard against scripts forging it — appending is what the platform does
+when it fills a response's headers), and XMLHttpRequest's
+`getResponseHeader`/`getAllResponseHeaders` read the same lines. The
+page gains no capability and the host's check is a filter over a head
+it already parsed. A host that makes requests whole (a relay's page)
+still gives the type alone.
+
+*The second fault the test found: the realm that asked.* Each realm
+(the page's, each frame's) runs the prelude, so each has its own table
+of requests in flight; `Page.netDeliver` called `__netDeliver` on
+whichever realm was current, which between tasks is the page's. A
+frame's `fetch` was therefore answered into the page's table, where
+its id meant nothing, and its promise never settled; had the loop been
+left in a frame's realm, the page's own would have been lost the same
+way. Now `__netStart` records the realm document that started the
+request (the realm of the `fetch` function called — HTML §8.1.3.4's
+relevant settings object, so `frame.contentWindow.fetch(…)` from the
+parent is the frame's) and the delivery switches to it; a frame gone
+by then gets nothing.
+
+*Tests.* `script: a site's partial loader through its fetch wrapper…`
+does the sequence with synthetic names: the Proxy, the held promises,
+the analytics POST released by a header, an async generator read with
+`for await`, `ok` and type checks, `text()` of 620 KB delivered head
+first in 38 chunks, a template, XMLSerializer and `insertAdjacentHTML`,
+and a cross-origin frame's own fetch answered beside it. Without the
+header the feed's promise is never released; without the realm the
+frame's never settles. The feed fixture does the same
+(`boot/web/feed.html`: the wrapper, `/events` answered with
+`x-moss-verified`, a ~300 KB partial (the drill's time allows no more under emulation: each took 7.5 s at 600 KB), and a "more replies" button whose
+click loads a partial through the same path), and the browser drill
+clicks it and wheels the feed: it fails at "a click's partial was never
+read" without the header and passes with it.
+
+*Smaller, from the same log.* An `<a>` (and `<area>`) has the hyperlink
+element utils (HTML §4.6.3): `origin`, `protocol`, `username`,
+`password`, `host`, `hostname`, `port`, `pathname`, `search`, `hash`
+of the resolved `href`, setters that write the whole URL back, and
+`toString()` — a widget made an anchor to parse a URL and read
+`pathname`. A read of a global of another JavaScript environment
+(`Buffer`, `process`, `require`, `Deno`, …) that finds nothing is a
+script asking where it runs: it is no longer logged as a fault (the
+`caught:` line with null provenance stays for everything else).
+
+*Lessons.*
+- A response is its headers too. A filter that keeps one header "for
+  now" is a silent rewrite of the answer, and a site that gates on any
+  other one fails without a trace.
+- A promise that never settles leaves no log line. When every request
+  of a kind completes and none is read, look for the code that holds
+  the promise, not the one that reads the body.
+- Per-realm state needs per-request routing. "The current realm" is a
+  property of the moment, not of the request.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

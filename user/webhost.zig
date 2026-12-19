@@ -3005,7 +3005,11 @@ pub const Host = struct {
 
     /// OpenOut/ReadOut: what the broker answers, for the caller to put on
     /// its wire. `url` and `ct` are the broker's until its next open.
-    pub const OpenOut = union(enum) { refused: wire.RefuseCode, opened: struct { status: u64, url: []const u8, ct: []const u8 } };
+    /// `headers`: the answer's head (the broker's until its next open), and
+    /// whether the host judged it cross-origin for a page's script and
+    /// with credentials, for what of it the script may read
+    /// (`netqueue.exposedHeaders`).
+    pub const OpenOut = union(enum) { refused: wire.RefuseCode, opened: struct { status: u64, url: []const u8, ct: []const u8, headers: []const http.Header = &.{}, cross: bool = false, creds: bool = false } };
     pub const ReadOut = struct { len: usize, end: wire.ChunkEnd };
 
     /// Open `url_in` for `c` (a GET, or a POST of `body_in`): redirects
@@ -3517,7 +3521,7 @@ pub const Host = struct {
             // A connection already closed delivers only what is in hand.
             if (closed and res.framing == .none) res.done = rest.len == 0;
             if (closed and res.framing == .chunked) res.done = rest.len == 0;
-            return .{ .opened = .{ .status = head.status, .url = url, .ct = http.headerValue(head.headers, "content-type") orelse "" } };
+            return .{ .opened = .{ .status = head.status, .url = url, .ct = http.headerValue(head.headers, "content-type") orelse "", .headers = head.headers, .cross = cross, .creds = if (jr) |*j| cors and j.creds == wire.creds_include else false } };
         }
     }
 

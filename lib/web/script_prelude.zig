@@ -279,7 +279,13 @@ pub const source =
     \\    // waiting, by id: a head, a chunk, the end (`Page.netDeliver`).
     \\    var sinks = {};
     \\    var hdrLines = function (m) { return m.map(function (e) { return e[0] + ': ' + e[1]; }).join('\r\n'); };
-    \\    def(g, '__netDeliver', function (id, k, a, b, c, d) { var s = sinks[id]; if (!s) return; if (k === 0) s.head(a, b, c, d); else if (k === 1) s.chunk(a); else { delete sinks[id]; s.end(a); } });
+    \\    // A response's headers as the host let them through ("name: value"
+    \\    // lines; Fetch §4.1 step 14's filtered response): all of a
+    \\    // same-origin answer's but its cookies, a cross-origin one's
+    \\    // safelisted and exposed ones. The type alone from a host that
+    \\    // sends none.
+    \\    var respHeaders = function (type, lines) { var h = new H(); if (lines) lines.split('\r\n').forEach(function (l) { var i = l.indexOf(':'); if (i > 0) h.append(l.slice(0, i), l.slice(i + 1)); }); if (type && !h.has('content-type')) h.append('content-type', type); return h; };
+    \\    def(g, '__netDeliver', function (id, k, a, b, c, d, e) { var s = sinks[id]; if (!s) return; if (k === 0) s.head(a, b, c, d, e); else if (k === 1) s.chunk(a); else { delete sinks[id]; s.end(a); } });
     \\    // A consumer of a fetch's response that throws (`then`'s callback)
     \\    // is said in the host's line for the request: a page that swallows
     \\    // the rejection otherwise leaves no trace of it.
@@ -305,9 +311,9 @@ pub const source =
     \\        id = __netStart(rq.url, rq.method, body, (rq.keepalive ? 1 : 0) | (rq.credentials === 'omit' ? 4 : rq.credentials === 'include' ? 8 : 0), hdrLines(rq.headers._m));
     \\        if (id >= 0) {
     \\          sinks[id] = {
-    \\            head: function (st, url, redirected, type) {
+    \\            head: function (st, url, redirected, type, lines) {
     \\              var res = Object.create(Rs.prototype);
-    \\              res.status = st; res.ok = st >= 200 && st < 300; res.statusText = ''; res.headers = new H(type ? { 'content-type': type } : undefined);
+    \\              res.status = st; res.ok = st >= 200 && st < 300; res.statusText = stText[st] || ''; res.headers = respHeaders(type, lines);
     \\              res.type = 'basic'; res.url = url; res.redirected = redirected;
     \\              nb = new NB(id);
     \\              bodies.set(res, { b: rq.method === 'HEAD' || st === 204 || st === 304 ? null : { nb: nb }, used: false });
@@ -346,7 +352,7 @@ pub const source =
     \\      xset(x, '__netId', id, false);
     \\      if (!sync) xfire(x, 'loadstart', 0, 0);
     \\      sinks[id] = {
-    \\        head: function (status, rurl, redirected, type) { xset(x, 'status', status); xset(x, 'statusText', stText[status] || ''); xset(x, 'responseURL', rurl); xset(x, '__ctype', type, false); xset(x, 'readyState', 2); xfire(x, 'readystatechange'); },
+    \\        head: function (status, rurl, redirected, type, lines) { xset(x, 'status', status); xset(x, 'statusText', stText[status] || ''); xset(x, 'responseURL', rurl); xset(x, '__ctype', type, false); xset(x, '__hdrs', lines || '', false); xset(x, 'readyState', 2); xfire(x, 'readystatechange'); },
     \\        chunk: function (bin) { parts.push(bin); n += bin.length; var rt = x.responseType || ''; if ((rt === '' || rt === 'text') && n <= (1 << 20)) xset(x, 'responseText', __utf8(parts.join(''))); xset(x, 'readyState', 3); xfire(x, 'readystatechange'); if (!sync) xfire(x, 'progress', n, 0); },
     \\        end: function (err) {
     \\          xset(x, '__netId', -1, false);
@@ -747,6 +753,21 @@ pub const source =
     \\  var alias = function (name, base) { if (miss(name)) def(g, name, base); };
     \\  ['HTMLButtonElement', 'HTMLSelectElement', 'HTMLTextAreaElement'].forEach(function (n) { alias(n, HTMLInputElement); });
     \\  alias('HTMLAreaElement', HTMLAnchorElement);
+    \\  // The hyperlink element utils (HTML §4.6.3: HTMLHyperlinkElementUtils)
+    \\  // on <a> and <area>: the parts of the resolved `href`, '' when it
+    \\  // does not parse; a setter changes that part and writes the whole
+    \\  // URL back to the attribute (a script makes an anchor to parse a
+    \\  // URL: a widget read `pathname` of one, 2026-12-19).
+    \\  if (typeof HTMLAnchorElement === 'function' && !('pathname' in HTMLAnchorElement.prototype)) {
+    \\    var hlUrl = function (el) { var h = el.getAttribute('href'); if (h === null) return null; try { return new g.URL(h, el.ownerDocument && el.ownerDocument.baseURI || location.href); } catch (e) { return null; } };
+    \\    ['protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'].forEach(function (k) {
+    \\      Object.defineProperty(HTMLAnchorElement.prototype, k, { configurable: true, enumerable: true,
+    \\        get: function () { var u = hlUrl(this); if (!u) return k === 'protocol' ? ':' : ''; return u[k]; },
+    \\        set: function (v) { var u = hlUrl(this); if (!u) return; u[k] = v; this.setAttribute('href', u.href); } });
+    \\    });
+    \\    Object.defineProperty(HTMLAnchorElement.prototype, 'origin', { configurable: true, enumerable: true, get: function () { var u = hlUrl(this); return u ? u.origin : ''; } });
+    \\    def(HTMLAnchorElement.prototype, 'toString', function toString() { return this.href; });
+    \\  }
     \\  ['HTMLDivElement', 'HTMLSpanElement', 'HTMLParagraphElement', 'HTMLHeadingElement', 'HTMLUListElement', 'HTMLOListElement', 'HTMLLIElement', 'HTMLBodyElement', 'HTMLHeadElement', 'HTMLHtmlElement', 'HTMLLinkElement', 'HTMLStyleElement', 'HTMLTitleElement', 'HTMLBRElement', 'HTMLHRElement', 'HTMLPreElement', 'HTMLQuoteElement', 'HTMLLabelElement', 'HTMLFieldSetElement', 'HTMLLegendElement', 'HTMLDataListElement', 'HTMLOutputElement', 'HTMLProgressElement', 'HTMLMeterElement', 'HTMLDetailsElement', 'HTMLDialogElement', 'HTMLMenuElement', 'HTMLNavElement', 'HTMLIFrameElement', 'HTMLFrameElement', 'HTMLEmbedElement', 'HTMLObjectElement', 'HTMLParamElement', 'HTMLVideoElement', 'HTMLAudioElement', 'HTMLMediaElement', 'HTMLSourceElement', 'HTMLTrackElement', 'HTMLCanvasElement', 'HTMLMapElement', 'HTMLPictureElement', 'HTMLTableCaptionElement', 'HTMLTableColElement', 'HTMLTimeElement', 'HTMLDataElement', 'HTMLSlotElement', 'HTMLModElement', 'HTMLBaseElement', 'HTMLUnknownElement', 'HTMLDListElement', 'HTMLOptGroupElement', 'HTMLMarqueeElement', 'HTMLFontElement', 'HTMLDirectoryElement', 'HTMLFrameSetElement'].forEach(function (n) { alias(n, HTMLElement); });
     \\  ['SVGSVGElement', 'SVGGraphicsElement', 'SVGGElement', 'SVGPathElement', 'SVGCircleElement', 'SVGUseElement', 'SVGImageElement', 'SVGLineElement', 'SVGPolygonElement', 'SVGDefsElement', 'SVGSymbolElement', 'SVGTextElement', 'SVGAnimateElement', 'SVGForeignObjectElement'].forEach(function (n) { alias(n, SVGElement); });
     \\  ['CharacterData', 'ProcessingInstruction', 'CDATASection', 'XMLDocument', 'HTMLDocument'].forEach(function (n) { alias(n, typeof Document !== 'undefined' && n.indexOf('Document') >= 0 ? Document : Node); });
