@@ -2040,6 +2040,8 @@ pub const Built = struct {
     ground: u32 = 0,
     nodes: [max_layers]?layout.NodeId = undefined,
     keys: [max_layers]u64 = undefined,
+    /// The layout's part of each key (`pinContent`).
+    contents: [max_layers]u64 = undefined,
     /// This build's work: translucent layers whose pixels were kept from
     /// the layers before, and those painted (`twice`: of them, twice for
     /// their alpha); rows of what is under them kept (moved) and painted.
@@ -2380,8 +2382,13 @@ fn paintPinTwice(l: *const Layout, built: *const Built, li: usize, s0: f64, atla
 /// pixels, whatever else of the page changed between them, wherever the
 /// page is scrolled.
 pub fn pinKey(l: *const Layout, ly: Layer, s0: f64, epoch: u64, opts: paint.Options) u64 {
-    var h = std.hash.Wyhash.init(0x7069_6e73 ^ epoch);
-    var styles: StyleHashes = .{};
+    return pinPlace(l, ly, s0, epoch, opts) ^ pinContent(l, ly);
+}
+
+/// The part of `pinKey` that is not the layout's: where the box falls on
+/// the layer's rect, its size, the caret and the host's count.
+fn pinPlace(l: *const Layout, ly: Layer, s0: f64, epoch: u64, opts: paint.Options) u64 {
+    var h = std.hash.Wyhash.init(0x706c_6163 ^ epoch);
     const b = l.get(ly.box);
     const fixed = ly.lo < -1e14;
     const off: f64 = if (fixed) 0 else layout.flowOffset(l, ly.box, s0) - s0;
@@ -2392,6 +2399,18 @@ pub fn pinKey(l: *const Layout, ly: Layer, s0: f64, epoch: u64, opts: paint.Opti
         h.update(std.mem.asBytes(&[_]usize{ c.node, c.lo, c.hi, c.cursor, @intFromBool(c.shown), @intFromEnum(c.bias), c.color }));
         hashF(&h, c.shift);
     }
+    return h.final();
+}
+
+/// Subtrees too deep for the key's walk, each given a key of its own.
+var unkeyed: u64 = 0;
+
+/// The part of `pinKey` that is the layout's: the box's subtree and its
+/// ancestors (the same while the layout is: `Build.same_layout`).
+fn pinContent(l: *const Layout, ly: Layer) u64 {
+    var h = std.hash.Wyhash.init(0x7069_6e73);
+    var styles: StyleHashes = .{};
+    const b = l.get(ly.box);
     // The ancestors: what they give the pin (an opacity, a clip, a
     // transform) is in their styles and their place around it.
     var up = b.parent;
@@ -2407,7 +2426,12 @@ pub fn pinKey(l: *const Layout, ly: Layer, s0: f64, epoch: u64, opts: paint.Opti
         n -= 1;
         const d = l.get(stack[n]);
         hashBox(&h, l, d, b, &styles);
-        if (d.style.position == .sticky and stack[n] != ly.box) hashF(&h, layout.stickyOffset(l, stack[n], s0));
+        // A sticky box inside it moves with the scroll: a key of its own
+        // (painted afresh each time; rare in a pinned box).
+        if (d.style.position == .sticky and stack[n] != ly.box) {
+            unkeyed +%= 1;
+            h.update(std.mem.asBytes(&unkeyed));
+        }
         for (d.lines.items) |ln| {
             for ([_]f64{ ln.x - b.x, ln.y - b.y, ln.w, ln.h, ln.baseline - b.y }) |v| hashF(&h, v);
             for (ln.first_frag..ln.first_frag + ln.frag_count) |fi| {
@@ -2428,8 +2452,8 @@ pub fn pinKey(l: *const Layout, ly: Layer, s0: f64, epoch: u64, opts: paint.Opti
         for (d.children.items) |c| {
             if (n == stack.len) {
                 // Deeper than the walk keeps: a key no other matches.
-                h.update(std.mem.asBytes(&s0));
-                h.update(std.mem.asBytes(&epoch));
+                unkeyed +%= 1;
+                h.update(std.mem.asBytes(&unkeyed));
                 return h.final() ^ 0x5eed;
             }
             stack[n] = c;
@@ -2512,6 +2536,11 @@ pub const Build = struct {
     epoch: u64 = 0,
     prior: ?Prior = null,
     once: bool = true,
+    /// The layout is the one `prior` was made from (a scroll step with no
+    /// layout since): the layers' content keys are theirs, and what is
+    /// under them is moved without a check (it is the content as it was,
+    /// moved; what came in is painted as the frame's band is).
+    same_layout: bool = false,
 };
 
 /// Paint `built`'s layers (from `layersOf`, stale) into `atlas` (the half
@@ -2547,9 +2576,22 @@ pub fn buildLayers(l: *const Layout, built: *Built, view: [*]const u32, w: usize
     opts.view_top = 0;
     opts.skip = &.{};
     const ls = built.slice();
+    for (ls, 0..) |ly, li| built.nodes[li] = l.get(ly.box).node;
+    // Each translucent layer's key: its place now and its content — the
+    // last layers' for the same element while the layout is the one they
+    // were made from (hashing a column's subtree every step was most of a
+    // step that moved them), else walked.
     for (ls, 0..) |ly, li| {
-        built.nodes[li] = l.get(ly.box).node;
-        built.keys[li] = if (ly.kind == .alpha) pinKey(l, ly, s0, how.epoch, opts) else 0;
+        built.contents[li] = 0;
+        built.keys[li] = 0;
+        if (ly.kind != .alpha) continue;
+        const same: ?u64 = if (how.same_layout) if (how.prior) |p| blk: {
+            const nd = built.nodes[li] orelse break :blk null;
+            for (p.built.slice(), 0..) |o, oi| if (o.kind == .alpha and p.built.nodes[oi] == nd) break :blk p.built.contents[oi];
+            break :blk null;
+        } else null else null;
+        built.contents[li] = same orelse pinContent(l, ly);
+        built.keys[li] = pinPlace(l, ly, s0, how.epoch, opts) ^ built.contents[li];
     }
     // What of the layers before can be kept: the same memory only when
     // every strip lies where it did (then a kept pin is left where it
@@ -2675,7 +2717,14 @@ pub fn buildLayers(l: *const Layout, built: *Built, view: [*]const u32, w: usize
     }
     var off: [max_layers]usize = @splat(0);
     var tot: [max_layers]usize = @splat(0);
-    checkRows(built, view, w, h, s0, atlas, ground, &fresh_pin, &fresh_rows, null, &row, &off, &tot);
+    // With the layout the last layers' (a step and no more), what is under
+    // them is the same content moved, and its new rows are painted as the
+    // frame's are: only what was painted of the layers themselves is
+    // checked (as their moves were until 2026-12-20).
+    var no_rows: [max_layers]RowSet = undefined;
+    for (&no_rows) |*nr| nr.* = .{};
+    const checked_rows = if (how.same_layout and prior != null) &no_rows else &fresh_rows;
+    checkRows(built, view, w, h, s0, atlas, ground, &fresh_pin, checked_rows, null, &row, &off, &tot);
     // A layer painted once that is not the frame: twice, and checked again.
     var again: [max_layers]bool = @splat(false);
     var any_again = false;
@@ -2962,7 +3011,7 @@ test "scroll: a step's layers moved from the last frame's equal layers painted a
             _ = try paintWhole(r.l, .{ .dst = view.ptr, .src = view.ptr, .w = w, .h = h }, s1, .{});
             var moved: Built = .{};
             layersOf(r.l, &pins, w, h, 50, s1, &moved, w, arows);
-            try buildLayers(r.l, &moved, view.ptr, w, h, s1, Atlas.single(at1.ptr, w, arows), 0xffffff, .{}, .{ .prior = .{ .built = &prev, .atlas = Atlas.single(at0.ptr, w, arows) } });
+            try buildLayers(r.l, &moved, view.ptr, w, h, s1, Atlas.single(at1.ptr, w, arows), 0xffffff, .{}, .{ .prior = .{ .built = &prev, .atlas = Atlas.single(at0.ptr, w, arows) }, .same_layout = true });
             try std.testing.expectEqual(PinnedState.valid, moved.state);
             var n_alpha: u32 = 0;
             for (moved.slice()) |ly| n_alpha += @intFromBool(ly.kind == .alpha);

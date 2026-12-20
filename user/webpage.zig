@@ -1490,7 +1490,7 @@ var paint_notes_said: u32 = 0;
 /// The picture scratch for a picture's file and decoder: all of it, the
 /// kept surfaces let go.
 fn pictureScratch() std.mem.Allocator {
-    kept_surfaces.drop();
+    kept_surfaces.dropAll();
     picture_scratch_fba = std.heap.FixedBufferAllocator.init(&picture_scratch);
     return picture_scratch_fba.allocator();
 }
@@ -1606,6 +1606,9 @@ var layers_fresh = false;
 var held_layers: web.scroll.Built = .{};
 var held_half: usize = 0;
 var held_ok = false;
+/// The relayouts counted when they were made (`costs.relayouts`): while it
+/// stands, their content keys are the layout's (`Build.same_layout`).
+var held_gen: u64 = std.math.maxInt(u64);
 var lay_dmg: [64]web.damage.Rect = undefined;
 var lay_dmg_n: usize = 0;
 var lay_dmg_whole = false;
@@ -1742,7 +1745,7 @@ fn makeLayers(view: [*]u32) void {
         opts.visits = null;
         opts.highlights = &.{};
         const prior: ?web.scroll.Prior = if (held_ok and need_atlas) .{ .built = &held_layers, .atlas = atlasHalf(held_half), .damage = lay_dmg[0..lay_dmg_n], .whole = lay_dmg_whole } else null;
-        web.scroll.buildLayers(l, &pinned, view, vw, vh, page.scroll_y, atlas, pageGround(), opts, .{ .epoch = paint_epoch, .prior = prior }) catch outOfMemory();
+        web.scroll.buildLayers(l, &pinned, view, vw, vh, page.scroll_y, atlas, pageGround(), opts, .{ .epoch = paint_epoch, .prior = prior, .same_layout = held_gen == costs.relayouts }) catch outOfMemory();
         const us = usSince(t0);
         lay_stats.builds += 1;
         lay_stats.px += pinned.painted;
@@ -1759,6 +1762,7 @@ fn makeLayers(view: [*]u32) void {
             held_layers = pinned;
             held_half = half;
             held_ok = true;
+            held_gen = costs.relayouts;
             lay_dmg_n = 0;
             lay_dmg_whole = false;
         } else if (half == held_half) held_ok = false;

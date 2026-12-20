@@ -1526,7 +1526,7 @@ fn scrollBenchN(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, v
         lopts.profile = &sprof;
         const prior_built = built;
         built = nb;
-        try web.scroll.buildLayers(l, &built, bufs[dst].ptr + m * vw, vw, vh, ny, web.scroll.Atlas.single(atlas[dst].ptr, vw, arows), ground, lopts, .{ .prior = .{ .built = &prior_built, .atlas = web.scroll.Atlas.single(atlas[shown].ptr, vw, arows) } });
+        try web.scroll.buildLayers(l, &built, bufs[dst].ptr + m * vw, vw, vh, ny, web.scroll.Atlas.single(atlas[dst].ptr, vw, arows), ground, lopts, .{ .prior = .{ .built = &prior_built, .atlas = web.scroll.Atlas.single(atlas[shown].ptr, vw, arows) }, .same_layout = true });
         pin_px += built.painted;
         psp.end();
         const t_pins = us.since(t_pin);
@@ -1627,7 +1627,7 @@ fn scrollBusyBench(l: *web.layout.Layout, vw: usize, vh: usize) !void {
     var built2: web.scroll.Built = .{};
     web.scroll.layersOf(l, &pins, vw, vh, m, @floatFromInt(d), &built2, vw, arows);
     // Moved from the frame's (as the page's step does), else afresh.
-    try web.scroll.buildLayers(l, &built2, bufs[1].ptr + m * vw, vw, vh, @floatFromInt(d), web.scroll.Atlas.single(atlas[1].ptr, vw, arows), ground, .{ .ink = pins.ink }, .{ .prior = .{ .built = &built, .atlas = web.scroll.Atlas.single(atlas[0].ptr, vw, arows) } });
+    try web.scroll.buildLayers(l, &built2, bufs[1].ptr + m * vw, vw, vh, @floatFromInt(d), web.scroll.Atlas.single(atlas[1].ptr, vw, arows), ground, .{ .ink = pins.ink }, .{ .prior = .{ .built = &built, .atlas = web.scroll.Atlas.single(atlas[0].ptr, vw, arows) }, .same_layout = true });
     const lstep_us = us.since(t_lstep);
     const side_px = try o.step(l, bufs[1].ptr, bufs[0].ptr, vw, vh, 0, @floatFromInt(d), ground, .{ .skip = built2.skip(), .ink = pins.ink });
     var differ: usize = 0;
@@ -1836,7 +1836,7 @@ fn tickBench(c: *ScriptCtx, js_fmt: []const u8, per: usize, steps: usize, step: 
         switch (mode) {
             // Every step after a relayout: afresh, each layer twice.
             .before => try web.scroll.buildLayers(l, &nb, bufs[dst].ptr + m * vw, vw, vh, ny, atlas[dst], ground, lo, .{ .once = false }),
-            .kept => try web.scroll.buildLayers(l, &nb, bufs[dst].ptr + m * vw, vw, vh, ny, atlas[dst], ground, lo, .{ .prior = .{ .built = &held, .atlas = atlas[held_half], .damage = dmg.items, .whole = dmg_whole } }),
+            .kept => try web.scroll.buildLayers(l, &nb, bufs[dst].ptr + m * vw, vw, vh, ny, atlas[dst], ground, lo, .{ .prior = .{ .built = &held, .atlas = atlas[held_half], .damage = dmg.items, .whole = dmg_whole }, .same_layout = per == 0 }),
         }
         psp.end();
         const tp = us.since(t1);

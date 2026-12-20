@@ -267,14 +267,62 @@ pub const Surfaces = struct {
     /// The step being painted (`newStep`); an entry's `used` is the
     /// last step that composited from it.
     epoch: u32 = 0,
+    /// Pictures drawn from a kept one, and kept, since start.
+    pic_hits: u64 = 0,
+    pic_made: u64 = 0,
+    /// The pictures wanted lately (`wantedBefore`).
+    pic_wanted: [16]u64 = @splat(0),
+    pic_wanted_at: usize = 0,
 
     pub const max_entries = 16;
-    const Entry = struct { node: NodeId, key: u64, x: f64, y: f64, w: usize, h: usize, px: []u32, at: usize = 0, used: u32 = 0, reduced: ?filter.Reduced = null };
+    /// `picture`: a scaled picture at its drawn size (`Painter.keptPicture`),
+    /// good for as long as the picture's pixels are; the rest are
+    /// filtered surfaces, good while only the scroll changes.
+    const Entry = struct { node: NodeId, key: u64, x: f64, y: f64, w: usize, h: usize, px: []u32, at: usize = 0, used: u32 = 0, reduced: ?filter.Reduced = null, picture: bool = false };
+    /// The node a picture entry is kept under (its key says which).
+    pub const picture_node: NodeId = std.math.maxInt(NodeId);
 
+    /// Before any paint but a scroll step: the filtered surfaces go (the
+    /// page may have changed under them), the pictures stay — packed to
+    /// the region's start (their pixels are what they were).
     pub fn drop(s: *Surfaces) void {
+        std.sort.insertion(Entry, s.entries[0..s.n], {}, struct {
+            fn lt(_: void, a: Entry, b: Entry) bool {
+                return a.at < b.at;
+            }
+        }.lt);
+        var kept: usize = 0;
+        var top: usize = 0;
+        for (s.entries[0..s.n]) |e| {
+            if (!e.picture) continue;
+            var moved = e;
+            if (e.at != top) std.mem.copyForwards(u32, s.region[top .. top + e.px.len], e.px);
+            moved.at = top;
+            moved.px = s.region[top .. top + e.px.len];
+            s.entries[kept] = moved;
+            kept += 1;
+            top += e.px.len;
+        }
+        s.n = kept;
+        s.top = top;
+        s.n_missed = 0;
+    }
+
+    /// Everything goes (the region is lent to something else: a
+    /// picture's decode, which may move the pictures too).
+    pub fn dropAll(s: *Surfaces) void {
         s.n = 0;
         s.top = 0;
         s.n_missed = 0;
+        s.pic_wanted = @splat(0);
+    }
+
+    /// Whether the picture `key` was wanted lately; noted when not.
+    fn wantedBefore(s: *Surfaces, key: u64) bool {
+        for (s.pic_wanted) |k| if (k == key) return true;
+        s.pic_wanted[s.pic_wanted_at % s.pic_wanted.len] = key;
+        s.pic_wanted_at += 1;
+        return false;
     }
 
     /// A new scroll step (or frame): what the steps before used may be
@@ -2458,6 +2506,21 @@ const Painter = struct {
         const xx0: usize = @intCast(std.math.clamp(cx0 - ox, 0, @as(i64, @intCast(dw))));
         const xx1: usize = @intCast(std.math.clamp(cx1 - ox, 0, @as(i64, @intCast(dw))));
         if (yy1 <= yy0 or xx1 <= xx0) return;
+        if (!exact) if (p.keptPicture(bm, dw, dh, sx, sy, fx, fy)) |kept| {
+            // Kept at its drawn size: its rows drawn as the resampling
+            // below draws them, without the resampling.
+            for (yy0..yy1) |yy| {
+                const ty: usize = @intCast(oy + @as(i64, @intCast(yy)));
+                const row = p.canvas.px + ty * p.canvas.w;
+                const tx0: usize = @intCast(ox + @as(i64, @intCast(xx0)));
+                for (kept[yy * dw ..][xx0..xx1], tx0..) |v, tx| {
+                    const a = v >> 24;
+                    if (a == 0) continue;
+                    if (a >= 255 and p.canvas.offset_y == 0) row[tx] = p.canvas.solid(v & 0xffffff) else p.canvas.blend(tx, ty, v & 0xffffff, a);
+                }
+            }
+            return;
+        };
         if (!exact) if (p.opts.profile) |pr| {
             pr.scaled_px += (yy1 - yy0) * (xx1 - xx0);
         };
@@ -2499,33 +2562,95 @@ const Painter = struct {
             while (xx < xx1) : (xx += 1) {
                 const tx: usize = @intCast(ox + @as(i64, @intCast(xx)));
                 const c: Col = if (cols) |cs| cs[xx - xx0] else colOf(bm, sx, fx, bwf, xx);
-                // The four around the sample point, weighted by distance
-                // in 1/256ths (the weights sum to 65536), colour
-                // premultiplied so a transparent edge does not darken.
-                // Integers: the float taps were 14 ns a pixel, and a
-                // picture resampled across a band was most of a step.
-                const w00 = (256 - c.ax) * (256 - ay);
-                const w10 = c.ax * (256 - ay);
-                const w01 = (256 - c.ax) * ay;
-                const w11 = c.ax * ay;
-                const o0 = @as(usize, c.x_0) * 4;
-                const o1 = @as(usize, c.x_1) * 4;
-                const a00: u32 = r0[o0 + 3];
-                const a10: u32 = r0[o1 + 3];
-                const a01: u32 = r1[o0 + 3];
-                const a11: u32 = r1[o1 + 3];
-                const asum = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
-                if (asum == 0) continue;
-                var word: u32 = 0;
-                inline for (.{ 0, 1, 2 }) |k| {
-                    const csum: u64 = @as(u64, r0[o0 + k]) * a00 * w00 + @as(u64, r0[o1 + k]) * a10 * w10 + @as(u64, r1[o0 + k]) * a01 * w01 + @as(u64, r1[o1 + k]) * a11 * w11;
-                    const ch: u32 = @intCast(@min(255, (csum + asum / 2) / asum));
-                    word |= ch << (16 - 8 * k);
-                }
-                const a = (asum + 32768) >> 16;
+                const sv = sample(r0, r1, c, ay);
+                const a = sv >> 24;
+                if (a == 0) continue;
+                const word = sv & 0xffffff;
                 if (a >= 255 and p.canvas.offset_y == 0) row[tx] = p.canvas.solid(word) else p.canvas.blend(tx, ty, word, a);
             }
         }
+    }
+
+    /// One pixel of a scaled picture: the four source pixels around the
+    /// sample point (rows `r0`, `r1`, column taps `c`, `ay` down), weighted
+    /// by distance in 1/256ths (the weights sum to 65536), colour
+    /// premultiplied so a transparent edge does not darken; the colour,
+    /// with its coverage in the top byte (0: nothing to draw). Integers:
+    /// the float taps were 14 ns a pixel, and a picture resampled across a
+    /// band was most of a step.
+    inline fn sample(r0: []const u8, r1: []const u8, c: PicCol, ay: u32) u32 {
+        const w00 = (256 - c.ax) * (256 - ay);
+        const w10 = c.ax * (256 - ay);
+        const w01 = (256 - c.ax) * ay;
+        const w11 = c.ax * ay;
+        const o0 = @as(usize, c.x_0) * 4;
+        const o1 = @as(usize, c.x_1) * 4;
+        const a00: u32 = r0[o0 + 3];
+        const a10: u32 = r0[o1 + 3];
+        const a01: u32 = r1[o0 + 3];
+        const a11: u32 = r1[o1 + 3];
+        const asum = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+        if (asum == 0) return 0;
+        var word: u32 = 0;
+        inline for (.{ 0, 1, 2 }) |k| {
+            const csum: u64 = @as(u64, r0[o0 + k]) * a00 * w00 + @as(u64, r0[o1 + k]) * a10 * w10 + @as(u64, r1[o0 + k]) * a01 * w01 + @as(u64, r1[o1 + k]) * a11 * w11;
+            const ch: u32 = @intCast(@min(255, (csum + asum / 2) / asum));
+            word |= ch << (16 - 8 * k);
+        }
+        const a: u32 = @min(255, (asum + 32768) >> 16);
+        return word | (a << 24);
+    }
+
+    /// A scaled picture at its drawn size, kept between paints in the kept
+    /// surfaces (`Surfaces`, as a picture entry: good for as long as the
+    /// picture's pixels are, whatever else changes): found by `picKey`,
+    /// made whole the second time it is wanted (a scroll across it wants
+    /// band after band), drawn by a copy of its rows. Null: not kept, and
+    /// not to be (the caller resamples the part it wants).
+    fn keptPicture(p: *const Painter, bm: layout.Bitmap, dw: usize, dh: usize, sx: f64, sy: f64, fx: f64, fy: f64) ?[]const u32 {
+        const sf = p.opts.surfaces orelse return null;
+        if (dw > pic_cols.len or dw * dh > layer_max_pixels or bm.w < 2 or bm.h < 2) return null;
+        const key = picKey(bm, dw, dh, sx, sy, fx, fy);
+        if (sf.find(Surfaces.picture_node, key)) |e| {
+            sf.pic_hits += 1;
+            return e.px;
+        }
+        if (!sf.wantedBefore(key)) return null;
+        if (!sf.room(dw * dh)) return null;
+        const out = sf.take(dw * dh);
+        const bwf: f64 = @floatFromInt(bm.w - 1);
+        const bhf: f64 = @floatFromInt(bm.h - 1);
+        const cs = pic_cols[0..dw];
+        for (cs, 0..) |*c, xx| c.* = colOf(bm, sx, fx, bwf, xx);
+        for (0..dh) |yy| {
+            const v = std.math.clamp(sy + (@as(f64, @floatFromInt(yy)) + 0.5) * fy - 0.5, 0, bhf);
+            const y_0: u32 = @intFromFloat(@floor(v));
+            const y_1 = @min(bm.h - 1, y_0 + 1);
+            const ay: u32 = @intFromFloat(@round((v - @floor(v)) * 256));
+            const r0 = bm.rgba[@as(usize, y_0) * bm.w * 4 ..];
+            const r1 = bm.rgba[@as(usize, y_1) * bm.w * 4 ..];
+            for (cs, out[yy * dw ..][0..dw]) |c, *o| o.* = sample(r0, r1, c, ay);
+        }
+        sf.entries[sf.n] = .{ .node = Surfaces.picture_node, .key = key, .x = 0, .y = 0, .w = dw, .h = dh, .px = out, .at = sf.top - out.len, .used = sf.epoch, .picture = true };
+        sf.n += 1;
+        sf.pic_made += 1;
+        return out;
+    }
+
+    /// What a kept picture is: the source's pixels (where they are, their
+    /// size, and a sample of them: a store that moved another picture of
+    /// the same size into the same place is told apart), the drawn size
+    /// and the source rect (as the step `fx`, `fy` per drawn pixel).
+    fn picKey(bm: layout.Bitmap, dw: usize, dh: usize, sx: f64, sy: f64, fx: f64, fy: f64) u64 {
+        var h = std.hash.Wyhash.init(0x7069_6373);
+        h.update(std.mem.asBytes(&[_]usize{ @intFromPtr(bm.rgba.ptr), bm.rgba.len, bm.w, bm.h, dw, dh }));
+        h.update(std.mem.asBytes(&[_]f64{ sx, sy, fx, fy }));
+        const row = @min(@as(usize, bm.w) * 4, bm.rgba.len);
+        const mid = (bm.rgba.len / 2) & ~@as(usize, 3);
+        h.update(bm.rgba[0..row]);
+        h.update(bm.rgba[bm.rgba.len - row ..]);
+        h.update(bm.rgba[mid..][0..@min(row, bm.rgba.len - mid)]);
+        return h.final();
     }
 
     /// A scaled picture's column `xx`: its two taps and the weight of the
@@ -3212,6 +3337,51 @@ test "paint: a picture's percentage height and its object-fit" {
         for (cs.blue) |pt| try std.testing.expectEqual(@as(u32, 0x0000ff), px_[pt[1] * w + pt[0]] & 0xffffff);
         for (cs.white) |pt| try std.testing.expectEqual(@as(u32, 0xffffff), px_[pt[1] * w + pt[0]] & 0xffffff);
     }
+}
+
+test "paint: a scaled picture kept at its drawn size paints as it is resampled" {
+    // Painted band by band with kept surfaces, as scroll steps paint it:
+    // the second band that wants it keeps it whole, the rest draw from
+    // that — every band the pixels a resampling draws, a dropped
+    // surface (a relayout) keeping it, a decode's `dropAll` not.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAAECAIAAAArjXluAAAAFUlEQVR4nGNkYPjPwMDAxMDAgEEBABlzAQfPROfKAAAAAElFTkSuQmCC";
+    const w: usize = 60;
+    const h: usize = 90;
+    const src = try std.fmt.allocPrint(a, "<!DOCTYPE html><body style='margin:0;background:#fff'><img src='{s}' style='display:block;margin:3px 5px;width:37px;height:61px;object-fit:cover;opacity:1'><img src='{s}' style='display:block;width:51px;height:13px'></body>", .{ png, png });
+    const doc = try html.parse(a, src, .{});
+    var ti: TestImages = .{ .a = a, .doc = doc };
+    const env: style.Env = .{ .width = @floatFromInt(w), .height = @floatFromInt(h) };
+    const sheets = try style.collectDocumentSheets(a, doc, env);
+    const styles = try a.create(style.Styles);
+    styles.* = try style.compute(a, doc, sheets, env);
+    var fixed: layout.FixedFonts = .{};
+    const l = try layout.layoutDocumentWith(a, doc, styles, fixed.fonts(), ti.images(), @floatFromInt(w), @floatFromInt(h));
+    const want = try a.alloc(u32, w * h);
+    var wc = Canvas.init(want.ptr, w, h);
+    wc.fillAll(0xffffff);
+    try paintWith(l, &wc, 0, .{});
+    const region = try a.alloc(u32, 20_000);
+    var sf: Surfaces = .{ .region = region };
+    const got = try a.alloc(u32, w * h);
+    for (0..4) |round| {
+        if (round == 2) sf.drop();
+        var c = Canvas.init(got.ptr, w, h);
+        c.fillAll(0xffffff);
+        var y: usize = 0;
+        while (y < h) : (y += 7) {
+            c.clip_y0 = y;
+            c.clip_y1 = @min(h, y + 7);
+            try paintWith(l, &c, 0, .{ .surfaces = &sf });
+        }
+        try std.testing.expectEqualSlices(u32, want, got);
+    }
+    try std.testing.expectEqual(@as(u64, 2), sf.pic_made);
+    try std.testing.expect(sf.pic_hits > 20);
+    sf.dropAll();
+    try std.testing.expectEqual(@as(usize, 0), sf.n);
 }
 
 // A carousel's track scrolled across (2026-12-18): the slides move left
