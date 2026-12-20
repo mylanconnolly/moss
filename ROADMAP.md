@@ -193,6 +193,35 @@ is a plan.
 
 ### Open
 
+**A busy page's bodies, a streamed document, observers (2026-12-20;
+DESIGN, "Bodies at the wire's speed, a streamed document, observers once
+a frame").** Built: the host reads a body at the wire's speed up to 4 MB
+a page (a pool of 64 KB blocks, 8 MB in 1 MB slabs) and says when one
+paused at that bound; news goes to the page at least once a frame behind
+input and never twice in a row; a stream of input gives the page's own
+work a turn once a frame; a document sheet that joins restyles what its
+rules' subjects can match; a restyle's scratch leaves the restyles'
+memory; the load's commands and answers are broken down; observers are
+updated once a frame, in the rendering. Left: (1) *layout memory*: an
+incremental layout needs room for two layouts, and at about 850 bytes a
+box two do not fit the 128 MB layout region past some 25,000 boxes (the
+board's post page had 123,509): every layout of a big document is then
+from scratch (`webpage: laid out whole: no room for a second layout`).
+Shrink the box, change a layout in place, or grow the region (a budget
+decision: it is charged at spawn). (2) *a document sheet that leaves*
+still restyles everything (its rules are gone; keep its subjects' keys
+in the sheet list). (3) *the pinned layers*: every scroll step on a
+page that relays out between steps builds them afresh (two paints of
+each translucent layer for its alpha, its under piece, a compose check:
+32.8 ms of a 57-62 ms step on the board); copy an unchanged layer from
+the shown atlas half when its subtree's boxes and styles are the ones it
+was painted from. (4) *the board's next log*: whether the soft
+navigation's whole restyles are gone (its `(N whole)`), what the new
+breakdown line says its commands and answers were, and whether any body
+pauses at the bound. (5) A rule whose subject is `:is()`/`:where()` of
+keyed selectors restyles everything when its sheet joins; take every
+argument's key.
+
 **Script memory a comment thread holds (2026-12-19; DESIGN, "Script
 memory a comment thread holds").** Built: a census of the cell heap by
 kind and holder, logged the first time a page's cell heap is full

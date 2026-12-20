@@ -76,6 +76,9 @@
 //! for box against a cascade and a layout from scratch. WEBSHOT_PERF=1
 //! times the scenarios of a page with a `perf` object
 //! (tools/testdata/web/perf/heavy.html; `zig build perf`).
+//! WEBSHOT_STREAM=N runs `perf.stream(N)`
+//! (tools/testdata/web/perf/stream.html: a document streamed in as N
+//! chunks, each read by a script) and says what its forced layouts cost.
 //!
 //! WEBSHOT_NATIVE_PROFILE=1 samples where the whole run's native code
 //! spends its CPU time (`tools/nativeprof.zig`: 1,000 Hz, or

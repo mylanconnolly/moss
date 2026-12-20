@@ -12,12 +12,13 @@
 //! Who owns what. The table, the workers and their stacks are one block
 //! of the host program's memory, mapped the first time a page starts a
 //! request (`ensure`): nothing of it is a page's. A request's bytes wait
-//! in its ring (`netqueue.ring`, 64 KB) until the page takes them; a
-//! full ring pauses the request — its socket is not read again until the
-//! page has taken some — and its worker goes on to another request. A
-//! page holds at most `netqueue.per_page_slots` requests here, so a page
-//! that reads nothing costs the host at most that many rings. The order
-//! and the bounds on connections are `netqueue`'s (host-tested).
+//! in a chain of 64 KB blocks (`netqueue.Chain`: its own, then extra ones
+//! from a pool mapped a slab at a time) until the page takes them, read
+//! at the wire's speed whatever the page is doing; at the page's bound
+//! (`netqueue.per_page_extra`) the request pauses — its socket is not read
+//! again until there is room — and its worker goes on to another request.
+//! A page holds at most `netqueue.per_page_slots` requests here. The order
+//! and the bounds are `netqueue`'s (host-tested).
 //!
 //! Threads and locks. The serving thread (`Host.step`) starts, takes and
 //! drops requests holding the host's lock, then this table's (`lock`);

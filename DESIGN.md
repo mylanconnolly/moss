@@ -26403,7 +26403,7 @@ handshake with `no_space`. The bounds are:
 | connections | 6 | reading, or paused on a full ring; each a socket and maybe a TLS session |
 | per page | 4 connections, 12 requests | a page that starts many and reads none cannot take the host's every connection |
 | pool | 2, closed after 3 s unused | a kept-alive connection holds a socket all the while |
-| ring | 64 KB a request | the socket is not read past it: the request pauses, its worker goes to another, it reads on once the page has taken 16 KB |
+| ring | 64 KB a request | the socket is not read past it: the request pauses, its worker goes to another, it reads on once the page has taken 16 KB (2026-12-20: a request's own block, then up to 4 MB a page of extra blocks: "Bodies at the wire's speed") |
 | TLS sessions | 4 + 6 + 2 + 4 | the program's (`tlscmds.reserve`): the table's connections, the pool's, the pages' own |
 
 So a page that reads nothing costs the host 12 × 64 KB, and a host with
@@ -28017,6 +28017,192 @@ Lessons:
   wrapper with nothing of the script's on it can go and come back.
 - A collection that gave nothing back should not run again until
   something could be garbage, nor more than a share of the time.
+
+### Bodies at the wire's speed, a streamed document, observers once a frame (as built, 2026-12-20)
+
+The board's log for 05839eb (a heavy site's front page, a scroll, a
+click into a post, more comments) said three things the code then
+confirmed. A 862 KB script and the feed's next page (611 KB, read as a
+stream) were started within a third of a second of each other and both
+took 45-46 s, finishing a quarter of a second apart, right after the page
+came back from a long stretch of work, while 250 KB bodies elsewhere took
+2 s. The soft navigation to the post was 25 silent seconds whose one
+summary line said `restyled … (24 whole), 0 kept their layout`, and the
+load's 53 s of "its commands and answers" said nothing more. And
+`observers 9124` ms of a load.
+
+**A: what held the bodies.** Three things together, each found in the
+code and reproduced in the `webpage` drill (`busy.html`, served by
+`tools/delay-responder.zig`: a page whose timer task runs 10 ms again
+and again, the drill moving the pointer over it all the while, loading a
+900 KB inserted script and reading a 600 KB answer as a stream):
+
+1. The host held 64 KB of a request (its ring) and read its socket no
+   further until the page took some (`resume_room`).
+2. The host told a page of its requests' news only in answer to a
+   `poll` or `next` that found *no command waiting*. A pointer moving
+   over the page sends moves faster than a heavy page serves them; the
+   host coalesces consecutive moves, so one always waited, and the
+   news never came. The same moves starved the page's own tasks: after
+   a command the loop polled again, forever, so timers and the inserted
+   scripts waited too (the board's `16 pointer moves held`, `59 …`, and
+   the site's `reCAPTCHA SDK load timeout`).
+3. The page took one ring's worth of each request per turn.
+
+In the drill, before: 20 s of pointer moves, 340,000 of them, and neither
+body ever came. What the board saw is the same thing with gaps: the
+bodies crept 64 KB at a time whenever the pointer stopped, and the long
+task of the soft navigation took no turns at all.
+
+What was done, on both sides of the channel and nothing in the kernel:
+
+- *The host reads at the wire's speed up to a bound* (`netqueue.Chain`,
+  `netqueue.Pool`, `webfetch.roomFor`). A request's bytes are a chain of
+  64 KB blocks: its own (the old ring), then extra blocks from a pool of
+  8 MB that the host maps a 1 MB slab at a time when a body first needs
+  one and keeps for its life. One page's requests hold at most 4 MB of
+  extra blocks between them (`per_page_extra`). At the bound a request
+  pauses as before — its worker goes to another request, the network
+  service's socket buffer (a megabyte a connection) fills, then TCP's
+  window holds the server — and reads on when the page takes some or
+  another of its requests gives blocks back (`resumeRoom`). A request
+  that paused a second or more says so when it ends (`webhost: page N
+  request K: paused M ms in all at the page's bound (X KB it had not
+  taken)`). The worst a page that reads nothing costs the host is 12 ×
+  64 KB + 4 MB.
+- *News is not starved by input, and input still comes first*
+  (`webhost` `.poll` and `.next`, `Page.newsOverdue`). A poll answers a
+  waiting command first, unless news has waited a frame (16 ms) behind
+  input; and never news twice in a row, so the page's own tasks and
+  frames have their turn between.
+- *The page takes what has arrived* (`pagenet.pump`): a subresource's
+  bytes all at once (they are copied; nothing runs), a script's request's
+  arrivals for a frame's budget, the rest on the loop's next turn.
+- *A stream of input gives way once a frame* (`eventloop.Loop.input_since`):
+  after a frame of back-to-back commands, one turn of the page's own work
+  (a task, a rendering) goes before the next poll. Browsers deliver such
+  input once a frame for the same reason.
+- *The page's fetch line says where the time went*: `… in 3156 ms
+  (waited 1 ms in queue; at the host 3008 ms before the page took its
+  end)` — a busy page, not a slow network (`wire.takenHeldMs`, the end's
+  age at the take in the status word's top 16 bits).
+
+The load timer: a script element's fetch is now in at the host while
+the page is busy, and the page takes it whole at its first turn after;
+the loop polls (and so pumps) before it runs a task, and an inserted
+script whose bytes are in runs before the timers of the same slice
+(`runDueWith`). A timer that comes due before the bytes are at the host
+still fires first, as it would in a browser.
+
+| drill (aarch64 under TCG) | before | after |
+|---|---|---|
+| busy page under pointer moves: 900 KB script, 600 KB stream | neither in 20 s (340,000 moves) | 192 / 158 ms (541 moves) |
+| 3 MB answer during a 3 s task: in after the task | 133 ms | 31-55 ms (at the host 3 s before) |
+
+**B: the streamed document.** The site's router reads the next page from
+a fetch as a stream and inserts each chunk with
+`createContextualFragment` before an end marker; each chunk brings a
+`<link rel=stylesheet>` and a `<style>`, a few hundred elements and an
+inline script that reads the layout. The reproduction is the same shape
+in ours (`stream.html` in the drill, 50 chunks of 754 elements, 10 ms
+apart; `tools/testdata/web/perf/stream.html` and `WEBSHOT_STREAM=50` on
+the host). Per chunk, before: the new document sheet was "a document's
+sheet joined or left", a full restyle and a layout from scratch, every
+time.
+
+- *A joined document sheet restyles what its rules can match*
+  (`invalidate.Marker.documentSheetJoined`): each rule's subject compound
+  gives a key — its id, else a class, else an attribute's name, else its
+  tag — into a 4096-bit filter, and the elements with such a key are
+  restyled (their children follow when an inherited value changed). A
+  rule with no key (`*`, a lone pseudo-class), or a sheet with
+  `@font-face` or `@keyframes`, restyles everything as before. Blink's
+  style sheet invalidation analysis does the same. A sheet that *left*
+  still restyles everything (its rules are gone with it; the board's
+  soft navigation removes none).
+- *The restyles' memory holds styles, not scratch* (`style.restyleIn`):
+  a pass's per-node filter, tree and flags, its candidates and its
+  `var()` scratch go to an arena given back after it; the overlay keeps
+  the new style pointers. A new cascade for a new list of sheets goes to
+  an arena of its own that the next replaces. The overlay's bound grows
+  with the document (96 bytes a node, 4 MB at least). Before, one
+  restyle of a 75,000-node page filled the 4 MB overlay and the next was
+  whole.
+- *The load says what its commands and answers were*: `webpage: of its
+  commands and answers' N ms: parse, script, style, layout, paint,
+  pictures, taking bodies, other` (`CmdParts`; script is what the
+  profiler saw run, less the layouts and parses inside it).
+
+| 50 chunks, 37,712 elements | before | after |
+|---|---|---|
+| host (webshot): layouts from scratch | 50 of 50 | 1 of 50 |
+| host: styles / layout, ms | 2,541 / 3,002 | 689 / 668 |
+| drill (TCG): whole restyles (forced layouts) | 51 of 52 | 7 of 52 |
+| drill: the chunks inserted, ms | 56,448 | 40,206 |
+
+What is left is memory, said in the log now (`webpage: laid out whole:
+no room for a second layout (62606 KB a layout, 24167 KB free)`): an
+incremental layout copies the subtrees it keeps from the layout before
+into a new one, so it needs room for two; at about 850 bytes a box, past
+some 25,000 boxes two do not fit in the 128 MB layout region and each
+layout is from scratch. The board's post page had 123,509 boxes. Either
+the region grows (a budget decision: it is charged whole at spawn), or
+the box shrinks, or a layout learns to change in place (ROADMAP).
+
+**C: observers.** The update ran at the end of *every* turn of the loop
+that laid out or scrolled — after each pointer move, each scroll step,
+each answer — not once a frame; and its owed paint went with it, counted
+as the observers'. And each target's walk up its ancestors declared four
+arrays of 1,024 entries `undefined`, which a safe build fills: 21 KB
+written per target, two thirds of an update over 3,300 targets.
+
+- The observers are updated in the rendering opportunity only
+  (`eventloop.Work.observers`; the `render` action), at most once a
+  frame; a page owed an update and nothing else waits for the frame's
+  time (a wake), not for its next command.
+- A relayout that kept its layout (its boxes only restyled: a colour on
+  hover) keeps the observers' found places (`kept_layouts`).
+- The walk's arrays are kept between calls (`boxes.walk_scratch`).
+- The line says the passes over the boxes and what callbacks' changes
+  cost: `observers updated N times for T targets: X us each (worst W);
+  P passes over the boxes, the layouts callbacks' reads forced F us, what
+  callbacks changed laid out and painted Q us`.
+
+| 3,300 observed targets | before | after |
+|---|---|---|
+| host (webshot, `perf/observe.html`): an update | 11.9 ms | 3.3 ms |
+| drill (TCG, 4 s of scrolling and pointer moves) | the page never caught up: the drill ran out of time | 11 updates, 57.6 ms each; the drill goes on |
+
+**D: the pinned layers, not done.** The scroll's `pinned layers 32821
+us a step` is every step building the layers afresh: a step moves the
+shown frame's layers only when the layout is the one they were painted
+from (`pinned_gen == costs.relayouts`) and the frame shown was a step's,
+and the board's page relaid out 35-132 times between steps (its timers,
+its observers) and committed frames that were not steps. A build paints
+each translucent layer twice (over white and over black, for its alpha),
+then what is under it, then composes the frame to check. An unchanged
+layer could be copied from the shown atlas half when its subtree's boxes
+and styles are the ones it was painted from; ROADMAP.
+
+*What the board's log will show next time*: the bodies' lines without
+the 45 s (`webhost: … body N KB in M ms` at the wire's speed, and
+`paused … at the page's bound` if a page sits on 4 MB); each fetch line's
+`at the host N ms before the page took its end`; the load's third line
+breaking down its commands and answers; `laid out whole: no room for a
+second layout` on a big document; and the observers' line with its
+passes and owed work.
+
+*Lessons.*
+- A queue that answers its best customer first must say how long the
+  others may wait: "news only when no input waits" is "never" under a
+  moving pointer.
+- Back-pressure with a small bound turns a busy consumer into a slow
+  network. Buffer at the producer's side to a bound that is about the
+  consumer's stalls, and say when the bound is hit.
+- In a safe build a local array declared `undefined` is a fill on every
+  call: 21 KB per observed target.
+- A bounded arena that holds both what lasts and a pass's scratch fills
+  with the scratch.
 
 ## Distribution: the fabric
 
