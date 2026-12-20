@@ -3766,7 +3766,6 @@ fn restyleIncremental(doc: *dom.Document, inc: Inc, show: Show, snap_in: ?web.da
     const old_styles = page.styles orelse return false;
     const l = page.layout orelse return false;
     if (cascade == null or style_mark == 0) return false;
-    const changes = inc.changes orelse return false;
     if (styled_env == null or !std.meta.eql(styled_env.?, env()) or styled_scale != web.style.px_scale) return false;
     // What the restyles keep grows with each: the bound grows with the
     // document (a fixed 4 MB held two restyles of a 75,000-node page).
@@ -3774,7 +3773,7 @@ fn restyleIncremental(doc: *dom.Document, inc: Inc, show: Show, snap_in: ?web.da
     // layout is still made from the one before (`compacting`): until
     // 2026-12-20 a full overlay was a whole restyle and a layout from
     // scratch, every thirteenth chunk of a streamed page.
-    const compacting = if (overlay) |o| o.queryCapacity() > @max(overlay_max, doc.nodes.len * 96) else false;
+    const overlay_full = if (overlay) |o| o.queryCapacity() > @max(overlay_max, doc.nodes.len * 96) else false;
     if (overlay == null) overlay = mosslib.bumparena.BumpArena.init(layOwned(.restyles));
     // The pass's own scratch, given back when it is done.
     var pass = mosslib.bumparena.BumpArena.init(layOwned(.restyles));
@@ -3803,14 +3802,18 @@ fn restyleIncremental(doc: *dom.Document, inc: Inc, show: Show, snap_in: ?web.da
         cascade_gen = sk.gen;
         sheet_list = web.invalidate.SheetList.of(ca, page.sheets, sk.serials) catch outOfMemory();
     }
-    const plan = web.invalidate.mark(&deps, doc, old, changes, diff, marks);
-    if (plan.full) {
-        last_restyle.why = plan.why;
-        costs.style_us += usSince(t_style);
-        return false;
-    }
-    // A full overlay: the old one stays until the layout made from the
-    // one before stands (its boxes point into it), then goes.
+    const plan = web.invalidate.mark(&deps, doc, old, inc.changes, diff, marks);
+    // A change that asks for everything (a sheet that left, one with
+    // faces or keyframes, more changes than the log holds) is a whole
+    // cascade, made the same way: into a fresh overlay, the layout from
+    // the one before. Until 2026-12-20 it was a whole restyle in the
+    // stack, which drops the layout before with the styles it was made
+    // from, and so a layout from scratch (the board's post page: 24 in
+    // one script's span). The faces a sheet names are loaded with the
+    // page, not here, so no measurement changes under equal styles.
+    const compacting = overlay_full or plan.full;
+    // The old overlay stays until the layout made from the one before
+    // stands (its boxes point into it), then goes.
     var old_overlay: ?mosslib.bumparena.BumpArena = null;
     defer if (old_overlay) |*o| o.deinit();
     if (compacting) {
@@ -3829,14 +3832,16 @@ fn restyleIncremental(doc: *dom.Document, inc: Inc, show: Show, snap_in: ?web.da
             overlay.?.deinit();
             overlay = old_overlay;
             old_overlay = null;
-            last_restyle.why = "the restyles' memory is full";
+            last_restyle.why = if (plan.full) plan.why else "the restyles' memory is full";
             costs.style_us += usSince(t_style);
             return false;
         };
         rs = .{ .cascaded = doc.nodes.len, .total = doc.nodes.len };
-        restyle_compactions += 1;
-        var line: [200]u8 = undefined;
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: the restyles' memory was full ({d} KB): the styles made again whole ({d} KB), the layout still made from the one before; {d} times so far", .{ old_overlay.?.queryCapacity() / 1024, overlay.?.queryCapacity() / 1024, restyle_compactions }) catch "webpage: the restyles' memory made again");
+        if (overlay_full and !plan.full) {
+            restyle_compactions += 1;
+            var line: [200]u8 = undefined;
+            _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: the restyles' memory was full ({d} KB): the styles made again whole ({d} KB), the layout still made from the one before; {d} times so far", .{ old_overlay.?.queryCapacity() / 1024, overlay.?.queryCapacity() / 1024, restyle_compactions }) catch "webpage: the restyles' memory made again");
+        }
     } else {
         // The per-node lists (`style_lists`): the ones of two restyles
         // back go now; this one's are made apart from the overlay.
@@ -3853,7 +3858,7 @@ fn restyleIncremental(doc: *dom.Document, inc: Inc, show: Show, snap_in: ?web.da
     const was_running = anim.running();
     anim.onRestyle(oa, doc, page.sheets, base, now_ms);
     page.base_styles = base;
-    last_restyle = .{ .whole = false, .cascaded = rs.cascaded, .total = rs.total, .why = if (compacting) "the restyles' memory made again" else if (plan.top_why.len > 0) plan.top_why else plan.why };
+    last_restyle = .{ .whole = plan.full, .cascaded = rs.cascaded, .total = rs.total, .why = if (plan.full) plan.why else if (compacting) "the restyles' memory made again" else if (plan.top_why.len > 0) plan.top_why else plan.why };
     // The layout stands unless a change can move a box (or something
     // animates: its values are not the cascade's), or the overlay was made
     // again (every box takes its new style).

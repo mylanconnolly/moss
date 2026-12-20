@@ -79,6 +79,12 @@
 //! WEBSHOT_STREAM=N runs `perf.stream(N)`
 //! (tools/testdata/web/perf/stream.html: a document streamed in as N
 //! chunks, each read by a script) and says what its forced layouts cost.
+//! WEBSHOT_LAYOUTMEM=1 says what a layout of the page as it stands is
+//! made of, part by part (`layout.memCensus`), as a heap that frees, a
+//! bump region and the page's arenas hold it. A whole restyle is laid
+//! out from the layout before, as the page domain does;
+//! WEBSHOT_WHOLESCRATCH=1 lays it out from scratch (as before
+//! 2026-12-20).
 //!
 //! WEBSHOT_NATIVE_PROFILE=1 samples where the whole run's native code
 //! spends its CPU time (`tools/nativeprof.zig`: 1,000 Hz, or
@@ -1962,8 +1968,17 @@ const ScriptCtx = struct {
                     c.inc.relaid += 1;
                 }
             } else {
-                l = web.layout.layoutDocumentFrom(gpa, c.doc, st, c.faces.fonts(), images, @floatFromInt(c.vw), @floatFromInt(c.vh), if (plan.full and std.c.getenv("WEBSHOT_WHOLEPREV") == null) null else prev_layout) catch return;
-                if (plan.full) c.inc.full += 1 else {
+                // A whole restyle is laid out from the layout before, as the
+                // page domain does since 2026-12-20 (its styles made in a
+                // fresh overlay); WEBSHOT_WHOLESCRATCH=1 lays it out from
+                // scratch, as before, and WEBSHOT_NOINC=1 everything.
+                const scratch_whole = plan.full and (nocache or std.c.getenv("WEBSHOT_NOINC") != null or std.c.getenv("WEBSHOT_WHOLESCRATCH") != null);
+                const from: ?*web.layout.Layout = if (scratch_whole) null else prev_layout;
+                l = web.layout.layoutDocumentFrom(gpa, c.doc, st, c.faces.fonts(), images, @floatFromInt(c.vw), @floatFromInt(c.vh), from) catch return;
+                if (plan.full and from == null) c.inc.full += 1 else if (plan.full) {
+                    c.inc.relaid += 1;
+                    how = "a whole restyle, laid out from the layout before";
+                } else {
                     c.inc.relaid += 1;
                     how = if (forced) "a picture's size arrived" else if (plan.layout) plan.layout_why else if (moved != null) "a style that moves a box" else "elements inserted where they show";
                 }
