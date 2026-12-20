@@ -50,6 +50,7 @@ fn weakRefConstruct(vm: *Vm, _: Value, args: []const Value, new_target: Value) E
     if (new_target.isUndefined()) return vm.throwTypeError("Constructor WeakRef requires 'new'");
     const target = arg(args, 0);
     if (!map.canBeHeldWeakly(target)) return vm.throwTypeError("WeakRef: target must be an object or a non-registered symbol");
+    vmod.Object.heldWeakly(target);
     const o = try vm.createFromConstructor(new_target, vm.intrinsics.weak_ref_prototype, .weak_ref, @sizeOf(WeakRefData));
     o.internal(WeakRefData).* = .{ .target = target };
     try vm.addKept(target);
@@ -98,6 +99,8 @@ fn registryRegister(vm: *Vm, this: Value, args: []const Value, _: Value) Error!V
     if (!map.canBeHeldWeakly(target)) return vm.throwTypeError("FinalizationRegistry.prototype.register: invalid target");
     if (vm.sameValue(target, held)) return vm.throwTypeError("FinalizationRegistry.prototype.register: target and held value must differ");
     if (!map.canBeHeldWeakly(token) and !token.isUndefined()) return vm.throwTypeError("FinalizationRegistry.prototype.register: invalid unregister token");
+    vmod.Object.heldWeakly(target);
+    vmod.Object.heldWeakly(token);
     try d.cells.?.append(vm.meta, .{ .target = target, .held = held, .token = token });
     return Value.undefined_;
 }

@@ -188,9 +188,14 @@ pub const Object = extern struct {
     /// (a property added, removed or redefined, its own prototype set)
     /// bumps `Objects.proto_epoch`, which the add-property caches check.
     is_prototype: bool = false,
+    /// The object has been a weak collection's key, a WeakRef's target or
+    /// a finalization registry's target or token: its identity is
+    /// observed by something that does not keep it (`heldWeakly`). An
+    /// embedder that drops and remakes its wrappers keeps such a one.
+    held_weakly: bool = false,
     /// The class's internal slots, if any, follow the struct in the cell
     /// (a function's code and environment, a wrapper's primitive, ...).
-    _pad: [4]u8 = @splat(0),
+    _pad: [3]u8 = @splat(0),
     /// Property values by slot: inline for the first few, then an
     /// overflow vector.
     inline_slots: [4]Value,
@@ -202,6 +207,10 @@ pub const Object = extern struct {
 
     pub fn cell(o: *Object) *Cell {
         return &o.header;
+    }
+    /// `v` is now held weakly (see `held_weakly`).
+    pub fn heldWeakly(v: Value) void {
+        if (v.isObject()) v.asCell().as(Object).held_weakly = true;
     }
     pub fn asValue(o: *Object) Value {
         return Value.fromCell(&o.header);
@@ -475,10 +484,46 @@ pub const Objects = struct {
         // No cycles.
         var q = p;
         while (q.isObject()) : (q = q.asCell().as(Object).shape.proto) if (q.asCell() == &o.header) return false;
+        // An object on a shared shape takes the same keys' path from the
+        // new prototype's root: what a custom element's upgrade does to
+        // its wrapper (`super()` gives the constructor the element with
+        // its class's prototype) made each its own dictionary shape and
+        // table, 3,066 of them on a comment thread (2026-12-19).
+        if (!o.shape.dictionary and o.shape.count <= dictionary_threshold) {
+            if (try os.reshape(o, p)) {
+                if (p.isObject()) os.markPrototype(p.asCell().as(Object));
+                if (o.is_prototype) os.proto_epoch += 1;
+                return true;
+            }
+        }
         try os.toDictionary(o);
         o.shape.proto = p;
         if (p.isObject()) os.markPrototype(p.asCell().as(Object));
         if (o.is_prototype) os.proto_epoch += 1;
+        return true;
+    }
+
+    /// `o` moved to prototype `p` on a shared shape: the shape its keys,
+    /// in order, give from `p`'s root (slots stay where they are). False
+    /// when its chain is not one key a shape.
+    fn reshape(os: *Objects, o: *Object, p: Value) Error!bool {
+        var keys: [dictionary_threshold + 1]struct { k: Key, a: Attributes } = undefined;
+        var n: usize = 0;
+        var s: ?*Shape = o.shape;
+        while (s) |sh| : (s = sh.parent) {
+            const k = sh.key() orelse break;
+            if (n >= keys.len or sh.slot != o.shape.count - 1 - n) return false;
+            keys[n] = .{ .k = k, .a = sh.attrs };
+            n += 1;
+        }
+        if (n != o.shape.count) return false;
+        var cur = try os.rootShape(p);
+        var i = n;
+        while (i > 0) {
+            i -= 1;
+            cur = try os.transition(cur, keys[i].k, keys[i].a);
+        }
+        o.shape = cur;
         return true;
     }
 

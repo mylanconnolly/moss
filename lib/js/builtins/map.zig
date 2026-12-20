@@ -747,6 +747,7 @@ fn weakMapHas(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
 fn weakMapSet(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const d = try thisCollection(vm, this, .weak_map, "WeakMap.prototype.set");
     if (!canBeHeldWeakly(arg(args, 0))) return vm.throwTypeError("Invalid value used as weak map key");
+    Object.heldWeakly(arg(args, 0));
     try insert(vm, d, arg(args, 0), arg(args, 1));
     return this;
 }
@@ -763,6 +764,7 @@ fn weakSetAdd(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const d = try thisCollection(vm, this, .weak_set, "WeakSet.prototype.add");
     const k = arg(args, 0);
     if (!canBeHeldWeakly(k)) return vm.throwTypeError("Invalid value used in weak set");
+    Object.heldWeakly(k);
     if (lookup(vm, d, k) == null) try insert(vm, d, k, k);
     return this;
 }

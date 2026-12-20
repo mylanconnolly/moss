@@ -1560,6 +1560,9 @@ pub const Page = struct {
                 false;
             if (!rooted) {
                 p.gc_detached.append(p.a, k) catch {};
+            } else if (p.isBare(e.value_ptr.*, di)) {
+                // Nothing of the script's is on it: it lives while
+                // something holds it, and `wrap` makes it again after.
             } else if (m.census != null) {
                 // A census marks these last (`madeEphemerons`): what else
                 // holds them is what it says holds them.
@@ -1659,6 +1662,26 @@ pub const Page = struct {
                 pg.logf(.warn, "{s}", .{text});
             }
         }.say);
+    }
+
+    /// A wrapper with nothing on it but what `wrap` gives: no own
+    /// property (an expando, its listeners, its style), no element, its
+    /// interface's prototype, extensible, never held weakly (a WeakMap
+    /// key's identity must outlive the script's last reference). Its
+    /// node in the tree does not keep it: one nothing holds is collected
+    /// and made again, the same to the script, when the node is touched.
+    /// Until 2026-12-19 every wrapper of a node in the tree was a root —
+    /// a scan of the whole document (`querySelectorAll('[data-track]')`,
+    /// a TreeWalker over a template's clone, a listener's composed path)
+    /// made one for every node it passed, kept for the page's life.
+    fn isBare(p: *const Page, o: *Object, di: u32) bool {
+        if (o.shape.count != 0 or o.shape.dictionary or o.elements != null or o.overflow != null) return false;
+        if (!o.extensible or o.held_weakly or o.is_prototype) return false;
+        const s = o.internal(Slot);
+        if (s.kind != slot_node or s.flags == 0 or s.flags > interfaces.len) return false;
+        const protos = if (di < p.docs.items.len) (if (p.docs.items[di].ifaces) |t| &t.protos else &p.protos) else return false;
+        const proto = o.shape.proto;
+        return proto.isObject() and Vm.asObject(proto) == protos[s.flags - 1];
     }
 
     fn isCustomNode(p: *const Page, id: NodeId) bool {
@@ -3393,7 +3416,9 @@ pub const Page = struct {
             .element => if (n.namespace == .svg) svgInterfaceFor(n.name) else if (n.namespace != .html or !p.isHtmlDoc()) I.element else htmlInterfaceFor(n.name),
         };
         const o = try p.vm.objects.create(p.protosOf()[k].asValue(), .dom, @sizeOf(Slot));
-        o.internal(Slot).* = .{ .kind = slot_node, .id = id, .doc = p.cur };
+        // `flags`: the interface the wrapper was made with, plus one
+        // (`isBare` compares its prototype with it).
+        o.internal(Slot).* = .{ .kind = slot_node, .id = id, .doc = p.cur, .flags = @intCast(k + 1) };
         try p.wrappers.put(p.a, p.key(id), o);
         return o;
     }
@@ -4899,7 +4924,12 @@ pub const Page = struct {
     /// Whether any listener anywhere could care about a click: the
     /// embedder may skip the dispatch when none does.
     pub fn hasListeners(p: *Page) bool {
-        return p.wrappers.count() > 1;
+        // (A wrapper with nothing on it dies when nothing holds it: the
+        // window's own listeners are asked after too.)
+        if (p.wrappers.count() > 1) return true;
+        const g = p.vm.objects.getOwn(p.vm.global, .{ .symbol = p.sym_listeners }) catch return true;
+        const d = p.vm.objects.getOwn(p.document_obj, .{ .symbol = p.sym_listeners }) catch return true;
+        return g != null or d != null;
     }
 
     /// DOM Events dispatch: capture down the path, the target, bubble
@@ -17192,6 +17222,37 @@ test "script: the wrappers survive a collection at every safe point" {
     try std.testing.expectEqualStrings("yes", tp.doc.getAttr(div, "clicked").?);
     try std.testing.expectEqualStrings("log:202 true n1\n", tp.host.lines.items);
     try std.testing.expect(tp.vm.heap.collections > 0);
+}
+
+test "script: a bare wrapper of a node in the tree goes when nothing holds it; one with something on it stays" {
+    const tp = try TestPage.open(
+        \\<body><div id=d></div><script>
+        \\  var d = document.getElementById('d');
+        \\  for (var i = 0; i < 300; i++) d.appendChild(document.createElement('p'));
+        \\  var ps = d.querySelectorAll('p');
+        \\  ps[1].mark = 'expando';
+        \\  ps[2].addEventListener('click', function () {});
+        \\  var wm = new WeakMap(); wm.set(ps[3], 'weak');
+        \\  var ws = new WeakSet(); ws.add(ps[4]);
+        \\  var held = ps[5];
+        \\  ps = null;
+        \\  function check() {
+        \\    var c = d.children;
+        \\    return [c[1].mark, wm.get(c[3]), ws.has(c[4]), c[5] === held, c[0] === d.children[0], c[6].tagName].join(',');
+        \\  }
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    const before = tp.page.wrappers.count();
+    tp.vm.heap.collect();
+    const after = tp.page.wrappers.count();
+    // 300 wrappers made by the scan; the bare ones went (the five kept,
+    // the div, the body and the document's own stay).
+    try std.testing.expect(before >= 300);
+    try std.testing.expect(after < 20);
+    tp.page.runSource("console.log(check())", "check");
+    try std.testing.expectEqualStrings("log:expando,weak,true,true,true,P\n", tp.host.lines.items);
 }
 
 test "script: a detached tree's wrappers live while the script holds any of it" {

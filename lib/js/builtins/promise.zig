@@ -1,6 +1,16 @@
-//! Promise (§27.2): states, reactions as records in arrays, jobs on
-//! the VM's queue as native functions closing over their record, and
-//! the constructor's combinators.
+//! Promise (§27.2): states, reactions as records in one list (made by
+//! the first `then`), jobs on the VM's queue as native functions closing
+//! over their record, and the constructor's combinators.
+//!
+//! What a promise costs while it waits is what a page holds by the
+//! thousand (an element's update promise and the resolve function it
+//! keeps, a chain of awaits): until 2026-12-19 a promise came with two
+//! empty reaction lists, its resolving functions shared a two-element
+//! record array, and each `then` made two five-element records — about
+//! 900 bytes for a promise and its resolvers before any `then`. Now the
+//! list is made by the first `then` and holds one record per `then`
+//! (both handlers), and the resolving functions point at each other
+//! and the promise (the "already resolved" flag on the resolve one).
 const std = @import("std");
 const b = @import("../builtins.zig");
 const vmod = @import("../vm.zig");
@@ -50,42 +60,42 @@ fn data(v: Value) *PromiseData {
 /// A pending promise with the given prototype.
 fn newPromiseObject(vm: *Vm, proto: *Object) Error!*Object {
     const o = try vm.objects.create(proto.asValue(), .promise, @sizeOf(PromiseData));
-    o.internal(PromiseData).* = .{ .state = 0, .is_handled = false, .result = Value.undefined_, .fulfill_reactions = (try vm.newArray(0)).asValue(), .reject_reactions = (try vm.newArray(0)).asValue() };
+    o.internal(PromiseData).* = .{ .state = 0, .is_handled = false, .result = Value.undefined_, .reactions = Value.undefined_ };
     return o;
 }
 
-/// CreateResolvingFunctions: a pair sharing an "already resolved" flag
-/// (index 1 of their record).
+/// CreateResolvingFunctions: a pair sharing an "already resolved" flag,
+/// the resolve function's (`FunctionData.native_flag`). The resolve
+/// function's `data` is the promise; the reject function's is the
+/// resolve function — one way, so a page that keeps only the resolve
+/// function (a component's `enableUpdating`) lets the other go (linked
+/// both ways, the thread's native functions went from 4,349 to 7,228).
 fn resolvingFunctions(vm: *Vm, promise: Value) Error!struct { resolve: Value, reject: Value } {
-    const record = try vm.arrayFromList(&.{ promise, Value.false_ });
-    const res = try vm.newNative("", 1, resolveFunction, record.asValue());
-    const rej = try vm.newNative("", 1, rejectFunction, record.asValue());
+    const res = try vm.newNative("", 1, resolveFunction, promise);
+    const rej = try vm.newNative("", 1, rejectFunction, res.asValue());
     return .{ .resolve = res.asValue(), .reject = rej.asValue() };
 }
 
-fn recordOf(vm: *Vm, args_fn: Value) *Object {
-    _ = vm;
-    return asObject(asObject(args_fn).internal(vmod.FunctionData).data);
+/// The pair's "already resolved" flag, set; whether it was already.
+fn alreadyResolved(resolve_fn: *Object) bool {
+    const fd = resolve_fn.internal(vmod.FunctionData);
+    if (fd.native_flag != 0) return true;
+    fd.native_flag = 1;
+    return false;
 }
 
 fn resolveFunction(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     const f = vm.current_native orelse return Value.undefined_;
-    const record = asObject(f.internal(vmod.FunctionData).data);
-    const items = record.elements.?.items();
-    if (items[1].asBool()) return Value.undefined_;
-    items[1] = Value.true_;
-    const promise = items[0];
-    try resolvePromise(vm, promise, arg(args, 0));
+    if (alreadyResolved(f)) return Value.undefined_;
+    try resolvePromise(vm, f.internal(vmod.FunctionData).data, arg(args, 0));
     return Value.undefined_;
 }
 
 fn rejectFunction(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     const f = vm.current_native orelse return Value.undefined_;
-    const record = asObject(f.internal(vmod.FunctionData).data);
-    const items = record.elements.?.items();
-    if (items[1].asBool()) return Value.undefined_;
-    items[1] = Value.true_;
-    try rejectPromise(vm, items[0], arg(args, 0));
+    const res = asObject(f.internal(vmod.FunctionData).data);
+    if (alreadyResolved(res)) return Value.undefined_;
+    try rejectPromise(vm, res.internal(vmod.FunctionData).data, arg(args, 0));
     return Value.undefined_;
 }
 
@@ -130,25 +140,23 @@ fn thenableJob(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
 
 fn fulfillPromise(vm: *Vm, promise: Value, value: Value) Error!void {
     const d = data(promise);
-    const reactions = d.fulfill_reactions;
+    const reactions = d.reactions;
     d.result = value;
-    d.fulfill_reactions = Value.undefined_;
-    d.reject_reactions = Value.undefined_;
+    d.reactions = Value.undefined_;
     d.state = 1;
-    try triggerReactions(vm, reactions, value);
+    try triggerReactions(vm, reactions, value, 0);
 }
 
 pub fn rejectPromise(vm: *Vm, promise: Value, reason: Value) Error!void {
     const d = data(promise);
-    const reactions = d.reject_reactions;
+    const reactions = d.reactions;
     d.result = reason;
-    d.fulfill_reactions = Value.undefined_;
-    d.reject_reactions = Value.undefined_;
+    d.reactions = Value.undefined_;
     d.state = 2;
     // Rejected with nobody listening yet: remembered, and reported by
     // the embedder once the job queue drains if still nobody is.
     if (!d.is_handled and vm.track_rejections and vm.rejected.items.len < 64) try vm.rejected.append(vm.meta, promise);
-    try triggerReactions(vm, reactions, reason);
+    try triggerReactions(vm, reactions, reason, 1);
 }
 
 /// The reason of a rejected promise nobody handled (HostPromiseRejectionTracker's
@@ -158,24 +166,27 @@ pub fn unhandledReason(promise: Value) ?Value {
     return if (d.state == 2 and !d.is_handled) d.result else null;
 }
 
-fn triggerReactions(vm: *Vm, reactions: Value, argument: Value) Error!void {
+/// `kind` 0: fulfilled, 1: rejected.
+fn triggerReactions(vm: *Vm, reactions: Value, argument: Value, kind: u8) Error!void {
     if (!reactions.isObject()) return;
     const arr = asObject(reactions);
     const n = Vm.arrayLength(arr);
     var i: u32 = 0;
-    while (i < n) : (i += 1) try enqueueReactionJob(vm, arr.elements.?.items()[i], argument);
+    while (i < n) : (i += 1) try enqueueReactionJob(vm, arr.elements.?.items()[i], argument, kind);
 }
 
-/// A reaction record: [capability promise (or undefined), resolve,
-/// reject, type (0 fulfill / 1 reject), handler].
-fn newReaction(vm: *Vm, cap: ?Capability, kind: u8, handler: Value) Error!Value {
-    const rec = try vm.arrayFromList(&.{ if (cap) |c| c.promise else Value.undefined_, if (cap) |c| c.resolve else Value.undefined_, if (cap) |c| c.reject else Value.undefined_, Value.fromInt(kind), handler });
+/// A reaction record, for both outcomes: [capability promise (or
+/// undefined), resolve, reject, on fulfilled, on rejected] (a handler
+/// undefined: none). The job is told which (`reactionJob`'s second
+/// argument).
+fn newReaction(vm: *Vm, cap: ?Capability, on_fulfilled: Value, on_rejected: Value) Error!Value {
+    const rec = try vm.arrayFromList(&.{ if (cap) |c| c.promise else Value.undefined_, if (cap) |c| c.resolve else Value.undefined_, if (cap) |c| c.reject else Value.undefined_, on_fulfilled, on_rejected });
     return rec.asValue();
 }
 
-fn enqueueReactionJob(vm: *Vm, reaction: Value, argument: Value) Error!void {
+fn enqueueReactionJob(vm: *Vm, reaction: Value, argument: Value, kind: u8) Error!void {
     const job = try vm.newNative("", 1, reactionJob, reaction);
-    try vm.jobs.append(vm.meta, .{ .func = job.asValue(), .args = .{ argument, Value.undefined_, Value.undefined_ }, .argc = 1 });
+    try vm.jobs.append(vm.meta, .{ .func = job.asValue(), .args = .{ argument, Value.fromInt(kind), Value.undefined_ }, .argc = 2 });
 }
 
 /// NewPromiseReactionJob's body.
@@ -183,8 +194,8 @@ fn reactionJob(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     const f = vm.current_native orelse return Value.undefined_;
     const rec = asObject(f.internal(vmod.FunctionData).data).elements.?.items();
     const cap_promise = rec[0];
-    const handler = rec[4];
-    const kind = rec[3].asInt();
+    const kind = arg(args, 1).asInt();
+    const handler = rec[3 + @as(usize, @intCast(kind))];
     const argument = arg(args, 0);
     var result: Value = undefined;
     var is_abrupt = false;
@@ -251,15 +262,17 @@ pub fn performThen(vm: *Vm, promise: Value, on_fulfilled: Value, on_rejected: Va
     const d = data(promise);
     const f = if (vm.isCallable(on_fulfilled)) on_fulfilled else Value.undefined_;
     const r = if (vm.isCallable(on_rejected)) on_rejected else Value.undefined_;
-    const fr = try newReaction(vm, cap, 0, f);
-    const rr = try newReaction(vm, cap, 1, r);
+    const rec = try newReaction(vm, cap, f, r);
     switch (d.state) {
         0 => {
-            try vm.arrayPush(asObject(d.fulfill_reactions), fr);
-            try vm.arrayPush(asObject(d.reject_reactions), rr);
+            if (!d.reactions.isObject()) {
+                const list = try vm.newArray(0);
+                d.reactions = list.asValue();
+            }
+            try vm.arrayPush(asObject(d.reactions), rec);
         },
-        1 => try enqueueReactionJob(vm, fr, d.result),
-        else => try enqueueReactionJob(vm, rr, d.result),
+        1 => try enqueueReactionJob(vm, rec, d.result, 0),
+        else => try enqueueReactionJob(vm, rec, d.result, 1),
     }
     d.is_handled = true;
     return if (cap) |c| c.promise else Value.undefined_;

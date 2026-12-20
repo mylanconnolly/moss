@@ -64,7 +64,9 @@ pub const FunctionData = extern struct {
     is_constructor: bool,
     /// The class constructor's [[ConstructorKind]] derived.
     derived: bool,
-    _pad: [4]u8 = @splat(0),
+    /// A native's own flag (a promise's resolve function: already resolved).
+    native_flag: u8 = 0,
+    _pad: [3]u8 = @splat(0),
     /// The realm the function was made in (§9.3): the one its calls run
     /// in — its intrinsics, its global. Null: the realm current at the
     /// call (what every function got before there were two, 2026-09-28).
@@ -194,9 +196,10 @@ pub const PromiseData = extern struct {
     is_handled: bool,
     _pad: [6]u8 = @splat(0),
     result: Value,
-    /// Arrays of reaction records while pending.
-    fulfill_reactions: Value,
-    reject_reactions: Value,
+    /// While pending, the reaction records (`promise.newReaction`) in
+    /// an array made by the first `then`; undefined before it and once
+    /// settled.
+    reactions: Value,
 };
 
 pub const Frame = struct {
@@ -809,8 +812,7 @@ pub const Vm = struct {
             .promise => {
                 const d = o.internal(PromiseData);
                 m.markValue(d.result);
-                m.markValue(d.fulfill_reactions);
-                m.markValue(d.reject_reactions);
+                m.markValue(d.reactions);
             },
             .map, .set, .weak_map, .weak_set, .weak_ref, .finalization_registry, .proxy, .regexp, .date, .array_buffer, .typed_array, .data_view, .iterator_helper, .namespace => {
                 // Stage c/d classes trace through their own hooks.
