@@ -1184,6 +1184,11 @@ pub const Page = struct {
     gc_detached: std.ArrayList(u64) = .empty,
     /// In a census, the wrappers the table roots, marked after the rest.
     census_rooted: std.ArrayList(*Object) = .empty,
+    /// Wrappers the collector took out of the table since it was last
+    /// rehashed: a removal leaves a tombstone each later lookup steps
+    /// over, and with bare wrappers collected the table churns (`wrap`
+    /// rehashes it; dom-build ran 13% slower without, 2026-12-19).
+    wrappers_gone: usize = 0,
     /// The page's own document (the one `reclaim` sweeps), whatever
     /// `doc` currently is.
     main_doc: *dom.Document = undefined,
@@ -1560,9 +1565,10 @@ pub const Page = struct {
                 false;
             if (!rooted) {
                 p.gc_detached.append(p.a, k) catch {};
-            } else if (p.isBare(e.value_ptr.*, di)) {
-                // Nothing of the script's is on it: it lives while
-                // something holds it, and `wrap` makes it again after.
+            } else if (p.isBare(e.value_ptr.*, di) and !p.touchedSince(e.value_ptr.*, m.census == null)) {
+                // Nothing of the script's is on it and nothing asked for
+                // it since the last collection: it lives while something
+                // holds it, and `wrap` makes it again after.
             } else if (m.census != null) {
                 // A census marks these last (`madeEphemerons`): what else
                 // holds them is what it says holds them.
@@ -1678,10 +1684,27 @@ pub const Page = struct {
         if (o.shape.count != 0 or o.shape.dictionary or o.elements != null or o.overflow != null) return false;
         if (!o.extensible or o.held_weakly or o.is_prototype) return false;
         const s = o.internal(Slot);
-        if (s.kind != slot_node or s.flags == 0 or s.flags > interfaces.len) return false;
+        const iface = s.flags & ~wrapper_touched;
+        if (s.kind != slot_node or iface == 0 or iface > interfaces.len) return false;
         const protos = if (di < p.docs.items.len) (if (p.docs.items[di].ifaces) |t| &t.protos else &p.protos) else return false;
         const proto = o.shape.proto;
-        return proto.isObject() and Vm.asObject(proto) == protos[s.flags - 1];
+        return proto.isObject() and Vm.asObject(proto) == protos[iface - 1];
+    }
+
+    /// A node wrapper's slot flag: `wrap` handed it out since the last
+    /// collection. A bare wrapper so asked for is kept through the next
+    /// collection (and the flag cleared, unless `clear` is false: a
+    /// census): what a page touches again and again — an event's path, a
+    /// query run each frame — is not made anew after every collection.
+    /// Without it, dom-events ran 18% slower and dom-query 11%
+    /// (2026-12-19). A wrapper from a one-off scan goes within two.
+    const wrapper_touched: u32 = 1 << 31;
+
+    fn touchedSince(_: *const Page, o: *Object, clear: bool) bool {
+        const s = o.internal(Slot);
+        if (s.flags & wrapper_touched == 0) return false;
+        if (clear) s.flags &= ~wrapper_touched;
+        return true;
     }
 
     fn isCustomNode(p: *const Page, id: NodeId) bool {
@@ -3265,6 +3288,7 @@ pub const Page = struct {
         const k = (@as(u64, s.doc) << 32) | s.id;
         if (p.wrappers.get(k)) |w| if (w == o) {
             _ = p.wrappers.remove(k);
+            p.wrappers_gone += 1;
         };
     }
 
@@ -3405,7 +3429,10 @@ pub const Page = struct {
 
     /// The node's wrapper, made on first touch.
     pub fn wrap(p: *Page, id: NodeId) Error!*Object {
-        if (p.wrappers.get(p.key(id))) |o| return o;
+        if (p.wrappers.get(p.key(id))) |o| {
+            o.internal(Slot).flags |= wrapper_touched;
+            return o;
+        }
         const n = p.doc.get(id);
         const k: usize = switch (n.kind) {
             .document => I.document,
@@ -3419,6 +3446,10 @@ pub const Page = struct {
         // `flags`: the interface the wrapper was made with, plus one
         // (`isBare` compares its prototype with it).
         o.internal(Slot).* = .{ .kind = slot_node, .id = id, .doc = p.cur, .flags = @intCast(k + 1) };
+        if (p.wrappers_gone >= 1024 and p.wrappers_gone >= p.wrappers.count() / 4) {
+            p.wrappers.rehash(std.hash_map.AutoContext(u64){});
+            p.wrappers_gone = 0;
+        }
         try p.wrappers.put(p.a, p.key(id), o);
         return o;
     }
@@ -17245,6 +17276,9 @@ test "script: a bare wrapper of a node in the tree goes when nothing holds it; o
     defer tp.close();
     tp.page.runScripts();
     const before = tp.page.wrappers.count();
+    // Two collections: one handed out since the last is kept through the
+    // next (`wrapper_touched`).
+    tp.vm.heap.collect();
     tp.vm.heap.collect();
     const after = tp.page.wrappers.count();
     // 300 wrappers made by the scan; the bare ones went (the five kept,

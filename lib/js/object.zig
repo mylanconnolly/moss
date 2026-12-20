@@ -590,9 +590,16 @@ pub const Objects = struct {
         };
     }
 
-    pub fn growSlots(os: *Objects, o: *Object, need: u32) Error!void {
+    /// Room for `need` slots. The check inline (every property defined
+    /// asks; out of line it was 4% of the closures benchmark), the
+    /// growth not.
+    pub inline fn growSlots(os: *Objects, o: *Object, need: u32) Error!void {
+        if (need <= Object.inline_count + @as(u32, o.extra_slots)) return;
+        return os.growSlotsSlow(o, need);
+    }
+
+    fn growSlotsSlow(os: *Objects, o: *Object, need: u32) Error!void {
         const in_cell = Object.inline_count + @as(u32, o.extra_slots);
-        if (need <= in_cell) return;
         const want = need - in_cell;
         if (o.overflow) |ov| if (ov.cap >= want) return;
         expectSlots(o, need);
