@@ -147,7 +147,7 @@ const Budget = struct { kobj_kb: u64 = 1 << 10, user_kb: u64 = 4 << 10, cpu_perm
 /// the first half of each second, and every thread in it was parked
 /// until the next: a scroll step of 55 ms took 564, a restyle of 20 ms
 /// on the host 740 on the board (DESIGN "Measuring the machine").
-const person_budget: Budget = .{ .kobj_kb = 4 << 10, .user_kb = 900 << 10, .cpu_permille = 0 };
+const person_budget: Budget = .{ .kobj_kb = 4 << 10, .user_kb = 996 << 10, .cpu_permille = 0 };
 
 /// All of every core, in permille of one: set at start from the
 /// machine's cores (`sysinfo`); one core until then. The default is the
@@ -171,7 +171,7 @@ var earlier_cpu_said: bool = false;
 /// What `person_budget.user_kb` was before (KB): a record holding one of
 /// these with the default's other numbers holds a default, not a limit
 /// someone chose (see `readRecord`).
-const earlier_person_user_kb = [_]u64{ 328 << 10, 620 << 10, 876 << 10 };
+const earlier_person_user_kb = [_]u64{ 328 << 10, 620 << 10, 876 << 10, 900 << 10 };
 var earlier_default_said: bool = false;
 
 /// A record's or a description's `budget: { kobj, user, cpu, disk }`

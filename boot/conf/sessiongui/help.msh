@@ -12,7 +12,7 @@
   app:       { name: "Help", description: "Read how the system works and what each command does", icon: question, window: "Help", dock: false, order: 90 }
   image:     mshrun
   script:    scripts/help.msh
-  budget:    { user: 434mb, kobj: 4mb }
+  budget:    { user: 482mb, kobj: 4mb }
   grant:     [log, spawner, bootfs]
   essential: false
   give: [

@@ -1119,6 +1119,11 @@ fn runScripts(doc: *dom.Document) void {
     // of them.
     vm.heap.stack_hi = stack_top;
     vm.heap.stack_lo = scriptStackFloor();
+    // The collections' time, for the load's account (`sayWallTime`).
+    vm.heap.gc_clock = profClock;
+    // A new engine counts from nought (it is made after `load_t0`).
+    load_gcs = 0;
+    load_gc_ns = 0;
     // The engine's profiler, a sample a millisecond: a slow script's
     // top functions and natives on one line (`scriptRan`).
     prof = js.profile.Profiler.init(js_meta.allocator(), profClock, 1_000_000);
@@ -2208,6 +2213,8 @@ fn load(url_text: []const u8, post: bool, body_text: []const u8) void {
     hover_stale = false;
     event(.load, @intFromEnum(wire.LoadState.loading), 0);
     load_t0 = usys.nowMs();
+    load_gcs = if (scripts_up) vm.heap.collections else 0;
+    load_gc_ns = if (scripts_up) vm.heap.gc_ns else 0;
     const status: u64 = switch (openNav(target, post, body)) {
         .ok => |st| st,
         .refused => |code| {
@@ -2250,6 +2257,9 @@ fn load(url_text: []const u8, post: bool, body_text: []const u8) void {
 
 /// The last load's timings, for the log line `present` writes.
 var load_t0: u64 = 0;
+/// The collections' count and time when the load began (`sayWallTime`).
+var load_gcs: usize = 0;
+var load_gc_ns: u64 = 0;
 var fetch_ms: u64 = 0;
 
 /// Everything of the old page goes.
@@ -2356,6 +2366,7 @@ fn present(markup: []const u8, failure: u64) void {
     const contentful = ld.contentful_ms;
     ld = .{
         .active = true,
+        .active_at = usys.nowMs(),
         .failure = failure,
         .fonts = true,
         .pictures_in_view = true,
@@ -2427,8 +2438,45 @@ const Load = struct {
     longest_buf: [48]u8 = undefined,
     longest_len: usize = 0,
     long_said: u32 = 0,
+    /// When the load's first paint was done and the loop took it over
+    /// (ms since boot), and where its time went from then.
+    active_at: u64 = 0,
+    spent: Spent = .{},
 };
 var ld: Load = .{};
+
+/// The load's wall time after its first paint, by what the serve loop's
+/// turns did, in ms (the phases of the "loaded in" line are parts of
+/// these: the load tasks are scripts', the later layouts the renders').
+/// The board's line said "loaded in 44142 ms" over phases summing to a
+/// second (2026-12-19).
+const Spent = struct {
+    /// Waiting for the host: nothing to do but wait for its news (a
+    /// request's answer, input, a tick).
+    waiting: u64 = 0,
+    /// The host's commands and news taken (input, answers delivered to
+    /// the page and the work they set off).
+    commands: u64 = 0,
+    /// Load tasks: the document's scripts in turn, DOMContentLoaded, load.
+    load_tasks: u64 = 0,
+    /// Timers, events and the other tasks due.
+    tasks: u64 = 0,
+    /// Animation frames and the restyles, layouts and paints after.
+    renders: u64 = 0,
+    fonts_pictures: u64 = 0,
+    idle: u64 = 0,
+    observers: u64 = 0,
+    overdraw: u64 = 0,
+    /// The loop's own work between (the requests' upkeep, a reclaim
+    /// after a task).
+    rest: u64 = 0,
+};
+
+fn spend(acc: *u64, t0: u64) void {
+    // A turn the load's account began in counts from its start (the
+    // navigation's command paints first and goes on).
+    if (ld.active) acc.* += usys.nowMs() -| @max(t0, ld.active_at);
+}
 
 /// A picture is on the screen (for the first contentful paint).
 var picture_shown = false;
@@ -2469,6 +2517,8 @@ fn continueLoad(act: web.eventloop.Action) void {
         else => {},
     }
     noteTask(if (act == .fonts) "web fonts" else "pictures", usys.nowMs() - t0);
+    // (Before the load may end here: its time is the load's account's.)
+    spend(&ld.spent.fonts_pictures, t0);
     finishLoadIfDone();
 }
 
@@ -2519,8 +2569,12 @@ fn finishLoadIfDone() void {
     phase = "editing it";
     const doc = page.doc orelse return;
     if (ld.failure == 0) {
-        var line: [320]u8 = undefined;
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: loaded in {d} ms: fetch {d}, parse {d}, scripts {d} (then {d} in tasks), sheets {d}, fonts {d}, style+layout {d}, paint {d}, pictures {d} ({d} nodes; document {d} KB, layout {d} KB of {d}; {d} scripts, {d} errors, script heap {d} KB)", .{ usys.nowMs() - load_t0, fetch_ms, ld.t_parse, ld.t_scripts, ld.t_load_tasks, ld.t_sheets, ld.t_fonts, ld.t_layout, ld.t_paint, ld.t_pictures, doc.nodes.len, docKB(), layoutKB(), (region.len + layout_region.len) / 1024, if (scripts_up) scripts.scripts_run else 0, if (scripts_up) scripts.script_errors else 0, if (scripts_up) js_meta.live / 1024 else 0 }) catch "webpage: loaded");
+        var line: [400]u8 = undefined;
+        // (The script heaps: the cells live after the last collection and
+        // the bookkeeping heap's live bytes — the line said the second as
+        // "script heap" until 2026-12-19.)
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: loaded in {d} ms: fetch {d}, parse {d}, scripts {d} (then {d} in tasks), sheets {d}, fonts {d}, style+layout {d}, paint {d}, pictures {d} ({d} nodes; document {d} KB, layout {d} KB of {d}; {d} scripts, {d} errors, script cells {d} KB of {d}, bookkeeping {d} KB)", .{ usys.nowMs() - load_t0, fetch_ms, ld.t_parse, ld.t_scripts, ld.t_load_tasks, ld.t_sheets, ld.t_fonts, ld.t_layout, ld.t_paint, ld.t_pictures, doc.nodes.len, docKB(), layoutKB(), (region.len + layout_region.len) / 1024, if (scripts_up) scripts.scripts_run else 0, if (scripts_up) scripts.script_errors else 0, if (scripts_up) vm.heap.live_bytes / 1024 else 0, js_region.len / 1024, if (scripts_up) js_meta.live / 1024 else 0 }) catch "webpage: loaded");
+        sayWallTime();
         sayMissingGlyphs();
     }
     sayLoadTimes();
@@ -2529,6 +2583,21 @@ fn finishLoadIfDone() void {
 
 /// The navigation's moments, in one line: when the window first had a
 /// frame, a frame with content, and a page that answers at once.
+/// The load's wall time in one line that sums to the "loaded in" figure:
+/// up to the first paint (the phases: fetch, parse, the parser-blocking
+/// scripts, sheets, the first layout and paint), then what the serve
+/// loop did (`Spent`); and of all of it, how much was collecting (inside
+/// the scripts' parts).
+fn sayWallTime() void {
+    const sp = ld.spent;
+    const gcs = if (scripts_up) vm.heap.collections -| load_gcs else 0;
+    const gc_ms = if (scripts_up) (vm.heap.gc_ns -| load_gc_ns) / 1_000_000 else 0;
+    // (Two lines: a log line past ~250 bytes is cut in the drills' logs.)
+    var line: [300]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: the load's {d} ms: to the first paint {d}; then waiting for the host {d}, its commands and answers {d}, load tasks {d}, timers and events {d}", .{ usys.nowMs() -| load_t0, ld.active_at -| load_t0, sp.waiting, sp.commands, sp.load_tasks, sp.tasks }) catch "webpage: the load's time");
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: and frames and renders {d}, fonts and pictures {d}, idle callbacks {d}, observers {d}, overdraw {d}, between turns {d}; collecting {d} ms in {d} collections (in the scripts' parts)", .{ sp.renders, sp.fonts_pictures, sp.idle, sp.observers, sp.overdraw, sp.rest, gc_ms, gcs }) catch "webpage: the load's time");
+}
+
 fn sayLoadTimes() void {
     if (ld.failure != 0) return;
     var line: [256]u8 = undefined;
@@ -5780,6 +5849,7 @@ fn loopWork() web.eventloop.Work {
 
 fn serve() noreturn {
     while (true) {
+        const t_turn = usys.nowMs();
         // Requests waiting for room at the host, and ends decided here.
         if (net_page.waitingHere()) net_page.kick();
         net_page.pumpLocal();
@@ -5795,8 +5865,11 @@ fn serve() noreturn {
             }
         }
         const act = loop.next(w, usys.nowMs());
+        spend(&ld.spent.rest, t_turn);
+        const t_act = usys.nowMs();
         switch (act) {
             .poll => {
+                defer spend(&ld.spent.commands, t_act);
                 const cmd = call(.poll);
                 loop.polledQueue(cmd != .none);
                 switch (cmd) {
@@ -5812,6 +5885,9 @@ fn serve() noreturn {
                 // news to wake the page: a tick will look again.
                 if (net_page.waitingHere()) event(.wake, 20, 0);
                 const cmd = call(.next);
+                spend(&ld.spent.waiting, t_act);
+                const t_cmd = usys.nowMs();
+                defer spend(&ld.spent.commands, t_cmd);
                 loop.waited();
                 switch (cmd) {
                     .fetches => |f| netNews(f.mask),
@@ -5820,6 +5896,7 @@ fn serve() noreturn {
             },
             .render => {
                 const t0 = usys.nowMs();
+                defer spend(&ld.spent.renders, t0);
                 // HTML's order: the animation frame callbacks, then style,
                 // layout and paint of what they and the tasks changed.
                 if (scripts_up and scripts.framesWanted()) {
@@ -5837,6 +5914,7 @@ fn serve() noreturn {
                 loop.ranTask();
             },
             .overdraw => {
+                defer spend(&ld.spent.overdraw, t_act);
                 fillOverdraw();
                 loop.ranTask();
             },
@@ -5845,6 +5923,10 @@ fn serve() noreturn {
                 _ = scripts.runLoadTask();
                 const ms = usys.nowMs() - t0;
                 ld.t_load_tasks += ms;
+                if (ld.active) ld.spent.load_tasks += ms;
+                // (A reclaim after the task is between turns.)
+                const t_after = usys.nowMs();
+                defer spend(&ld.spent.rest, t_after);
                 noteTask(scripts.last_task_name, ms);
                 maybeReclaim();
                 scheduleWake();
@@ -5854,6 +5936,7 @@ fn serve() noreturn {
             },
             .tasks => {
                 const t0 = usys.nowMs();
+                defer spend(&ld.spent.tasks, t0);
                 _ = scripts.runTasksUntil(scripts.now(), scripts.now() + @as(f64, @floatFromInt(web.eventloop.frame_ms)));
                 noteTask(scripts.last_task_name, usys.nowMs() - t0);
                 maybeReclaim();
@@ -5862,6 +5945,7 @@ fn serve() noreturn {
                 loop.ranTask();
             },
             .idle => {
+                defer spend(&ld.spent.idle, t_act);
                 const now = scripts.now();
                 var end = now + @as(f64, @floatFromInt(web.eventloop.idle_ms));
                 if (scripts.nextDue()) |d| end = @max(now + 1, @min(end, d));
@@ -5874,7 +5958,11 @@ fn serve() noreturn {
         }
         // The turn's rendering opportunity, for the observers: once the
         // command's layouts and scroll steps are done.
-        if (observers_owed or (scripts_up and scripts.observersWanted())) renderObservers();
+        if (observers_owed or (scripts_up and scripts.observersWanted())) {
+            const t_obs = usys.nowMs();
+            renderObservers();
+            spend(&ld.spent.observers, t_obs);
+        }
     }
 }
 

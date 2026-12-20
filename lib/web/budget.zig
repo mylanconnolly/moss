@@ -17,8 +17,11 @@ pub const document: usize = 64 << 20;
 /// snapshots. Two layouts, the stack and three snapshots of a
 /// 20,000-node page (DESIGN, "A page's memory map").
 pub const layout: usize = 128 << 20;
-/// The script engine's cells.
-pub const script_cells: usize = 48 << 20;
+/// The script engine's cells. 96 MB since 2026-12-19 (48 before): a
+/// heavy site's comment page filled 48 with live cells, and a non-moving
+/// heap past two thirds full spends more on collecting than on script
+/// (DESIGN, "Script memory a comment thread holds").
+pub const script_cells: usize = 96 << 20;
 /// The script engine's bookkeeping: shapes, atoms, code, the documents a
 /// script makes and a frame's, and every compile's scratch.
 pub const script_bookkeeping: usize = 96 << 20;

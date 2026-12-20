@@ -18,7 +18,7 @@
 // live cells (2026-12-19). Runner: page.
 var now = typeof performance !== 'undefined' ? function () { return performance.now(); } : function () { return Date.now(); };
 var log = typeof console !== 'undefined' ? function (s) { console.log(s); } : print;
-var PARTS = typeof COMMENT_PARTS === 'number' ? COMMENT_PARTS : 8;
+var PARTS = typeof FEED_ROUNDS === 'number' ? FEED_ROUNDS : 8; // JSBENCH_ROUNDS
 var PER_PART = typeof COMMENTS_PER_PART === 'number' ? COMMENTS_PER_PART : 60;
 
 // ---------------------------------------------------------------- lit

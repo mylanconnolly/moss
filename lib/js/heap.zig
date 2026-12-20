@@ -217,12 +217,13 @@ pub const Census = struct {
     }
 
     /// The census as a few lines, each handed to `say`: the totals, then
-    /// the top `ntop` labels by bytes, three a line, each with its bytes,
-    /// its cells and what held most of it.
+    /// the top `ntop` labels by bytes, two a line (a log line past ~250
+    /// bytes is cut), each with its bytes, its cells and what held most
+    /// of it.
     pub fn lines(cs: *const Census, ntop: usize, ctx: anytype, comptime say: fn (@TypeOf(ctx), []const u8) void) void {
         var line: [480]u8 = undefined;
         var w: std.Io.Writer = .fixed(&line);
-        w.print("census: {d} KB live in {d} cells (and {d} KB of long strings' units outside); the most by bytes (KB/cells, held by):", .{ cs.total_bytes / 1024, cs.total_cells, cs.external_bytes / 1024 }) catch {};
+        w.print("census: {d} KB live in {d} cells (+{d} KB of long strings outside); by bytes (KB/cells, held by):", .{ cs.total_bytes / 1024, cs.total_cells, cs.external_bytes / 1024 }) catch {};
         say(ctx, w.buffered());
         var tb: [48]u8 = undefined;
         const t = cs.top(tb[0..@min(ntop, tb.len)]);
@@ -231,7 +232,7 @@ pub const Census = struct {
             w = .fixed(&line);
             w.print("census:", .{}) catch {};
             var k: usize = 0;
-            while (k < 3 and i < t.len) : ({
+            while (k < 2 and i < t.len) : ({
                 k += 1;
                 i += 1;
             }) {

@@ -139,7 +139,10 @@ fn spawnInit(log_h: u64, arg: u64) u64 {
         // 932; DESIGN, "A page's memory map"). 1044MB since the browser
         // keeps its sites' storage and cookies in a 24MB heap of its own
         // (2026-12-19: the Web app 828 to 852, the session 932 to 956).
-        usys.kbLimits(12 << 10, 1044 << 10),
+        // 1140MB since a page's script cells grew from 48 to 96MB, the
+        // page 404 to 452MB (2026-12-19: the Web app 852 to 948, a
+        // person 900 to 996, the session 956 to 1052).
+        usys.kbLimits(12 << 10, 1140 << 10),
     );
     _ = usys.capDrop(ch.data[0]);
     if (r.err != .ok) {
