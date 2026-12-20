@@ -359,12 +359,14 @@ pub const source =
     \\    def(g, '__xhrSend', function (x, method, url, body, sync) {
     \\      var id = __netStart(url, method, body === null || body === undefined ? undefined : String(body), x.withCredentials ? 8 : 0, hdrLines(x.__h || []));
     \\      if (id < 0) return false;
-    \\      var parts = [], n = 0;
+    \\      // The text so far, decoded when read: each chunk decoded all that
+    \\      // came before it (a 700 KB reply in 4 KB chunks, 60 MB of decoding).
+    \\      var parts = [], n = 0, lazyText = false, seen = -1, seenText = '';
     \\      xset(x, '__netId', id, false);
     \\      if (!sync) xfire(x, 'loadstart', 0, 0);
     \\      sinks[id] = {
     \\        head: function (status, rurl, redirected, type, lines) { xset(x, 'status', status); xset(x, 'statusText', stText[status] || ''); xset(x, 'responseURL', rurl); xset(x, '__ctype', type, false); xset(x, '__hdrs', lines || '', false); xset(x, 'readyState', 2); xfire(x, 'readystatechange'); },
-    \\        chunk: function (bin) { parts.push(bin); n += bin.length; var rt = x.responseType || ''; if ((rt === '' || rt === 'text') && n <= (1 << 20)) xset(x, 'responseText', __utf8(parts.join(''))); xset(x, 'readyState', 3); xfire(x, 'readystatechange'); if (!sync) xfire(x, 'progress', n, 0); },
+    \\        chunk: function (bin) { parts.push(bin); n += bin.length; var rt = x.responseType || ''; if ((rt === '' || rt === 'text') && n <= (1 << 20) && !lazyText) { lazyText = true; try { Object.defineProperty(x, 'responseText', { configurable: true, enumerable: true, get: function () { if (seen !== n) { seen = n; seenText = __utf8(parts.join('')); } return seenText; } }); } catch (e) {} } xset(x, 'readyState', 3); xfire(x, 'readystatechange'); if (!sync) xfire(x, 'progress', n, 0); },
     \\        end: function (err) {
     \\          xset(x, '__netId', -1, false);
     \\          if (err) { xset(x, 'readyState', 4); xset(x, 'status', 0); xset(x, 'statusText', ''); xfire(x, 'readystatechange'); xfire(x, 'error', 0, 0); xfire(x, 'loadend', 0, 0); return; }

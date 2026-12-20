@@ -27740,7 +27740,13 @@ cancelled"). The clock is the embedder's wall clock, not `host_now`
 (WPT, the tests) has no limit. The watchdog's 30 s stays as the last
 resort for what is not script (a native's own loop). The microtask
 queue was taken from the front by `orderedRemove(0)`: quadratic in a
-long queue; it is read by index now and the run jobs cut off once.
+long queue; it is read from a head index the VM keeps (`job_head`), the
+queue emptied when the head reaches its end. The index must be the
+VM's, not the loop's: a first version kept it in the loop and cut the
+run jobs off when the loop ended, and a nested checkpoint (a `click()`
+inside a job) ran the outer loop's jobs again — WPT's
+Event-dispatch-single-activation-behavior went from 0 harness errors
+to one, 59 subtests below the dom/events floor.
 
 **Reading a reply.** The prelude's `TextDecoder` ignored `{stream:
 true}`: each chunk was decoded alone, so a character a network chunk
@@ -27750,7 +27756,10 @@ stream's start. `TextEncoder.encode` pushed each byte to an array — a
 `Blob` of a 700 KB reply made a 5.6 MB array, half again at a time, to
 learn its size — and is the engine's now (`__utf8enc`, lone surrogates
 as U+FFFD). A `Blob` decodes its byte parts as one stream and counts its
-size when asked. A round of the three reads with their parses went
+size when asked. An XMLHttpRequest decoded all the text so far at
+every chunk to keep `responseText` current (a 700 KB reply in 4 KB
+chunks: 60 MB of decoding); its `responseText` is decoded when read
+now. A round of the three reads with their parses went
 from 270-350 ms to 120-130 ms on the host (with the long strings out of
 the cell heap).
 

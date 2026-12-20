@@ -299,6 +299,8 @@ pub const Vm = struct {
     atoms: realm.Atoms = undefined,
     /// Pending promise jobs (stage c) — a queue of (function, args) pairs.
     jobs: std.ArrayList(Job) = .empty,
+    /// The next job to run (`runJobs`): the ones before it have run.
+    job_head: usize = 0,
     /// The weak collections, WeakRefs and finalization registries alive
     /// (`heap.WeakHooks`): the ephemeron and clear passes walk them; the
     /// clear pass drops the dead ones.
@@ -757,7 +759,7 @@ pub const Vm = struct {
             for (vm.stack[f.args_base .. f.args_base + f.argc]) |v| m.markValue(v);
         }
         for (vm.handlers.items) |h| if (h.env) |e| m.markCell(e.cell());
-        for (vm.jobs.items) |j| {
+        for (vm.jobs.items[vm.job_head..]) |j| {
             m.markValue(j.func);
             for (j.args[0..j.argc]) |a| m.markValue(a);
         }
@@ -2295,24 +2297,36 @@ pub const Vm = struct {
         return vm.call(f, v, args);
     }
 
+    /// The jobs before `job_head` have run: gone when all have, or when
+    /// they are most of a long queue.
+    fn compactJobs(vm: *Vm) void {
+        const h = vm.job_head;
+        if (h == 0) return;
+        const len = vm.jobs.items.len;
+        if (h >= len) {
+            vm.jobs.clearRetainingCapacity();
+            vm.job_head = 0;
+        } else if (h >= 1024 and h * 2 >= len) {
+            std.mem.copyForwards(Job, vm.jobs.items[0 .. len - h], vm.jobs.items[h..]);
+            vm.jobs.shrinkRetainingCapacity(len - h);
+            vm.job_head = 0;
+        }
+    }
+
     /// Run the pending promise jobs (stage c).
     pub fn runJobs(vm: *Vm) Error!void {
         const pg = profile.enter(vm.heap.prof, "microtasks", false);
         defer pg.leave();
         while (true) {
-            // Taken from the front by index, the ones run cut off at once
-            // when the loop ends however it ends: a removal from the front
-            // per job moved the whole queue each time (quadratic in a
-            // stream's thousands of reads).
-            var done: usize = 0;
-            defer {
-                const n = @min(done, vm.jobs.items.len);
-                std.mem.copyForwards(Job, vm.jobs.items[0 .. vm.jobs.items.len - n], vm.jobs.items[n..]);
-                vm.jobs.shrinkRetainingCapacity(vm.jobs.items.len - n);
-            }
-            while (done < vm.jobs.items.len) {
-                const j = vm.jobs.items[done];
-                done += 1;
+            // Taken from the front by the VM's head index (shared with a
+            // nested checkpoint, which must not run a job again), the
+            // queue emptied when the head reaches its end: a removal from
+            // the front per job moved the whole queue each time
+            // (quadratic in a stream's thousands of reads).
+            defer vm.compactJobs();
+            while (vm.job_head < vm.jobs.items.len) {
+                const j = vm.jobs.items[vm.job_head];
+                vm.job_head += 1;
                 _ = vm.callRooted(j.func, Value.undefined_, j.args[0..j.argc]) catch |e| switch (e) {
                     error.Exception => {
                         // A job's exception is reported by the host; drop it.
@@ -2323,6 +2337,7 @@ pub const Vm = struct {
                 // A terminated task's jobs go with it.
                 if (vm.terminating) {
                     vm.jobs.clearRetainingCapacity();
+                    vm.job_head = 0;
                     vm.kept.clearRetainingCapacity();
                     return error.Exception;
                 }
