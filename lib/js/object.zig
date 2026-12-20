@@ -118,7 +118,11 @@ pub const Shape = extern struct {
     /// property, each looked up once — 8,220 tables on GitHub's page,
     /// 2.6 MB, 2026-09-28).
     lookups: u8 = 0,
-    key_index: u32 = 0, // for key_kind 3
+    /// For key kind 3, the index. For a root shape (no key, not a
+    /// dictionary), the most slots an object starting here has needed
+    /// (`Objects.expectSlots`), or `no_expect` for a prototype whose
+    /// objects are of every size (`Object.prototype`'s: the literals).
+    key_index: u32 = 0,
     key_cell: ?*Cell, // for key kinds 1 and 2
     /// The slot the key occupies; the shape's property count is slot + 1.
     slot: u32,
@@ -193,9 +197,13 @@ pub const Object = extern struct {
     /// observed by something that does not keep it (`heldWeakly`). An
     /// embedder that drops and remakes its wrappers keeps such a one.
     held_weakly: bool = false,
+    /// Property slots after the inline four, in the cell after the
+    /// struct (an ordinary object made with room for what objects of
+    /// its prototype have held: `Objects.create`), before `overflow`.
+    extra_slots: u8 = 0,
     /// The class's internal slots, if any, follow the struct in the cell
     /// (a function's code and environment, a wrapper's primitive, ...).
-    _pad: [3]u8 = @splat(0),
+    _pad: [2]u8 = @splat(0),
     /// Property values by slot: inline for the first few, then an
     /// overflow vector.
     inline_slots: [4]Value,
@@ -218,8 +226,20 @@ pub const Object = extern struct {
 
     pub fn slot(o: *Object, i: u32) *Value {
         if (i < inline_count) return &o.inline_slots[i];
-        return &o.overflow.?.itemsPtr()[i - inline_count];
+        const j = i - inline_count;
+        if (j < o.extra_slots) return &o.extraSlots()[j];
+        return &o.overflow.?.itemsPtr()[j - o.extra_slots];
     }
+
+    /// The slots after the inline four in the cell itself (`extra_slots`).
+    pub fn extraSlots(o: *Object) []Value {
+        const base: [*]u8 = @ptrCast(o);
+        const p: [*]Value = @ptrCast(@alignCast(base + @sizeOf(Object)));
+        return p[0..o.extra_slots];
+    }
+
+    /// The most slots an object holds in its cell: past them, `overflow`.
+    pub const max_cell_slots = 12;
 
     /// The internal-slot area after the struct, for `class`es that have one.
     pub fn internal(o: *Object, comptime T: type) *T {
@@ -461,7 +481,16 @@ pub const Objects = struct {
     pub fn create(os: *Objects, proto: Value, class: Class, extra: usize) Error!*Object {
         const shape = try os.rootShape(proto);
         if (proto.isObject()) os.markPrototype(proto.asCell().as(Object));
-        const c = try os.heap.alloc(.object, Object.internalOffset() + extra);
+        // An ordinary object gets room in its cell for the slots objects
+        // of its prototype have needed (a class's instances, a
+        // constructor's): a component's part of seven properties was a
+        // 96-byte cell and a 48-byte overflow, and the overflows were a
+        // ninth of a comment thread's cells (2026-12-19).
+        var more: u32 = 0;
+        if (class == .ordinary and extra == 0 and shape.key_index != no_expect and shape.key_index > Object.inline_count)
+            more = @min(shape.key_index, Object.max_cell_slots) - Object.inline_count;
+        const size = if (more > 0) @sizeOf(Object) + more * @sizeOf(Value) else Object.internalOffset() + extra;
+        const c = try os.heap.alloc(.object, size);
         const o = c.as(Object);
         o.shape = shape;
         o.class = class;
@@ -470,7 +499,30 @@ pub const Objects = struct {
         o.inline_slots = @splat(Value.undefined_);
         o.overflow = null;
         o.elements = null;
+        o.extra_slots = @intCast(more);
+        @memset(o.extraSlots(), Value.undefined_);
         return o;
+    }
+
+    /// A root shape's `key_index` for a prototype whose objects come in
+    /// every size: made without room to grow into.
+    pub const no_expect: u32 = std.math.maxInt(u32);
+
+    /// Objects with prototype `proto` come in every size (the realm's
+    /// `Object.prototype`: literals, JSON's objects): `create` gives them
+    /// no room beyond the inline slots.
+    pub fn noExpect(os: *Objects, proto: Value) Error!void {
+        (try os.rootShape(proto)).key_index = no_expect;
+    }
+
+    /// An ordinary object needs `need` slots: its root shape learns it
+    /// (the next objects made there get room for it in their cell).
+    fn expectSlots(o: *Object, need: u32) void {
+        if (o.class != .ordinary or o.shape.dictionary) return;
+        var s = o.shape;
+        while (s.parent) |p| s = p;
+        if (s.key_kind != 0 or s.dictionary or s.key_index == no_expect) return;
+        s.key_index = @max(s.key_index, @min(need, Object.max_cell_slots));
     }
 
     pub fn protoOf(_: *Objects, o: *Object) Value {
@@ -539,9 +591,11 @@ pub const Objects = struct {
     }
 
     pub fn growSlots(os: *Objects, o: *Object, need: u32) Error!void {
-        if (need <= Object.inline_count) return;
-        const want = need - Object.inline_count;
+        const in_cell = Object.inline_count + @as(u32, o.extra_slots);
+        if (need <= in_cell) return;
+        const want = need - in_cell;
         if (o.overflow) |ov| if (ov.cap >= want) return;
+        expectSlots(o, need);
         const pg = profile.enter(os.heap.prof, "object slots growth", false);
         defer pg.leave();
         var cap: u32 = if (o.overflow) |ov| ov.cap * 2 else 4;
@@ -762,6 +816,7 @@ pub const Objects = struct {
     pub fn trace(o: *Object, m: *heap.Marker) void {
         m.markCell(o.shape.cell());
         for (o.inline_slots) |v| m.markValue(v);
+        for (o.extraSlots()) |v| m.markValue(v);
         if (o.overflow) |ov| {
             m.markCell(&ov.header);
             for (ov.items()) |v| m.markValue(v);
@@ -778,6 +833,7 @@ pub const Objects = struct {
     pub fn traceKeepingElements(o: *Object, m: *heap.Marker) void {
         m.markCell(o.shape.cell());
         for (o.inline_slots) |v| m.markValue(v);
+        for (o.extraSlots()) |v| m.markValue(v);
         if (o.overflow) |ov| {
             m.markCell(&ov.header);
             for (ov.items()) |v| m.markValue(v);

@@ -449,5 +449,37 @@ async function main() {
   if (store.size !== next || scanned === 0 || events.length === 0) throw new Error('comments-mem: wrong result ' + store.size + ' ' + next + ' ' + scanned + ' ' + events.length);
   log('comments-mem: ' + next + ' comments, ' + events.length + ' events, ' + mutations + ' mutation records');
   log('bench: script comments-mem ' + ms.toFixed(1) + ' ms');
+  finished = true;
+}
+
+// FULL_TASKS (JSBENCH_TASKS): then that many timer tasks, each making
+// garbage and updating a comment, as a page left running does — once the
+// thread is in, or once it has stopped coming in (the heap full: what
+// the collector does while tasks fail for memory, as the board's did).
+var finished = false;
+function startFull() {
+  var all = document.querySelectorAll('x-comment');
+  var left = FULL_TASKS, t1 = now();
+  var step = function () {
+    if (--left > 0) setTimeout(step, 0);
+    else setTimeout(function () { log('mem+: ' + FULL_TASKS + ' tasks in ' + (now() - t1).toFixed(0) + ' ms'); }, 0);
+    var junk = [];
+    for (var i = 0; i < 1500; i++) junk.push({ i: i, s: 'x' + i });
+    var c = all[left % all.length];
+    if (c) c.score = c.score + 1;
+  };
+  setTimeout(step, 0);
+}
+if (typeof FULL_TASKS === 'number' && FULL_TASKS > 0) {
+  var seenNext = -1, stalls = 0;
+  var watch = setInterval(function () {
+    if (next !== seenNext) stalls = 0;
+    if (finished || (next === seenNext && ++stalls >= 5)) {
+      clearInterval(watch);
+      if (!finished) log('mem+: the thread stopped at ' + next + ' comments');
+      startFull();
+    }
+    seenNext = next;
+  }, 100);
 }
 main().catch(function (e) { console.error('comments-mem: ' + (e && e.stack || e)); });

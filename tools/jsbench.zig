@@ -302,6 +302,9 @@ fn runOnce(b: Bench, src: []const u8, prof: ?*Prof) !void {
     try vm.defineValue(vm.global, "__feedPosts", Value.fromInt(@intCast(feed_posts)), .hidden);
     try vm.defineValue(vm.global, "__feedChars", Value.fromInt(@intCast(feed_units)), .hidden);
     if (std.c.getenv("JSBENCH_ROUNDS")) |v| try vm.defineValue(vm.global, "FEED_ROUNDS", Value.fromInt(std.fmt.parseInt(i32, std.mem.span(v), 10) catch 20), .hidden);
+    // JSBENCH_TASKS=N: a memory case's tasks after its rounds (a page
+    // left running on a full heap: comments-mem's timers).
+    if (std.c.getenv("JSBENCH_TASKS")) |v| try vm.defineValue(vm.global, "FULL_TASKS", Value.fromInt(std.fmt.parseInt(i32, std.mem.span(v), 10) catch 0), .hidden);
     if (std.c.getenv("JSBENCH_HOW")) |v| try vm.defineValue(vm.global, "FEED_HOW", Value.fromInt(std.fmt.parseInt(i32, std.mem.span(v), 10) catch 0), .hidden);
     page.runSource(src, b.file);
     // The page's requests answered and its timers run, to quiet.
@@ -320,6 +323,7 @@ fn runOnce(b: Bench, src: []const u8, prof: ?*Prof) !void {
         const due = page.nextDue() orelse break;
         _ = page.runDue(@max(due, page.now()));
     }
+    if (std.c.getenv("JSBENCH_MEM") != null) std.debug.print("  at the end: {d} collections, {d:.0} ms collecting\n", .{ vm.heap.collections, @as(f64, @floatFromInt(vm.heap.gc_ns)) / 1e6 });
     // JSBENCH_CENSUS=1: what is live at the end, by kind, and per node
     // of the document in its tree.
     if (std.c.getenv("JSBENCH_CENSUS") != null) printCensus(vm, &page);

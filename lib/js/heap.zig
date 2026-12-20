@@ -327,11 +327,17 @@ pub const Heap = struct {
     /// While nonzero no collection runs: a compile keeps the code cells
     /// it has made in scratch lists the scanner does not read.
     hold: u32 = 0,
-    /// The last exhaustion rescue found nothing to free: no rescue again
-    /// until some allocation has succeeded since (a full heap otherwise
-    /// ran a whole collection per refused allocation — GitHub's page
-    /// spent five minutes in them, 2026-09-28).
-    rescue_failed: bool = false,
+    /// What the last collection gave back (bytes in use before it, less
+    /// what was live after), and when it ended and how long it took (ns
+    /// of `gc_clock`): what `worthCollecting` weighs. A full heap ran a
+    /// collection per refused allocation once (GitHub's page, five
+    /// minutes of them, 2026-09-28), then two per failing task — the
+    /// rescue and the recovery after — each a whole mark of 47 MB live
+    /// for 1.4 MB back, one task in every 300-600 ms for minutes (the
+    /// board on a comment thread, 2026-12-19).
+    last_freed: usize = std.math.maxInt(usize),
+    last_end_ns: u64 = 0,
+    last_pause_ns: u64 = 0,
     /// (The sweep walks the region: cells lie end to end from its start
     /// to `top`, each saying its size. A list of them cost eight bytes a
     /// cell and one contiguous block that a fragmented bookkeeping heap
@@ -662,23 +668,50 @@ pub const Heap = struct {
         // The free space nearly gone: collect once half of what is left
         // has been taken — not at every safe point (that once meant a
         // collection per instruction on a full heap: 24 s of them on
-        // GitHub, 2026-09-28), and not so late that the next burst runs
-        // past the end.
+        // GitHub, 2026-09-28) — and not before an eighth of what is live
+        // has been allocated: a mark costs what is live, and half of what
+        // was left shrank toward nothing as the heap filled — a 47 MB
+        // mark for every 700 KB allocated on the board; on a comment
+        // thread 80% full, 136 collections and 88% of 300 tasks' time
+        // (86 and 77% with the floor; running to the end instead, 149:
+        // the free space there is in runs too small for what is asked,
+        // and the rescue collects anyway; 2026-12-19). When an eighth of
+        // what is live is more than is left, the rescue collects where
+        // the allocation runs out (`rescue`).
         const left = h.room();
-        return left < h.region.len / 8 and h.allocated_since >= @max(left / 2, 4 << 10);
+        return left < h.region.len / 8 and h.allocated_since >= @max(left / 2, h.live_bytes / 8, 4 << 10);
     }
 
     /// No room for a cell between safe points: a collection here, then
     /// one more try. Safe only because the collector reads the native
     /// stack — whatever the caller holds in a local is a root — so it
-    /// waits for a `stack_hi` to scan to.
+    /// waits for a `stack_hi` to scan to. Not when a collection now is
+    /// likely futile (`worthCollecting`): the allocation fails at once.
     fn rescue(h: *Heap, ci: ?u8, want: u32) ?*Cell {
         if (h.stack_hi == 0 or h.cell_map.len == 0 or h.hold != 0) return null;
-        if (h.rescue_failed and h.allocated_since < (64 << 10)) return null;
+        if (!h.worthCollecting()) return null;
         h.collect();
-        const got = h.take(ci, want);
-        h.rescue_failed = got == null;
-        return got;
+        return h.take(ci, want);
+    }
+
+    /// The least a collection must give back to be worth its mark: a
+    /// thirty-second of the region (1.5 MB of 48).
+    pub fn futileBytes(h: *const Heap) usize {
+        return @max(h.region.len / 32, 64 << 10);
+    }
+
+    /// Whether a collection out of turn (a rescue, a recovery after a
+    /// task failed for memory) may give back enough to pay for itself:
+    /// the last one gave back at least `futileBytes`, or that much has
+    /// been allocated since (garbage, maybe), or — with a clock — three
+    /// times the last one's pause has passed (so a heap full of live
+    /// cells spends at most a quarter of its time collecting, and the
+    /// tasks between fail at once rather than each paying for a mark).
+    /// Without a clock, any 64 KB allocated since will do.
+    pub fn worthCollecting(h: *const Heap) bool {
+        if (h.last_freed >= h.futileBytes() or h.allocated_since >= h.futileBytes()) return true;
+        if (h.gc_clock) |clk| return clk() -% h.last_end_ns >= 3 * h.last_pause_ns;
+        return h.allocated_since >= 64 << 10;
     }
 
     /// Where the region's free bytes are: in how many runs (neighbouring
@@ -723,8 +756,7 @@ pub const Heap = struct {
     /// tasks): a collection now, so what the failed task made is gone
     /// before the next one runs, and the rescue allowed again.
     pub fn recover(h: *Heap) void {
-        h.rescue_failed = false;
-        if (h.hold == 0) h.collect();
+        if (h.hold == 0 and h.worthCollecting()) h.collect();
     }
 
     /// Before a stretch that cannot collect (`hold`: a compile): a
@@ -976,7 +1008,10 @@ pub const Heap = struct {
     pub fn collect(h: *Heap) void {
         const c0: u64 = if (h.gc_clock) |clk| clk() else 0;
         defer if (h.gc_clock) |clk| {
-            h.gc_ns += clk() -% c0;
+            const c1 = clk();
+            h.gc_ns += c1 -% c0;
+            h.last_end_ns = c1;
+            h.last_pause_ns = c1 -% c0;
         };
         const prof = h.prof;
         const t0: u64 = if (prof) |p| p.clock() else 0;
@@ -1026,8 +1061,12 @@ pub const Heap = struct {
         h.lab_end = 0;
         // The large space first, so the small space's runs never see an
         // `ltop` about to move.
+        // In use before: what the last sweep left live, and what was
+        // allocated since.
+        const in_use = (h.region.len -| h.free_after) + allocated;
         var live = h.sweepSpace(h.ltop, h.region.len, true);
         live += h.sweepSpace(0, h.top, false);
+        h.last_freed = in_use -| live;
         h.free_after = h.region.len - live;
         h.live_bytes = live;
         h.collections += 1;

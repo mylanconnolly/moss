@@ -259,6 +259,8 @@ pub fn createIntrinsics(vm: *Vm) Error!void {
     // The prototypes first (everything hangs off them).
     const objp = try vm.objects.create(Value.null_, .ordinary, 0);
     vm.intrinsics.object_prototype = objp;
+    // Literals and JSON's objects come in every size: no room to grow.
+    try vm.objects.noExpect(objp.asValue());
     const fnp = try vm.objects.create(objp.asValue(), .function, @sizeOf(vmod.FunctionData));
     fnp.internal(vmod.FunctionData).* = .{ .realm = vm.realm, .code = null, .env = null, .native = builtins.function.prototypeCall, .home_object = Value.undefined_, .fields = Value.undefined_, .data = Value.undefined_, .this_mode = .strict, .is_class_constructor = false, .is_constructor = false, .derived = false };
     vm.intrinsics.function_prototype = fnp;
