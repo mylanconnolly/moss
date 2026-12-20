@@ -101,10 +101,14 @@ const Heaps = struct {
     /// as the machine's `bench script` runs them.
     fn init(page: bool) !Heaps {
         var h: Heaps = undefined;
-        h.region = try gpa.alignedAlloc(u8, .@"16", if (page) web.budget.script_cells else 8 << 20);
-        h.meta_buf = try gpa.alignedAlloc(u8, .@"16", if (page) web.budget.script_bookkeeping else 12 << 20);
+        // JSBENCH_CELLS_KB / JSBENCH_META_KB: other sizes for a page's
+        // heaps (a memory case under a quarter of the page's).
+        const cells: usize = if (page) envKb("JSBENCH_CELLS_KB") orelse web.budget.script_cells else 8 << 20;
+        const meta: usize = if (page) envKb("JSBENCH_META_KB") orelse web.budget.script_bookkeeping else 12 << 20;
+        h.region = try gpa.alignedAlloc(u8, .@"16", cells);
+        h.meta_buf = try gpa.alignedAlloc(u8, .@"16", meta);
         h.meta = heapalloc.Allocator.init(h.meta_buf);
-        h.doc_buf = try gpa.alignedAlloc(u8, .@"16", 32 << 20);
+        h.doc_buf = try gpa.alignedAlloc(u8, .@"16", web.budget.document);
         h.doc = heapalloc.Allocator.init(h.doc_buf);
         return h;
     }
@@ -115,10 +119,111 @@ const Heaps = struct {
     }
 };
 
+fn envKb(name: [*:0]const u8) ?usize {
+    const v = std.c.getenv(name) orelse return null;
+    const kb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return null;
+    return kb << 10;
+}
+
+/// The page being run, for the host's hooks.
+var cur_vm: ?*Vm = null;
+var cur_meta: ?*heapalloc.Allocator = null;
+var cur_doc: ?*heapalloc.Allocator = null;
+
+/// A memory case's levels: each `mem:` line the page logs collects and
+/// notes the heaps (`JSBENCH_MEM=1` prints them).
+const Level = struct { live: usize, largest: usize, free: usize, meta_top: usize, meta_live: usize, ms: f64 };
+var levels: std.ArrayList(Level) = .empty;
+var mem_t0: f64 = 0;
+
+fn noteLevel(text: []const u8) void {
+    const vm = cur_vm orelse return;
+    if (vm.heap.hold == 0) vm.heap.collect();
+    const fs = vm.heap.freeStats();
+    const m = cur_meta.?;
+    const t = hostNow();
+    const lv: Level = .{ .live = vm.heap.live_bytes, .largest = fs.largest, .free = fs.free, .meta_top = m.top, .meta_live = m.live, .ms = t - mem_t0 };
+    mem_t0 = t;
+    levels.append(gpa, lv) catch {};
+    if (std.c.getenv("JSBENCH_MEM") != null) {
+        var rb: [512]u8 = undefined;
+        std.debug.print("  {s}: {d:.0} ms; cells {d} KB live of {d}, {d} KB free in {d} runs, largest {d} KB; bookkeeping {s}\n", .{ text, lv.ms, lv.live / 1024, vm.heap.region.len / 1024, fs.free / 1024, fs.runs, fs.largest / 1024, m.report(&rb) });
+    }
+}
+
+/// The page's requests (`Host.start`), answered by the pump in turn: a
+/// head, the body in chunks the size a network hands over, the end.
+const Req = struct { id: u32, url: []const u8, at: usize = 0, head: bool = false };
+var reqs: std.ArrayList(Req) = .empty;
+var next_req: u32 = 0;
+
+/// The feed's reply: ~700 KB of posts (some text past Latin-1, as a
+/// real feed's titles have), made once; its post count and length in
+/// UTF-16 units are the page's `__feedPosts` and `__feedChars`.
+var feed_body: []const u8 = "";
+var feed_posts: usize = 0;
+var feed_units: usize = 0;
+fn feedBody() []const u8 {
+    if (feed_body.len > 0) return feed_body;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    const want: usize = envKb("JSBENCH_FEED_KB") orelse 700 << 10;
+    while (out.items.len < want) : (i += 1) {
+        out.print(gpa, "<article class=\"post\" data-id=\"t3_{x}\" data-score=\"{d}\"><header><a class=\"author\" href=\"/user/u{d}\">u/someone{d}</a> <time datetime=\"2026-12-19T10:{d:0>2}:00Z\">{d} hours ago</time></header><h2><a href=\"/r/sub/comments/{x}/a_post_title/\">A post title number {d} \u{2014} with a caf\u{e9} and a quote \u{201c}like this\u{201d}</a></h2><div class=\"body\"><p>Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.</p><p>Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur.</p></div><footer><button type=\"button\" aria-label=\"upvote\">\u{2191}</button> <span>{d}</span> <a href=\"#c{d}\">{d} comments</a></footer></article>\n", .{ i * 7919, i * 13, i, i, i % 60, i % 24, i * 7919, i, i * 3, i, i % 97 }) catch break;
+    }
+    feed_posts = i;
+    feed_body = out.items;
+    feed_units = std.unicode.calcUtf16LeLen(feed_body) catch 0;
+    return feed_body;
+}
+
+/// The chunk sizes a body arrives in, in turn (`JSBENCH_CHUNK` bytes,
+/// fixed, instead): what the page domain takes is what has arrived.
+const chunk_sizes = [_]usize{ 4096, 2920, 16384, 4096, 1460, 8192, 65536, 4096, 5840, 32768 };
+var chunk_turn: usize = 0;
+
 const PageHost = struct {
     fn log(_: *anyopaque, level: web.script.Level, text: []const u8) void {
-        if (level == .err and failure_len == 0) fail("{s}", .{text[0..@min(text.len, 200)]});
+        if (std.mem.startsWith(u8, text, "mem: ")) return noteLevel(text);
+        if (level == .err and failure_len == 0) {
+            fail("{s}", .{text[0..@min(text.len, 200)]});
+            if (std.c.getenv("JSBENCH_MEM") != null) if (cur_doc) |d| {
+                var rb: [512]u8 = undefined;
+                std.debug.print("  at the failure: document {s}\n", .{d.report(&rb)});
+                if (cur_meta) |m| std.debug.print("  at the failure: bookkeeping {s}\n", .{m.report(&rb)});
+            };
+        }
         noteLine(text);
+    }
+    fn start(_: *anyopaque, abs_url: []const u8, _: bool, _: []const u8, _: []const u8, _: []const u8, _: bool, _: bool, _: web.script.Creds, _: bool) ?u32 {
+        const id = next_req;
+        next_req += 1;
+        reqs.append(gpa, .{ .id = id, .url = gpa.dupe(u8, abs_url) catch return null }) catch return null;
+        return id;
+    }
+    /// One delivery: the first request's next piece. False when none waits.
+    fn pumpOne(page: *web.script.Page) bool {
+        if (reqs.items.len == 0) return false;
+        const r = &reqs.items[0];
+        const body = feedBody();
+        if (!r.head) {
+            r.head = true;
+            page.netDeliver(r.id, .{ .head = .{ .status = 200, .url = r.url, .ct = "text/html; charset=utf-8", .redirected = false } }, false);
+            return true;
+        }
+        if (r.at < body.len) {
+            const fixed: ?usize = if (std.c.getenv("JSBENCH_CHUNK")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch null else null;
+            const n = @min(body.len - r.at, fixed orelse chunk_sizes[chunk_turn % chunk_sizes.len]);
+            chunk_turn += 1;
+            const at = r.at;
+            r.at += n;
+            page.netDeliver(r.id, .{ .chunk = body[at .. at + n] }, false);
+            return true;
+        }
+        const done = reqs.orderedRemove(0);
+        gpa.free(done.url);
+        page.netDeliver(done.id, .{ .end = null }, false);
+        return true;
     }
 };
 
@@ -134,6 +239,8 @@ fn runOnce(b: Bench, src: []const u8, prof: ?*Prof) !void {
     defer vm.deinit();
     vm.heap.stack_hi = @frameAddress();
     vm.host_now = hostNow;
+    // JSBENCH_GC_STRESS=1: a collection at every safe point, freed cells poisoned.
+    vm.heap.stress = std.c.getenv("JSBENCH_GC_STRESS") != null;
     if (prof) |p| p.attach(vm);
     defer if (prof != null) Prof.detach(vm);
     if (!b.page) {
@@ -161,11 +268,53 @@ fn runOnce(b: Bench, src: []const u8, prof: ?*Prof) !void {
     const doc = try web.html.parse(heaps.doc.allocator(), "<!doctype html><html><head><title>bench</title></head><body></body></html>", .{ .scripting = true });
     var page: web.script.Page = undefined;
     var host_ctx: u8 = 0;
-    try page.init(vm, doc, heaps.meta.allocator(), .{ .ctx = @ptrCast(&host_ctx), .log = PageHost.log, .clock = clockMs });
+    try page.init(vm, doc, heaps.meta.allocator(), .{ .ctx = @ptrCast(&host_ctx), .log = PageHost.log, .clock = clockMs, .start = PageHost.start });
     defer page.deinit();
+    cur_vm = vm;
+    cur_meta = &heaps.meta;
+    cur_doc = &heaps.doc;
+    defer {
+        cur_vm = null;
+        cur_meta = null;
+        for (reqs.items) |r| gpa.free(r.url);
+        reqs.clearRetainingCapacity();
+    }
+    levels.clearRetainingCapacity();
+    mem_t0 = hostNow();
+    // (After the setup: a collection inside it finds the page half made.)
+    vm.heap.stress_alloc = std.c.getenv("JSBENCH_GC_STRESS_ALLOC") != null;
     page.setViewport(1024, 768);
     try page.setUrl("http://bench.test/index.html");
+    // A memory case's reply, and how many rounds (`JSBENCH_ROUNDS`).
+    _ = feedBody();
+    try vm.defineValue(vm.global, "__feedPosts", Value.fromInt(@intCast(feed_posts)), .hidden);
+    try vm.defineValue(vm.global, "__feedChars", Value.fromInt(@intCast(feed_units)), .hidden);
+    if (std.c.getenv("JSBENCH_ROUNDS")) |v| try vm.defineValue(vm.global, "FEED_ROUNDS", Value.fromInt(std.fmt.parseInt(i32, std.mem.span(v), 10) catch 20), .hidden);
+    if (std.c.getenv("JSBENCH_HOW")) |v| try vm.defineValue(vm.global, "FEED_HOW", Value.fromInt(std.fmt.parseInt(i32, std.mem.span(v), 10) catch 0), .hidden);
     page.runSource(src, b.file);
+    // The page's requests answered and its timers run, to quiet.
+    // The document's removed nodes reclaimed as the page domain does
+    // after a task (`maybeReclaim`): at twice what was live after the last.
+    var turns: usize = 0;
+    var reclaim_at: usize = 8 << 20;
+    while (turns < 1_000_000) : (turns += 1) {
+        if (heaps.doc.live >= reclaim_at) {
+            const before = heaps.doc.live;
+            const freed = page.reclaim();
+            reclaim_at = heaps.doc.live + (8 << 20);
+            if (std.c.getenv("JSBENCH_MEM") != null) std.debug.print("  reclaimed {d} nodes: document {d} KB to {d} KB\n", .{ freed, before / 1024, heaps.doc.live / 1024 });
+        }
+        if (PageHost.pumpOne(&page)) continue;
+        const due = page.nextDue() orelse break;
+        _ = page.runDue(@max(due, page.now()));
+    }
+    // A memory case: the level after its last round within reach of the
+    // level after its second (what a feed loading forever must keep).
+    if (levels.items.len >= 3 and failure_len == 0) {
+        const two = levels.items[1];
+        const last = levels.items[levels.items.len - 1];
+        if (last.live > two.live + @max(two.live / 8, 1 << 20)) fail("the cell heap grew: {d} KB live after round 2, {d} KB after round {d}", .{ two.live / 1024, last.live / 1024, levels.items.len });
+    }
 }
 
 fn clockMs() u64 {

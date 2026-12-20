@@ -44,7 +44,10 @@ pub const String = extern struct {
     /// An atom the embedder asked to hear about when a property read by
     /// this name finds nothing (`Vm.on_watched_miss`).
     watched: bool = false,
-    _pad: [5]u8 = @splat(0),
+    /// The units live in the bookkeeping heap (`Strings.allocFlat`),
+    /// not after the header: freed by the sweep's finaliser.
+    external: bool = false,
+    _pad: [4]u8 = @splat(0),
     /// `.latin1`/`.utf16`: a pointer to the units, which follow the
     /// struct in the same cell; `.rope`: the two halves.
     data: extern union {
@@ -160,8 +163,44 @@ pub const Strings = struct {
         if (s.atom) _ = t.atoms.remove(s);
     }
 
+    /// A dead string (the heap's finaliser): out of the atoms, and its
+    /// units given back when they were the bookkeeping heap's.
+    pub fn finalize(t: *Strings, s: *String) void {
+        t.forget(s);
+        if (s.external) {
+            const bytes: usize = if (s.form == .utf16) @as(usize, s.len) * 2 else s.len;
+            t.meta.rawFree(s.data.flat[0..bytes], .@"8", @returnAddress());
+            s.external = false;
+        }
+    }
+
+    /// Units of this many bytes or more live in the bookkeeping heap: a
+    /// small header cell points to them. The bookkeeping heap coalesces
+    /// what it is given back, where a big string in the cell heap needed
+    /// one contiguous run of a heap shared with every small cell: a 12 MB
+    /// cell heap with 3.9 MB free had no 1.4 MB run for a decoded reply
+    /// (2026-12-19). Their bytes count as bookkeeping kept (`counted`),
+    /// so a burst of them asks for a collection by bytes.
+    pub const external_min: usize = 2048;
+
     fn allocFlat(t: *Strings, len: usize, wide: bool) Error!*String {
         const bytes = if (wide) len * 2 else len;
+        if (bytes >= external_min) {
+            // The cell first (it may collect); the units then, from the
+            // bookkeeping heap (which never collects).
+            const c = try t.heap.alloc(.string, @sizeOf(String));
+            const units = t.meta.rawAlloc(bytes, .@"8", @returnAddress()) orelse return error.OutOfMemory;
+            t.heap.addExternal(units[0..bytes], c) catch {
+                t.meta.rawFree(units[0..bytes], .@"8", @returnAddress());
+                return error.OutOfMemory;
+            };
+            const s = c.as(String);
+            s.len = @intCast(len);
+            s.form = if (wide) .utf16 else .latin1;
+            s.external = true;
+            s.data.flat = units;
+            return s;
+        }
         // The units follow the header, 16-byte aligned for the wide case.
         const c = try t.heap.alloc(.string, @sizeOf(String) + bytes + 8);
         const s = c.as(String);

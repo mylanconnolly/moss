@@ -55,6 +55,7 @@ pub fn trace(o: *Object, m: *heap.Marker) void {
     if (o.class == .weak_map or o.class == .weak_set) {
         // Keys and values are weighed by the ephemeron pass; the entry
         // list itself stays.
+        if (!d.entries.isObject()) return;
         const arr = asObject(d.entries);
         arr.header.marked = true;
         @import("../object.zig").Objects.traceKeepingElements(arr, m);
@@ -67,6 +68,7 @@ pub fn trace(o: *Object, m: *heap.Marker) void {
 /// True when a value was newly marked.
 pub fn ephemerons(o: *Object, m: *heap.Marker) bool {
     const d = o.internal(CollectionData);
+    if (!d.entries.isObject()) return false;
     const arr = asObject(d.entries);
     const items = if (arr.elements) |e| e.items() else return false;
     const n = Vm.arrayLength(arr);
@@ -87,6 +89,8 @@ pub fn ephemerons(o: *Object, m: *heap.Marker) bool {
 /// The clear pass, at the fixpoint: entries whose keys died go.
 pub fn clearDead(vm: *Vm, o: *Object) void {
     const d = o.internal(CollectionData);
+    // (A collection half made — its list being allocated — has none yet.)
+    if (!d.entries.isObject()) return;
     const arr = asObject(d.entries);
     const items = if (arr.elements) |e| e.items() else return;
     const n = Vm.arrayLength(arr);

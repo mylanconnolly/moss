@@ -347,6 +347,21 @@ pub const Vm = struct {
     /// for a runaway script; RangeError when exceeded).
     steps: u64 = 0,
     step_limit: u64 = std.math.maxInt(u64),
+    /// The interrupt (`poll`): the tick at which the clock is read next,
+    /// the task's limit in milliseconds (0: none), when its clock started
+    /// (-1: at the next poll) and was last read, whether the running
+    /// task is being terminated, how many have been, and who hears of
+    /// one (with the frames still standing).
+    poll_at: u64 = std.math.maxInt(u64),
+    task_ms: f64 = 0,
+    task_t0: f64 = -1,
+    last_poll: f64 = 0,
+    terminating: bool = false,
+    terminations: usize = 0,
+    on_terminate: ?*const fn (vm: *Vm) void = null,
+    /// The interrupt's clock, in milliseconds: the embedder's wall clock,
+    /// not `host_now` (a host's fake page clock, which a read may move).
+    task_clock: ?*const fn () u64 = null,
     /// `Error.stackTraceLimit`: how many frames a new Error keeps (at
     /// most `max_stack_frames`); 0 keeps none.
     stack_trace_limit: u32 = max_stack_frames,
@@ -682,7 +697,7 @@ pub const Vm = struct {
         const vm: *Vm = @fieldParentPtr("heap", h);
         switch (c.kind) {
             .shape => vm.objects.finalizeShape(c.as(Shape)),
-            .string => vm.strings.forget(c.as(String)),
+            .string => vm.strings.finalize(c.as(String)),
             .code => {
                 const code = c.as(Code);
                 code.data.deinit(vm.meta);
@@ -761,8 +776,69 @@ pub const Vm = struct {
     /// call, an element of a native loop): RangeError past the limit.
     pub inline fn tick(vm: *Vm) Error!void {
         vm.steps += 1;
+        if (vm.steps >= vm.poll_at) return vm.poll();
         if (vm.steps > vm.step_limit) return vm.budgetExceeded();
     }
+
+    /// The interrupt's poll (every `poll_every` ticks, once a task
+    /// deadline is set): the embedder's clock against the task's start.
+    /// Past `task_ms` the script is terminated — an exception no `catch`
+    /// or `finally` in script runs for (the unwind passes its handlers
+    /// by), raised again at every later tick until the embedder ends the
+    /// task (`endTask`), so a native that catches it and calls script
+    /// again meets it again; pending jobs are dropped (`runJobs`).
+    fn poll(vm: *Vm) Error!void {
+        if (vm.terminating) {
+            // A termination its embedder never ended (no `endTask` after
+            // it) is not carried into a task a second later.
+            // (The clock is read at every tick while terminating: the
+            // script is being unwound, not run.)
+            const now: f64 = if (vm.task_clock) |clock| @floatFromInt(clock()) else vm.last_poll;
+            const stale = now - vm.last_poll > 1000;
+            vm.last_poll = now;
+            if (!stale) {
+                vm.poll_at = vm.steps + 1;
+                return error.Exception;
+            }
+            vm.terminating = false;
+            vm.task_t0 = -1;
+        }
+        vm.poll_at = vm.steps + poll_every;
+        if (vm.steps > vm.step_limit) return vm.budgetExceeded();
+        const clock = vm.task_clock orelse return;
+        if (vm.task_ms == 0) return;
+        const now: f64 = @floatFromInt(clock());
+        // The task's clock starts at its first poll; a gap between polls
+        // longer than a second is a task that ended without saying so
+        // (no script ran in between), and a new one starts.
+        if (vm.task_t0 < 0 or now - vm.last_poll > 1000) vm.task_t0 = now;
+        vm.last_poll = now;
+        if (now - vm.task_t0 < vm.task_ms) return;
+        vm.terminating = true;
+        vm.terminations += 1;
+        vm.exception = Value.undefined_;
+        if (vm.on_terminate) |f| f(vm);
+        vm.poll_at = vm.steps + 1;
+        return error.Exception;
+    }
+
+    /// The task is over (the embedder's loop, after its jobs): the
+    /// interrupt's clock and its termination cleared.
+    pub fn endTask(vm: *Vm) void {
+        vm.task_t0 = -1;
+        if (vm.terminating) {
+            vm.terminating = false;
+            vm.exception = Value.undefined_;
+        }
+        if (vm.task_ms > 0) vm.poll_at = vm.steps + poll_every;
+    }
+
+    /// Set the per-task deadline (milliseconds of `task_clock`; 0: none).
+    pub fn setTaskDeadline(vm: *Vm, ms: f64) void {
+        vm.task_ms = ms;
+        vm.poll_at = if (ms > 0) vm.steps + poll_every else std.math.maxInt(u64);
+    }
+    pub const poll_every: u64 = 1 << 14;
 
     /// The ephemeron pass (`heap.WeakHooks`): every live weak map's live
     /// keys keep their values; true when any value was newly marked.
@@ -2224,8 +2300,19 @@ pub const Vm = struct {
         const pg = profile.enter(vm.heap.prof, "microtasks", false);
         defer pg.leave();
         while (true) {
-            while (vm.jobs.items.len > 0) {
-                const j = vm.jobs.orderedRemove(0);
+            // Taken from the front by index, the ones run cut off at once
+            // when the loop ends however it ends: a removal from the front
+            // per job moved the whole queue each time (quadratic in a
+            // stream's thousands of reads).
+            var done: usize = 0;
+            defer {
+                const n = @min(done, vm.jobs.items.len);
+                std.mem.copyForwards(Job, vm.jobs.items[0 .. vm.jobs.items.len - n], vm.jobs.items[n..]);
+                vm.jobs.shrinkRetainingCapacity(vm.jobs.items.len - n);
+            }
+            while (done < vm.jobs.items.len) {
+                const j = vm.jobs.items[done];
+                done += 1;
                 _ = vm.callRooted(j.func, Value.undefined_, j.args[0..j.argc]) catch |e| switch (e) {
                     error.Exception => {
                         // A job's exception is reported by the host; drop it.
@@ -2233,6 +2320,12 @@ pub const Vm = struct {
                     },
                     else => return e,
                 };
+                // A terminated task's jobs go with it.
+                if (vm.terminating) {
+                    vm.jobs.clearRetainingCapacity();
+                    vm.kept.clearRetainingCapacity();
+                    return error.Exception;
+                }
                 // ClearKeptObjects: the job is over.
                 vm.kept.clearRetainingCapacity();
             }

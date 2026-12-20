@@ -146,12 +146,20 @@ pub const source =
     \\  // text encoding (UTF-8)
     \\  if (miss('TextEncoder')) {
     \\    var TE = function TextEncoder() { this.encoding = 'utf-8'; };
-    \\    TE.prototype.encode = function (s) { s = String(s === undefined ? '' : s); var out = []; for (var i = 0; i < s.length; i++) { var c = s.charCodeAt(i); if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) { var d = s.charCodeAt(i + 1); if (d >= 0xdc00 && d < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; } } if (c < 0x80) out.push(c); else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63)); else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63)); else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63)); } return new Uint8Array(out); };
+    \\    // The engine's encoder (`__utf8enc`; a lone surrogate is U+FFFD's
+    \\    // bytes): this pushed each byte to an array (a 5.6 MB one for a 700 KB
+    \\    // reply's Blob, 2026-12-19).
+    \\    TE.prototype.encode = function (s) { return __utf8enc(s === undefined ? '' : String(s)); };
     \\    TE.prototype.encodeInto = function (s, a) { var b = this.encode(s); var n = Math.min(b.length, a.length); a.set(b.subarray(0, n)); return { read: s.length, written: n }; };
-    \\    var TD = function TextDecoder(label, opts) { label = label === undefined ? 'utf-8' : String(label).trim().toLowerCase(); if (label === 'utf8' || label === 'unicode-1-1-utf-8') label = 'utf-8'; this.encoding = label; this.fatal = !!(opts && opts.fatal); this.ignoreBOM = !!(opts && opts.ignoreBOM); };
+    \\    var TD = function TextDecoder(label, opts) { label = label === undefined ? 'utf-8' : String(label).trim().toLowerCase(); if (label === 'utf8' || label === 'unicode-1-1-utf-8') label = 'utf-8'; this.encoding = label; this.fatal = !!(opts && opts.fatal); this.ignoreBOM = !!(opts && opts.ignoreBOM); this._pend = null; this._mid = false; };
     \\    // Decoding is the engine's (`__utf8`, Encoding §4's UTF-8 decoder):
     \\    // a malformed sequence is U+FFFD, or a TypeError when `fatal`.
-    \\    TD.prototype.decode = function (buf) { if (buf === undefined || buf === null) return ''; var b = buf instanceof ArrayBuffer ? new Uint8Array(buf) : ArrayBuffer.isView(buf) ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : null; if (!b) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'."); if (!this.ignoreBOM && b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) b = b.subarray(3); var t = __utf8(b, this.fatal); if (t === null) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid."); return t; };
+    \\    // A streaming decode (`{stream: true}`, Encoding §7.2's decode with
+    \\    // its state kept) holds the bytes of a sequence the chunk did not
+    \\    // finish for the next call (`__utf8tail`), and a BOM is read only at
+    \\    // the stream's start: each chunk was decoded alone, so a character
+    \\    // a network chunk cut in two became two U+FFFDs (2026-12-19).
+    \\    TD.prototype.decode = function (buf, opts) { var stream = !!(opts && opts.stream); var b = buf === undefined || buf === null ? new Uint8Array(0) : buf instanceof ArrayBuffer ? new Uint8Array(buf) : ArrayBuffer.isView(buf) ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : null; if (!b) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'."); if (this._pend) { var j = new Uint8Array(this._pend.length + b.length); j.set(this._pend); j.set(b, this._pend.length); b = j; this._pend = null; } if (stream) { var k = __utf8tail(b); if (k) { this._pend = b.slice(b.length - k); b = b.subarray(0, b.length - k); } } if (!this.ignoreBOM && !this._mid && b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) b = b.subarray(3); this._mid = stream && (this._mid || b.length > 0 || this._pend !== null); if (b.length === 0) return ''; var t = __utf8(b, this.fatal); if (t === null) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid."); return t; };
     \\    def(g, 'TextEncoder', TE); def(g, 'TextDecoder', TD);
     \\  }
     \\  // custom elements: a registry that remembers definitions.
@@ -414,7 +422,11 @@ pub const source =
     \\    def(g, 'AbortSignal', AS); def(g, 'AbortController', AC);
     \\  }
     \\  if (miss('Blob')) {
-    \\    var Bl = function Blob(parts, opts) { this._p = (parts || []).map(function (p) { return typeof p === 'string' ? p : (p instanceof Bl ? p._p.join('') : (p && p.buffer ? new TextDecoder().decode(p) : String(p))); }).join(''); this.size = new TextEncoder().encode(this._p).length; this.type = (opts && opts.type) || ''; };
+    \\    // A Blob keeps its text; its byte parts are decoded as one stream (a
+    \\    // character a chunk boundary cut stays whole) and its size is the
+    \\    // text's UTF-8 length, counted when asked.
+    \\    var Bl = function Blob(parts, opts) { var td = null, out = []; (parts || []).forEach(function (p) { if (p && (p instanceof ArrayBuffer || ArrayBuffer.isView(p))) { td = td || new TextDecoder(); out.push(td.decode(p, { stream: true })); return; } if (td) { out.push(td.decode()); td = null; } out.push(p instanceof Bl ? p._p : String(p)); }); if (td) out.push(td.decode()); this._p = out.join(''); this._n = -1; this.type = (opts && opts.type) || ''; };
+    \\    Object.defineProperty(Bl.prototype, 'size', { configurable: true, enumerable: true, get: function () { if (this._n < 0) this._n = __utf8enc(this._p).length; return this._n; } });
     \\    Bl.prototype.text = function () { return Promise.resolve(this._p); };
     \\    Bl.prototype.arrayBuffer = function () { return Promise.resolve(new TextEncoder().encode(this._p).buffer); };
     \\    Bl.prototype.slice = function (a, b, t) { return new Bl([this._p.slice(a, b)], { type: t }); };

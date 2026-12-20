@@ -303,6 +303,11 @@ inline fn phaseNow() u64 {
 pub fn compile(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings, src: []const u8, opts: Options) Error!*Code {
     const pg = @import("profile.zig").enter(h.prof, "compile", true);
     defer pg.leave();
+    // A compile holds the collector off (`hold`) and cannot rescue an
+    // allocation: room for its cells is made first, while it can be
+    // (the board's "out of memory compiling" was the cell heap, full
+    // for a code cell, with 58 MB of bookkeeping never touched).
+    h.reserve(@max(src.len * 2, h.region.len / 16));
     const cache = if (opts.cache) |cc| (if (CodeCache.applies(src, opts)) cc else null) else null;
     var key: [32]u8 = undefined;
     if (cache) |cc| {
@@ -405,6 +410,7 @@ pub fn compileLazy(a: std.mem.Allocator, h: *heap.Heap, strings: *string.Strings
     const src = d.source.?;
     stats.lazy_compiles += 1;
     stats.lazy_source_bytes += d.end - d.start;
+    h.reserve((d.end - d.start) * 2 + (64 << 10));
     h.hold += 1;
     defer h.hold -= 1;
     // A small function's compile takes a small chunk.

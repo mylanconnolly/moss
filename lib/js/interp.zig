@@ -482,7 +482,8 @@ pub fn run(vm: *Vm) Error!Value {
                 frame.pc = pc;
                 while (true) {
                     const cur = currentFrame(vm);
-                    if (vm.handlers.items.len > cur.handlers_base) {
+                    // A termination passes every handler by (`Vm.poll`).
+                    if (vm.handlers.items.len > cur.handlers_base and !vm.terminating) {
                         const h = vm.handlers.pop().?;
                         cur.pc = h.pc;
                         cur.env = h.env;

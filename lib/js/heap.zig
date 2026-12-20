@@ -81,14 +81,51 @@ const align_bytes = 16;
 
 const FreeCell = extern struct { header: Cell, next: ?*FreeCell };
 
+pub const External = struct { lo: usize, hi: usize, cell: *Cell };
+
+/// A free run's `class`: neighbouring dead cells the sweep made one.
+const run_class: u8 = 0xfe;
+/// Free runs wait in bins by size, one per power of two of granules.
+const n_bins = 32;
+
 pub const Heap = struct {
     /// The region: bump-allocated from `top`, the rest held by free lists.
     region: []u8,
     top: usize = 0,
+    /// Each size class's dead cells that stood alone between live ones.
     free: [classes.len]?*FreeCell = @splat(null),
-    /// Large cells, each its own allocation from the region (never
-    /// returned: rare, and the region is the page's).
-    large: std.ArrayList(*Cell) = .empty,
+    /// Free runs of any size — neighbouring dead cells, small and large,
+    /// made one by the sweep — by `binOf` their size, and a bit per bin
+    /// that has any. Until 2026-12-19 a dead large cell stayed the size
+    /// it was made and served only a request between half it and it,
+    /// and a dead small cell only its own class: a page reading a 700 KB
+    /// reply as a stream left 43 MB of its 48 MB free and could not have
+    /// 1 KB of it (`lib/js/heap.zig`'s test "free runs").
+    /// Two spaces, each with its bins: small cells from the region's
+    /// start up (`top`), large ones (over 2 KB) from its end down
+    /// (`ltop`), the room between them either's. A large cell among small
+    /// ones pinned the run it sat in; a small one among large runs cut
+    /// them: a 12 MB heap with 5.5 MB free had no 1.4 MB run for a reply
+    /// decoded whole (2026-12-19).
+    bins: [2][n_bins]?*FreeCell = @splat(@splat(null)),
+    bin_bits: [2]u32 = @splat(0),
+    /// The large space's lowest byte (the region's length: none).
+    ltop: usize = 0,
+    /// The run small cells are being cut from, from `lab` to `lab_end`
+    /// (offsets; equal when none): its rest is a free cell in no list.
+    lab: usize = 0,
+    lab_end: usize = 0,
+    /// Cells whose payload lives outside the region (a long string's
+    /// units, `string.Strings.external_min`), by the payload's bytes: the
+    /// native-stack scan keeps the cell for a word that points into its
+    /// payload, as it does for a word inside a small cell (a native that
+    /// holds a string's units and not the string). Sorted at a
+    /// collection; the dead ones leave before the sweep frees them.
+    externals: std.ArrayList(External) = .empty,
+    externals_sorted: bool = true,
+    /// The free bytes the last sweep left (its runs, its lone cells and
+    /// the room above the top): `room` counts down from it.
+    free_after: usize = 0,
     /// Bookkeeping memory (mark stack, lists) — the embedder's allocator.
     meta: std.mem.Allocator,
     /// The collector's work list, kept between collections.
@@ -98,9 +135,6 @@ pub const Heap = struct {
     /// that triggers the next.
     allocated_since: usize = 0,
     threshold: usize = 1 << 20,
-    /// Bytes taken from the region's top since the last collection
-    /// (a free-list reuse costs no room): what the low-room rule counts.
-    bumped_since: usize = 0,
     /// Bytes the runtime took from the bookkeeping allocator since the
     /// last collection (through `counted`), and how many of them ask
     /// for one: what a dead object owns there — its slots and tables,
@@ -130,12 +164,22 @@ pub const Heap = struct {
     /// Set when an allocation found no room (after a collection): the
     /// embedder can tell the cell heap's exhaustion from its own.
     exhausted: bool = false,
+    /// The size of the allocation the cell heap last refused (bytes,
+    /// header included), for the out-of-memory line.
+    refused: usize = 0,
+    /// The size the bookkeeping allocator last refused through `counted`
+    /// (0: none since the last `refusal`).
+    meta_refused: usize = 0,
     /// Temporary roots: cells the runtime holds in Zig locals across an
     /// allocation that could collect. Pushed and released in scopes.
     temps: std.ArrayList(*Cell) = .empty,
     /// Debugging: collect at every safe point and poison freed cells,
     /// so a missing root fails fast and near its cause.
     stress: bool = false,
+    /// Debugging, harsher: a collection at every allocation the rescue
+    /// could collect at (what a full heap does to a native that holds a
+    /// cell where the collector cannot see it).
+    stress_alloc: bool = false,
     /// One bit per 16 bytes of the region: a cell starts there. What
     /// lets the collector read the native stack conservatively — any
     /// word that is a cell's address keeps the cell — so it may run
@@ -161,7 +205,7 @@ pub const Heap = struct {
     drop_block_cache: ?*const fn (h: *Heap, all: bool) void = null,
 
     pub fn init(region: []u8, meta: std.mem.Allocator, tracer: *const fn (heap: *Heap, cell: *Cell, m: *Marker) void) Heap {
-        var h: Heap = .{ .region = region, .meta = meta, .tracer = tracer };
+        var h: Heap = .{ .region = region, .meta = meta, .tracer = tracer, .free_after = region.len, .ltop = region.len };
         h.threshold = @max(@min(1 << 20, region.len / 4), 1024);
         if (meta.alloc(u8, region.len / align_bytes / 8 + 1)) |map| {
             @memset(map, 0);
@@ -179,10 +223,32 @@ pub const Heap = struct {
         }
         if (h.drop_block_cache) |drop| drop(h, true);
         h.mark_stack.deinit(h.meta);
-        h.large.deinit(h.meta);
         h.roots.deinit(h.meta);
         h.temps.deinit(h.meta);
+        h.externals.deinit(h.meta);
         if (h.cell_map.len > 0) h.meta.free(h.cell_map);
+    }
+
+    /// `cell`'s payload lives at `bytes`, outside the region (see
+    /// `externals`).
+    pub fn addExternal(h: *Heap, bytes: []const u8, cell: *Cell) !void {
+        try h.externals.append(h.meta, .{ .lo = @intFromPtr(bytes.ptr), .hi = @intFromPtr(bytes.ptr) + bytes.len, .cell = cell });
+        h.externals_sorted = false;
+    }
+
+    /// The cell whose external payload a word points into (the registry
+    /// sorted: `collect` sorts it before the scan).
+    fn externalAt(h: *const Heap, word: usize) ?*Cell {
+        const xs = h.externals.items;
+        var lo: usize = 0;
+        var hi: usize = xs.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (xs[mid].lo <= word) lo = mid + 1 else hi = mid;
+        }
+        if (lo == 0) return null;
+        const e = xs[lo - 1];
+        return if (word < e.hi) e.cell else null;
     }
 
     pub fn addRoot(h: *Heap, r: Root) !void {
@@ -203,8 +269,12 @@ pub const Heap = struct {
     const counted_vtable: std.mem.Allocator.VTable = .{ .alloc = countedAlloc, .resize = countedResize, .remap = countedRemap, .free = countedFree };
     fn countedAlloc(ctx: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
         const h: *Heap = @ptrCast(@alignCast(ctx));
+        const p = h.meta.rawAlloc(n, alignment, ra) orelse {
+            h.meta_refused = n;
+            return null;
+        };
         h.foreign_since += n;
-        return h.meta.rawAlloc(n, alignment, ra);
+        return p;
     }
     fn countedResize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
         const h: *Heap = @ptrCast(@alignCast(ctx));
@@ -252,47 +322,148 @@ pub const Heap = struct {
     }
 
     /// A cell of `size` bytes (header included), zeroed, of `kind`.
-    /// Allocation never collects: the collector runs at the VM's safe
-    /// points (`wantsCollect` between instructions), where every live
-    /// value is in a register or a root and no Zig local holds one —
-    /// the discipline that will let the nursery move cells. A region
-    /// that fills between safe points is out of memory.
+    /// Allocation collects only as a rescue (`rescue`: the region has
+    /// no room for it, and the collector reads the native stack); the
+    /// collector otherwise runs at the VM's safe points (`wantsCollect`
+    /// between instructions).
+    ///
+    /// Where a cell comes from, in order: a small one from its class's
+    /// list (a dead cell of its size alone between live ones), then cut
+    /// from the run small cells are being cut from (`lab`), then from the
+    /// smallest free run that holds it (which becomes that run); a large
+    /// one cut from the smallest free run that holds it, the rest a run
+    /// again; either from the room above the top; then a collection and
+    /// one more try. Free runs are what the sweep made of neighbouring
+    /// dead cells (`collect`): any size serves any request that fits.
     pub fn alloc(h: *Heap, kind: Kind, size: usize) error{OutOfMemory}!*Cell {
         const sz: u32 = @intCast(size);
-        var cell: *Cell = undefined;
-        if (classOf(sz)) |ci| {
-            const csize = classes[ci];
-            cell = h.takeFree(ci) orelse h.bump(csize) orelse h.rescue(ci, csize) orelse {
-                h.exhausted = true;
-                return error.OutOfMemory;
-            };
-            const bytes: [*]u8 = @ptrCast(cell);
-            @memset(bytes[0..csize], 0);
-            cell.* = .{ .kind = kind, .class = ci, .size = csize };
-            h.allocated_since += csize;
-        } else {
-            const rounded = (sz + align_bytes - 1) & ~@as(u32, align_bytes - 1);
-            // A dead large cell that fits is used again (an array that
-            // doubled left its old stores behind for good, 2026-09-28).
-            if (h.takeLarge(rounded)) |c| {
-                const bytes: [*]u8 = @ptrCast(c);
-                const keep = c.size;
-                @memset(bytes[0..keep], 0);
-                c.* = .{ .kind = kind, .class = 0xff, .size = keep };
-                h.allocated_since += keep;
-                return c;
-            }
-            cell = h.bump(rounded) orelse h.rescue(null, rounded) orelse {
-                h.exhausted = true;
-                return error.OutOfMemory;
-            };
-            const bytes: [*]u8 = @ptrCast(cell);
-            @memset(bytes[0..rounded], 0);
-            cell.* = .{ .kind = kind, .class = 0xff, .size = rounded };
-            try h.large.append(h.meta, cell);
-            h.allocated_since += rounded;
-        }
+        const ci = classOf(sz);
+        const want: u32 = if (ci) |c| classes[c] else (sz + align_bytes - 1) & ~@as(u32, align_bytes - 1);
+        if (h.stress_alloc and h.stack_hi != 0 and h.cell_map.len > 0 and h.hold == 0) h.collect();
+        const cell = h.take(ci, want) orelse h.rescue(ci, want) orelse {
+            h.exhausted = true;
+            h.refused = size;
+            return error.OutOfMemory;
+        };
+        const bytes: [*]u8 = @ptrCast(cell);
+        @memset(bytes[0..want], 0);
+        cell.* = .{ .kind = kind, .class = ci orelse 0xff, .size = want };
+        h.allocated_since += want;
         return cell;
+    }
+
+    /// A cell's room: `want` bytes at its start, its header not yet
+    /// written (`alloc` writes it).
+    fn take(h: *Heap, ci: ?u8, want: u32) ?*Cell {
+        if (ci) |c| {
+            if (h.takeFree(c)) |cell| return cell;
+            if (h.cutLab(want)) |cell| return cell;
+            // A new run to cut small cells from: the smallest that
+            // holds this one (small cells kept to small runs leave the
+            // big ones whole for big cells).
+            // Then the room between the spaces; then, rather than fail, a
+            // run of the large space's.
+            const run = h.takeRun(0, want) orelse (if (h.bump(want)) |fresh| return fresh else h.takeRun(1, want)) orelse return null;
+            h.dropLab();
+            h.lab = @intFromPtr(run) - @intFromPtr(h.region.ptr);
+            h.lab_end = h.lab + run.size;
+            return h.cutLab(want);
+        }
+        // A large cell: its space's runs, the room between, then a run of
+        // the small space's rather than fail.
+        const run = h.takeRun(1, want) orelse (if (h.bumpLarge(want)) |fresh| return fresh else h.takeRun(0, want)) orelse return null;
+        const at = @intFromPtr(run) - @intFromPtr(h.region.ptr);
+        const rest = run.size - want;
+        if (rest > 0) h.pushRun(at + want, rest);
+        return run;
+    }
+
+    /// The next `want` bytes of the lab, the rest left a free cell (so
+    /// the walk still steps over it).
+    fn cutLab(h: *Heap, want: u32) ?*Cell {
+        if (h.lab_end - h.lab < want) return null;
+        const at = h.lab;
+        h.lab += want;
+        if (h.lab < h.lab_end) h.freeCellAt(h.lab, h.lab_end - h.lab);
+        return @ptrCast(@alignCast(h.region.ptr + at));
+    }
+
+    /// The lab given up: what is left of it a run again, when worth one.
+    fn dropLab(h: *Heap) void {
+        const left = h.lab_end - h.lab;
+        if (left >= 64) h.pushRun(h.lab, left);
+        h.lab = 0;
+        h.lab_end = 0;
+    }
+
+    /// A free cell of `size` bytes at `at` (in no list), its start in
+    /// the cell map.
+    fn freeCellAt(h: *Heap, at: usize, size: usize) void {
+        const c: *Cell = @ptrCast(@alignCast(h.region.ptr + at));
+        c.* = .{ .kind = .free, .class = run_class, .size = @intCast(size) };
+        h.setBit(at);
+    }
+
+    /// A free run of `size` bytes at `at`, into its space's bin.
+    fn pushRun(h: *Heap, at: usize, size: usize) void {
+        h.freeCellAt(at, size);
+        const fc: *FreeCell = @ptrCast(@alignCast(h.region.ptr + at));
+        const sp: usize = @intFromBool(at >= h.ltop);
+        const b = binOf(size);
+        fc.next = h.bins[sp][b];
+        h.bins[sp][b] = fc;
+        h.bin_bits[sp] |= @as(u32, 1) << b;
+    }
+
+    /// A free run of at least `want` bytes, out of its bin: one from the
+    /// bin `want` falls in that is big enough (a few looked at), else the
+    /// first of the next bin up that has any (every run there fits).
+    fn takeRun(h: *Heap, sp: usize, want: u32) ?*Cell {
+        if (h.bin_bits[sp] == 0) return null;
+        const bins = &h.bins[sp];
+        const bits = &h.bin_bits[sp];
+        const b = binOf(want);
+        var prev: ?*FreeCell = null;
+        var it = bins[b];
+        var looked: usize = 0;
+        while (it) |fc| : (looked += 1) {
+            if (looked >= 8) break;
+            if (fc.header.size >= want) {
+                if (prev) |p| p.next = fc.next else bins[b] = fc.next;
+                if (bins[b] == null) bits.* &= ~(@as(u32, 1) << b);
+                return &fc.header;
+            }
+            prev = fc;
+            it = fc.next;
+        }
+        if (b + 1 >= n_bins) return null;
+        const above = bits.* & ~((@as(u32, 2) << b) - 1);
+        if (above == 0) return null;
+        const nb: u5 = @intCast(@ctz(above));
+        const fc = bins[nb].?;
+        bins[nb] = fc.next;
+        if (bins[nb] == null) bits.* &= ~(@as(u32, 1) << nb);
+        return &fc.header;
+    }
+
+    fn binOf(size: usize) u5 {
+        const g = @max(size / align_bytes, 1);
+        return @intCast(@min(std.math.log2_int(usize, g), n_bins - 1));
+    }
+
+    inline fn setBit(h: *Heap, at: usize) void {
+        const bit = at / align_bytes;
+        if (bit / 8 < h.cell_map.len) h.cell_map[bit / 8] |= @as(u8, 1) << @intCast(bit % 8);
+    }
+    inline fn clearBit(h: *Heap, at: usize) void {
+        const bit = at / align_bytes;
+        if (bit / 8 < h.cell_map.len) h.cell_map[bit / 8] &= ~(@as(u8, 1) << @intCast(bit % 8));
+    }
+
+    /// The free bytes left: what the last sweep found free (its runs and
+    /// the room above the top) less what was allocated since.
+    pub fn room(h: *const Heap) usize {
+        return h.free_after -| h.allocated_since;
     }
 
     /// Whether a safe point should collect: enough allocated since the
@@ -302,44 +473,107 @@ pub const Heap = struct {
         if (h.stress) return true;
         if (h.allocated_since >= h.threshold) return true;
         if (h.foreign_since >= h.foreign_stride) return true;
-        // The bump space nearly gone: collect once half of what is left
-        // has been taken — not at every safe point (the top never comes
-        // down, so that once meant a collection per instruction on a
-        // full heap: 24 s of them on GitHub, 2026-09-28), and not so
-        // late that the next burst runs past the end.
-        const room = h.region.len - h.top;
-        return room < h.region.len / 8 and h.bumped_since >= @max(room / 2, 4 << 10);
+        // The free space nearly gone: collect once half of what is left
+        // has been taken — not at every safe point (that once meant a
+        // collection per instruction on a full heap: 24 s of them on
+        // GitHub, 2026-09-28), and not so late that the next burst runs
+        // past the end.
+        const left = h.room();
+        return left < h.region.len / 8 and h.allocated_since >= @max(left / 2, 4 << 10);
     }
 
-    /// The region's end reached between safe points: a collection here,
-    /// then one more try. Safe only because the collector reads the
-    /// native stack — whatever the caller holds in a local is a root —
-    /// so it waits for a `stack_hi` to scan to.
-    fn rescue(h: *Heap, ci: ?u8, size: u32) ?*Cell {
+    /// No room for a cell between safe points: a collection here, then
+    /// one more try. Safe only because the collector reads the native
+    /// stack — whatever the caller holds in a local is a root — so it
+    /// waits for a `stack_hi` to scan to.
+    fn rescue(h: *Heap, ci: ?u8, want: u32) ?*Cell {
         if (h.stack_hi == 0 or h.cell_map.len == 0 or h.hold != 0) return null;
         if (h.rescue_failed and h.allocated_since < (64 << 10)) return null;
         h.collect();
-        const got: ?*Cell = blk: {
-            if (ci) |c| if (h.takeFree(c)) |cell| break :blk cell;
-            if (ci == null) if (h.takeLarge(size)) |c| {
-                const bytes: [*]u8 = @ptrCast(c);
-                @memset(bytes[0..c.size], 0);
-                break :blk c;
-            };
-            break :blk h.bump(size);
-        };
+        const got = h.take(ci, want);
         h.rescue_failed = got == null;
         return got;
     }
 
-    /// The smallest dead large cell of at least `size` bytes (at most
-    /// twice it, so a small request does not take a huge block).
+    /// Where the region's free bytes are: in how many runs (neighbouring
+    /// free cells and the room above the top count as one), the largest,
+    /// and the total. What an out-of-memory line says beside what was
+    /// asked for.
+    pub const FreeStats = struct {
+        free: usize = 0,
+        runs: usize = 0,
+        largest: usize = 0,
+        fn add(st: *FreeStats, n: usize) void {
+            st.free += n;
+            st.runs += 1;
+            st.largest = @max(st.largest, n);
+        }
+    };
+    pub fn freeStats(h: *const Heap) FreeStats {
+        var st: FreeStats = .{};
+        var run: usize = 0;
+        var w = h.walk();
+        var gap = false;
+        while (w.next()) |c| {
+            // The room between the spaces, free, between what ends the
+            // small space and what starts the large one.
+            if (!gap and @intFromPtr(c) - @intFromPtr(h.region.ptr) >= h.ltop) {
+                gap = true;
+                run += h.ltop - h.top;
+            }
+            if (c.kind == .free) {
+                run += c.size;
+                continue;
+            }
+            if (run > 0) st.add(run);
+            run = 0;
+        }
+        if (!gap) run += h.ltop - h.top;
+        if (run > 0) st.add(run);
+        return st;
+    }
+
+    /// After an out-of-memory error has unwound (the embedder, between
+    /// tasks): a collection now, so what the failed task made is gone
+    /// before the next one runs, and the rescue allowed again.
+    pub fn recover(h: *Heap) void {
+        h.rescue_failed = false;
+        if (h.hold == 0) h.collect();
+    }
+
+    /// Before a stretch that cannot collect (`hold`: a compile): a
+    /// collection now when less than `bytes` is free, or a collection is
+    /// owed. Safe where an allocation is (the native stack is read).
+    pub fn reserve(h: *Heap, bytes: usize) void {
+        if (h.hold != 0 or h.stack_hi == 0 or h.cell_map.len == 0) return;
+        if (h.room() < bytes or h.wantsCollect()) h.collect();
+    }
+
+    /// Which heap refused the last allocation that failed, and what it
+    /// had: the out-of-memory line's words. Clears the record, so the
+    /// next failure is said for what it is (a flag set once and never
+    /// cleared said "the cell heap is full" of every later failure,
+    /// the bookkeeping heap's included, 2026-12-19).
+    pub fn refusal(h: *Heap, buf: []u8) []const u8 {
+        defer {
+            h.exhausted = false;
+            h.meta_refused = 0;
+        }
+        if (h.exhausted) {
+            const fs = h.freeStats();
+            return std.fmt.bufPrint(buf, "the cell heap is full: asked for {d} KB, largest free run {d} KB, live {d} of {d} KB, {d} KB free in {d} runs", .{ (h.refused + 1023) / 1024, fs.largest / 1024, h.live_bytes / 1024, h.region.len / 1024, fs.free / 1024, fs.runs }) catch "the cell heap is full";
+        }
+        if (h.meta_refused > 0) return std.fmt.bufPrint(buf, "the bookkeeping heap refused {d} KB", .{(h.meta_refused + 1023) / 1024}) catch "the bookkeeping heap is full";
+        return "a heap of the embedder's refused";
+    }
+
     /// The cells in address order, from the region's start to `top`.
     pub const Walk = struct {
         h: *const Heap,
         at: usize = 0,
         pub fn next(w: *Walk) ?*Cell {
-            if (w.at >= w.h.top) return null;
+            if (w.at >= w.h.top and w.at < w.h.ltop) w.at = w.h.ltop;
+            if (w.at >= w.h.region.len) return null;
             const c: *Cell = @ptrCast(@alignCast(w.h.region.ptr + w.at));
             w.at = (w.at + c.size + align_bytes - 1) & ~@as(usize, align_bytes - 1);
             return c;
@@ -349,13 +583,70 @@ pub const Heap = struct {
         return .{ .h = h };
     }
 
-    fn takeLarge(h: *Heap, size: u32) ?*Cell {
-        var best: ?*Cell = null;
-        for (h.large.items) |c| {
-            if (c.kind != .free or c.size < size or c.size > size * 2) continue;
-            if (best == null or c.size < best.?.size) best = c;
+    /// One space's sweep, `lo` to `hi`: live bytes back. The small space's
+    /// last stretch lowers its top; the large space's first raises its
+    /// bottom: either way the room between them grows.
+    fn sweepSpace(h: *Heap, lo: usize, hi: usize, large: bool) usize {
+        var live: usize = 0;
+        var at: usize = lo;
+        var run_at: usize = 0;
+        var run_cells: usize = 0;
+        var run_class0: u8 = 0;
+        while (at < hi) {
+            const c: *Cell = @ptrCast(@alignCast(h.region.ptr + at));
+            const size: usize = c.size;
+            if (c.marked) {
+                if (run_cells > 0) {
+                    if (large and run_at == lo) {
+                        if (h.stress) @memset(h.region[run_at..at], 0xAA);
+                        h.clearBit(run_at);
+                        h.ltop = at;
+                    } else h.closeRun(run_at, at, run_cells, run_class0);
+                }
+                run_cells = 0;
+                c.marked = false;
+                live += size;
+                at += size;
+                continue;
+            }
+            if (c.kind != .free) if (h.finalizer) |f| f(h, c);
+            if (run_cells == 0) {
+                run_at = at;
+                run_class0 = c.class;
+            } else h.clearBit(at);
+            run_cells += 1;
+            at += size;
         }
-        return best;
+        if (run_cells > 0) {
+            if (!large) {
+                // The last stretch reaches the top: the top comes down.
+                if (h.stress) @memset(h.region[run_at..hi], 0xAA);
+                h.clearBit(run_at);
+                h.top = run_at;
+            } else if (run_at == lo) {
+                // The whole large space is free.
+                if (h.stress) @memset(h.region[run_at..hi], 0xAA);
+                h.clearBit(run_at);
+                h.ltop = hi;
+            } else h.closeRun(run_at, hi, run_cells, run_class0);
+        }
+        return live;
+    }
+
+    /// A stretch of `cells` dead or free cells from `start` to `end`,
+    /// between live ones: a lone dead small cell onto its class's list,
+    /// anything else a free run.
+    fn closeRun(h: *Heap, start: usize, end: usize, cells: usize, class0: u8) void {
+        const size = end - start;
+        if (h.stress) @memset(h.region[start + @sizeOf(FreeCell) .. end], 0xAA);
+        if (cells == 1 and class0 < classes.len and classes[class0] == size) {
+            const fc: *FreeCell = @ptrCast(@alignCast(h.region.ptr + start));
+            fc.header = .{ .kind = .free, .class = class0, .size = @intCast(size) };
+            fc.next = h.free[class0];
+            h.free[class0] = fc;
+            return;
+        }
+        h.pushRun(start, size);
     }
 
     fn takeFree(h: *Heap, ci: u8) ?*Cell {
@@ -366,14 +657,19 @@ pub const Heap = struct {
 
     /// Fresh bytes from the region's top.
     fn bump(h: *Heap, size: u32) ?*Cell {
-        const start = (h.top + align_bytes - 1) & ~@as(usize, align_bytes - 1);
-        if (start + size > h.region.len) return null;
+        const start = h.top;
+        if (start + size > h.ltop) return null;
         h.top = start + size;
-        h.bumped_since += size;
-        const cell: *Cell = @ptrCast(@alignCast(h.region.ptr + start));
-        const bit = start / align_bytes;
-        if (bit / 8 < h.cell_map.len) h.cell_map[bit / 8] |= @as(u8, 1) << @intCast(bit % 8);
-        return cell;
+        h.setBit(start);
+        return @ptrCast(@alignCast(h.region.ptr + start));
+    }
+
+    /// Fresh bytes from the large space's bottom, downwards.
+    fn bumpLarge(h: *Heap, size: u32) ?*Cell {
+        if (h.ltop - h.top < size) return null;
+        h.ltop -= size;
+        h.setBit(h.ltop);
+        return @ptrCast(@alignCast(h.region.ptr + h.ltop));
     }
 
     /// The cell a word points into, if it is one: at a cell's start, or
@@ -381,7 +677,9 @@ pub const Heap = struct {
     /// a function's data — with the object itself dead in registers).
     fn cellAt(h: *const Heap, word: usize) ?*Cell {
         const base = @intFromPtr(h.region.ptr);
-        if (word < base or word >= base + h.top or word % 8 != 0) return null;
+        if (word < base or word % 8 != 0) return null;
+        const off = word - base;
+        if (off >= h.region.len or (off >= h.top and off < h.ltop)) return null;
         var idx = (word - base) / align_bytes;
         var back: usize = 0;
         while (back <= large_threshold / align_bytes) : (back += 1) {
@@ -401,7 +699,9 @@ pub const Heap = struct {
         var at = lo & ~@as(usize, 7);
         while (at + 8 <= hi) : (at += 8) {
             const word = @as(*const usize, @ptrFromInt(at)).*;
-            if (h.cellAt(word)) |c| if (c.kind != .free) m.markCell(c);
+            if (h.cellAt(word)) |c| {
+                if (c.kind != .free) m.markCell(c);
+            } else if (h.externalAt(word)) |c| m.markCell(c);
         }
     }
 
@@ -426,7 +726,7 @@ pub const Heap = struct {
         var g_sweep: profile.Guard = .{ .p = null };
         const allocated = h.allocated_since;
         // What asked for it (the profiler counts each).
-        const why: profile.GcWhy = if (h.allocated_since >= h.threshold) .cells else if (h.foreign_since >= h.foreign_stride) .bookkeeping else if (h.region.len - h.top < h.region.len / 8) .room else .other;
+        const why: profile.GcWhy = if (h.allocated_since >= h.threshold) .cells else if (h.foreign_since >= h.foreign_stride) .bookkeeping else if (h.room() < h.region.len / 8) .room else .other;
         var t_mark: u64 = 0;
         defer if (prof) |p| {
             g_sweep.leave();
@@ -453,6 +753,14 @@ pub const Heap = struct {
             var spill: [16]usize = @splat(0);
             spillRegisters(&spill);
             const lo = @min(@intFromPtr(&spill), @frameAddress());
+            if (!h.externals_sorted) {
+                std.mem.sortUnstable(External, h.externals.items, {}, struct {
+                    fn lt(_: void, a: External, b: External) bool {
+                        return a.lo < b.lo;
+                    }
+                }.lt);
+                h.externals_sorted = true;
+            }
             h.scanStack(&m, lo, h.stack_hi);
         }
         // Drain; then let weak tables mark what their live keys keep,
@@ -469,42 +777,38 @@ pub const Heap = struct {
             if (!w.ephemerons(w.ctx, &m)) break;
         }
         if (h.weak) |w| w.clear(w.ctx);
+        // The payloads of the cells about to die leave the registry (the
+        // sweep's finaliser frees them).
+        {
+            var n: usize = 0;
+            for (h.externals.items) |e| if (e.cell.marked) {
+                h.externals.items[n] = e;
+                n += 1;
+            };
+            h.externals.shrinkRetainingCapacity(n);
+        }
         g_mark.leave();
         if (prof) |p| {
             t_mark = p.clock();
             g_sweep = profile.enter(prof, "gc sweep", true);
         }
-        var live: usize = 0;
-        var w = h.walk();
-        while (w.next()) |c| {
-            if (c.marked) {
-                c.marked = false;
-                live += c.size;
-                continue;
-            }
-            // Already on a free list from an earlier sweep.
-            if (c.kind == .free) continue;
-            if (h.finalizer) |f| f(h, c);
-            if (c.class == 0xff) {
-                // A large cell: dead in place, for `takeLarge`.
-                c.marked = false;
-                c.kind = .free;
-                continue;
-            }
-            if (h.stress) {
-                const bytes: [*]u8 = @ptrCast(c);
-                @memset(bytes[@sizeOf(FreeCell)..c.size], 0xAA);
-            }
-            const fc: *FreeCell = @ptrCast(@alignCast(c));
-            fc.next = h.free[c.class];
-            h.free[c.class] = fc;
-            c.marked = false;
-            c.kind = .free;
-        }
+        // The sweep: every dead cell finalized, and the free space made
+        // anew — each stretch of neighbouring dead and free cells one free
+        // run (a lone dead small cell back on its class's list), the
+        // stretch that ends at the top given back to the room above it.
+        h.free = @splat(null);
+        h.bins = @splat(@splat(null));
+        h.bin_bits = @splat(0);
+        h.lab = 0;
+        h.lab_end = 0;
+        // The large space first, so the small space's runs never see an
+        // `ltop` about to move.
+        var live = h.sweepSpace(h.ltop, h.region.len, true);
+        live += h.sweepSpace(0, h.top, false);
+        h.free_after = h.region.len - live;
         h.live_bytes = live;
         h.collections += 1;
         h.allocated_since = 0;
-        h.bumped_since = 0;
         h.foreign_since = 0;
         // The next collection after as much again as is live, at least
         // 1 MB — capped so a large region still collects before it fills
@@ -608,4 +912,52 @@ test "heap: a large cell and a full region" {
     var m: usize = 0;
     while (m < 10000) : (m += 1) _ = h.alloc(.bytes, 64) catch break;
     try std.testing.expect(m < 10000);
+}
+
+test "heap: free runs: dead cells of any size serve any request, across collections" {
+    const ta = std.testing.allocator;
+    const region = try ta.alloc(u8, 256 << 10);
+    defer ta.free(region);
+    var h = Heap.init(region, ta, testTrace);
+    defer h.deinit();
+    h.stress = true; // freed bytes poisoned: a live cell overwritten shows
+    var roots: TestRoots = .{};
+    defer roots.keep.deinit(ta);
+    try h.addRoot(.{ .ctx = &roots, .trace = TestRoots.trace });
+    // The region filled with small garbage: after a collection one large
+    // cell of most of it fits (a dead small cell once served only its class).
+    while (true) _ = h.alloc(.object, @sizeOf(TestCell)) catch break;
+    h.collect();
+    try std.testing.expectEqual(@as(usize, 0), h.top);
+    const big = try h.alloc(.bytes, 200 << 10);
+    // And large garbage serves small cells.
+    h.collect();
+    _ = big;
+    var k: usize = 0;
+    while (k < 4000) : (k += 1) _ = try h.alloc(.object, @sizeOf(TestCell));
+    h.collect();
+    // A growing large cell with small cells between, some kept, as a
+    // stream read into one string grows: every round frees the last
+    // and needs a larger one, so only neighbours made one serve it.
+    var size: usize = 4 << 10;
+    var round: u64 = 0;
+    while (round < 300) : (round += 1) {
+        const c = try h.alloc(.bytes, size);
+        const bytes: [*]u8 = @ptrCast(c);
+        @memset(bytes[@sizeOf(Cell)..size], @truncate(round));
+        var j: usize = 0;
+        while (j < 8) : (j += 1) {
+            const s = try h.alloc(.object, @sizeOf(TestCell));
+            s.as(TestCell).payload = round * 8 + j;
+            if (j == 0 and round % 16 == 0 and roots.keep.items.len < 12) try roots.keep.append(ta, s);
+        }
+        try std.testing.expectEqual(@as(u8, @truncate(round)), bytes[size - 1]);
+        size = if (size >= 96 << 10) 4 << 10 else size + (5 << 10);
+        h.collect();
+        // The kept cells untouched, the accounts whole.
+        for (roots.keep.items, 0..) |r, i| try std.testing.expectEqual(@as(u64, i * 16 * 8), r.as(TestCell).payload);
+        const fs = h.freeStats();
+        try std.testing.expectEqual(region.len - h.live_bytes, fs.free);
+        try std.testing.expect(fs.largest >= 96 << 10);
+    }
 }

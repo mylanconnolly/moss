@@ -363,10 +363,13 @@ pub const Objects = struct {
 
     /// The empty shape for objects with prototype `proto`.
     pub fn rootShape(os: *Objects, proto: Value) Error!*Shape {
-        const g = try os.root_shapes.getOrPut(os.meta, proto.bits);
-        if (g.found_existing) return g.value_ptr.*;
+        if (os.root_shapes.get(proto.bits)) |s| return s;
+        // The shape made before its entry: an entry put first and filled
+        // after held garbage while the allocation collected (a rescue,
+        // on a full heap) — the root tracer marked it — and for good when
+        // the allocation failed (2026-12-19).
         const s = try os.newShape(null, null, .default, proto);
-        g.value_ptr.* = s;
+        try os.root_shapes.put(os.meta, proto.bits, s);
         return s;
     }
 
@@ -805,7 +808,7 @@ const TestRuntime = struct {
         const rt: *TestRuntime = @fieldParentPtr("heap", h);
         switch (c.kind) {
             .shape => rt.objects.finalizeShape(c.as(Shape)),
-            .string => rt.strings.forget(c.as(String)),
+            .string => rt.strings.finalize(c.as(String)),
             else => {},
         }
     }

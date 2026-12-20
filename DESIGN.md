@@ -27610,6 +27610,176 @@ drills on aarch64 under `-Dweb-check` (0 mismatched) and on x86_64.
 - A new equality test over a new shape found a bug the old ones could
   not: the test face's glyph cut at a canvas edge.
 
+### Script memory that comes back: free runs, two spaces, and a task that can be stopped (as built, 2026-12-19)
+
+The board (build fdfceba), on a heavy site's infinite feed, read the
+next part — a 662 KB reply, `response.body.getReader()` with a
+`TextDecoder` and `s += chunk` — and said "out of memory (the cell heap
+is full; cells 20862 KB live of 49152)", then "out of memory compiling"
+with 58 MB of bookkeeping never touched, then the same line for every
+later task with the live bytes unchanged, then nothing for 30 s until
+the host's watchdog stopped the page.
+
+**The reproduction.** `bench/js/page/feed-mem.js` (`zig build jsbench
+-- feed-mem`, a memory case): twenty rounds of a 700 KB reply read the
+three ways sites read one — `await r.text()`; a reader loop with a
+streaming decoder and `s += chunk`; `for await` into a `Blob` — each
+compared with the others, parsed and put in by `template.innerHTML`,
+`DOMParser` and `setHTMLUnsafe`, the oldest part taken out. jsbench now
+answers a page's `fetch` (`Host.start`) with the reply in network-sized
+chunks (4-64 KB, `JSBENCH_CHUNK`), reclaims the document as the page
+domain does, and on each `mem:` line the page logs collects and notes
+the heaps (`JSBENCH_MEM=1` prints them; `JSBENCH_CELLS_KB`,
+`JSBENCH_META_KB`, `JSBENCH_ROUNDS`, `JSBENCH_FEED_KB`); it fails when
+the level after the last round is more than an eighth (or 1 MB) above
+the level after the second. On fdfceba it ran out in round 2 with the
+page's real sizes: *asked for 1 KB, largest free run 26829 KB, live
+5494 of 49152 KB, 43657 KB free in 1974 runs*.
+
+**(1) Full with most of it free: the cell heap never put free space
+back together.** A dead small cell went onto its class's list and
+served only that class; a dead large cell (over 2 KB: a decoded chunk,
+a flattened string, an array's outgrown store) stayed the size it was
+made and served only a request between half it and it; the top never
+came down. A reply read as a stream makes dead cells of every size,
+and the next request of a class whose list was empty, with the top at
+the end, had nowhere to go. The sweep now makes the free space anew:
+each stretch of neighbouring dead and free cells becomes one free run
+(a lone dead small cell still goes to its class's list), the stretch
+that ends at the top lowers the top, and runs wait in bins by power of
+two. A small cell comes from its class's list, then is cut from the run
+small cells are being cut from (a bump pointer, `lab`), then from the
+smallest run that holds it; a large one is cut from the smallest run
+that holds it, the rest a run again. That alone took the full-size
+case through twenty rounds.
+
+**Two spaces.** Under a quarter of the cells (12 MB) a 1,386 KB request
+— the reply decoded whole, UTF-16 for its em dashes — found 5.4 MB free
+in 1,800 runs, the largest 1.2 MB: small live cells sat between the
+large dead ones. Large cells now come from the region's end downwards
+(`ltop`), small ones from its start upwards (`top`), the room between
+either's; each space has its own bins, and a request takes the other
+space's run only rather than fail. The large space's lowest stretch,
+dead, raises `ltop`. With it the 12 MB case's largest run after a round
+is 2.6 MB. The walk steps over the room between (`Walk`), and the
+native-stack scan does not look there (`cellAt`).
+
+**Long strings' units outside the cell heap.** Two spaces were not
+enough at 12 MB: three 1.4 MB strings of a round live at once (the
+reply read three ways) left 3.9 MB free with no 1.4 MB run in it. A
+string of 2 KB of units or more is now a small header cell whose units
+are the bookkeeping heap's (`Strings.external_min`; `String.external`),
+which coalesces what it is given back and has the room; the sweep's
+finaliser frees them (`Strings.finalize`). Their bytes go through the
+counted allocator, so a burst of them asks for a collection by bytes
+(the trigger the bookkeeping stride already was). One thing the cell
+kept for free had to be made: a native holding a string's units and not
+the string was safe because the native-stack scan keeps a cell for a
+word inside its first 2 KB; the heap now keeps a registry of external
+payloads (`Heap.externals`, sorted at a collection, the dead pruned
+before the sweep) and the scan keeps a cell for a word inside its
+payload (`externalAt`). An ArrayBuffer's bytes were already the
+bookkeeping heap's; a big array's elements stay a large cell, in the
+large space. With this the round's cells are 1.4 MB live, and the
+bookkeeping heap holds the strings (23.5 MB live, the same after round
+20 as after round 2).
+
+*Ropes* were already there (`s += chunk` is a node, flattened once):
+the cost of reading a reply was elsewhere (below).
+
+**(2) "Out of memory compiling" was the cell heap.** A compile holds the
+collector off (`hold`: its code cells sit in lists the scanner does not
+read), so its allocations cannot rescue; a code-cache hit's copy
+(`cloneCode`) allocates a code cell per function, and on failure fell
+back to compiling the text, which failed the same way and was said as
+"compiling". Two changes: a compile makes room first while it can
+(`Heap.reserve`: a collection when less than twice the source, or a
+sixteenth of the region, is free, or one is owed), and every
+out-of-memory line says which heap refused and what it had
+(`Heap.refusal`): *the cell heap is full: asked for N KB, largest free
+run M KB, live L of T KB, K KB free in J runs*, or *the bookkeeping heap
+refused N KB* (the counted allocator records the size it was refused),
+or "a heap of the embedder's refused" (the document's, a parse's
+scratch). The flag that said "the cell heap is full" was never cleared,
+so every later failure — the bookkeeping heap's included — was said as
+the cell heap's.
+
+**(3) Stuck full.** With the space in the wrong shapes no collection
+could help: live stayed at 20294 KB because nothing more was live; the
+free bytes were in lists no request could use. With free runs a
+collection gives the space back. After an out-of-memory error the page
+collects at once and allows the rescue again (`Heap.recover`), so the
+next task starts with the failed one's garbage gone.
+
+**A rooting bug a full heap finds.** `Objects.rootShape` put its table
+entry first and made the shape after: when that allocation collected (a
+rescue, on a full heap) the root tracer marked an uninitialised entry,
+and when it failed the entry stayed for good — a pointer to nothing
+marked at every later collection. The shape is made first now. A
+weak collection's tracer read its entry list before `initCollection`
+had made it. Both were found by a new stress mode that collects at
+every allocation a rescue could collect at (`Heap.stress_alloc`,
+`JSBENCH_GC_STRESS_ALLOC=1`); `heap.stress` collects only at safe
+points, where neither shows.
+
+**(4) Slow to dead: the interrupt.** What the board's page ran for 30 s
+is not in its log; what is certain is that nothing could stop it but
+the host. A task now has a limit (`script.task_limit_ms`, 10 s of the
+host's clock, `Host.clock`): every 16,384 ticks (back-edges and calls,
+`Vm.tick`) the engine reads the clock (`Vm.poll`); past the limit the
+script is terminated — an exception the unwind takes past every
+handler, so neither `catch` nor `finally` runs, raised again at every
+later tick until the page ends the task (`Vm.endTask`, at its microtask
+checkpoint), and the task's pending jobs dropped. The page logs
+"script: a timer ran past 10 s and was stopped; the page goes on" with
+the frames standing, and goes on to the next task with the document
+as it was. A timer's function stopped three times has its timers
+cancelled and is not scheduled again ("a timer stopped 3 times is
+cancelled"). The clock is the embedder's wall clock, not `host_now`
+(a host's fake page clock that a read may move); a host without one
+(WPT, the tests) has no limit. The watchdog's 30 s stays as the last
+resort for what is not script (a native's own loop). The microtask
+queue was taken from the front by `orderedRemove(0)`: quadratic in a
+long queue; it is read by index now and the run jobs cut off once.
+
+**Reading a reply.** The prelude's `TextDecoder` ignored `{stream:
+true}`: each chunk was decoded alone, so a character a network chunk
+cut in two became two U+FFFDs. It carries the unfinished sequence's
+bytes to the next call (`__utf8tail`) and reads a BOM only at the
+stream's start. `TextEncoder.encode` pushed each byte to an array — a
+`Blob` of a 700 KB reply made a 5.6 MB array, half again at a time, to
+learn its size — and is the engine's now (`__utf8enc`, lone surrogates
+as U+FFFD). A `Blob` decodes its byte parts as one stream and counts its
+size when asked. A round of the three reads with their parses went
+from 270-350 ms to 120-130 ms on the host (with the long strings out of
+the cell heap).
+
+**Numbers** (feed-mem, the page's sizes, levels after a collection):
+
+| | fdfceba | now |
+|---|---|---|
+| 48 MB cells, round 2 | out of memory (asked 1 KB, largest run 26.8 MB) | 1394 KB cells, 23477 KB bookkeeping |
+| 48 MB cells, round 20 | — | 1398 KB cells, 23584 KB bookkeeping |
+| 12 MB cells, round 20 | out of memory in round 2 | 1398 KB cells, largest run 9.3 MB |
+| a round (three reads, three parses) | 270-350 ms | 120-130 ms |
+
+(The bookkeeping at a quarter, 24 MB, still runs out: the parse of a
+700 KB reply asks it for more than 18 MB at once — ROADMAP.)
+
+Lessons:
+- A non-moving heap without coalescing is a heap that runs out with
+  most of it free: the free space must be put back together where it
+  lies, by size, not by the class it was born in.
+- An out-of-memory line must say who refused and what it had; a flag
+  that is set and never cleared turns every later failure into the
+  first one's.
+- A table entry made before the thing it names is an uninitialised
+  root for as long as the allocation between can collect — and for
+  ever if it fails. Stress at every allocation, not only at safe
+  points, is what finds it.
+- "Stop scripts" is an interrupt the page owns, checked by count and
+  measured by the wall clock; the host's kill is for what is not script.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on

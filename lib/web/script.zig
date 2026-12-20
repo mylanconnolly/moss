@@ -168,6 +168,14 @@ pub const Changed = enum { url, title };
 /// What the page's scripts are running as, for a change's account: a
 /// relayout between two scroll steps said only "a relayout" on the board
 /// (Reddit's front page, 2026-12-17), and the question was who made it.
+/// A task that runs longer than this is stopped (`Vm.poll`): the page
+/// survives a script stuck in a loop, where the host's watchdog (30 s
+/// of a page not answering) would have killed it.
+pub const task_limit_ms: f64 = 10_000;
+/// Times a timer's function may be stopped before its timers go.
+pub const offender_limit: u8 = 3;
+const Offender = struct { func: Value, n: u8 };
+
 pub const Task = enum {
     none,
     script,
@@ -1203,6 +1211,11 @@ pub const Page = struct {
     /// The nesting level of the timer whose callback is running (0 when
     /// none is).
     timer_nesting: u8 = 0,
+    /// Timer callbacks the interrupt stopped (`Vm.poll`), by function,
+    /// and how many times: at `offender_limit` its timers are cancelled
+    /// and it is not scheduled again.
+    offenders: [8]Offender = undefined,
+    n_offenders: u8 = 0,
     /// Every script's text, kept: the engine holds slices of it.
     url_owned: bool = false,
     /// The DOM changed since the embedder last asked.
@@ -1414,6 +1427,14 @@ pub const Page = struct {
         vm.track_rejections = true;
         vm.embedder_roots = .{ .ctx = p, .trace = trace };
         vm.on_budget = budgetHook;
+        vm.on_terminate = terminateHook;
+        // The interrupt: a task (a timer, a delivery, an event, a script,
+        // with its microtasks) past `task_limit_ms` of the host's clock is
+        // stopped, and the page goes on (a host without a clock: none).
+        if (host.clock) |c| {
+            vm.task_clock = c;
+            vm.setTaskDeadline(task_limit_ms);
+        }
         vm.dom_finalizer = domFinalizer;
         p.sym_listeners = try vm.newSymbol(try vm.strings.fromUtf8("listeners"));
         p.sym_slot = try vm.newSymbol(try vm.strings.fromUtf8("slot"));
@@ -1504,6 +1525,7 @@ pub const Page = struct {
 
     fn trace(ctx: *anyopaque, m: *js.heap.Marker) void {
         const p: *Page = @ptrCast(@alignCast(ctx));
+        for (p.offenders[0..p.n_offenders]) |o| m.markValue(o.func);
         // A wrapper is a root while its node is in the page's tree (its
         // listeners and expandos live with the node); a detached node's
         // wrapper lives only as long as a script holds it, and its node
@@ -2635,6 +2657,8 @@ pub const Page = struct {
         _ = try vm.defineNative(g, "__flate", 3, flateNative);
         _ = try vm.defineNative(g, "__utf8", 2, utf8Native);
         _ = try vm.defineNative(g, "__u8", 1, u8Native);
+        _ = try vm.defineNative(g, "__utf8enc", 1, utf8EncNative);
+        _ = try vm.defineNative(g, "__utf8tail", 1, utf8TailNative);
         _ = try vm.defineNative(g, "__digest", 2, digestNative);
         _ = try vm.defineNative(g, "__mediaMatches", 1, mediaMatchesNative);
         p.runSource(comptime lazy.minified(@import("script_prelude.zig").source), "the web APIs prelude");
@@ -3863,7 +3887,9 @@ pub const Page = struct {
         // the page has — is compiled once (`compiler.CodeCache`).
         const code = js.compiler.compile(vm.meta, &vm.heap, &vm.strings, source, .{ .name = name, .cache = &vm.code_cache }) catch |e| switch (e) {
             error.OutOfMemory => {
-                p.log(.err, "script: out of memory compiling");
+                var rb: [200]u8 = undefined;
+                p.logf(.err, "script: out of memory compiling {s} ({s})", .{ name[0..@min(name.len, 100)], vm.heap.refusal(&rb) });
+                vm.heap.recover();
                 return;
             },
             error.SyntaxError => {
@@ -4003,11 +4029,25 @@ pub const Page = struct {
             p.reportError(error.Exception, "a promise nobody handled");
         }
         ceFlush(p);
+        // The task is over: the interrupt's clock starts again.
+        p.vm.endTask();
     }
 
     fn reportError(p: *Page, e: Error, where: []const u8) void {
+        // A termination was said when it happened (`terminateHook`).
+        if (e == error.Exception and p.vm.terminating) {
+            p.vm.exception = Value.undefined_;
+            return;
+        }
         switch (e) {
-            error.OutOfMemory => p.logf(.err, "script: out of memory ({s}; cells {d} KB live of {d})", .{ if (p.vm.heap.exhausted) "the cell heap is full" else "the bookkeeping heap is full", p.vm.heap.live_bytes / 1024, p.vm.heap.region.len / 1024 }),
+            error.OutOfMemory => {
+                var rb: [200]u8 = undefined;
+                p.logf(.err, "script: out of memory in {s} ({s})", .{ where, p.vm.heap.refusal(&rb) });
+                // What the failed task made and dropped goes now, before
+                // the next task asks: a failure leaves no flag behind
+                // that keeps the next one from collecting.
+                p.vm.heap.recover();
+            },
             error.Exception => {
                 p.script_errors += 1;
                 var buf: [512]u8 = undefined;
@@ -4237,6 +4277,60 @@ pub const Page = struct {
 
     /// The budget ran out: the frames, innermost first, so the log says
     /// which function was looping (a native loop shows as its caller).
+    /// The interrupt stopped the running task (`Vm.poll`): said once,
+    /// with the task and the frames standing, the profiler's view of
+    /// where it was.
+    fn terminateHook(vm: *Vm) void {
+        const p: *Page = @ptrCast(@alignCast(vm.host_data orelse return));
+        p.script_errors += 1;
+        p.logf(.err, "script: {s} ran past {d} s and was stopped; the page goes on (frames:)", .{ if (p.last_task_name.len > 0) p.last_task_name else @tagName(p.task), @as(u32, @intFromFloat(task_limit_ms / 1000)) });
+        p.logFrames(8);
+    }
+
+    fn logFrames(p: *Page, max: usize) void {
+        const vm = p.vm;
+        var shown: usize = 0;
+        var i: usize = vm.frames.items.len;
+        while (i > 0 and shown < max) : (shown += 1) {
+            i -= 1;
+            const f = vm.frames.items[i];
+            const d = f.code.data;
+            var nb: [96]u8 = undefined;
+            const fname: []const u8 = if (d.name) |n| js.builtins.utf8Clip(vm, n, &nb) else "(anonymous)";
+            if (d.source) |src| {
+                const lc = src.lineCol(d.posOf(f.pc));
+                const sname = if (src.name.len > 0) src.name[0..@min(src.name.len, 96)] else "script";
+                p.logf(.err, "script:   at {s} ({s}:{d}:{d})", .{ fname, sname, lc[0], lc[1] });
+            } else p.logf(.err, "script:   at {s}", .{fname});
+        }
+    }
+
+    /// A timer callback the interrupt stopped: counted, and at the
+    /// limit its timers cancelled and the function not scheduled again.
+    fn noteOffender(p: *Page, func: Value) void {
+        for (p.offenders[0..p.n_offenders]) |*o| if (o.func.bits == func.bits) {
+            o.n +|= 1;
+            if (o.n == offender_limit) {
+                var k: usize = 0;
+                while (k < p.timers.items.len) {
+                    if (p.timers.items[k].func.bits == func.bits) {
+                        _ = p.timers.orderedRemove(k);
+                    } else k += 1;
+                }
+                p.logf(.err, "script: a timer stopped {d} times is cancelled", .{offender_limit});
+            }
+            return;
+        };
+        if (p.n_offenders == p.offenders.len) return;
+        p.offenders[p.n_offenders] = .{ .func = func, .n = 1 };
+        p.n_offenders += 1;
+    }
+
+    fn bannedTimer(p: *Page, func: Value) bool {
+        for (p.offenders[0..p.n_offenders]) |o| if (o.func.bits == func.bits and o.n >= offender_limit) return true;
+        return false;
+    }
+
     fn budgetHook(vm: *Vm) void {
         const p: *Page = @ptrCast(@alignCast(vm.host_data orelse return));
         p.logf(.err, "script: execution budget exceeded after {d} steps; frames:", .{vm.steps});
@@ -5237,6 +5331,7 @@ pub const Page = struct {
             p.timer_nesting = t.nesting;
             p.task = if (t.raf) .animation_frame else .timer;
             _ = vm.callRooted(t.func, vm.global.asValue(), t.args[0..t.argc]) catch |e| p.reportError(e, if (t.raf) "an animation frame" else "a timer");
+            if (vm.terminating) p.noteOffender(t.func);
             p.timer_nesting = 0;
             p.runJobs();
         }
@@ -5372,6 +5467,11 @@ pub const Page = struct {
         // deep, a timeout of under 4 ms is 4 ms (a page polling with
         // setTimeout(f, 0) from f moves the clock along).
         const level = p.timer_nesting;
+        // A function stopped `offender_limit` times is not run again.
+        if (p.n_offenders > 0 and p.bannedTimer(func)) {
+            p.next_timer += 1;
+            return Value.fromInt(@intCast(p.next_timer - 1));
+        }
         const delay = if (!raf and level > 5 and delay_in < 4) 4 else delay_in;
         var t: Timer = .{ .id = p.next_timer, .when = p.now() + @max(0, delay), .interval = if (interval) @max(4, delay) else null, .func = func, .args = @splat(Value.undefined_), .argc = 0, .raf = raf, .nesting = level +| 1 };
         p.next_timer += 1;
@@ -13057,6 +13157,86 @@ fn utf8Native(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     return Value.fromCell((try vm.strings.fromUtf8(b)).cell());
 }
 
+/// `__utf8enc(string)`: a new Uint8Array of the string's UTF-8
+/// (Encoding §9.1.2's encode: a lone surrogate is U+FFFD's bytes). The
+/// prelude's encoder pushed each byte to an array: a 700 KB reply made
+/// a 5.6 MB array, grown half again at a time, to learn a Blob's size.
+fn utf8EncNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const sv = try vm.toString(arg(args, 0));
+    const mark = vm.heap.tempMark();
+    defer vm.heap.tempRelease(mark);
+    var s = try vm.strings.flatten(sv);
+    vm.heap.tempPush(s.cell());
+    const ctor = vm.intrinsics.typed_array_ctors[@intFromEnum(js.builtins.typedarray.Kind.uint8)];
+    // Sized first, filled second.
+    var n: usize = 0;
+    var pass: u8 = 0;
+    var out: []u8 = &.{};
+    while (pass < 2) : (pass += 1) {
+        if (pass == 1) {
+            const arr = try vm.construct(ctor.asValue(), &.{Value.fromF64(@floatFromInt(n))}, ctor.asValue());
+            vm.heap.tempPush(arr.asCell());
+            out = @constCast(try viewBytes(vm, arr));
+            // (The construct may have collected: the string is held.)
+            if (pass == 1 and n == 0) return arr;
+            s = try vm.strings.flatten(sv);
+            var at: usize = 0;
+            if (s.latin1()) |l| {
+                for (l) |c| {
+                    if (c < 0x80) {
+                        out[at] = c;
+                        at += 1;
+                    } else {
+                        out[at] = 0xc0 | (c >> 6);
+                        out[at + 1] = 0x80 | (c & 0x3f);
+                        at += 2;
+                    }
+                }
+                return arr;
+            }
+            var i: usize = 0;
+            while (i < s.len) : (i += 1) {
+                var cp: u21 = s.unitAt(i);
+                if (cp >= 0xd800 and cp <= 0xdbff and i + 1 < s.len and s.unitAt(i + 1) >= 0xdc00 and s.unitAt(i + 1) <= 0xdfff) {
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + (s.unitAt(i + 1) - 0xdc00);
+                    i += 1;
+                } else if (cp >= 0xd800 and cp <= 0xdfff) cp = 0xfffd;
+                at += std.unicode.utf8Encode(cp, out[at..]) catch unreachable;
+            }
+            return arr;
+        }
+        if (s.latin1()) |l| {
+            for (l) |c| n += if (c < 0x80) 1 else 2;
+            continue;
+        }
+        var i: usize = 0;
+        while (i < s.len) : (i += 1) {
+            const u = s.unitAt(i);
+            if (u < 0x80) n += 1 else if (u < 0x800) n += 2 else if (u >= 0xd800 and u <= 0xdbff and i + 1 < s.len and s.unitAt(i + 1) >= 0xdc00 and s.unitAt(i + 1) <= 0xdfff) {
+                n += 4;
+                i += 1;
+            } else n += 3;
+        }
+    }
+    unreachable;
+}
+
+/// `__utf8tail(bytes)`: how many bytes at the end of `bytes` begin a
+/// UTF-8 sequence they do not finish (0-3): what a streaming decode
+/// keeps for the next call (Encoding §4.1's decoder state, carried as
+/// bytes).
+fn utf8TailNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
+    const b = try bytesArg(vm, arg(args, 0));
+    var k: usize = 1;
+    while (k <= @min(3, b.len)) : (k += 1) {
+        const c = b[b.len - k];
+        if (c & 0xc0 == 0x80) continue; // a continuation: look further back
+        const need: usize = if (c >= 0xf0 and c <= 0xf4) 4 else if (c >= 0xe0 and c <= 0xef) 3 else if (c >= 0xc2 and c <= 0xdf) 2 else 1;
+        return Value.fromInt(if (need > k) @intCast(k) else 0);
+    }
+    return Value.fromInt(0);
+}
+
 /// `__u8(bytes)`: a new Uint8Array of a binary string's bytes.
 fn u8Native(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value {
     const s = try bytesArg(vm, arg(args, 0));
@@ -15137,6 +15317,11 @@ const TestPage = struct {
     }
 
     fn openIn(markup: []const u8, on_heap: bool) !*TestPage {
+        return openSized(markup, on_heap, 24 << 20);
+    }
+
+    /// With a cell heap of `test_region` bytes (a memory case's small one).
+    fn openSized(markup: []const u8, on_heap: bool, test_region: usize) !*TestPage {
         const ta = std.testing.allocator;
         const tp = try ta.create(TestPage);
         tp.arena = std.heap.ArenaAllocator.init(ta);
@@ -15146,7 +15331,7 @@ const TestPage = struct {
             heap.* = heapalloc.Allocator.init(try tp.arena.allocator().alignedAlloc(u8, .@"16", 8 << 20));
             doc_a = heap.allocator();
         }
-        tp.region = try ta.alloc(u8, 24 << 20); // the page domain's size: a frame realm costs a set of intrinsics
+        tp.region = try ta.alloc(u8, test_region); // the page domain's size: a frame realm costs a set of intrinsics
         tp.vm = try ta.create(Vm);
         try tp.vm.init(tp.region, ta);
         tp.doc = try html.parse(doc_a, markup, .{ .scripting = true });
@@ -17297,6 +17482,161 @@ test "script: streams come in on first touch and carry the platform's bodies" {
         \\</script></body>
     ,
         "log:types:function:function:function:function:function:function iter:ab fetched:true:false:application/json:false read:true,8:true again:TypeError json:7:8 made:h\u{e9}llo bytes:3:12 blob:in a blob decoded:\u{20ac}! gzip:undefined:hello hello hello:hello hello hello corrupt:TypeError request:http://example.test:8080/post:POST:a=1:true aborted:AbortError timeout:false\n",
+    );
+}
+
+test "script: a feed read three ways, round after round, in a small heap: the level holds" {
+    // bench/js/page/feed-mem.js, shorter: a reply read whole, as a stream
+    // with `s += chunk`, and as Uint8Arrays into a Blob, compared, parsed
+    // and put in, eight times in a 6 MB cell heap with a reply a
+    // fiftieth of it. The cell heap kept dead large cells the size
+    // they were made and small ones in their class: a page reading a
+    // 700 KB reply as a stream had 43 MB of its 48 free and could not
+    // have 1 KB (2026-12-19).
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(std.testing.allocator);
+    var posts: usize = 0;
+    while (body.items.len < 120 << 10) : (posts += 1) try body.print(std.testing.allocator, "<article data-id=\"{d}\"><h2>Post {d} \u{2014} caf\u{e9}</h2><p>Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor.</p></article>\n", .{ posts, posts });
+    const tp = try TestPage.openSized(
+        \\<body><main id=feed></main><script>
+        \\  var feed = document.getElementById('feed'), out = [], kept = [];
+        \\  var put = function (html, how) { var part = document.createElement('section'); if (how === 0) { var t = document.createElement('template'); t.innerHTML = html; part.appendChild(t.content); } else if (how === 1) { var d = new DOMParser().parseFromString(html, 'text/html'); part.append.apply(part, Array.prototype.slice.call(d.body.childNodes)); } else part.setHTMLUnsafe(html); feed.appendChild(part); kept.push(part); while (kept.length > 1) kept.shift().remove(); return part.querySelectorAll('article').length; };
+        \\  (async function () {
+        \\    for (var i = 0; i < 8; i++) {
+        \\      var a = await (await fetch('/feed?' + i)).text();
+        \\      var r = await fetch('/feed?' + i), rd = r.body.getReader(), dec = new TextDecoder(), b = '';
+        \\      for (;;) { var s = await rd.read(); if (s.done) break; b += dec.decode(s.value, { stream: true }); }
+        \\      b += dec.decode();
+        \\      var chunks = []; for await (var c of (await fetch('/feed?' + i)).body) chunks.push(c);
+        \\      var t = await new Blob(chunks).text();
+        \\      out.push((a === b && b === t) + ':' + put(a, i % 3));
+        \\      __round();
+        \\    }
+        \\    console.log(out.join(' '));
+        \\  })().catch(function (e) { console.log('failed ' + e); });
+        \\</script></body>
+    , true, 6 << 20);
+    defer tp.close();
+    const Rounds = struct {
+        var live: [8]usize = @splat(0);
+        var n: usize = 0;
+        fn round(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Value {
+            vm.heap.collect();
+            if (n < live.len) live[n] = vm.heap.live_bytes;
+            n += 1;
+            return Value.undefined_;
+        }
+    };
+    Rounds.n = 0;
+    _ = try tp.vm.defineNative(tp.vm.global, "__round", 0, Rounds.round);
+    tp.host.mpage = &tp.page;
+    tp.page.host.start = TestHost.start;
+    tp.page.runScripts();
+    const p = &tp.page;
+    var done: u32 = 0;
+    var turns: usize = 0;
+    while (turns < 200) : (turns += 1) {
+        if (done < tp.host.n_started) {
+            const id = done;
+            done += 1;
+            p.netDeliver(id, .{ .head = .{ .status = 200, .url = "http://example.test:8080/feed", .ct = "text/html", .redirected = false } }, false);
+            // Network-sized chunks, a character cut now and then.
+            var at: usize = 0;
+            var k: usize = 0;
+            while (at < body.items.len) : (k += 1) {
+                const n = @min(body.items.len - at, @as(usize, 1000) + (k % 7) * 1531);
+                p.netDeliver(id, .{ .chunk = body.items[at .. at + n] }, false);
+                at += n;
+            }
+            p.netDeliver(id, .{ .end = null }, false);
+            _ = p.reclaim();
+            continue;
+        }
+        const due = p.nextDue() orelse break;
+        p.fake_now = @max(p.fake_now, due);
+        _ = p.runDue(p.fake_now);
+    }
+    const lines = tp.host.lines.items;
+    std.testing.expect(std.mem.indexOf(u8, lines, "err:") == null) catch |e| {
+        std.debug.print("{s}\n", .{lines});
+        return e;
+    };
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(std.testing.allocator);
+    try want.appendSlice(std.testing.allocator, "log:");
+    for (0..8) |i| try want.print(std.testing.allocator, "{s}true:{d}", .{ if (i == 0) "" else " ", posts });
+    try want.append(std.testing.allocator, '\n');
+    try std.testing.expectEqualStrings(want.items, lines[(std.mem.lastIndexOf(u8, lines, "log:") orelse 0)..]);
+    // The level after the last round is the level after the second.
+    try std.testing.expectEqual(@as(usize, 8), Rounds.n);
+    try std.testing.expect(Rounds.live[7] <= Rounds.live[1] + Rounds.live[1] / 8 + (64 << 10));
+}
+
+var spin_clock: u64 = 0;
+fn spinClock() u64 {
+    // Every read of the clock is a second later: a loop runs past the
+    // task's limit within a few polls.
+    spin_clock += 1000;
+    return spin_clock;
+}
+
+test "script: a task stuck in a loop is stopped, uncatchably, and the page goes on" {
+    // The interrupt (`Vm.poll`): past the task limit a script is
+    // terminated — its `catch` and `finally` do not run, its microtasks
+    // go — the line names the task and the function; the next task runs;
+    // an interval stopped three times is cancelled.
+    const tp = try TestPage.open(
+        \\<body><script>
+        \\  var out = [], n = 0;
+        \\  setTimeout(function spin() { Promise.resolve().then(function () { out.push('microtask'); }); try { for (;;) {} } catch (e) { out.push('caught'); } finally { out.push('finally'); } }, 0);
+        \\  setTimeout(function next() { out.push('next'); }, 1);
+        \\  var iv = setInterval(function again() { n++; for (;;) {} }, 5);
+        \\  window.report = function () { console.log(out.join(' ') + ' runs:' + n); };
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.vm.task_clock = spinClock;
+    tp.vm.setTaskDeadline(task_limit_ms);
+    tp.page.runScripts();
+    var turns: usize = 0;
+    while (tp.page.nextDue()) |due| : (turns += 1) {
+        if (turns > 50) break;
+        tp.page.fake_now = @max(tp.page.fake_now, due);
+        _ = tp.page.runDue(tp.page.fake_now);
+    }
+    tp.vm.setTaskDeadline(0);
+    tp.page.runSource("report()", "check");
+    const lines = tp.host.lines.items;
+    try std.testing.expect(std.mem.indexOf(u8, lines, "err:script: a timer ran past 10 s and was stopped") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "at spin (") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "err:script: a timer stopped 3 times is cancelled") != null);
+    const at = std.mem.lastIndexOf(u8, lines, "log:") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("log:next runs:3\n", lines[at..]);
+    try std.testing.expectEqual(@as(usize, 0), tp.page.pendingTimers());
+}
+
+test "script: a streaming TextDecoder keeps a character a chunk cut, and a Blob of chunks is one text" {
+    // Encoding §7.2: `decode(chunk, {stream: true})` carries an unfinished
+    // sequence to the next call (each chunk was decoded alone: a cut
+    // character became two U+FFFDs); a BOM only at the start; a Blob of
+    // byte chunks decodes them as one stream; TextEncoder is the engine's.
+    try expectPageLog(
+        \\<body><script>
+        \\  var o = [], td = new TextDecoder(), e = new TextEncoder();
+        \\  var b = e.encode('a\u2014b\u{1F600}c\u00e9');
+        \\  var s = '';
+        \\  for (var i = 0; i < b.length; i++) s += td.decode(b.subarray(i, i + 1), { stream: true });
+        \\  s += td.decode();
+        \\  o.push(s === 'a\u2014b\u{1F600}c\u00e9', s.length, b.length);
+        \\  o.push(JSON.stringify(td.decode(new Uint8Array([0xe2, 0x80]), { stream: true }) + td.decode()));
+        \\  o.push(new TextDecoder().decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x41])), td.decode(new Uint8Array([0x41]), { stream: true }) + td.decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x42])));
+        \\  o.push(Array.prototype.join.call(e.encode('\ud800x'), ','), e.encode('').length, e.encode('\u00ff').length);
+        \\  var parts = []; for (var j = 0; j < b.length; j += 2) parts.push(b.slice(j, j + 2));
+        \\  var bl = new Blob(parts.concat(['!']));
+        \\  bl.text().then(function (t) { o.push(t === 'a\u2014b\u{1F600}c\u00e9!', bl.size); console.log(o.join(' ')); });
+        \\</script></body>
+    ,
+        "log:true 7 12 \"\u{FFFD}\" A A\u{FEFF}B 239,191,189,120 0 2 true 13\n",
     );
 }
 

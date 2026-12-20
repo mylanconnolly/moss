@@ -193,6 +193,25 @@ is a plan.
 
 ### Open
 
+**Script memory under a feed (2026-12-19; DESIGN, "Script memory that
+comes back").** Built: a cell heap whose sweep puts free space back
+together (free runs, two spaces for small and large cells), honest
+out-of-memory lines, a compile that makes room first, a task the page
+can stop. Left: (1) *what the board shows* — the `script: out of memory
+in … (the cell heap is full: asked for N KB, largest free run M KB, …)`
+lines, if any, and whether a feed scrolled for minutes keeps its
+`script heap` level; (2) *the document's reclaim policy*: the page
+reclaims at twice what was live after the last reclaim, and the node
+store grows to the high-water mark between two reclaims and never
+shrinks, so under a feed that inserts and removes 700 KB parts the
+document's level after each reclaim rose 19.7 -> 27.6 -> 39 MB until
+its 64 MB ran out (jsbench's feed-mem reclaims at live + 8 MB instead
+and holds 27.6 MB); (3) the parse of a 700 KB reply (`DOMParser`, a fragment's scratch)
+asks the bookkeeping heap for more than 18 MB at once (half of the
+bookkeeping heap could not give it); (4) a long network delivery is one
+task: `pagenet.pump` delivers every request's chunk before the page
+looks at its input again.
+
 **The Pi's speed, after 2026-12-18 (DESIGN "Measuring the machine:
 bench").** Fixed from the code: a person's session had half of ONE core
 for everything it ran (now the whole machine by default), and the clock policy
@@ -2728,14 +2747,16 @@ not fix, each verified by reading:
      Scrolling no longer needs the page (the window moves its tile:
      DESIGN, "Scrolling that does not wait for the page"); clicks, hover
      and keys a listener takes wait for it, and after 5 s the leaf says
-     the page is not answering. *Stop scripts* is not built: the engine
-     has the mechanism half-made (`Vm.step_limit` is counted at every
-     back-edge and call, and `on_budget` is heard once, then a
-     RangeError), but a check that can resume needs `budgetExceeded` to
-     let its hook raise the limit (lib/js), and the window needs a way to
-     raise a flag the page's interpreter reads without a new capability
-     (a word of the pixel buffer the window owns, read by the hook every
-     few million steps). Until then the window says "close the tab".
+     the page is not answering. *Stop scripts*, half built
+     (2026-12-19; DESIGN, "Script memory that comes back"): the page
+     stops a task of its own after 10 s (`Vm.poll` reads the page's
+     clock every 16,384 ticks; a termination no `catch` or `finally`
+     runs for; its jobs dropped; a timer stopped three times cancelled)
+     and goes on, where the host's watchdog killed it at 30 s. Left: the
+     user's own *Stop* — the window raising a flag the page's poll reads
+     without a new capability (a word of the pixel buffer the window
+     owns) — and a limit shorter than 10 s once the page says it is
+     busy. Until then the window says "close the tab".
   2. ~~*rAF is a timer*~~ (2026-12-18: the callbacks run first in the
      loop's rendering, before style, layout and paint, a frame's worth
      each; the host's `tick` still runs them with the timers when it
