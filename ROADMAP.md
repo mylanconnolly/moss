@@ -242,12 +242,19 @@ memory; the load's commands and answers are broken down; observers are
 updated once a frame, in the rendering. Left: (1) *layout memory*:
 taken up by "Layouts that fit twice" (below). (2) *a document sheet that leaves*
 still restyles everything (its rules are gone; keep its subjects' keys
-in the sheet list). (3) *the pinned layers*: every scroll step on a
-page that relays out between steps builds them afresh (two paints of
-each translucent layer for its alpha, its under piece, a compose check:
-32.8 ms of a 57-62 ms step on the board); copy an unchanged layer from
-the shown atlas half when its subtree's boxes and styles are the ones it
-was painted from. (4) *the board's next log*: whether the soft
+in the sheet list). (3) ~~*the pinned layers*: every scroll step on a
+page that relays out between steps builds them afresh~~ (2026-12-20:
+kept by a content key over each layer's subtree, what is under them moved
+but where damage crossed it, painted once with real alpha, an atlas that
+fits; scaled pictures kept at their drawn size; DESIGN, "Pinned layers
+kept by what they hold"). Left of it: the board's next log (`that
+scroll's layers built: translucent ones K kept, P painted`) — whether its
+relayouts keep the pins, and what `pinned layers` a step comes to (4-6 ms
+expected where the ticks are counters); a pin whose own content changes
+every step is painted whole (its damage could say which rows); a tree
+rebuilt between steps repaints what is under the layers whole; a kept
+pin's pixels are in both atlas halves (one surface both frames name
+would halve the atlas). (4) *the board's next log*: whether the soft
 navigation's whole restyles are gone (its `(N whole)`), what the new
 breakdown line says its commands and answers were, and whether any body
 pauses at the bound. (5) A rule whose subject is `:is()`/`:where()` of
@@ -2859,8 +2866,10 @@ not fix, each verified by reading:
      DESIGN, "Pinned content holds still while the window scrolls ahead
      of the page"; 2026-12-19, box by box, opaque ones in place: DESIGN,
      "Pinned columns that fit, and sides that are there"). What is left
-     of it: translucent view-tall columns beside a header cost ~1.2M px
-     of a 1.15M atlas at 1920x902, so one of them moves (said); a pin
+     of it: ~~translucent view-tall columns beside a header cost ~1.2M px
+     of a 1.15M atlas at 1920x902, so one of them moves (said)~~
+     (2026-12-20: the atlas is segments sized to what the pins need, up
+     to two views; DESIGN, "Pinned layers kept by what they hold"); a pin
      painted under something, or one under an ancestor's effect, moves
      with the page; a sticky box inside a scroll container is content;
      a pin's part beyond the tile's sides is not held. Sides: under a

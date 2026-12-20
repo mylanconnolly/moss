@@ -1726,6 +1726,9 @@ fn tickBench(c: *ScriptCtx, js_fmt: []const u8, per: usize, steps: usize, step: 
             const desc = if (b.node) |nd| script.describeNode(l.doc, nd, &nb) else "(anonymous)";
             std.debug.print("webshot: tick: pinned {d} of {d}, {s} {d}x{d}: {s}{s}{s}\n", .{ k + 1, held.n_fates, desc, f.w, f.h, @tagName(f.what), if (f.why.len > 0) ": " else "", f.why });
         }
+        // What the page would ask of the window for them (`makeLayers`).
+        const need = web.scroll.atlasRowsOf(held.slice(), vw);
+        std.debug.print("webshot: tick: the held layers pack into {d} rows a half (the page asks {d}: {d} KB for both halves)\n", .{ need, need + need / 4, (need + need / 4 + 31) / 32 * 32 * vw * 8 / 1024 });
     }
     opts = paintOptsWith(true);
     opts.ink = pins.ink;

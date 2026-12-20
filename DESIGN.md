@@ -24997,7 +24997,9 @@ moved tile under them and holds them still.
   black and over white: the black paint is its premultiplied colour,
   and 255 less the most any channel rose over white is its alpha, kept
   in the pixel's top byte. Exact for anything that blends linearly over
-  what is under it — translucent grounds, anti-aliased text.
+  what is under it — translucent grounds, anti-aliased text. (Since
+  2026-12-20 painted once, on a canvas that keeps alpha, and kept while
+  its content is the same: "Pinned layers kept by what they hold".)
 - **What is under it** is the page painted without any pinned box
   (`paint.Options.skip`) over the layer's rect: where the frame's own
   rows hold a pinned box, the window takes these rows instead when it
@@ -25053,7 +25055,9 @@ across for it (`pack`), so the window finds a strip by the same
 arithmetic as the page from the layers' sizes alone. What does not fit
 moves with the page, box by box (next section).
 The window's allocation, charged to it, handed to the page as its
-pixel buffers are; a refusal means no layers, said.
+pixel buffers are; a refusal means no layers, said. (Since 2026-12-20
+the atlas is segments of buffers, as many rows as the page's pinned
+boxes ask, up to two views: "Pinned layers kept by what they hold".)
 
 *What a user sees now*, the page busy and the window a notch ahead:
 - an opaque fixed header: still at the top, the content moving under it;
@@ -25215,6 +25219,172 @@ five.
 - A drill counter of frames showing ground turned "seems to work less
   well" into a number, and caught that held frames had been counted as
   ground.
+
+### Pinned layers kept by what they hold (as built, 2026-12-20)
+
+The board, a real page at 1920x902: a scroll step 57-62 ms, of it
+`pinned layers 32821` us, with `35` to `132 relayouts between steps` and
+three translucent pins held (`pinned 3 of 3 … held (translucent, a
+layer)`); on another page a right sidebar `moves with the page: larger
+than what is left of the atlas`. A step moved its layers only when the
+layout was the very one they were painted from; a live page's timers and
+observers lay it out between every two steps, so every step built them
+afresh — each translucent layer painted twice (over white and over
+black, for its alpha), all that is under it, and a compose check of all
+of it.
+
+*The host case.* `tools/testdata/web/perf/ticking.html`: a tall feed under
+an opaque fixed header, a translucent fixed toolbar (rounded, a shadow),
+and a translucent sticky sidebar 700x846 (more than a third of the
+view); `tick(n)` changes a counter in a card far below, `tickPinned(n)` a
+line in the sidebar, `tickFixed(n)` the toolbar's clock (and `…Style`
+variants a colour). `WEBSHOT_TICKBENCH=FN` (`zig build perf` runs `tick`
+and `tickPinned`) scrolls it in 20 steps of 100 px with three ticks
+between every two, each laid out incrementally and painted where it
+changed (`web.damage`), as the page's loop does, and times each step's
+parts as the board's line says them — once as the page did, once as it
+does now — checking every step's frame against a whole paint pixel for
+pixel, every frame between steps likewise, and every step's layers
+against layers painted afresh there, piece for piece.
+
+*Kept by what they hold* (`scroll.buildLayers`, with the last layers that
+held as its `Prior`):
+- **A translucent layer's pixels** are copied from the last layers when
+  its content key is the one it had (`pinKey`): its subtree's boxes,
+  lines and fragments relative to it (text, edges, what of each style
+  paints, a picture's pixels, a control's value), its ancestors' paint,
+  where it falls on its rect to the fraction of a pixel, its size, the
+  caret, and the host's count of changes no box shows (`paint_epoch`: a
+  picture arrived, a script drew). The layout's part of the key is the
+  last layers' while the layout is (`Build.same_layout`, the page's
+  relayout count): hashing a column's subtree every step was most of a
+  step that only moved.
+- **What is under each layer** is moved by how far the content moved
+  beneath it, row by row from the last piece, but for rows a damage rect
+  since crossed (`Prior.damage`, the page's damage paints: `layerDamage`;
+  a whole paint is `whole`) and rows that came in, which are painted.
+  Only when the same boxes are held over the same ground (an under piece
+  is the page without them). Damage inside a held box is kept apart
+  (`damage.At.held`/`under`): a line changing in the sidebar does not
+  make what is under the sidebar be painted again.
+- **The same atlas half** (two frames in a row painted into one) is used
+  in place when every strip lies where it did: kept pins stay, rows under
+  move toward where they came from.
+- **Checked** is what was painted: the rows of a painted pin, and (when
+  the layout changed) the rows of what was painted under them —
+  composed at the frame's own offset, within 3 a channel on all but 0.5%
+  of each layer's pixels.
+
+*Painted once.* A layer that is painted is painted over a clear canvas
+that keeps alpha (`ui.Canvas.alpha`): fills and full-coverage writes set
+the top byte to 255, a blend makes it `cov + A(255-cov)/255` — over a
+premultiplied pixel the colour arithmetic is already the premultiplied
+result, so the colour is what the paint over black made — and the
+painter's own writes keep it (a layer's composite rows, a rounded clip's
+corner mix, a picture's opaque runs). What cannot be painted so says it
+(`Notes.alpha_lost`: a backdrop filter, which has no backdrop on a clear
+canvas), and a layer that does, or that is not the frame when checked,
+is painted again the old way, twice, and its fate says so (`webpage:
+pinned 2 of 3, … held (translucent, a layer)`, with `twice` in the
+scroll's line). On every layer test here none needed it.
+
+*The atlas.* One buffer of both halves held 600 rows a half at 1920
+wide (1.15M px); a translucent box costs twice its area (pixels and
+what is under it), so a sidebar a third of the view beside a header did
+not fit. Now the atlas is segments, each a shared buffer holding that
+segment of both halves (`wire.layerSegRows`: 576 rows a half at 1920
+wide, 8.85 MB, within `shm_buffer_pages`), as many as the page's pinned
+boxes ask (`attach_layers { rows, seg }`: the page packs what it would
+hold, `scroll.atlasRowsOf`, and asks for a quarter more; again, larger,
+when they need more), up to two views a half and four segments
+(`wire.layerRows`: 1,792 rows at 1920x902, 27.5 MB for both halves at
+most). The window makes the new one before it lets the old go, and holds
+the frame where it is until the page's next layers; a refusal keeps the
+old one, said. Memory on the fixture: its layers pack into 992 rows, the
+page asks 1,240 (1,248 given: three segments, 18.3 MB for both halves;
+was the 9.2 MB atlas with the sidebar not held); the pinned fixture (the
+board's shape: a 1920x57 header, a 272 and a 316 px column, translucent)
+packs into 672, asks 840: two segments, 12.7 MB, and its right column,
+which moved, is held. The window's
+allocation, charged to the Web app's account (948 MB: the pages' limits
+and the window's 20 MB are limits, not reservations).
+
+*Found on the way.*
+- `damage.between` put a change inside a fixed box where its ink is —
+  in the viewport's rows — and one inside a sticky box where the flow
+  put it; `paintRects` takes document rows. A colour changing in a fixed
+  toolbar, or in a stuck sidebar, scrolled down, was painted off the
+  screen and the frame shown stale until something else painted there
+  (`tickFixedStyle`: 38 of 60 frames between steps wrong;
+  `tickPinnedStyle`: 10 of 20 steps' frames). Now a box in a fixed
+  subtree is placed at the scroll (`At.scroll_y`), and one in a sticky
+  box over every place it can be moved to (`cull.travel`).
+- A text node a script replaced in place (`textContent`: a timer's
+  counter, a clock) made `between` answer whole, so every tick painted
+  the whole view; a replaced text run is now compared by its text (its
+  box and fragments hold it) and adds where it painted and paints. Any
+  other element replaced is still whole (it may paint what no box says).
+- A step's layers were never checked when moved; with a relayout behind
+  them they now are, where painted.
+
+*Pictures at their drawn size.* A scaled picture was resampled on every
+paint that crossed it (the board: `pictures 6131 (269568 px resampled)`).
+The second paint that wants one now keeps it whole at its drawn size in
+the kept surfaces (a `picture` entry: key the source's pixels — where
+they are, their size and a sample of three rows — the drawn size and
+the source rect), and every paint after draws its rows from it; the
+resampling is one function both use, so the pixels are the same. A
+picture entry survives `Surfaces.drop` (a relayout does not change a
+picture); `dropAll`, when the region is lent to a picture's decode,
+lets it go.
+
+Measured (host, ReleaseSafe, 1920x902; the board runs ~3-4x slower):
+
+| ticking.html, a 100 px step | before | now |
+|---|---|---|
+| `tick`, the sidebar held (the old atlas made 1,200 rows for this) | 11.5 ms: pinned layers 9.0 (1.97M px painted, 40 pins painted twice) | 3.8 ms: pinned layers 1.3 (206k px: the rows that came in; 40 pins and 522k px under them kept) |
+| `tick`, as the old atlas held it (the sidebar moving with the page) | 3.0 ms: pinned layers 0.62 | (held now: above) |
+| `tickPinned` (the sidebar's own line each tick), held | 11.7 ms: pinned layers 9.1 | 8.3 ms: pinned layers 5.9 (the sidebar painted once a step, what is under it kept) |
+| `tickFixed` (the toolbar's clock), held | 11.6 ms: 9.1 | 3.6 ms: 1.1 |
+
+Every step's frame equals a whole paint, and every frame between steps
+(they did not before for the `…Style` variants); every step's layers equal
+layers painted afresh. The pinned fixture's 100 px steps (no relayout):
+7.9 ms -> 3.5 ms (pictures 3.7 -> 1.3 ms, 234,499 -> 23,224 px resampled;
+pinned layers 1.13 -> 0.50 ms; the sides 2.5 -> 0.65 ms); a frame's
+layers afresh 11.3 -> 3.1 ms (1.02M -> 0.68M px painted). The browser
+drill (pinned.html with `?load`, a card and a 200 ms task between
+notches, aarch64 TCG): `that scroll's layers built: translucent ones 6
+kept, 9 painted (0 twice)`.
+
+*What the board will say*: `webpage: that scroll's pinned layers (valid,
+3 of them, an atlas of N rows a half): U us a step, P px painted; B
+built in …`, and `webpage: that scroll's layers built: translucent ones K
+kept, P painted (T twice); under them X px kept, Y px painted`. Where the
+relayouts between steps are a counter or a clock, K should be most of
+them and `pinned layers` a copy and the rows that came in — 32.8 ms
+should come to 4-6; where they rebuild the document (a card appended:
+`between` answers whole), what is under the layers is painted again but
+the pins are still kept. A sidebar that moved for want of atlas says
+`held (translucent, a layer)`.
+
+*Left.* A pin whose own content changes every step (a sidebar's clock)
+is painted whole: its damage, not only its key, could say which rows. A
+document change that rebuilds the tree still repaints what is under the
+layers whole. The two halves hold the same pixels for a kept pin: a
+pin's pixels could be one surface both frames name, halving the atlas.
+
+*Lessons.*
+- "Did the layout change" is the wrong question for a layer; "did what
+  it holds change" is the right one, and a hash of its subtree answers
+  it for the price of a walk.
+- A painter that keeps alpha costs one byte's arithmetic per write; the
+  two paints that recovered it cost a whole paint.
+- A damage rect is in the coordinates of the paint that uses it, not of
+  the test that found it: a fixed or sticky box's ink is not where it
+  paints.
+- A bench that relays out between steps, and checks the frames between
+  them too, found two stale-frame faults no step check could see.
 
 ### A second tab's page keeps the window's height (as built, 2026-12-17)
 
