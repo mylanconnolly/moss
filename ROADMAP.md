@@ -193,14 +193,36 @@ is a plan.
 
 ### Open
 
+**Script memory a comment thread holds (2026-12-19; DESIGN, "Script
+memory a comment thread holds").** Built: a census of the cell heap by
+kind and holder, logged the first time a page's cell heap is full
+(`census:` lines; JSBENCH_CENSUS, WEBSHOT_CENSUS); a reproduction
+(`comments-mem`); 29% less held for the same thread (size classes,
+lazy Map and promise lists, upgrades on shared shapes, bare wrappers no
+longer rooted by the tree, room in an object's cell for its class's
+slots); a collector that does not collect again when the last gave
+nothing back; 96 MB of cells (the page 452 MB); and a line saying where
+a load's wall time went. Left: (1) *the board's census*: the next log
+from a heavy comment page says what fills its cells — the thread here
+holds 0.27 KB a node, the board's page 1.1, and what is the rest is not
+known; (2) *fragmentation at high occupancy*: past ~80% the free space
+is in runs of tens of bytes (18,000 runs for 1 MB on the thread) and
+larger asks fail while a megabyte is free — a compacting or
+generational nursery is the structural answer (the `writeBarrier` is
+the hook); (3) *the loaded-in line*: what the new `the load's N ms`
+line says on the board, and then what to fix; (4) the saved front-page
+fixture loads without its scripts (they are not in the cache), so it
+could not calibrate cells per node; (5) a wrapper whose node leaves the
+tree and comes back keeps no state unless it had some — any API that
+keeps state for a node on the wrapper object's identity outside its own
+properties (none known) would have to say so in `isBare`.
+
 **Script memory under a feed (2026-12-19; DESIGN, "Script memory that
 comes back").** Built: a cell heap whose sweep puts free space back
 together (free runs, two spaces for small and large cells), honest
 out-of-memory lines, a compile that makes room first, a task the page
-can stop. Left: (1) *what the board shows* — the `script: out of memory
-in … (the cell heap is full: asked for N KB, largest free run M KB, …)`
-lines, if any, and whether a feed scrolled for minutes keeps its
-`script heap` level; (2) *the document's reclaim policy*: the page
+can stop. Left: (1) ~~*what the board shows*~~ — it showed a comment
+page's cell heap full of live cells (the entry above); (2) *the document's reclaim policy*: the page
 reclaims at twice what was live after the last reclaim, and the node
 store grows to the high-water mark between two reclaims and never
 shrinks, so under a feed that inserts and removes 700 KB parts the

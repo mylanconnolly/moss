@@ -25592,7 +25592,7 @@ which the page domain, `tools/wpt.zig` and `webshot` share:
 | arena | 2026-12-17 | now | why |
 |---|---|---|---|
 | document and layout | 40 | 64 | GitHub keeps 12 MB of document and sheets; a 17,800-node article asked 29 MB of layout; two at once |
-| script cells | 24 | 48 | Yahoo held 16.7 MB live; a site's feed scrolled grows it |
+| script cells | 24 | 48 (96 since 2026-12-19: "Script memory a comment thread holds") | Yahoo held 16.7 MB live; a site's feed scrolled grows it; a comment page filled 48 |
 | script bookkeeping | 36 | 96 | 20 MB kept on Reddit's front page, plus the made and frame documents, plus a compile's peak (an 861 KB script: 2.5-18 MB) |
 | picture store | 10 | 40 | a 4K view covered edge to edge at drawn size is 3840x2160x4 = 31.6 MB, and 8 MB near it |
 | picture scratch | 8 | 16 | a 2 MB file and a 1920x1200 picture's 9 MB of pixels beside the decoder |
@@ -26080,6 +26080,9 @@ overlay ~6, three snapshots ~36: ~122 of 128.
 (both units) 306 -> 434; the web and Acid3 drills' clients 298 -> 426; a
 person's session 620 -> 876; the users service 676 -> 932; init 764 ->
 1020; root 772 -> 1028. Accounts are charges; no row's `-m` changes.
+(2026-12-19, the script cells 48 -> 96: each of these +48 a page held,
++96 where two are — the page 452, the Web app 948, a person 996, the
+users service 1,052, init 1,140, root 1,148.)
 
 *Host checks.* `web/memory_test.zig`: the heavy page loaded five times
 in the same heaps (each load within 2% of the first, the bookkeeping heap
@@ -27799,6 +27802,221 @@ Lessons:
   points, is what finds it.
 - "Stop scripts" is an interrupt the page owns, checked by count and
   measured by the wall clock; the host's kill is for what is not script.
+
+### Script memory a comment thread holds: a census, what it found, and room (as built, 2026-12-19)
+
+The board (build 393f518), on a heavy site's post page with its comments
+(40,126 nodes), filled the 48 MB cell heap with live cells — *live 47776
+of 49152 KB, 1375 KB free in 34944 runs* — then said "out of memory" in
+a promise job, a scroll, a click, the observers' update, 172 times in
+two minutes, one every 300-600 ms: each failing task paid for two whole
+collections (the rescue at the allocation that failed, the recovery
+after the task). The comments never finished loading, and the load line
+said "loaded in 44142 ms" over phases summing to a second.
+
+**The census** (`Heap.census`, `Vm.census`, `heap.Census`). A collection's
+mark without the sweep, counting every cell reached under a label — the
+engine's (strings by form, scopes, code, shapes, functions native and
+closures, ordinary objects by their prototype's constructor name, slot
+and element stores, arrays told apart by their holder: a Map's entries,
+a promise's reactions) and the page's for its own objects
+(`host_census_label`: "wrapper HTMLDivElement", a custom element's
+wrapper by its class, DOMTokenList, Range, ...) — and, for each label,
+the label that first reached most of its bytes: a cell's, or a root's
+part, which the tracers name as they go (`Marker.section`: "running
+frames", "the page: timers", ...). In a census the page marks the
+wrappers its table roots last, so what else holds them is what is said
+("the page's wrapper table alone" when nothing does). A cell's label
+sits in its header's spare byte while the census runs; the marks and the
+labels are cleared after, nothing swept, no weak entry dropped, and a
+dead realm's `seen` (which the clear pass would reset) put back. The
+page logs it once, the first time the cell heap is full (`logCensus`,
+a total and the fifteen biggest labels two to a line); jsbench prints
+it with `JSBENCH_CENSUS=1`, webshot with `WEBSHOT_CENSUS=1`, each with
+cells and bytes per node in the tree.
+
+**The reproduction**, `bench/js/page/comments-mem.js`: a Lit-shaped
+framework written for it (tagged templates cached by their strings in a
+WeakMap, a template cloned with `importNode` and walked with a TreeWalker
+for its markers, child, attribute, property, boolean and event parts, a
+reactive element whose update is an async function awaiting the last,
+properties as accessors on the prototype, controllers) renders three
+custom elements with shadow roots per comment (the comment, its time,
+its vote box), with an IntersectionObserver and a ResizeObserver on
+every comment, a MutationObserver on the thread, a store of per-comment
+state, `focusin`/`focusout` listeners, and the scans a site runs over
+the whole document after each part. The thread arrives as server HTML
+in eight parts — 959 comments, 40,294 nodes — and a few comments are
+collapsed and voted on by click. `mem+:` lines are levels that grow by
+design; `JSBENCH_TASKS=N` then runs N timer tasks that make garbage and
+update a comment (started when the thread is in, or has stopped coming
+in: a full heap).
+
+**What it found, biggest first** (live cells after a collection, the
+thread at 40,294 nodes):
+
+| | live cells | per node |
+|---|---|---|
+| 393f518 | 14,794 KB | 375 B |
+| size classes every 16 bytes to 256 | 13,102 KB | |
+| empty Maps without an entry list | 12,654 KB | |
+| promises: one lazy reaction list, resolvers without a record | 12,204 KB | |
+| an upgrade's `setPrototypeOf` keeps a shared shape | 12,033 KB | |
+| bare wrappers not rooted by the tree | 11,178 KB | |
+| room in the cell for a class's slots | 10,519 KB | 267 B |
+
+*Size classes.* A plain object is 72 bytes and took a 96-byte cell, a
+function 144 and took 192, a Map 104 and took 128: the classes doubled
+by halves from 64. They are every 16 bytes to 256 now, then four to a
+doubling (28 classes). The finer classes found a real bug: a
+DOMException was an error object made without its `ErrorData`, and the
+collector read the throw site's code past the cell's end — zeros only
+while the rounding covered them (TodoMVC's jQuery app crashed). A run
+of the host suite with a 16-byte guard after every cell, checked at each
+sweep, found nothing else.
+
+*Maps.* Each Map and Set carried an entry array from birth; a component
+makes a changed-properties Map after every update and a Map of instance
+properties it never fills. The list is made by the first entry.
+
+*Promises.* A pending promise came with two empty reaction arrays, its
+resolving functions shared a two-element record array, and each `then`
+made two five-element records: some 900 bytes before any `then`. The
+list is made by the first `then` with one record per `then` (both
+handlers; the job is told which); the resolve function's `data` is the
+promise, the reject function's the resolve function, the "already
+resolved" flag on the resolve one (`FunctionData.native_flag`). Linked
+both ways first, the pair outlived itself: a component keeps the
+resolve function alone (`enableUpdating`), and 2,900 more native
+functions stayed alive than before.
+
+*Upgrades.* `setPrototypeOf` made an object a dictionary of its own, and
+a custom element's upgrade sets its wrapper's prototype: 3,066 own
+shapes, each with a lookup table in the bookkeeping heap. An object on a
+shared shape now takes the same keys' path from the new prototype's
+root (`Objects.reshape`).
+
+*Wrappers.* Every wrapper of a node in the tree was a root (`Page.trace`):
+a scan of the document, a TreeWalker over a clone, an event's path made
+one per node passed, kept for the page's life — 7% of the thread's
+cells, held by the table alone. A wrapper with nothing on it but what
+`wrap` gives (`isBare`: no own property, so no expando, listener or
+style; no element; its interface's prototype, which `wrap` notes in the
+slot; extensible; never a weak collection's key, a WeakRef's target or a
+registry's target or token — `Object.held_weakly`) is not rooted by its
+node: one nothing holds is collected, the table's finalizer forgets it,
+and `wrap` makes it again when the node is touched. The script cannot
+tell: nothing of it was on the wrapper, and anything that could compare
+identity holds it. A custom element's wrapper is still the tree's. Two
+costs came with it and were paid back: a wrapper made again after every
+collection (an event's path, a query each frame: dom-events 18% slower,
+dom-query 11%) — so a bare wrapper `wrap` handed out since the last
+collection is kept through the next (`wrapper_touched` in its slot),
+and one from a one-off scan goes within two; and the table's
+tombstones (a removal leaves one each lookup steps over: dom-build 13%
+slower) — so `wrap` rehashes the table once a quarter of it has gone
+(`wrappers_gone`).
+
+*Slots.* An object's first four property slots are in its cell, the rest
+in an overflow cell (16 bytes of header, room doubling from four): a
+component's part of seven properties was 96 + 48 bytes, and the
+overflows a ninth of the thread's cells. An ordinary object is now made
+with room in its cell for the slots objects of its prototype have needed
+(up to twelve: the root shape learns it at each overflow,
+`Objects.expectSlots`), `Object.prototype`'s literals excepted (they
+come in every size: `noExpect`). `Object.slot` takes one more compare
+past the fourth slot, and `growSlots`' check is inline again (out of
+line, with the learning in it, it was 4% of the closures benchmark).
+
+What is left on the thread, by the census: arrays and their elements
+(listener lists on every button), the framework's own part and instance
+objects, promises and Maps, closures — the page's, not the engine's.
+The board's page holds 1.1 KB a node where the thread holds 0.27: its
+own census, the next time it fills, says what the rest is.
+
+**Collecting on a full heap.** Two rules. A collection out of turn —
+the rescue where an allocation fails, the recovery after a task failed
+for memory — runs only when it may pay (`worthCollecting`): the last one
+gave back at least a thirty-second of the region (`futileBytes`, 1.5 MB
+of 48), or that much has been allocated since, or three times the last
+pause has passed (so a heap full of live cells spends at most a quarter
+of its time collecting, and the tasks between fail at once); without a
+clock, any 64 KB allocated. The rescue's old `rescue_failed` flag and
+the recovery's unconditional collection made two whole marks per
+failing task. And the room trigger (collect when half of what is left is
+taken) waits for an eighth of what is live: half of what was left
+shrank toward nothing as the heap filled, a mark of everything live for
+every few hundred KB allocated. Running instead to the end and letting
+the rescue collect was worse (149 collections against 86 on the case
+below): at 80% the free space is in runs too small for what is asked,
+and the rescue collects anyway.
+
+| comment thread, 300 tasks after it | 393f518's policy | now |
+|---|---|---|
+| 13 MB of cells (80% full) | 136 collections, 996 ms of 1,129 | 86, 637 ms of 761 |
+| 11.4 MB (full; tasks fail) | 78 collections, 733 ms | 38, 224 ms |
+| 48 MB | — | 10, 110 ms of 232 |
+
+The heap sums the time collections take when its embedder gives it a
+clock (`gc_clock`, `gc_ns`); the page's load says it (below), and
+jsbench's `mem:` lines say the collections and their time since the
+line before.
+
+**Room.** With the waste out the thread holds 29% less; the board's page
+at the same ratio would hold some 34 MB of 48, past two thirds full,
+where (above) a non-moving heap's free space is in pieces and the
+collector runs more than the script — and it was still loading
+comments. The cells are 96 MB now (`web.budget.script_cells`), the page
+452 MB (from 404), and every account above by the same arithmetic: the
+web and Acid3 drill clients 474, Help 482, webnode and webpagecli 924,
+the Web app (two pages) 948, a person 996 (900 is in
+`earlier_person_user_kb`), the users service 1,052, init 1,140, root
+1,148. These are limits, charged at spawn and backed by frames as they
+are touched: a page that never fills its cells costs nothing more but
+the cell map (a bit per 16 bytes, 768 KB of its bookkeeping heap rather
+than 384).
+
+**Where a load's time went.** "Loaded in" is the wall clock from the
+navigation to the end of the load's fonts, pictures and tasks; its
+phases are the work up to the first paint, the load tasks, and the font
+and picture passes — not the turns of the serve loop between them. A
+pair of lines now accounts for all of it: *the load's N ms: to the
+first paint N; then waiting for the host N, its commands and answers N,
+load tasks N, timers and events N* and *and frames and renders N, fonts
+and pictures N, idle callbacks N, observers N, overdraw N, between turns
+N; collecting N ms in K collections* (a turn the account begins in
+counts from the first paint: the navigation's command paints and goes
+on). On the browser drill's fixture page: *the load's 226 ms: to the
+first paint 221; then waiting 0, commands 1, ... fonts and pictures 1,
+between turns 1*. The first line's "script heap" was
+the bookkeeping heap's live bytes; it says the script cells (live of
+the region) and the bookkeeping now.
+
+**The rest held.** jsbench against 393f518, best of three runs of three
+each, interleaved: geometric mean 0.987 over 22 benchmarks (the worst
+json 1.029, globals 1.028, closures 1.023 — at the runs' noise; dom-query
+0.93, dom-events 0.96, feed-mem 0.78; comments-mem 1.01). WPT 53322
+passed as before, every floor held; the total of subtests went from
+69,831 to 70,245 because template-for-multiple-cases.html, incomplete
+(0/0) before, now runs to its end (414 subtests, all failing: the
+feature is not built). `zig build test`, TodoMVC plain and under
+`TODOMVC_GC_STRESS`, feed-mem and comments-mem (one part) under
+`JSBENCH_GC_STRESS_ALLOC` pass; so do the browser, browser+1x, webpage,
+guishell, webexit, jsrun and acid3 drills on both ports. The saved
+front page could not calibrate: loaded from the cache its scripts are
+not there (24 errors, 1.4 MB of cells for 3,057 nodes).
+
+Lessons:
+- A heap that runs out must say what it holds, by kind and by holder,
+  in the log of the machine where it ran out: the size alone sent this
+  round to guessing.
+- Size classes that round a common object up by a third are a third of
+  the heap; and rounding hides reads past a cell's end — a finer class
+  is also a test.
+- A table that roots what it caches keeps everything ever looked at: a
+  wrapper with nothing of the script's on it can go and come back.
+- A collection that gave nothing back should not run again until
+  something could be garbage, nor more than a share of the time.
 
 ## Distribution: the fabric
 
