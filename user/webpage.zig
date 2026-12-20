@@ -330,7 +330,7 @@ fn layoutArena() std.mem.Allocator {
 /// when the old layout lived there). `lay_cur` says which holds the
 /// layout on the screen (null: the stack); `layout_bytes` what that
 /// layout took, for the room the next one needs.
-var lay_arenas: [2]?std.heap.ArenaAllocator = .{ null, null };
+var lay_arenas: [2]?mosslib.bumparena.BumpArena = .{ null, null };
 var lay_cur: ?u1 = null;
 var layout_bytes: usize = 0;
 /// How the incremental layouts went since the page loaded: made from the
@@ -361,6 +361,26 @@ fn arenasBytes() usize {
     for (lay_arenas) |la| if (la) |x| {
         n += x.queryCapacity();
     };
+    return n;
+}
+
+/// The restyles' memory: the overlay and a cascade made for new sheets.
+fn restylesBytes() usize {
+    var n: usize = 0;
+    if (overlay) |o| n += o.queryCapacity();
+    if (cascade_arena) |c| n += c.queryCapacity();
+    for (style_lists) |sl| if (sl) |o| {
+        n += o.queryCapacity();
+    };
+    return n;
+}
+
+/// The damage snapshots kept: the last frame's and the one a script's
+/// layouts owe.
+fn snapshotsBytes() usize {
+    var n: usize = 0;
+    if (kept_snap) |k| n += k.bytes();
+    if (owed_snap) |s| n += s.bytes();
     return n;
 }
 
@@ -510,7 +530,18 @@ fn scriptRan(_: *anyopaque, name: []const u8, t: script.ScriptTimes) void {
     // was laid out again anyway (`layout.Fallback`).
     var wb: [80]u8 = undefined;
     const wide: []const u8 = if (widest.boxes > 0) std.fmt.bufPrint(&wb, "; the widest laid out again: {s}, {d} boxes", .{ widest.why.describe(), widest.boxes }) catch "" else "";
-    if (d.forced > 0) _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: its forced layouts: sheets {d} ms, styles {d}, layout {d}; restyled {d} of {d} elements ({d} whole), {d} kept their layout, {d} of {d} boxes laid out ({d} subtrees copied{s}); the costliest ({d} ms) for {s}", .{ d.sheets_us / 1000, d.style_us / 1000, d.layout_us / 1000, d.cascaded, d.elements, d.whole_styles, d.kept, d.boxes, d.boxes_of, d.copied, wide, worst_us / 1000, worst_forced_buf[0..worst_forced_len] }) catch "webpage: its forced layouts");
+    var whyb: [300]u8 = undefined;
+    const whys = whole_whys.describe(&whyb);
+    whole_whys = .{};
+    // (The counts are over the restyles in the span — a layout's boxes
+    // counted once each layout — not one layout's: "87565 of 123509
+    // boxes" was read as a page of 123,509 boxes, 2026-12-20.)
+    // Three lines: the kernel takes 256 bytes of one, and the board's
+    // single line lost its reasons and most of its costliest cause.
+    if (d.forced == 0) return;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: its forced layouts: {d} relayouts, sheets {d} ms, styles {d}, layout {d}; restyled {d} of {d} elements in all ({d} whole), {d} kept their layout, {d} of {d} boxes laid out in all ({d} subtrees copied)", .{ d.relayouts, d.sheets_us / 1000, d.style_us / 1000, d.layout_us / 1000, d.cascaded, d.elements, d.whole_styles, d.kept, d.boxes, d.boxes_of, d.copied }) catch "webpage: its forced layouts");
+    if (whys.len > 0 or wide.len > 0) _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: of its forced layouts{s}{s}", .{ whys, wide }) catch "webpage: of its forced layouts");
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: the costliest forced layout ({d} ms) for {s}", .{ worst_us / 1000, worst_forced_buf[0..worst_forced_len] }) catch "webpage: the costliest forced layout");
 }
 
 /// What the last restyle did, said after its cause: "restyled 12 of
@@ -532,8 +563,42 @@ fn countRestyle() void {
     costs.boxes_of += r.of;
     costs.copied += r.copied;
     if (r.kept) costs.kept += 1;
-    if (r.whole) costs.whole_styles += 1;
+    if (r.whole) {
+        costs.whole_styles += 1;
+        whole_whys.note(r.why);
+    }
 }
+
+/// Why the restyles since the last script element's line were whole,
+/// the first few reasons with their counts: the board's "(24 whole)" did
+/// not say (2026-12-20).
+var whole_whys: struct {
+    whys: [4][]const u8 = @splat(""),
+    counts: [4]u32 = @splat(0),
+    other: u32 = 0,
+
+    fn note(w: *@This(), why: []const u8) void {
+        for (&w.whys, &w.counts) |*y, *n| {
+            if (n.* == 0) {
+                y.* = why;
+                n.* = 1;
+                return;
+            }
+            if (std.mem.eql(u8, y.*, why)) {
+                n.* += 1;
+                return;
+            }
+        }
+        w.other += 1;
+    }
+
+    fn describe(w: *const @This(), buf: []u8) []const u8 {
+        var out: std.Io.Writer = .fixed(buf);
+        for (w.whys, w.counts) |y, n| if (n > 0) out.print("; {d} whole for {s}", .{ n, y[0..@min(y.len, 60)] }) catch break;
+        if (w.other > 0) out.print("; {d} for other reasons", .{w.other}) catch {};
+        return out.buffered();
+    }
+} = .{};
 
 /// A relayout a script's read forced: timed as one.
 fn forcedRelayout() void {
@@ -3515,7 +3580,7 @@ var sheet_list: web.invalidate.SheetList = .{};
 /// cascade when the sheets changed. Over the document heap; freed when
 /// the layout arena is reset (a whole restyle), and a whole restyle is
 /// made instead once it holds `overlay_max`.
-var overlay: ?std.heap.ArenaAllocator = null;
+var overlay: ?mosslib.bumparena.BumpArena = null;
 const overlay_max = 4 << 20;
 /// The viewport and zoom the base styles were made for: another means a
 /// whole restyle.
@@ -3525,14 +3590,31 @@ var styled_scale: f64 = 0;
 fn freeOverlay() void {
     if (overlay) |*o| o.deinit();
     overlay = null;
+    for (&style_lists) |*sl| if (sl.*) |*o| {
+        o.deinit();
+        sl.* = null;
+    };
     if (cascade_arena) |*c| c.deinit();
     cascade_arena = null;
 }
 
+/// The incremental restyles' per-node lists (a style pointer a node, the
+/// generated boxes' map), made whole each restyle: the current base
+/// styles' and the restyle before's (the styles the layout on the screen
+/// was made with share its map until this restyle's layout stands). Apart
+/// from the overlay, which they filled at 8 bytes a node a restyle: a
+/// streamed page of 60,000 nodes restyled whole every thirteenth chunk
+/// for "the restyles' memory is full" (2026-12-20).
+var style_lists: [2]?mosslib.bumparena.BumpArena = .{ null, null };
+
+/// Restyles that found the overlay full and made it again whole (the
+/// layout still made from the one before).
+var restyle_compactions: u64 = 0;
+
 /// The cascade an incremental restyle made for a new list of sheets, and
 /// what goes with it (`deps`, `sheet_list`): replaced by the next one,
 /// freed with the overlay.
-var cascade_arena: ?std.heap.ArenaAllocator = null;
+var cascade_arena: ?mosslib.bumparena.BumpArena = null;
 
 /// The last restyle, for the log: how many elements it cascaded of how
 /// many, how many boxes it laid out (0: the layout was kept, its boxes
@@ -3667,7 +3749,8 @@ fn checkNow(doc: *dom.Document) void {
         check_stats.mismatched += 1;
         _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: INCREMENTAL MISMATCH: {s}", .{d}) catch "webpage: INCREMENTAL MISMATCH");
     }
-    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: restyle check: {d} compared with a cascade and layout from scratch, {d} mismatched, {d} skipped while the last one's time ran; {d} layouts made from the one before ({d} laid out whole for want of room, {d} out of memory partway)", .{ check_stats.compared, check_stats.mismatched, check_stats.skipped, inc_layout.made, inc_layout.no_room, inc_layout.oom }) catch "webpage: restyle check");
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: restyle check: {d} compared with a cascade and layout from scratch, {d} mismatched, {d} skipped while the last one's time ran", .{ check_stats.compared, check_stats.mismatched, check_stats.skipped }) catch "webpage: restyle check");
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: restyle check: {d} layouts made from the one before ({d} laid out whole for want of room, {d} out of memory partway); {d} restyles made the overlay again", .{ inc_layout.made, inc_layout.no_room, inc_layout.oom, restyle_compactions }) catch "webpage: restyle check");
 }
 
 /// A restyle of what `inc` changed (`web.invalidate`, `style.restyle`)
@@ -3685,17 +3768,16 @@ fn restyleIncremental(doc: *dom.Document, inc: Inc, show: Show, snap_in: ?web.da
     if (cascade == null or style_mark == 0) return false;
     const changes = inc.changes orelse return false;
     if (styled_env == null or !std.meta.eql(styled_env.?, env()) or styled_scale != web.style.px_scale) return false;
-    // What the restyles keep grows by a style pointer a node each: the
-    // bound grows with the document (a fixed 4 MB held two restyles of a
-    // 75,000-node page).
-    if (overlay) |*o| if (o.queryCapacity() > @max(overlay_max, doc.nodes.len * 96)) {
-        last_restyle.why = "the restyles' memory is full";
-        return false;
-    };
-    if (overlay == null) overlay = std.heap.ArenaAllocator.init(layOwned(.restyles));
-    const oa = overlay.?.allocator();
+    // What the restyles keep grows with each: the bound grows with the
+    // document (a fixed 4 MB held two restyles of a 75,000-node page).
+    // Past it the styles are made again whole into a fresh overlay and the
+    // layout is still made from the one before (`compacting`): until
+    // 2026-12-20 a full overlay was a whole restyle and a layout from
+    // scratch, every thirteenth chunk of a streamed page.
+    const compacting = if (overlay) |o| o.queryCapacity() > @max(overlay_max, doc.nodes.len * 96) else false;
+    if (overlay == null) overlay = mosslib.bumparena.BumpArena.init(layOwned(.restyles));
     // The pass's own scratch, given back when it is done.
-    var pass = std.heap.ArenaAllocator.init(layOwned(.restyles));
+    var pass = mosslib.bumparena.BumpArena.init(layOwned(.restyles));
     defer pass.deinit();
     const t_layout = usys.nowMs();
     const t_style = usys.cycles();
@@ -3707,12 +3789,12 @@ fn restyleIncremental(doc: *dom.Document, inc: Inc, show: Show, snap_in: ?web.da
     // brings a sheet: a cascade each in the restyles' memory filled it).
     var diff: ?web.invalidate.SheetDiff = null;
     const sk = &sheets_kept.?;
-    var retired: ?std.heap.ArenaAllocator = null;
+    var retired: ?mosslib.bumparena.BumpArena = null;
     defer if (retired) |*r| r.deinit();
     if (cascade_gen != sk.gen) {
         diff = .{ .old = sheet_list, .new = page.sheets, .new_serials = sk.serials, .appeared = sk.appeared.items, .roots = key_roots };
         retired = cascade_arena;
-        cascade_arena = std.heap.ArenaAllocator.init(layOwned(.restyles));
+        cascade_arena = mosslib.bumparena.BumpArena.init(layOwned(.restyles));
         const ca = cascade_arena.?.allocator();
         const cas = ca.create(web.style.Cascade) catch outOfMemory();
         cas.* = web.style.Cascade.of(ca, page.sheets) catch outOfMemory();
@@ -3727,18 +3809,55 @@ fn restyleIncremental(doc: *dom.Document, inc: Inc, show: Show, snap_in: ?web.da
         costs.style_us += usSince(t_style);
         return false;
     }
+    // A full overlay: the old one stays until the layout made from the
+    // one before stands (its boxes point into it), then goes.
+    var old_overlay: ?mosslib.bumparena.BumpArena = null;
+    defer if (old_overlay) |*o| o.deinit();
+    if (compacting) {
+        old_overlay = overlay;
+        overlay = mosslib.bumparena.BumpArena.init(layOwned(.restyles));
+    }
+    const oa = overlay.?.allocator();
     var changed: std.ArrayList(dom.NodeId) = .empty;
     var rs: web.style.RestyleStats = .{};
     const base = oa.create(web.style.Styles) catch outOfMemory();
-    base.* = web.style.restyleIn(oa, pass.allocator(), doc, cascade.?, env(), old, marks, &changed, &rs) catch outOfMemory();
+    if (compacting) {
+        // Every style made again (equal by value where nothing changed, so
+        // the layout copies what it can); `changed` is not needed: the
+        // layout is made again, every box taking a style from here.
+        base.* = web.style.computeWith(oa, doc, cascade.?, env()) catch {
+            overlay.?.deinit();
+            overlay = old_overlay;
+            old_overlay = null;
+            last_restyle.why = "the restyles' memory is full";
+            costs.style_us += usSince(t_style);
+            return false;
+        };
+        rs = .{ .cascaded = doc.nodes.len, .total = doc.nodes.len };
+        restyle_compactions += 1;
+        var line: [200]u8 = undefined;
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: the restyles' memory was full ({d} KB): the styles made again whole ({d} KB), the layout still made from the one before; {d} times so far", .{ old_overlay.?.queryCapacity() / 1024, overlay.?.queryCapacity() / 1024, restyle_compactions }) catch "webpage: the restyles' memory made again");
+    } else {
+        // The per-node lists (`style_lists`): the ones of two restyles
+        // back go now; this one's are made apart from the overlay.
+        if (style_lists[1]) |*o| o.deinit();
+        style_lists[1] = null;
+        var lists = mosslib.bumparena.BumpArena.init(layOwned(.restyles));
+        base.* = web.style.restyleInto(oa, lists.allocator(), pass.allocator(), doc, cascade.?, env(), old, marks, &changed, &rs) catch outOfMemory();
+        if (lists.queryCapacity() == 0) lists.deinit() else {
+            style_lists[1] = style_lists[0];
+            style_lists[0] = lists;
+        }
+    }
     const now_ms: f64 = @floatFromInt(usys.nowMs());
     const was_running = anim.running();
     anim.onRestyle(oa, doc, page.sheets, base, now_ms);
     page.base_styles = base;
-    last_restyle = .{ .whole = false, .cascaded = rs.cascaded, .total = rs.total, .why = if (plan.top_why.len > 0) plan.top_why else plan.why };
+    last_restyle = .{ .whole = false, .cascaded = rs.cascaded, .total = rs.total, .why = if (compacting) "the restyles' memory made again" else if (plan.top_why.len > 0) plan.top_why else plan.why };
     // The layout stands unless a change can move a box (or something
-    // animates: its values are not the cascade's).
-    const moves = inc.layout or plan.layout or plan.laysOut(base) or was_running or anim.running() or
+    // animates: its values are not the cascade's), or the overlay was made
+    // again (every box takes its new style).
+    const moves = compacting or inc.layout or plan.layout or plan.laysOut(base) or was_running or anim.running() or
         web.invalidate.layoutChange(doc, old, base, changed.items) != null;
     if (!moves) {
         const styles = animated(base, now_ms);
@@ -3812,29 +3931,54 @@ fn countLayout() void {
 var widest_fallback: struct { boxes: u32 = 0, why: web.layout.Fallback = .none } = .{};
 
 /// Lay out again from the layout on the screen (`layout.layoutDocumentFrom`)
-/// in the arena it does not live in (`lay_arenas`), and show it: false
-/// when that cannot be done — no layout, no room for a second one beside
-/// it, out of memory partway — and nothing changed (the caller lays out
-/// whole in the stack). The layout before and what lay with it in the
-/// stack under `style_mark` go once the new one stands.
+/// in the arena it does not live in (`lay_arenas`), and show it. With no
+/// room for a second layout beside it, the layout on the screen goes
+/// first and this one is made from scratch in the layout heap, whose
+/// holes an arena's chunks fill (the stack, where a layout from scratch
+/// went before, ends at the heap's top: a heap whose top a snapshot held
+/// high left the stack 22 MB and the streamed page died there,
+/// 2026-12-20). False when it cannot be done — no layout, out of memory
+/// partway — (the caller lays out whole in the stack). The layout before
+/// and what lay with it in the stack under `style_mark` go once the new
+/// one stands.
 fn relayoutFrom(base: *const web.style.Styles, now_ms: f64, snap: ?web.damage.Snapshot, later: bool) bool {
-    const prev = page.layout orelse return false;
+    var prev: ?*web.layout.Layout = page.layout orelse return false;
     const doc = page.doc orelse return false;
-    // Room for a second layout the size of the first, and its scratch.
-    if (reg_hi - lay_heap.top < layout_bytes + layout_bytes / 4 + (4 << 20)) {
+    // Room for a second layout the size of the first, and its scratch:
+    // above the layout heap's top, and in the holes below it that hold
+    // whole chunks of the arena (a layout freed under a snapshot made
+    // after it left its room below the top, uncounted until 2026-12-20).
+    const piece = mosslib.bumparena.BumpArena.default_chunk + 64;
+    var room = (reg_hi - lay_heap.top) + lay_heap.freeInPieces(piece);
+    // The new layout is about the old one's size (an eighth more, and its
+    // scratch); a kept or owed damage snapshot is a cache of what is on
+    // the screen (a paint by damage instead of whole), worth less than a
+    // layout made from the one before: they go first when that makes the
+    // room (each a sixth of a layout's bytes, 2026-12-20).
+    const need = layout_bytes + layout_bytes / 8 + (4 << 20);
+    if (room < need and room + snapshotsBytes() >= need) {
+        dropKeptSnapshot();
+        dropOwed();
+        room = (reg_hi - lay_heap.top) + lay_heap.freeInPieces(piece);
+    }
+    if (room < need) {
         inc_layout.no_room += 1;
         // Said at most every ten seconds: the board could not tell this
-        // from a change that asks for everything.
+        // from a change that asks for everything. And what holds the
+        // region: the stack (the whole cascade's styles, a layout made
+        // whole), the heap's blocks (the incremental layouts, the
+        // restyles' memory, the damage snapshots).
         const now = usys.nowMs();
         if (now -| no_room_said_ms >= 10_000) {
             no_room_said_ms = now;
-            var line: [200]u8 = undefined;
-            _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: laid out whole: no room for a second layout ({d} KB a layout, {d} KB free; {d} times so far)", .{ layout_bytes / 1024, (reg_hi - lay_heap.top) / 1024, inc_layout.no_room }) catch "webpage: laid out whole: no room");
+            var line: [300]u8 = undefined;
+            _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: laid out whole: no room for a second layout ({d} KB a layout, {d} KB free; the stack {d} KB, the layout heap's blocks {d} KB: layouts {d}, restyles {d}, snapshots {d}; {d} times so far)", .{ layout_bytes / 1024, room / 1024, (layout_region.len - reg_hi) / 1024, lay_heap.live / 1024, arenasBytes() / 1024, restylesBytes() / 1024, snapshotsBytes() / 1024, inc_layout.no_room }) catch "webpage: laid out whole: no room");
         }
-        return false;
+        dropLayout();
+        prev = null;
     }
     const idx: u1 = if (lay_cur) |c| c ^ 1 else 0;
-    lay_arenas[idx] = std.heap.ArenaAllocator.init(layOwned(if (idx == 0) .layout_a else .layout_b));
+    lay_arenas[idx] = mosslib.bumparena.BumpArena.init(layOwned(if (idx == 0) .layout_a else .layout_b));
     const ar = &lay_arenas[idx].?;
     const a = ar.allocator();
     const t_layout = usys.cycles();
@@ -3851,7 +3995,7 @@ fn relayoutFrom(base: *const web.style.Styles, now_ms: f64, snap: ?web.damage.Sn
         web.layout.in_progress = null;
         ar.deinit();
         lay_arenas[idx] = null;
-        inc_layout.oom += 1;
+        if (prev != null) inc_layout.oom += 1;
         return false;
     };
     // The new one stands: the old one goes, and the stack's leavings.
@@ -3863,9 +4007,36 @@ fn relayoutFrom(base: *const web.style.Styles, now_ms: f64, snap: ?web.damage.Sn
     lay_cur = idx;
     page.styles = b.styles;
     layout_bytes = ar.queryCapacity();
-    inc_layout.made += 1;
+    if (prev != null) inc_layout.made += 1;
     showLayout(b.l, b.pins, snap, later, t_layout);
     return true;
+}
+
+/// The layout on the screen and what was made with it go (the layout
+/// arenas, the stack below the cascade's mark): a layout from scratch
+/// follows.
+fn dropLayout() void {
+    freeLayoutArenas();
+    setHi(style_mark);
+    web.layout.in_progress = null;
+    page.layout = null;
+    page.pins = .{};
+    page.styles = null;
+}
+
+/// A layout from scratch the stack had no room for (the layout heap's top
+/// stands where its newest block is): made in the layout heap instead.
+fn layoutInHeap(styles: *const web.style.Styles, snap: ?web.damage.Snapshot, later: bool, t_layout: u64) void {
+    const doc = page.doc.?;
+    freeLayoutArenas();
+    lay_arenas[0] = mosslib.bumparena.BumpArena.init(layOwned(.layout_a));
+    const ar = &lay_arenas[0].?;
+    const a = ar.allocator();
+    const l = web.layout.layoutDocumentWith(a, doc, styles, page_fonts.fonts(), imagesProvider(), @floatFromInt(vw), @floatFromInt(vh)) catch outOfMemory();
+    const pins = web.scroll.Pins.collect(a, l) catch outOfMemory();
+    lay_cur = 0;
+    layout_bytes = ar.queryCapacity();
+    showLayout(l, pins, snap, later, t_layout);
 }
 /// Where the layout arena stood once the last restyle's cascade was
 /// done: an animation frame starts over from there. 0: no restyle yet.
@@ -4004,8 +4175,19 @@ fn layoutAndShow(styles: *const web.style.Styles, snap: ?web.damage.Snapshot, la
     const doc = page.doc.?;
     const a = layoutArena();
     const t_layout = usys.cycles();
-    const l = web.layout.layoutDocumentWith(a, doc, styles, page_fonts.fonts(), imagesProvider(), @floatFromInt(vw), @floatFromInt(vh)) catch outOfMemory();
-    const pins = web.scroll.Pins.collect(a, l) catch outOfMemory();
+    const mark = reg_hi;
+    const made: ?struct { l: *web.layout.Layout, pins: web.scroll.Pins } = blk: {
+        const l = web.layout.layoutDocumentWith(a, doc, styles, page_fonts.fonts(), imagesProvider(), @floatFromInt(vw), @floatFromInt(vh)) catch break :blk null;
+        const pins = web.scroll.Pins.collect(a, l) catch break :blk null;
+        break :blk .{ .l = l, .pins = pins };
+    };
+    const m = made orelse {
+        web.layout.in_progress = null;
+        setHi(mark);
+        return layoutInHeap(styles, snap, later, t_layout);
+    };
+    const l = m.l;
+    const pins = m.pins;
     // In the stack under `style_mark`: what the next layout made from it
     // needs room for beside it.
     layout_bytes = style_mark -| reg_hi;
@@ -5891,7 +6073,7 @@ fn dump(what: wire.Dump, selector: []const u8) void {
     // after it gives the stack back down to the cascade's mark
     // (`relayoutFrom`), this scratch's chunks with it — the x86_64 drill
     // freed them twice (2026-12-20).
-    var scratch = std.heap.ArenaAllocator.init(layOwned(.none));
+    var scratch = mosslib.bumparena.BumpArena.init(layOwned(.none));
     defer scratch.deinit();
     const sa = scratch.allocator();
     var out: std.ArrayList(u8) = .empty;
