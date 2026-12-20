@@ -186,6 +186,21 @@ pub const Allocator = struct {
         return w.buffered();
     }
 
+    /// The bytes the free blocks below the top hold in whole pieces of
+    /// `piece` bytes: what an arena taking chunks of that size can still
+    /// find there besides the room above the top.
+    pub fn freeInPieces(a: *const Allocator, piece: usize) usize {
+        var n: usize = 0;
+        for (a.heads ++ [1]u32{nil}, 0..) |head, li| {
+            var at = if (li == n_lists) a.victim else head;
+            while (at != nil) : (at = if (li == n_lists) nil else a.rec(at).back) {
+                const size: usize = a.rec(at).size;
+                n += size / piece * piece;
+            }
+        }
+        return n;
+    }
+
     const vtable: std.mem.Allocator.VTable = .{ .alloc = allocFn, .resize = resizeFn, .remap = remapFn, .free = freeFn };
 
     inline fn base(a: *const Allocator) usize {

@@ -1236,6 +1236,158 @@ fn streamScenario(c: *ScriptCtx, n_text: []const u8) void {
     std.debug.print("webshot: stream: {d} chunks in {d} ms ({s} elements): {d} forced layouts, sheets {d} ms, styles {d}, layout {d}; {d} from scratch, {d} laid out again, {d} kept, {d} with nothing to do; restyled {d} of {d} elements; {d} of {d} boxes laid out\n", .{ n, ms, out, c.layouts - before.layouts, @divTrunc(c.sheets_us - before.sheets_us, 1000), @divTrunc(c.style_us - before.style_us, 1000), @divTrunc(c.layout_us - before.layout_us, 1000), c.inc.full - before.inc.full, c.inc.relaid - before.inc.relaid, c.inc.kept - before.inc.kept, c.inc.nothing - before.inc.nothing, c.inc.cascaded - before.inc.cascaded, c.inc.total - before.inc.total, c.inc.laid_boxes - before.inc.laid_boxes, c.inc.all_boxes - before.inc.all_boxes });
 }
 
+/// An allocator that counts what is live and what was ever asked, over
+/// the tool's own (a layout's memory measured as a freeing heap sees it).
+const Counting = struct {
+    child: std.mem.Allocator,
+    live: usize = 0,
+    peak: usize = 0,
+    freed: [512]struct { ra: usize = 0, bytes: usize = 0 } = @splat(.{}),
+    fn allocator(self: *Counting) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vt };
+    }
+    const vt: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+    fn alloc(ctx: *anyopaque, n: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawAlloc(n, al, ra) orelse return null;
+        self.live += n;
+        self.peak = @max(self.peak, self.live);
+        return p;
+    }
+    fn resize(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) bool {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(m, al, n, ra)) return false;
+        self.live = self.live - m.len + n;
+        self.peak = @max(self.peak, self.live);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawRemap(m, al, n, ra) orelse return null;
+        self.live = self.live - m.len + n;
+        self.peak = @max(self.peak, self.live);
+        return p;
+    }
+    fn free(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(m, al, ra);
+        self.live -= m.len;
+        // Who gives bytes back: in a bump region those are left behind.
+        var i = (ra >> 2) % self.freed.len;
+        while (self.freed[i].ra != 0 and self.freed[i].ra != ra) i = (i + 1) % self.freed.len;
+        self.freed[i].ra = ra;
+        self.freed[i].bytes += m.len;
+    }
+};
+
+/// A bump region as the page domain's layout stack is: only the newest
+/// block frees or grows (`user/webpage.zig`'s `layoutAlloc`).
+const Bump = struct {
+    buf: []u8,
+    top: usize = 0,
+    fn allocator(self: *Bump) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vt };
+    }
+    const vt: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+    fn alloc(ctx: *anyopaque, n: usize, al: std.mem.Alignment, _: usize) ?[*]u8 {
+        const self: *Bump = @ptrCast(@alignCast(ctx));
+        const start = al.forward(@intFromPtr(self.buf.ptr) + self.top) - @intFromPtr(self.buf.ptr);
+        if (start + n > self.buf.len) return null;
+        self.top = start + n;
+        return self.buf[start..].ptr;
+    }
+    fn resize(ctx: *anyopaque, m: []u8, _: std.mem.Alignment, n: usize, _: usize) bool {
+        const self: *Bump = @ptrCast(@alignCast(ctx));
+        const start = @intFromPtr(m.ptr) - @intFromPtr(self.buf.ptr);
+        if (start + m.len != self.top) return n <= m.len;
+        if (start + n > self.buf.len) return false;
+        self.top = start + n;
+        return true;
+    }
+    fn remap(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        return if (resize(ctx, m, al, n, ra)) m.ptr else null;
+    }
+    fn free(ctx: *anyopaque, m: []u8, _: std.mem.Alignment, _: usize) void {
+        const self: *Bump = @ptrCast(@alignCast(ctx));
+        const start = @intFromPtr(m.ptr) - @intFromPtr(self.buf.ptr);
+        if (start + m.len == self.top) self.top = start;
+    }
+};
+
+/// WEBSHOT_LAYOUTMEM=1: what a layout of the page as it stands is made
+/// of — laid out from scratch in a bump arena (as the page domain's
+/// stack and arenas hold one) and in a heap that frees, then again from
+/// that layout with nothing changed (an incremental layout that copies
+/// every box) — each part's bytes, a box's share of each, and the
+/// boxes by kind.
+fn layoutMemory(c: *ScriptCtx) void {
+    // The page as it stands: what the scripts changed since the last
+    // layout laid out first, and styles for every node.
+    c.layoutNow();
+    var st = c.styles orelse return;
+    if (st.computed.len != c.doc.nodes.len) {
+        const fresh = gpa.create(web.style.Styles) catch return;
+        fresh.* = web.style.computeWith(gpa, c.doc, c.cascade orelse return, c.env) catch return;
+        st = fresh;
+    }
+    var dummy: u8 = 0;
+    const images: web.layout.Images = .{ .ctx = @ptrCast(&dummy), .vtable = &images_vtable };
+    const vw: f64 = @floatFromInt(c.vw);
+    const vh: f64 = @floatFromInt(c.vh);
+    // A heap that frees: what stays live is what the layout holds.
+    var heap: Counting = .{ .child = gpa };
+    const t0 = clockNs();
+    const lh = web.layout.layoutDocumentWith(heap.allocator(), c.doc, st, c.faces.fonts(), images, vw, vh) catch return;
+    const t_heap = clockNs() - t0;
+    // A bump region, as the page domain's layout stack.
+    const buf_a = gpa.alloc(u8, 1 << 30) catch return;
+    defer gpa.free(buf_a);
+    var bump_a: Bump = .{ .buf = buf_a };
+    const t1 = clockNs();
+    const la = web.layout.layoutDocumentWith(bump_a.allocator(), c.doc, st, c.faces.fonts(), images, vw, vh) catch return;
+    const t_a = clockNs() - t1;
+    // From it, nothing changed: every box copied.
+    const buf_b = gpa.alloc(u8, 1 << 30) catch return;
+    defer gpa.free(buf_b);
+    var bump_b: Bump = .{ .buf = buf_b };
+    const t2 = clockNs();
+    const lb = web.layout.layoutDocumentFrom(bump_b.allocator(), c.doc, st, c.faces.fonts(), images, vw, vh, la) catch return;
+    const t_b = clockNs() - t2;
+    // The page's incremental layouts: an arena over its layout heap.
+    const buf_c = gpa.alignedAlloc(u8, .@"16", 1 << 30) catch return;
+    defer gpa.free(buf_c);
+    var hc = mosslib.heapalloc.Allocator.init(buf_c);
+    var ar_c = mosslib.bumparena.BumpArena.init(hc.allocator());
+    _ = web.layout.layoutDocumentFrom(ar_c.allocator(), c.doc, st, c.faces.fonts(), images, vw, vh, la) catch return;
+    std.debug.print("webshot: layoutmem: from the layout before, an arena over a layout heap (the page's A and B): {d} KB of the heap, the arena's capacity {d} KB\n", .{ hc.live / 1024, ar_c.queryCapacity() / 1024 });
+    var fb: [300]u8 = undefined;
+    std.debug.print("webshot: layoutmem: {d} nodes; from scratch {d} ms, again from it {d} ms ({s})\n", .{ c.doc.nodes.len, t_a / 1_000_000, t_b / 1_000_000, web.layout.firstDifference(lb, lh, &fb) orelse "the same box for box" });
+    _ = t_heap;
+    inline for (.{ .{ "from scratch, a heap that frees", lh, heap.live, heap.peak }, .{ "from scratch, a bump region", la, bump_a.top, bump_a.top }, .{ "from the layout before, a bump region", lb, bump_b.top, bump_b.top } }) |row| {
+        const l = row[1];
+        const m = web.layout.memCensus(l);
+        const n = @max(1, m.box_count);
+        const held: usize = row[2];
+        std.debug.print("webshot: layoutmem: {s}: {d} KB held (peak {d}), {d} boxes, {d} B a box: box structs {d}, children {d}, lines {d} ({d} lines), fragments {d} ({d}), widths {d}, records {d} ({d}), matching {d}, lists+scratch {d} KB, the rest {d}\n", .{ row[0], held / 1024, @as(usize, row[3]) / 1024, m.box_count, held / n, m.boxes / n, m.children / n, m.lines / n, m.line_count, m.fragments / n, m.fragment_count, m.widths / n, m.entries / n, m.entry_count, m.matching / n, m.lists / 1024, (held -| m.total()) / n });
+    }
+    var tops: [8]usize = @splat(0);
+    for (&tops) |*t| {
+        var best: ?usize = null;
+        for (heap.freed, 0..) |f, i| if (f.bytes > 0 and std.mem.indexOfScalar(usize, &tops, i + 1) == null and (best == null or f.bytes > heap.freed[best.?].bytes)) {
+            best = i;
+        };
+        if (best) |b| {
+            t.* = b + 1;
+            std.debug.print("webshot: layoutmem: freed by 0x{x}: {d} KB\n", .{ heap.freed[b].ra, heap.freed[b].bytes / 1024 });
+        }
+    }
+    const m = web.layout.memCensus(lh);
+    var kb: [300]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&kb);
+    for (std.enums.values(web.layout.Kind), m.kinds) |k, n| w.print("{s} {d}, ", .{ @tagName(k), n }) catch {};
+    std.debug.print("webshot: layoutmem: boxes by kind: {s}white-space-only text {d}, blocks never placed {d}, boxes no walk reaches {d}; Box {d} B, Line {d}, Fragment {d}, Entry {d}\n", .{ w.buffered(), m.blank_text, m.never_placed, m.unreachable_boxes, @sizeOf(web.layout.Box), @sizeOf(web.layout.Line), @sizeOf(web.layout.Fragment), @sizeOf(web.layout.Entry) });
+}
+
 fn sayPerf(c: *const ScriptCtx, name: []const u8, us: u64) void {
     const r = c.last;
     var wb: [96]u8 = undefined;
@@ -1810,7 +1962,7 @@ const ScriptCtx = struct {
                     c.inc.relaid += 1;
                 }
             } else {
-                l = web.layout.layoutDocumentFrom(gpa, c.doc, st, c.faces.fonts(), images, @floatFromInt(c.vw), @floatFromInt(c.vh), if (plan.full) null else prev_layout) catch return;
+                l = web.layout.layoutDocumentFrom(gpa, c.doc, st, c.faces.fonts(), images, @floatFromInt(c.vw), @floatFromInt(c.vh), if (plan.full and std.c.getenv("WEBSHOT_WHOLEPREV") == null) null else prev_layout) catch return;
                 if (plan.full) c.inc.full += 1 else {
                     c.inc.relaid += 1;
                     how = if (forced) "a picture's size arrived" else if (plan.layout) plan.layout_why else if (moved != null) "a style that moves a box" else "elements inserted where they show";
@@ -2375,6 +2527,7 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
     // they have settled (an expression, its value printed as text).
     if (std.c.getenv("WEBSHOT_PERF") != null) perfScenarios(&ctx);
     if (std.c.getenv("WEBSHOT_STREAM")) |n| streamScenario(&ctx, std.mem.span(n));
+    if (std.c.getenv("WEBSHOT_LAYOUTMEM") != null) layoutMemory(&ctx);
     if (std.c.getenv("WEBSHOT_EVAL")) |ez| {
         const out = page.evalText(std.mem.span(ez), gpa) orelse std.fmt.allocPrint(gpa, "(did not compile: {s})", .{js.compiler.last_error}) catch "(did not compile)";
         std.debug.print("webshot: eval: {s}\n", .{out});

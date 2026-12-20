@@ -3904,7 +3904,7 @@ pub fn computeWith(a: std.mem.Allocator, doc: *const Document, c: *const Cascade
 }
 
 fn computeIndexed(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet, index: *const RuleIndex, env: Env) Error!Styles {
-    var k = try Cascader.init(a, a, doc, sheets, index, env, doc.nodes.len);
+    var k = try Cascader.init(a, a, a, doc, sheets, index, env, doc.nodes.len);
     root_font_size = 16 * px_scale;
     defer selectors.match_host = null;
     var w = doc.flatWalk(dom.document_id);
@@ -3960,14 +3960,25 @@ pub fn restyle(a: std.mem.Allocator, doc: *const Document, c: *const Cascade, en
 /// scratch of a 75,000-node document in one restyle and restyled whole
 /// every other chunk of a streamed one (2026-12-20).
 pub fn restyleIn(a: std.mem.Allocator, scratch: std.mem.Allocator, doc: *const Document, c: *const Cascade, env: Env, old: *const Styles, marks: []const u8, changed: ?*std.ArrayList(NodeId), stats: *RestyleStats) Error!Styles {
+    return restyleInto(a, a, scratch, doc, c, env, old, marks, changed, stats);
+}
+
+/// `restyleIn` with the per-node lists (a style pointer a node, the
+/// generated boxes' map) in `arr`, apart from the styles in `a`: the
+/// lists are made whole each restyle and the last one's are dead once
+/// this one's stand, where the styles a restyle makes are few and live
+/// on. In one bounded arena the lists filled it (8 bytes a node a
+/// restyle: a streamed page of 60,000 nodes restyled whole every
+/// thirteenth chunk, 2026-12-20). `changed` grows in `scratch`.
+pub fn restyleInto(a: std.mem.Allocator, arr: std.mem.Allocator, scratch: std.mem.Allocator, doc: *const Document, c: *const Cascade, env: Env, old: *const Styles, marks: []const u8, changed: ?*std.ArrayList(NodeId), stats: *RestyleStats) Error!Styles {
     const n = doc.nodes.len;
     // Nothing marked and no node new: the styles stand as they are.
     if (n == old.computed.len and std.mem.indexOfNone(u8, marks, &.{0}) == null) return old.*;
-    var k = try Cascader.init(a, scratch, doc, c.sheets, &c.index, env, n);
+    var k = try Cascader.init(a, arr, scratch, doc, c.sheets, &c.index, env, n);
     defer selectors.match_host = null;
     const old_n = @min(n, old.computed.len);
     @memcpy(k.computed[0..old_n], old.computed[0..old_n]);
-    k.pseudo = try old.pseudo.clone(a);
+    k.pseudo = try old.pseudo.clone(arr);
     // Per node: 1, its children cascade (its style changed); 2, its
     // whole subtree does (a mark).
     const down = try scratch.alloc(u8, n);
@@ -4021,7 +4032,7 @@ pub fn restyleIn(a: std.mem.Allocator, scratch: std.mem.Allocator, doc: *const D
         if (style_changed or (down[pid] & 1 != 0 and (now.display == .contents or (was != null and was.?.display == .contents)))) down[id] |= 1;
         if (style_changed or pseudo_changed) {
             stats.changed += 1;
-            if (changed) |list| try list.append(a, id);
+            if (changed) |list| try list.append(scratch, id);
         }
         // `rem` is of the root's font size: when it changes, every style
         // after it may.
@@ -4121,6 +4132,11 @@ fn docStyle(a: std.mem.Allocator) Error!*Computed {
 /// nodes (`restyle`) as long as it enters every one in flat-tree order.
 const Cascader = struct {
     a: std.mem.Allocator,
+    /// Where the per-node lists go (the style pointers, the generated
+    /// boxes' map): `a`, or for a restyle of a page that keeps its
+    /// restyles in a bounded arena an allocator of their own, given back
+    /// two restyles later (`restyleInto`).
+    arr: std.mem.Allocator,
     /// What a pass needs only while it runs (each node's ancestor filter
     /// and tree, the rule candidates, `var()` scratch): a restyle's, given
     /// back after it (`restyleIn`), not kept with the styles.
@@ -4155,8 +4171,8 @@ const Cascader = struct {
     scoped: bool,
     tree: []NodeId,
 
-    fn init(a: std.mem.Allocator, scratch: std.mem.Allocator, doc: *const Document, sheets: []const Sheet, index: *const RuleIndex, env: Env, n: usize) Error!Cascader {
-        const computed = try a.alloc(*const Computed, n);
+    fn init(a: std.mem.Allocator, arr: std.mem.Allocator, scratch: std.mem.Allocator, doc: *const Document, sheets: []const Sheet, index: *const RuleIndex, env: Env, n: usize) Error!Cascader {
+        const computed = try arr.alloc(*const Computed, n);
         // Every slot reads: a node the walk does not reach (one a script
         // made and never inserted, one under `display: none`) has the
         // document's style rather than an undefined pointer (the
@@ -4166,6 +4182,7 @@ const Cascader = struct {
         const scoped = doc.shadow_roots > 0;
         var k: Cascader = .{
             .a = a,
+            .arr = arr,
             .s = scratch,
             .doc = doc,
             .sheets = sheets,
@@ -4369,7 +4386,7 @@ const Cascader = struct {
             for (pe_rules[0..2], 0..) |list, j| if (list.items.len > 0) {
                 both[j] = try computePseudo(a, sheets, index, list.items, computed[id], &k.interned, &k.families, &k.contents, &k.pending_scratch, env, true);
             };
-            if (both[0] != null or both[1] != null) try k.pseudo.put(a, id, both);
+            if (both[0] != null or both[1] != null) try k.pseudo.put(k.arr, id, both);
         }
     }
 };

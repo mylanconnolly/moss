@@ -35,32 +35,30 @@ const dom = @import("dom.zig");
 const Layout = layout.Layout;
 const Computed = style.Computed;
 
+/// A box as a snapshot holds it: what `between` reads as values (its
+/// vertical extent, its ink, what its bottom edge reaches), and the rest
+/// of what decides whether it changed as one hash (`rest`: its node's
+/// place across, its width, offsets, scroll, edges, text and marker, and
+/// what of its style paints). Until 2026-12-20 the rest was held field by
+/// field, 232 bytes a box, and two snapshots of a streamed page's 57,000
+/// boxes were 16 MB of its 128 MB layout region; now 80 (and a
+/// fragment 48, from 72).
 pub const BoxGeom = struct {
-    node: ?dom.NodeId,
+    node: u32,
     kind: u8,
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-    rel_dx: f64,
-    rel_dy: f64,
-    scroll_top: f64,
-    scroll_left: f64,
-    border: [4]f64,
-    padding: [4]f64,
-    /// A hash of its text and its list marker's.
-    text: u64,
-    text_len: usize,
-    marker_len: usize,
-    paint_hash: u64,
     /// The box's height alone may change what it paints (see `strip`).
     height_paints: bool,
+    y: f64,
+    h: f64,
     bottom_reach: f64,
     /// The glyph reach less its rounding (`layout.glyphReach`).
     font_size: f64,
+    rest: u64,
     ink: cull.Ink,
 };
 
+/// A fragment as a snapshot holds it: its place, and its baseline and
+/// text as one hash.
 pub const FragGeom = struct {
     box: u32,
     dead: bool,
@@ -69,10 +67,12 @@ pub const FragGeom = struct {
     y: f64,
     w: f64,
     h: f64,
-    baseline: f64,
-    text: u64,
-    text_len: usize,
+    rest: u64,
 };
+
+comptime {
+    std.debug.assert(@sizeOf(BoxGeom) <= 80 and @sizeOf(FragGeom) <= 48);
+}
 
 pub const Snapshot = struct {
     boxes: []BoxGeom,
@@ -231,30 +231,39 @@ fn hull(a: Rect, b: Rect) Rect {
 }
 
 fn fragOf(f: *const layout.Fragment) FragGeom {
-    return .{ .box = f.box, .dead = f.dead, .kind = @intFromEnum(f.kind), .x = f.x, .y = f.y, .w = f.w, .h = f.h, .baseline = f.baseline, .text = std.hash.Wyhash.hash(0, f.text), .text_len = f.text.len };
+    var h = std.hash.Wyhash.init(0);
+    hashF(&h, f.baseline);
+    h.update(std.mem.asBytes(&f.text.len));
+    h.update(f.text);
+    return .{ .box = f.box, .dead = f.dead, .kind = @intFromEnum(f.kind), .x = f.x, .y = f.y, .w = f.w, .h = f.h, .rest = h.final() };
+}
+
+/// A float's value in a hash: equal values hash equal (0 and -0 are one).
+fn hashF(h: *std.hash.Wyhash, v: f64) void {
+    const x: f64 = if (v == 0) 0 else v;
+    h.update(std.mem.asBytes(&x));
 }
 
 fn geomOf(l: *const Layout, id: layout.BoxId, ink: cull.Ink, hashes: *HashCache) BoxGeom {
     const b = l.get(id);
     const st = b.style;
     const radius_bottom = st.border_radius[2] != .px or st.border_radius[2].px != 0 or st.border_radius[3] != .px or st.border_radius[3].px != 0;
+    var h = std.hash.Wyhash.init(0x6765_6f6d);
+    inline for (.{ b.x, b.w, b.rel_dx, b.rel_dy, b.scroll_top, b.scroll_left }) |v| hashF(&h, v);
+    for (b.border) |v| hashF(&h, v);
+    for (b.padding) |v| hashF(&h, v);
+    inline for (.{ b.text, b.marker_text }) |t| {
+        h.update(std.mem.asBytes(&t.len));
+        h.update(t);
+    }
+    const ph = hashes.of(st);
+    h.update(std.mem.asBytes(&ph));
     return .{
-        .node = b.node,
+        .node = b.node orelse std.math.maxInt(u32),
         .kind = @intFromEnum(b.kind),
-        .x = b.x,
         .y = b.y,
-        .w = b.w,
         .h = b.h,
-        .rel_dx = b.rel_dx,
-        .rel_dy = b.rel_dy,
-        .scroll_top = b.scroll_top,
-        .scroll_left = b.scroll_left,
-        .border = b.border,
-        .padding = b.padding,
-        .text = std.hash.Wyhash.hash(0, b.text) ^ std.hash.Wyhash.hash(1, b.marker_text),
-        .text_len = b.text.len,
-        .marker_len = b.marker_text.len,
-        .paint_hash = hashes.of(st),
+        .rest = h.final(),
         .height_paints = st.background_image != .none or st.mask_image != .none or radius_bottom or st.has_transform or st.clip_path != .none or b.kind == .text,
         .bottom_reach = b.border[2] + st.outlineWidth() + @abs(st.outline_offset),
         .font_size = layout.glyphReach(st) - 2,

@@ -318,9 +318,6 @@ pub const Box = struct {
     border: [4]f64 = .{ 0, 0, 0, 0 },
     /// Lines, when this box holds inline content.
     lines: std.ArrayList(Line) = .empty,
-    /// The first line's baseline, for an atomic inline's alignment.
-    first_baseline: ?f64 = null,
-    last_baseline: ?f64 = null,
     laid_out: bool = false,
     /// Broken across the columns of a multicol container: its geometry
     /// above is the union of its fragments, which are its entries in
@@ -530,8 +527,8 @@ pub const Layout = struct {
     /// Preferred and content-only widths by box, measured once a layout.
     /// One entry per box, appended as boxes are seen (chunked: the
     /// doubling `resize` of a list left its old buffers in the arena).
-    preferred_widths: store.Chunked(?Widths, 8) = .{},
-    content_widths: store.Chunked(?Widths, 8) = .{},
+    preferred_widths: store.Chunked(MaybeWidths, 8) = .{},
+    content_widths: store.Chunked(MaybeWidths, 8) = .{},
     a: std.mem.Allocator,
     doc: *const Document,
     styles: *const style.Styles,
@@ -603,6 +600,11 @@ pub const Layout = struct {
     old_to_new: []BoxId = &.{},
     old_float: []u32 = &.{},
     old_abs: []u32 = &.{},
+    /// While the boxes are built: the ids of the children of the boxes
+    /// being built, innermost last, and where the innermost's begin
+    /// (`addBox`, `openBox`, `closeBox`).
+    build_stack: std.ArrayList(BoxId) = .empty,
+    build_mark: usize = 0,
 
     pub fn box(l: *Layout, id: BoxId) *Box {
         return l.boxes.at(id);
@@ -666,10 +668,17 @@ pub fn layoutDocumentFrom(a: std.mem.Allocator, doc: *const Document, styles: *c
     try l.boxes.append(a, .{ .kind = .root, .node = null, .style = &l.root_style });
     // The root element's box is the html element's, a block under the
     // initial containing block.
+    // The build stack lives in the scratch, the only thing there while
+    // the boxes are built.
+    const scratch_mark = l.scratch_fba.end_index;
+    const saved = openBox(l);
     var c = doc.get(dom.document_id).first_child;
     while (c) |cid| : (c = doc.get(cid).next) {
         if (doc.get(cid).kind == .element) try buildBoxes(l, l.root, cid);
     }
+    try closeBox(l, l.root, saved);
+    l.build_stack = .empty;
+    l.scratch_fba.end_index = scratch_mark;
     try wrapInlines(l, l.root);
     lap(l, 0, &t);
     if (prev) |p| {
@@ -786,13 +795,39 @@ fn settle(l: *Layout) Error!void {
 
 // --------------------------------------------------------- box building
 
+/// A box built under `parent`, the box whose children are being built
+/// (`openBox`): its id goes on the build stack, and the parent's list is
+/// made at `closeBox`, exactly as long as it is. A list grown by appends
+/// took 16 ids at its first (an `ArrayList`'s first growth), 64 bytes a
+/// parent, and a bump arena keeps every buffer a growth left behind:
+/// 65 bytes a box on a streamed page of 121,695 boxes (2026-12-20).
 fn addBox(l: *Layout, parent: BoxId, b: Box) Error!BoxId {
     var nb = b;
     nb.parent = parent;
     try l.boxes.append(l.a, nb);
     const id: BoxId = @intCast(l.boxes.len - 1);
-    try l.box(parent).children.append(l.a, id);
+    try l.build_stack.append(sa(l), id);
     return id;
+}
+
+/// The box whose children are built next: the stack's height marks
+/// where they start. Returns the mark to give `closeBox`.
+fn openBox(l: *Layout) usize {
+    const saved = l.build_mark;
+    l.build_mark = l.build_stack.items.len;
+    return saved;
+}
+
+/// `bid`'s children are the stack above its mark: its list, exactly.
+fn closeBox(l: *Layout, bid: BoxId, saved: usize) Error!void {
+    try setChildren(l, bid, l.build_stack.items[l.build_mark..]);
+    l.build_stack.items.len = l.build_mark;
+    l.build_mark = saved;
+}
+
+/// A box's list of children, a copy of `ids` as long as it is.
+fn setChildren(l: *Layout, bid: BoxId, ids: []const BoxId) Error!void {
+    l.box(bid).children = if (ids.len == 0) .empty else .fromOwnedSlice(try l.a.dupe(BoxId, ids));
 }
 
 fn isBlockDisplay(d: style.Display) bool {
@@ -837,6 +872,7 @@ fn buildBoxes(l: *Layout, parent: BoxId, id: NodeId) Error!void {
     switch (n.kind) {
         .text => {
             if (n.text.items.len == 0) return;
+            if (blankDropped(l, parent, id, n.text.items)) return;
             _ = try addBox(l, parent, .{ .kind = .text, .node = id, .style = l.get(parent).style, .text = n.text.items, .key = std.hash.Wyhash.hash(1, n.text.items) });
             return;
         },
@@ -877,13 +913,67 @@ fn buildBoxes(l: *Layout, parent: BoxId, id: NodeId) Error!void {
     }
     // `content-visibility: hidden` skips the contents, generated ones
     // too (CSS Containment 2 §4.1): the box is laid out empty.
+    const saved = openBox(l);
     if (!st.content_hidden) {
         try buildGenerated(l, bid, id, .before);
         var c = doc.flatFirst(id);
         while (c) |cid| : (c = doc.flatNext(cid)) try buildBoxes(l, bid, cid);
         try buildGenerated(l, bid, id, .after);
     }
+    try closeBox(l, bid, saved);
     try finishContainer(l, bid);
+}
+
+/// White space that the box tree's own fix-ups would leave out of the
+/// tree, known when its text node is met: a box is not built for it.
+/// Built, such a box was in the list and in no parent's children — on a
+/// heavy site's front page 1,451 of 2,218 boxes (2026-12-20,
+/// `WEBSHOT_LAYOUTMEM`), each a box's bytes in every layout. Only what
+/// is certain now: in a flex or grid container all such text goes
+/// (`wrapFlexItems`); in a block container whose last child so far is an
+/// in-flow block that is not a table part (or, before its first child,
+/// whose next sibling making a box is one: `blockFollows`), the container
+/// has a block and this text is inline, so `wrapInlines` drops it, and
+/// `fixTableParts` would have closed no run on it that the block had not
+/// closed.
+/// Before a container's first child: whether the next sibling that makes
+/// a box (comments, white space and `display: none` passed by) is an
+/// in-flow block that is not a table part — then the container has a
+/// block and the white space before it goes as any other. Anything not
+/// known yet (a `display: contents` element, whose children take its
+/// place) says no.
+fn blockFollows(l: *const Layout, node: NodeId) bool {
+    const doc = l.doc;
+    var s = doc.flatNext(node);
+    while (s) |sid| : (s = doc.flatNext(sid)) {
+        const n = doc.get(sid);
+        switch (n.kind) {
+            .text => if (n.text.items.len == 0 or isBlank(n.text.items)) continue else return false,
+            .element => {},
+            else => continue,
+        }
+        const st = l.styles.get(sid);
+        if (st.display == .none) continue;
+        if (st.display == .contents) return false;
+        if (!isBlockDisplay(st.display) or isTablePart(st.display) or doc.isHtml(sid, "br")) return false;
+        return st.float == .none and st.position != .absolute and st.position != .fixed;
+    }
+    return false;
+}
+
+fn blankDropped(l: *const Layout, parent: BoxId, node: NodeId, text: []const u8) bool {
+    const pb = l.get(parent);
+    if (pb.style.white_space == .pre or pb.style.white_space == .pre_wrap) return false;
+    if (pb.kind != .block and pb.kind != .inline_block) return false;
+    if (!isBlank(text)) return false;
+    if (isFlexDisplay(pb.style.display) or isGridDisplay(pb.style.display)) return true;
+    // Its children so far: the build stack above the innermost mark
+    // (`parent` is the box being built; a `display: contents` element
+    // builds into it).
+    const kids = l.build_stack.items[l.build_mark..];
+    if (kids.len == 0) return blockFollows(l, node);
+    const last = l.get(kids[kids.len - 1]);
+    return last.isBlockLevel() and !last.isOutOfFlow() and last.kind != .text and !isTablePart(last.style.display);
 }
 
 /// CSS Overflow 3 §3.3: the root element's `overflow` applies to the
@@ -938,7 +1028,9 @@ fn buildGenerated(l: *Layout, parent: BoxId, id: NodeId, pe: style.PseudoElement
     }
     const bid = try addBox(l, parent, .{ .kind = kind, .node = null, .style = st, .generated = true });
     const text = try generatedText(l, id, items);
+    const saved = openBox(l);
     if (text.len > 0) _ = try addBox(l, bid, .{ .kind = .text, .node = null, .style = st, .text = text, .generated = true, .key = std.hash.Wyhash.hash(1, text) });
+    try closeBox(l, bid, saved);
     if (kind != .inline_box) try finishContainer(l, bid);
 }
 
@@ -1029,28 +1121,22 @@ fn isFlexContainer(b: *const Box) bool {
 /// in a flex container; absolutes stay out of flow.
 fn wrapFlexItems(l: *Layout, id: BoxId) Error!void {
     try splitInlines(l, id);
-    const old = try l.a.dupe(BoxId, l.get(id).children.items);
-    l.box(id).children = .empty;
-    var anon: ?BoxId = null;
+    // The new lists are made in the scratch and copied out exactly
+    // (`Rewrap`); the old one is read as it stands.
+    var rw: Rewrap = .{ .mark = l.scratch_fba.end_index };
+    defer l.scratch_fba.end_index = rw.mark;
+    const old = l.get(id).children.items;
     for (old) |c| {
         const cb = l.box(c);
         if (cb.isPositioned()) {
-            try l.box(id).children.append(l.a, c);
-            anon = null;
+            try rw.direct(l, c);
             continue;
         }
         if (cb.kind == .text) {
             if (isBlank(cb.text) and cb.style.white_space != .pre and cb.style.white_space != .pre_wrap) continue;
-            if (anon == null) {
-                try l.boxes.append(l.a, .{ .kind = .anon_block, .node = null, .style = try anonStyle(l, l.get(id).style), .parent = id, .item = true });
-                anon = @intCast(l.boxes.len - 1);
-                try l.box(id).children.append(l.a, anon.?);
-            }
-            try l.box(anon.?).children.append(l.a, c);
-            l.box(c).parent = anon;
+            try rw.wrapped(l, id, c, true);
             continue;
         }
-        anon = null;
         l.box(c).item = true;
         // Blockified: an inline element, an inline-block, a br, a marker
         // all lay out as a block-level item of their own. (`wrapInlines`
@@ -1062,9 +1148,62 @@ fn wrapFlexItems(l: *Layout, id: BoxId) Error!void {
             if (kind == .inline_box) try wrapInlines(l, c);
             l.box(c).kind = .block;
         }
-        try l.box(id).children.append(l.a, c);
+        try rw.direct(l, c);
     }
+    try rw.finish(l, id);
 }
+
+/// A container's children made again with runs of them wrapped in
+/// anonymous blocks (`wrapFlexItems`, `wrapInlines`): the new list and
+/// each wrapper's are gathered in the scratch, then copied out as long as
+/// they are (a list grown by appends in the layout's arena took 16 ids at
+/// its first growth, and left each growth's buffer behind).
+const Rewrap = struct {
+    mark: usize,
+    out: std.ArrayList(BoxId) = .empty,
+    /// Every wrapper's children, one run after another, and where each
+    /// wrapper's begins.
+    members: std.ArrayList(BoxId) = .empty,
+    anons: std.ArrayList(struct { box: BoxId, first: u32 }) = .empty,
+    /// The wrapper being filled.
+    open: ?BoxId = null,
+
+    /// A child of the container itself; the open wrapper closes.
+    fn direct(rw: *Rewrap, l: *Layout, c: BoxId) Error!void {
+        try rw.out.append(sa(l), c);
+        rw.open = null;
+    }
+
+    /// A child into the open wrapper, opened first when there is none
+    /// (a flex item's wrapper is an item).
+    fn wrapped(rw: *Rewrap, l: *Layout, id: BoxId, c: BoxId, item: bool) Error!void {
+        if (rw.open == null) {
+            try l.boxes.append(l.a, .{ .kind = .anon_block, .node = null, .style = try anonStyle(l, l.get(id).style), .parent = id, .item = item });
+            const an: BoxId = @intCast(l.boxes.len - 1);
+            rw.open = an;
+            try rw.out.append(sa(l), an);
+            try rw.anons.append(sa(l), .{ .box = an, .first = @intCast(rw.members.items.len) });
+        }
+        try rw.members.append(sa(l), c);
+        l.box(c).parent = rw.open;
+    }
+
+    /// An out-of-flow child: into the open wrapper, else the container's.
+    fn joinOpen(rw: *Rewrap, l: *Layout, c: BoxId) Error!void {
+        if (rw.open) |an| {
+            try rw.members.append(sa(l), c);
+            l.box(c).parent = an;
+        } else try rw.out.append(sa(l), c);
+    }
+
+    fn finish(rw: *Rewrap, l: *Layout, id: BoxId) Error!void {
+        for (rw.anons.items, 0..) |an, i| {
+            const end = if (i + 1 < rw.anons.items.len) rw.anons.items[i + 1].first else rw.members.items.len;
+            try setChildren(l, an.box, rw.members.items[an.first..end]);
+        }
+        try setChildren(l, id, rw.out.items);
+    }
+};
 
 fn markerText(l: *Layout, id: NodeId, st: *const Computed) Error![]const u8 {
     switch (st.list_style_type) {
@@ -1138,38 +1277,23 @@ fn wrapInlines(l: *Layout, id: BoxId) Error!void {
         if (cb.isBlockLevel()) has_block = true else has_inline = true;
     }
     if (!has_block or !has_inline) return;
-    const old = try l.a.dupe(BoxId, children);
-    l.box(id).children = .empty;
-    var anon: ?BoxId = null;
-    for (old) |c| {
+    var rw: Rewrap = .{ .mark = l.scratch_fba.end_index };
+    defer l.scratch_fba.end_index = rw.mark;
+    for (children) |c| {
         const cb = l.get(c);
         if (cb.isOutOfFlow()) {
             // Out of flow: joins the open anonymous block (it follows
             // inline content) or else stays a direct child between blocks.
-            if (anon) |an| {
-                try l.box(an).children.append(l.a, c);
-                l.box(c).parent = an;
-            } else try l.box(id).children.append(l.a, c);
+            try rw.joinOpen(l, c);
             continue;
         }
-        const inline_level = !cb.isBlockLevel();
-        if (inline_level) {
+        if (!cb.isBlockLevel()) {
             // Whitespace-only text between blocks is nothing.
             if (cb.kind == .text and isBlank(cb.text) and cb.style.white_space != .pre and cb.style.white_space != .pre_wrap) continue;
-        }
-        if (inline_level) {
-            if (anon == null) {
-                try l.boxes.append(l.a, .{ .kind = .anon_block, .node = null, .style = try anonStyle(l, l.get(id).style), .parent = id });
-                anon = @intCast(l.boxes.len - 1);
-                try l.box(id).children.append(l.a, anon.?);
-            }
-            try l.box(anon.?).children.append(l.a, c);
-            l.box(c).parent = anon;
-        } else {
-            anon = null;
-            try l.box(id).children.append(l.a, c);
-        }
+            try rw.wrapped(l, id, c, false);
+        } else try rw.direct(l, c);
     }
+    try rw.finish(l, id);
 }
 
 /// CSS 2.1 §9.2.1.1: a block-level box inside an inline box breaks the
@@ -1534,8 +1658,6 @@ fn moveBox(l: *Layout, id: BoxId, dx: f64, dy: f64) Error!void {
             f.baseline += dy;
         }
     }
-    if (b.first_baseline) |*fb| fb.* += dy;
-    if (b.last_baseline) |*lb| lb.* += dy;
     if (b.entry != no_entry) {
         const e = l.entries.at(b.entry);
         e.ox += dx;
@@ -2782,8 +2904,6 @@ fn colRow(l: *Layout, f: *ColFlat, r: ColRowCtx) Error!f64 {
         if (k0 == k1) {
             b.x += dx0;
             b.y += dy0;
-            if (b.first_baseline) |*fb| fb.* += dy0;
-            if (b.last_baseline) |*lb| lb.* += dy0;
             continue;
         }
         const first = l.column_pieces.items.len;
@@ -2813,8 +2933,6 @@ fn colRow(l: *Layout, f: *ColFlat, r: ColRowCtx) Error!f64 {
         b.w = ux1 - ux0;
         b.h = uy1 - uy0;
         b.col_split = true;
-        if (b.first_baseline) |*fb| fb.* += dy0;
-        if (b.last_baseline) |*lb| lb.* += r.base_y - tops.items[k1];
     }
     // The container's floats in this row, by the column their top is
     // in — those a moved unit did not carry already.
@@ -2893,11 +3011,6 @@ fn layoutMulticol(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
         var f: ColFlat = .{};
         try colFlattenLines(l, &f, id);
         const h = try colRow(l, &f, row);
-        const lines = l.get(id).lines.items;
-        if (lines.len > 0) {
-            l.box(id).first_baseline = lines[0].baseline;
-            l.box(id).last_baseline = lines[lines.len - 1].baseline;
-        }
         return h;
     }
     const children = try sa(l).dupe(BoxId, l.get(id).children.items);
@@ -3962,6 +4075,20 @@ fn layoutTableContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
 
 const Widths = struct { min: f64, max: f64 };
 
+/// A box's widths once measured, in a layout's per-box cache: none is a
+/// NaN minimum (16 bytes a box where `?Widths` took 24, twice over).
+const MaybeWidths = struct {
+    min: f64,
+    max: f64,
+    const none: MaybeWidths = .{ .min = std.math.nan(f64), .max = 0 };
+    fn of(w: Widths) MaybeWidths {
+        return .{ .min = w.min, .max = w.max };
+    }
+    fn get(m: *const MaybeWidths) ?Widths {
+        return if (std.math.isNan(m.min)) null else .{ .min = m.min, .max = m.max };
+    }
+};
+
 /// The min-content and max-content widths of a box's border box.
 fn preferredWidths(l: *Layout, id: BoxId) Error!Widths {
     return preferredWidthsOf(l, id, false);
@@ -3982,21 +4109,21 @@ fn preferredWidthsOf(l: *Layout, id: BoxId, contents_only: bool) Error!Widths {
     // per layout (nested flex containers measure their items again at
     // every level — GitHub's menus cost megabytes before this).
     const cache = if (contents_only) &l.content_widths else &l.preferred_widths;
-    while (cache.len < l.boxes.len) try cache.append(l.a, null);
-    if (cache.get(id).*) |w| return w;
+    while (cache.len < l.boxes.len) try cache.append(l.a, .none);
+    if (cache.get(id).get()) |w| return w;
     // The layout before measured the same subtree: its widths stand.
     if (id < l.match.len and l.match[id] != no_entry and l.same[id].widths) {
         const p = l.prev.?;
         const old = if (contents_only) &p.content_widths else &p.preferred_widths;
-        if (l.match[id] < old.len) if (old.get(l.match[id]).*) |w| {
-            cache.at(id).* = w;
+        if (l.match[id] < old.len) if (old.get(l.match[id]).get()) |w| {
+            cache.at(id).* = .of(w);
             l.inc.widths_reused += 1;
             return w;
         };
     }
     const w = try measureWidths(l, id, contents_only);
     // (The list may have grown while measuring; an entry never moves.)
-    if (id < cache.len) cache.at(id).* = w;
+    if (id < cache.len) cache.at(id).* = .of(w);
     return w;
 }
 
@@ -5326,9 +5453,11 @@ noinline fn layoutInlineContent(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
         used = used;
         stat_lines += 1;
         if (b.lines.items.len == b.lines.capacity) stat_line_growth += 1;
-        try b.lines.append(l.a, .{ .x = line_x, .y = y, .w = avail, .h = line_h, .baseline = baseline, .first_frag = first_frag, .frag_count = @intCast(l.fragments.len - first_frag) });
-        if (b.first_baseline == null) b.first_baseline = baseline;
-        b.last_baseline = baseline;
+        // Gathered in the scratch and copied out as long as it is below:
+        // a list grown line by line in the arena kept a line's room spare
+        // and each growth's buffer behind (21 bytes a box on the streamed
+        // page, 2026-12-20).
+        try b.lines.append(sa(l), .{ .x = line_x, .y = y, .w = avail, .h = line_h, .baseline = baseline, .first_frag = first_frag, .frag_count = @intCast(l.fragments.len - first_frag) });
         // Inline boxes still open carry to the next line.
         open_stack.clearRetainingCapacity();
         try open_stack.appendSlice(sa(l), line_open.items);
@@ -5337,6 +5466,7 @@ noinline fn layoutInlineContent(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
         if (i >= items.len and !forced) break;
         if (i >= items.len and forced and pending.items.len == 0) break;
     }
+    if (b.lines.items.len > 0 and scratchOwns(l, std.mem.sliceAsBytes(b.lines.items))) b.lines = .fromOwnedSlice(try l.a.dupe(Line, b.lines.items));
     // An outside marker sits before the first line: at its left, or at
     // its right in a right-to-left list item, read as a right-to-left
     // label (" .1").
@@ -6406,8 +6536,6 @@ fn resetLinesFrom(l: *Layout, id: BoxId, low: *usize) Error!void {
         l.dead_fragments += ln.frag_count;
     }
     b.lines.clearRetainingCapacity();
-    b.first_baseline = null;
-    b.last_baseline = null;
     b.laid_out = false;
     for (b.children.items) |c| try resetLinesFrom(l, c, low);
 }
@@ -6442,6 +6570,68 @@ pub fn describeInc(l: *const Layout, buf: []u8) []const u8 {
     var wb: [80]u8 = undefined;
     const widest: []const u8 = if (s.widest > 0) std.fmt.bufPrint(&wb, "; the widest laid out again: {s}, {d} boxes", .{ s.widest_why.describe(), s.widest }) catch "" else "";
     return std.fmt.bufPrint(buf, "laid out {d} of {d} boxes ({d} subtrees copied, {d} intrinsic widths and {d} measured heights kept{s}; build {d} us, match {d}, flow {d}, absolutes {d}, settle {d}; copying {d} of the flow and absolutes)", .{ l.boxes.len - s.reused_boxes, l.boxes.len, s.reused, s.widths_reused, s.measures_reused, widest, s.us[0], s.us[1], s.us[2], s.us[3], s.us[4], s.copy_us }) catch buf[0..0];
+}
+
+/// What a layout's own structures hold, in bytes, by part: what its
+/// memory is made of (a host's measurement: `WEBSHOT_LAYOUTMEM`). The
+/// rest of an arena's bytes are what no structure here names — the
+/// calls' leavings in a bump arena.
+pub const MemCensus = struct {
+    boxes: usize = 0,
+    box_count: usize = 0,
+    children: usize = 0,
+    lines: usize = 0,
+    line_count: usize = 0,
+    fragments: usize = 0,
+    fragment_count: usize = 0,
+    widths: usize = 0,
+    entries: usize = 0,
+    entry_count: usize = 0,
+    matching: usize = 0,
+    lists: usize = 0,
+    /// Boxes by kind, and the text and anonymous ones' share.
+    kinds: [std.enums.values(Kind).len]usize = @splat(0),
+    /// Text boxes whose text is only white space.
+    blank_text: usize = 0,
+    /// Block-level or atomic boxes no layout placed (`laid_out` false).
+    never_placed: usize = 0,
+    /// Boxes no walk of the tree from the root reaches: built, then left
+    /// out of their parent's children (white space between blocks).
+    unreachable_boxes: usize = 0,
+
+    pub fn total(c: MemCensus) usize {
+        return c.boxes + c.children + c.lines + c.fragments + c.widths + c.entries + c.matching + c.lists;
+    }
+};
+
+fn reachedFrom(l: *const Layout, id: BoxId) usize {
+    var n: usize = 1;
+    for (l.get(id).children.items) |ch| n += reachedFrom(l, ch);
+    return n;
+}
+
+pub fn memCensus(l: *const Layout) MemCensus {
+    var c: MemCensus = .{};
+    c.box_count = l.boxes.len;
+    c.boxes = l.boxes.capacity() * @sizeOf(Box) + l.boxes.chunks.capacity * @sizeOf(usize);
+    for (0..l.boxes.len) |i| {
+        const b = l.get(@intCast(i));
+        c.children += b.children.capacity * @sizeOf(BoxId);
+        c.lines += b.lines.capacity * @sizeOf(Line);
+        c.line_count += b.lines.items.len;
+        c.kinds[@intFromEnum(b.kind)] += 1;
+        if (b.kind == .text and isBlank(b.text)) c.blank_text += 1;
+        if ((b.isBlockLevel() or b.kind == .inline_block) and !b.laid_out) c.never_placed += 1;
+    }
+    c.unreachable_boxes = l.boxes.len -| reachedFrom(l, l.root);
+    c.fragment_count = l.fragments.len;
+    c.fragments = l.fragments.capacity() * @sizeOf(Fragment);
+    c.widths = (l.preferred_widths.capacity() + l.content_widths.capacity()) * @sizeOf(MaybeWidths);
+    c.entry_count = l.entries.len;
+    c.entries = l.entries.capacity() * @sizeOf(Entry);
+    c.matching = l.match.len * @sizeOf(BoxId) + l.same.len * @sizeOf(Same) + l.sizes.len * @sizeOf(u32) + l.old_to_new.len * 4 + l.old_float.len * 4 + l.old_abs.len * 4;
+    c.lists = l.absolutes.capacity * @sizeOf(Absolute) + l.floats.capacity * @sizeOf(FloatRec) + l.column_pieces.capacity * @sizeOf(ColumnPiece) + l.column_rows.capacity * @sizeOf(ColumnRow) + l.scratch_buf.len;
+    return c;
 }
 
 /// Hash a float's bits (an optional one with its presence).
@@ -6654,8 +6844,6 @@ fn copySubtree(l: *Layout, n_root: BoxId, o_root: BoxId, dx: f64, dy: f64, outer
         }
         nb.padding = ob.padding;
         nb.border = ob.border;
-        nb.first_baseline = if (ob.first_baseline) |v| v + dy else null;
-        nb.last_baseline = if (ob.last_baseline) |v| v + dy else null;
         nb.laid_out = ob.laid_out;
         nb.col_split = ob.col_split;
         nb.multicol = ob.multicol;
@@ -6760,10 +6948,10 @@ fn carryWidths(l: *Layout, p: *const Layout, n: BoxId, o: BoxId) Error!void {
     inline for (.{ "preferred_widths", "content_widths" }) |f| {
         const old = &@field(p, f);
         const cache = &@field(l, f);
-        if (o < old.len) if (old.get(o).*) |w| {
-            while (cache.len < l.boxes.len) try cache.append(l.a, null);
-            if (cache.get(n).* == null) {
-                cache.at(n).* = w;
+        if (o < old.len) if (old.get(o).get()) |w| {
+            while (cache.len < l.boxes.len) try cache.append(l.a, .none);
+            if (cache.get(n).get() == null) {
+                cache.at(n).* = .of(w);
                 l.inc.widths_reused += 1;
             }
         };
@@ -7098,7 +7286,6 @@ pub fn firstDifference(x: *const Layout, y: *const Layout, buf: []u8) ?[]const u
             // (An empty line's first fragment is wherever the list ended.)
             for (a.lines.items, b.lines.items, 0..) |la, lb, li| if (!near(Line, la, lb) and !(la.frag_count == 0 and lb.frag_count == 0 and near(Line, .{ .x = la.x, .y = la.y, .w = la.w, .h = la.h, .baseline = la.baseline, .first_frag = 0, .frag_count = 0 }, .{ .x = lb.x, .y = lb.y, .w = lb.w, .h = lb.h, .baseline = lb.baseline, .first_frag = 0, .frag_count = 0 })))
                 return std.fmt.bufPrint(buf, "box {d} ({s}, node {?d}): line {d} differs: {any} against {any}", .{ i, @tagName(a.kind), a.node, li, la, lb }) catch "a line differs";
-            if (!near(?f64, a.first_baseline, b.first_baseline) or !near(?f64, a.last_baseline, b.last_baseline)) break :blk "baselines";
             if (a.generated != b.generated or a.split != b.split or a.item != b.item or a.multicol != b.multicol or a.col_split != b.col_split or a.laid_out != b.laid_out) break :blk "flags";
             if (!near(?f64, a.stretched_h, b.stretched_h)) break :blk "stretched height";
             if (!style.computedEql(a.style, b.style)) break :blk "style";
@@ -7219,6 +7406,35 @@ test "layout: blocks stack, margins collapse, widths fill" {
     const bp = boxOf(l, doc, "p");
     try std.testing.expectEqual(@as(f64, 100), bp.y);
     try std.testing.expectEqual(@as(usize, 1), bp.lines.items.len);
+}
+
+test "layout: white space the tree leaves out builds no box, and lists are as long as they are" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Between blocks, before the first block, in a flex and a grid
+    // container: no box. Between inlines: a box, as it shows.
+    const l = try layoutText(a, "<body>\n <div>\n <p>a</p>\n <p>b</p>\n </div>\n <div style='display:flex'> <i>c</i> <i>d</i> </div>\n <div style='display:grid'> <b>e</b> </div>\n <div><i>f</i> <i>g</i></div>\n <pre> </pre>\n</body>", 400);
+    const m = memCensus(l);
+    var blank_reached: usize = 0;
+    for (0..l.boxes.len) |i| {
+        const b = l.get(@intCast(i));
+        if (b.kind == .text and isBlank(b.text) and b.style.white_space != .pre) blank_reached += 1;
+        // A list made at the box's close holds what it was given, no more.
+        if (b.children.items.len > 0) try std.testing.expect(b.children.capacity == b.children.items.len);
+        if (b.lines.items.len > 0) try std.testing.expect(b.lines.capacity == b.lines.items.len);
+    }
+    // The body's and the outer div's first children are white space
+    // before a block: none either. The space between f and g shows.
+    try std.testing.expectEqual(@as(usize, 0), m.unreachable_boxes);
+    try std.testing.expectEqual(@as(usize, 1), blank_reached);
+    // What lays out is unchanged: the paragraphs stack, the flex items sit
+    // side by side with no item between them.
+    const doc = l.doc;
+    const pa = boxOf(l, doc, "p");
+    try std.testing.expectEqual(@as(usize, 1), pa.lines.items.len);
+    const flex = l.get(boxOf(l, doc, "i").parent.?);
+    try std.testing.expectEqual(@as(usize, 2), flex.children.items.len);
 }
 
 test "layout: lines wrap, floats intrude, inline-block sits on the baseline" {

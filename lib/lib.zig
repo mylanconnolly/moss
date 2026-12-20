@@ -38,6 +38,7 @@ pub const pool = @import("pool.zig");
 /// The loops `bench` times, shared by moss and the host (`zig build bench-host`).
 pub const perfloops = @import("perfloops.zig");
 pub const heapalloc = @import("heapalloc.zig");
+pub const bumparena = @import("bumparena.zig");
 pub const settings = @import("settings.zig");
 pub const sntp = @import("sntp.zig");
 pub const calc = @import("calc.zig");
@@ -116,6 +117,7 @@ test {
     _ = lz4;
     _ = mshl;
     _ = heapalloc;
+    _ = bumparena;
     _ = pool;
     _ = settings;
     _ = sntp;
