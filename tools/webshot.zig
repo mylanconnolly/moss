@@ -860,6 +860,14 @@ pub fn main(init: std.process.Init) !u8 {
         scrollBenchN(l, &faces, vw, vh, 300, 10) catch {};
         scrollBusyBench(l, vw, vh) catch |e| std.debug.print("webshot: perf: busy bench: {s}\n", .{@errorName(e)});
     }
+    // WEBSHOT_TICKBENCH=FN (with scripts): a scroll whose steps each
+    // follow WEBSHOT_TICK_PER (3) calls of the page's FN(n), each laid
+    // out and painted (`tickBench`), as the page did and as it does now.
+    if (std.c.getenv("WEBSHOT_TICKBENCH")) |tz| if (script_ctx) |c| {
+        const per = if (std.c.getenv("WEBSHOT_TICK_PER")) |z| std.fmt.parseInt(usize, std.mem.span(z), 10) catch 3 else 3;
+        const n_steps = if (std.c.getenv("WEBSHOT_TICK_STEPS")) |z| std.fmt.parseInt(usize, std.mem.span(z), 10) catch 20 else 20;
+        for ([_]TickMode{ .before, .kept }) |mode| tickBench(c, std.mem.span(tz), per, n_steps, 100, mode) catch |e| std.debug.print("webshot: perf: tick bench: {s}\n", .{@errorName(e)});
+    };
     // WEBSHOT_SCROLL=N: paint the viewport again scrolled to N, timed.
     if (std.c.getenv("WEBSHOT_SCROLL")) |sc| {
         const at = std.fmt.parseFloat(f64, std.mem.span(sc)) catch 0;
@@ -981,7 +989,7 @@ fn framesBench(doc: *dom.Document, sheets_then: []const web.style.Sheet, env: we
             const snap = try web.damage.snapshot(gpa, pl, prev_ink);
             var rs: web.damage.Rects = .{};
             const f: web.scroll.Frame = .{ .dst = next.ptr, .src = shown.ptr, .w = vw, .h = vh };
-            const r = if (web.damage.between(snap, l, ink, &rs, false)) |rects| try web.scroll.paintRects(l, f, 0, rects, .{ .ink = ink }) else try web.scroll.paintWhole(l, f, 0, .{ .ink = ink });
+            const r = if (web.damage.between(snap, l, ink, &rs, false, .{})) |rects| try web.scroll.paintRects(l, f, 0, rects, .{ .ink = ink }) else try web.scroll.paintWhole(l, f, 0, .{ .ink = ink });
             painted = r.pixels;
             if (r.pixels == 0 and !r.whole) {
                 unseen += 1;
@@ -1478,7 +1486,7 @@ fn scrollBenchN(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, v
     web.scroll.layersOf(l, &pins, vw, vh, m, 0, &built, vw, arows);
     fopts = paintOptsWith(true);
     fopts.ink = inks;
-    try web.scroll.paintLayers(l, &built, bufs[0].ptr + m * vw, vw, vh, 0, atlas[0].ptr, vw, arows, ground, fopts);
+    try web.scroll.paintLayers(l, &built, bufs[0].ptr + m * vw, vw, vh, 0, web.scroll.Atlas.single(atlas[0].ptr, vw, arows), ground, fopts);
     fopts = paintOptsWith(true);
     fopts.ink = inks;
     fopts.skip = built.skip();
@@ -1516,15 +1524,9 @@ fn scrollBenchN(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, v
         var lopts = paintOptsWith(true);
         lopts.ink = inks;
         lopts.profile = &sprof;
-        if (built.state == .valid and (try web.scroll.moveLayers(l, &built, atlas[shown].ptr, &nb, y, ny, atlas[dst].ptr, vw, arows, ground, lopts)) != null) {
-            built = nb;
-        } else {
-            built = nb;
-            lopts = paintOptsWith(true);
-            lopts.ink = inks;
-            lopts.profile = &sprof;
-            try web.scroll.paintLayers(l, &built, bufs[dst].ptr + m * vw, vw, vh, ny, atlas[dst].ptr, vw, arows, ground, lopts);
-        }
+        const prior_built = built;
+        built = nb;
+        try web.scroll.buildLayers(l, &built, bufs[dst].ptr + m * vw, vw, vh, ny, web.scroll.Atlas.single(atlas[dst].ptr, vw, arows), ground, lopts, .{ .prior = .{ .built = &prior_built, .atlas = web.scroll.Atlas.single(atlas[shown].ptr, vw, arows) } });
         pin_px += built.painted;
         psp.end();
         const t_pins = us.since(t_pin);
@@ -1601,7 +1603,7 @@ fn scrollBusyBench(l: *web.layout.Layout, vw: usize, vh: usize) !void {
     var built: web.scroll.Built = .{};
     const t_lay = Clock.awake.now(io);
     web.scroll.layersOf(l, &pins, vw, vh, m, 0, &built, vw, arows);
-    try web.scroll.paintLayers(l, &built, bufs[0].ptr + m * vw, vw, vh, 0, atlas[0].ptr, vw, arows, ground, .{ .ink = pins.ink });
+    try web.scroll.paintLayers(l, &built, bufs[0].ptr + m * vw, vw, vh, 0, web.scroll.Atlas.single(atlas[0].ptr, vw, arows), ground, .{ .ink = pins.ink });
     const lay_us = us.since(t_lay);
     const t_fill0 = Clock.awake.now(io);
     _ = try o.fill(l, bufs[0].ptr, vw, vh, 0, extent, ground, .{ .skip = built.skip(), .ink = pins.ink });
@@ -1611,7 +1613,7 @@ fn scrollBusyBench(l: *web.layout.Layout, vw: usize, vh: usize) !void {
     const shown = try gpa.alloc(u32, vw * vh);
     const d: usize = @min(200, o.below -| 1);
     const layers: []const web.scroll.Layer = if (built.state == .valid) built.slice() else &.{};
-    const comp: web.scroll.Compose = .{ .tile = bufs[0].ptr, .w = vw, .h = vh, .m = m, .above = o.above, .below = o.below, .ground = ground, .s0 = 0, .S = @floatFromInt(d), .layers = layers, .atlas = atlas[0].ptr, .aw = vw, .origins = built.origins[0..built.n_origins] };
+    const comp: web.scroll.Compose = .{ .tile = bufs[0].ptr, .w = vw, .h = vh, .m = m, .above = o.above, .below = o.below, .ground = ground, .s0 = 0, .S = @floatFromInt(d), .layers = layers, .atlas = web.scroll.Atlas.single(atlas[0].ptr, vw, arows), .origins = built.origins[0..built.n_origins] };
     const t_move = Clock.awake.now(io);
     for (0..vh) |row| comp.row(row, shown[row * vw ..][0..vw]);
     const move_us = us.since(t_move);
@@ -1625,8 +1627,7 @@ fn scrollBusyBench(l: *web.layout.Layout, vw: usize, vh: usize) !void {
     var built2: web.scroll.Built = .{};
     web.scroll.layersOf(l, &pins, vw, vh, m, @floatFromInt(d), &built2, vw, arows);
     // Moved from the frame's (as the page's step does), else afresh.
-    if ((try web.scroll.moveLayers(l, &built, atlas[0].ptr, &built2, 0, @floatFromInt(d), atlas[1].ptr, vw, arows, ground, .{ .ink = pins.ink })) == null)
-        try web.scroll.paintLayers(l, &built2, bufs[1].ptr + m * vw, vw, vh, @floatFromInt(d), atlas[1].ptr, vw, arows, ground, .{ .ink = pins.ink });
+    try web.scroll.buildLayers(l, &built2, bufs[1].ptr + m * vw, vw, vh, @floatFromInt(d), web.scroll.Atlas.single(atlas[1].ptr, vw, arows), ground, .{ .ink = pins.ink }, .{ .prior = .{ .built = &built, .atlas = web.scroll.Atlas.single(atlas[0].ptr, vw, arows) } });
     const lstep_us = us.since(t_lstep);
     const side_px = try o.step(l, bufs[1].ptr, bufs[0].ptr, vw, vh, 0, @floatFromInt(d), ground, .{ .skip = built2.skip(), .ink = pins.ink });
     var differ: usize = 0;
@@ -1640,6 +1641,274 @@ fn scrollBusyBench(l: *web.layout.Layout, vw: usize, vh: usize) !void {
         }
     }
     std.debug.print("webshot: perf: scroll while busy: a tile of {d} rows each way, an atlas of {d} rows; the frame painted in {d} us, its {d} pinned layers ({s}{s}{s}) in {d} us ({d} px), its sides in {d} us; the window composed a move of {d} px in {d} us; the page's step {d} us ({d} px), its layers moved in {d} us ({d} px painted), its sides {d} px; {d} px of what the window composed differ from the page's own frame there\n", .{ m, arows, frame_us, built.n, @tagName(built.state), if (built.why.len > 0) ": " else "", built.why, lay_us, built.painted, fill0_us, d, move_us, step_us, r.pixels, lstep_us, built2.painted, side_px, differ });
+}
+
+/// The page's scripts (`runPageScripts`), kept for the benches that lay
+/// out again after the pictures (WEBSHOT_TICKBENCH).
+var script_ctx: ?*ScriptCtx = null;
+
+/// Whether a frame (`view`, `vw` x `vh`) is what a whole paint at `y`
+/// makes, pixel for pixel (`want` its scratch).
+fn tickFrameRight(l: *const web.layout.Layout, ink: []const web.cull.Ink, view: []const u32, want: []u32, vw: usize, vh: usize, y: f64, ground: u32) !bool {
+    var wo = paintOptsWith(true);
+    wo.ink = ink;
+    wo.surfaces = null;
+    _ = try web.scroll.paintWhole(l, .{ .dst = want.ptr, .src = want.ptr, .w = vw, .h = vh, .ground = ground }, y, wo);
+    return std.mem.eql(u32, view, want);
+}
+
+/// How a tick bench builds a step's pinned layers: as the page did until
+/// 2026-12-20 (moved only when the layout is the one they were painted
+/// from, else every translucent layer painted twice, over black and over
+/// white, with all that is under each and a check of all of it), or kept
+/// by what they hold (`buildLayers` with the layers before: a pin whose
+/// content key is the same is copied, what is under each moved but where
+/// the page's damage crosses it, one paint over a clear canvas for what
+/// changed).
+const TickMode = enum { before, kept };
+
+/// WEBSHOT_TICKBENCH=JS (with scripts; tools/testdata/web/perf/ticking.html):
+/// a scroll of `steps` steps of `step` px where, between every two, the
+/// page's timers run `per` times — `JS` with `%d` the tick's number,
+/// each laid out again (`ScriptCtx.layoutNow`, incrementally as the page
+/// domain does) and painted where it changed (`web.damage`, else whole),
+/// a frame each, as the page's loop shows them — and then the step: the
+/// band (`scroll.scrollTo`), the pinned layers, the tile's sides. Each
+/// part timed as the board's `that scroll's step, us` line says it; every
+/// step's frame checked against a whole paint pixel for pixel, and its
+/// layers against layers painted afresh at that place (the same pixels,
+/// piece by piece).
+fn tickBench(c: *ScriptCtx, js_fmt: []const u8, per: usize, steps: usize, step: f64, mode: TickMode) !void {
+    const Clock = std.Io.Clock;
+    const us = struct {
+        fn since(t: std.Io.Timestamp) i64 {
+            return @intCast(@divTrunc(t.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_us));
+        }
+    };
+    c.force_layout = true;
+    c.layoutNow();
+    c.force_layout = false;
+    var l = c.layout orelse return;
+    const vw = c.vw;
+    const vh = c.vh;
+    var pins = try web.scroll.Pins.collect(gpa, l);
+    const bound_rows = 1920 * 1200 / vw;
+    const m: usize = @min(@min(vh / 2, (1 << 20) / (2 * vw)), if (bound_rows > vh) (bound_rows - vh) / 2 else 0);
+    // The atlas: before, one buffer of both halves (600 rows a half at
+    // 1920 wide); now as many rows as two views in segments of a buffer
+    // each (`shared.web.layerRows`: 1,792 at 1920x902).
+    const seg_rows = (2250 * 4096 / (4 * 2 * vw)) / 32 * 32;
+    const arows: usize = if (std.c.getenv("WEBSHOT_TICK_AROWS")) |z| std.fmt.parseInt(usize, std.mem.span(z), 10) catch 600 else switch (mode) {
+        .before => @min(vh, bound_rows / 2),
+        .kept => @min(2 * vh, 4 * seg_rows) / 32 * 32,
+    };
+    const th = vh + 2 * m;
+    const bufs = [2][]u32{ try gpa.alloc(u32, vw * th), try gpa.alloc(u32, vw * th) };
+    const atl = [2][]u32{ try gpa.alloc(u32, vw * arows), try gpa.alloc(u32, vw * arows) };
+    const fresh_atlas = try gpa.alloc(u32, vw * arows);
+    const atlas = [2]web.scroll.Atlas{ web.scroll.Atlas.single(atl[0].ptr, vw, arows), web.scroll.Atlas.single(atl[1].ptr, vw, arows) };
+    const want = try gpa.alloc(u32, vw * vh);
+    var ground: u32 = (web.paint.rootBackground(l) orelse 0xffffff) & 0xffffff;
+    var o: web.scroll.Overdraw = .{ .m = m };
+    var opts = paintOptsWith(false);
+    opts.ink = pins.ink;
+    _ = try web.scroll.paintWhole(l, .{ .dst = bufs[0].ptr + m * vw, .src = bufs[0].ptr + m * vw, .w = vw, .h = vh, .ground = ground }, 0, opts);
+    var held: web.scroll.Built = .{};
+    web.scroll.layersOf(l, &pins, vw, vh, m, 0, &held, vw, arows);
+    opts = paintOptsWith(true);
+    opts.ink = pins.ink;
+    try web.scroll.buildLayers(l, &held, bufs[0].ptr + m * vw, vw, vh, 0, atlas[0], ground, opts, .{ .once = mode == .kept });
+    var held_half: usize = 0;
+    {
+        var nb: [160]u8 = undefined;
+        for (held.fates[0..held.n_fates], 0..) |f, k| {
+            const b = l.get(f.box);
+            const desc = if (b.node) |nd| script.describeNode(l.doc, nd, &nb) else "(anonymous)";
+            std.debug.print("webshot: tick: pinned {d} of {d}, {s} {d}x{d}: {s}{s}{s}\n", .{ k + 1, held.n_fates, desc, f.w, f.h, @tagName(f.what), if (f.why.len > 0) ": " else "", f.why });
+        }
+    }
+    opts = paintOptsWith(true);
+    opts.ink = pins.ink;
+    opts.skip = held.skip();
+    _ = try o.fill(l, bufs[0].ptr, vw, vh, 0, l.get(l.root).h, ground, opts);
+    var shown: usize = 0;
+    var y: f64 = 0;
+    // What changed since the held layers were painted (the page's
+    // damage paints), for what is under them.
+    var dmg: std.ArrayList(web.damage.Rect) = .empty;
+    var dmg_whole = false;
+    var tprof: web.paint.Profile = .{ .clock = clockNs };
+    if (std.c.getenv("WEBSHOT_TICK_WHY") != null) web.damage.trace = struct {
+        fn t(id: u32, why: u8, r: web.damage.Rect) void {
+            if (why == 7 or why == 9) std.debug.print("webshot: tick: damage whole at box {d}: {d} ({d},{d},{d},{d})\n", .{ id, why, r.x0, r.y0, r.x1, r.y1 });
+        }
+    }.t;
+    var tick: usize = 0;
+    var t_total: i64 = 0;
+    var t_band: i64 = 0;
+    var t_pins: i64 = 0;
+    var t_sides: i64 = 0;
+    var t_frames: i64 = 0;
+    var frames: usize = 0;
+    var frames_whole: usize = 0;
+    var frames_differ: usize = 0;
+    var lay_px: usize = 0;
+    var kept_pins: usize = 0;
+    var painted_pins: usize = 0;
+    var twice: usize = 0;
+    var under_kept: usize = 0;
+    var under_painted: usize = 0;
+    var differ: usize = 0;
+    var lay_differ: usize = 0;
+    var not_valid: usize = 0;
+    var i: usize = 0;
+    while (i < steps) : (i += 1) {
+        // The timers: each a change, a layout, a frame where it changed.
+        for (0..per) |_| {
+            tick += 1;
+            const snap = try web.damage.snapshot(gpa, l, pins.ink);
+            var jb: [256]u8 = undefined;
+            const js_text = try std.fmt.bufPrint(&jb, "{s}({d})", .{ js_fmt, tick });
+            _ = page.evalText(js_text, gpa);
+            c.layoutNow();
+            l = c.layout orelse return;
+            pins = try web.scroll.Pins.collect(gpa, l);
+            ground = (web.paint.rootBackground(l) orelse 0xffffff) & 0xffffff;
+            var rs: web.damage.Rects = .{};
+            const t_f = Clock.awake.now(io);
+            const dst = shown ^ 1;
+            var fo = paintOptsWith(false);
+            fo.ink = pins.ink;
+            const frame: web.scroll.Frame = .{ .dst = bufs[dst].ptr + m * vw, .src = bufs[shown].ptr + m * vw, .w = vw, .h = vh, .ground = ground };
+            var under: web.damage.Rects = .{};
+            var hb: [web.scroll.max_layers]web.layout.BoxId = undefined;
+            if (web.damage.between(snap, l, pins.ink, &rs, false, .{ .scroll_y = y, .held = web.scroll.heldBoxes(l, &pins, &held, &hb), .under = &under })) |rects| {
+                const r = try web.scroll.paintRects(l, frame, y, rects, fo);
+                for (under.items[0..under.n]) |rc| try dmg.append(gpa, rc);
+                o.cut(y, vh, rects);
+                if (r.pixels == 0 and !r.whole) {
+                    // Nothing on the screen changed: the frame shown
+                    // stays (and must be right).
+                    t_frames += us.since(t_f);
+                    if (!try tickFrameRight(l, pins.ink, bufs[shown][m * vw .. (m + vh) * vw], want, vw, vh, y, ground)) frames_differ += 1;
+                    continue;
+                }
+                if (r.whole) {
+                    frames_whole += 1;
+                    if (std.c.getenv("WEBSHOT_TICK_WHY") != null) std.debug.print("webshot: tick: frame whole: {s}, {d} rects\n", .{ @tagName(r.why), rects.len });
+                }
+                o.copyValid(bufs[dst].ptr, bufs[shown].ptr, vw, vh);
+            } else {
+                _ = try web.scroll.paintWhole(l, frame, y, fo);
+                frames_whole += 1;
+                if (std.c.getenv("WEBSHOT_TICK_WHY") != null) std.debug.print("webshot: tick: frame whole: the damage cannot say\n", .{});
+                dmg_whole = true;
+                o.above = 0;
+                o.below = 0;
+            }
+            shown = dst;
+            frames += 1;
+            t_frames += us.since(t_f);
+            // The frame shown between steps, against a whole paint.
+            if (!try tickFrameRight(l, pins.ink, bufs[shown][m * vw .. (m + vh) * vw], want, vw, vh, y, ground)) frames_differ += 1;
+        }
+        // The step.
+        const max_y = @max(0, @floor(l.get(l.root).h - @as(f64, @floatFromInt(vh))));
+        const ny = @min(max_y, y + step);
+        if (ny == y) break;
+        const dst = shown ^ 1;
+        surfaces.newStep();
+        const t0 = Clock.awake.now(io);
+        var so = paintOptsWith(true);
+        so.ink = pins.ink;
+        so.profile = &tprof;
+        const r = try web.scroll.scrollTo(l, &pins, .{ .dst = bufs[dst].ptr + m * vw, .src = bufs[shown].ptr + m * vw, .w = vw, .h = vh, .ground = ground }, y, ny, so);
+        _ = r;
+        const tb = us.since(t0);
+        const t1 = Clock.awake.now(io);
+        const psp = web.paint.Profile.begin(&tprof, .pinned);
+        var nb: web.scroll.Built = .{};
+        web.scroll.layersOf(l, &pins, vw, vh, m, ny, &nb, vw, arows);
+        var lo = paintOptsWith(true);
+        lo.ink = pins.ink;
+        // Not profiled by kind: the page's `stepLayers` is not, so its
+        // "pinned layers" is the whole of their paint.
+        switch (mode) {
+            // Every step after a relayout: afresh, each layer twice.
+            .before => try web.scroll.buildLayers(l, &nb, bufs[dst].ptr + m * vw, vw, vh, ny, atlas[dst], ground, lo, .{ .once = false }),
+            .kept => try web.scroll.buildLayers(l, &nb, bufs[dst].ptr + m * vw, vw, vh, ny, atlas[dst], ground, lo, .{ .prior = .{ .built = &held, .atlas = atlas[held_half], .damage = dmg.items, .whole = dmg_whole } }),
+        }
+        psp.end();
+        const tp = us.since(t1);
+        if (nb.state != .valid) not_valid += 1;
+        lay_px += nb.painted;
+        kept_pins += nb.pins_kept;
+        painted_pins += nb.pins_painted;
+        twice += nb.twice;
+        under_kept += nb.under_kept;
+        under_painted += nb.under_painted;
+        const t2 = Clock.awake.now(io);
+        const ssp = web.paint.Profile.begin(&tprof, .sides);
+        var sides_o = paintOptsWith(true);
+        sides_o.ink = pins.ink;
+        sides_o.skip = nb.skip();
+        sides_o.profile = &tprof;
+        _ = try o.step(l, bufs[dst].ptr, bufs[shown].ptr, vw, vh, y, ny, ground, sides_o);
+        _ = try o.fillSide(l, bufs[dst].ptr, vw, vh, ny, l.get(l.root).h, ground, sides_o, ny > y);
+        ssp.end();
+        const ts = us.since(t2);
+        t_band += tb;
+        t_pins += tp;
+        t_sides += ts;
+        t_total += tb + tp + ts;
+        if (nb.state == .valid) {
+            held = nb;
+            held_half = dst;
+            dmg.clearRetainingCapacity();
+            dmg_whole = false;
+        }
+        shown = dst;
+        y = ny;
+        // The frame, against a whole paint at this place.
+        var wo = paintOptsWith(true);
+        wo.ink = pins.ink;
+        wo.surfaces = null;
+        _ = try web.scroll.paintWhole(l, .{ .dst = want.ptr, .src = want.ptr, .w = vw, .h = vh, .ground = ground }, y, wo);
+        var d: usize = 0;
+        for (bufs[shown][m * vw .. (m + vh) * vw], want) |g, w| if (g != w) {
+            d += 1;
+        };
+        if (d > 0) differ += 1;
+        // The layers, against layers painted afresh here.
+        if (nb.state == .valid) {
+            var fb: web.scroll.Built = .{};
+            web.scroll.layersOf(l, &pins, vw, vh, m, y, &fb, vw, arows);
+            var fo = paintOptsWith(true);
+            fo.ink = pins.ink;
+            try web.scroll.buildLayers(l, &fb, bufs[shown].ptr + m * vw, vw, vh, y, web.scroll.Atlas.single(fresh_atlas.ptr, vw, arows), ground, fo, .{ .once = mode == .kept });
+            var bad = false;
+            for (fb.slice(), 0..) |ly, li| for (0..ly.pieces()) |piece| for (0..ly.pieceRows(piece)) |q| {
+                const p0 = web.scroll.stripRow(fb.slice(), fb.origins[0..fb.n_origins], li, piece, q);
+                const p1 = web.scroll.stripRow(nb.slice(), nb.origins[0..nb.n_origins], li, piece, q);
+                if (!std.mem.eql(u32, fresh_atlas[p0[1] * vw + p0[0] ..][0..ly.w], atlas[dst].at(p1)[0..ly.w])) bad = true;
+            };
+            if (bad) lay_differ += 1;
+        }
+    }
+    if (i == 0) return;
+    const n: i64 = @intCast(i);
+    const nu: usize = i;
+    const T = web.paint.Profile.Cat;
+    const per_us = struct {
+        fn of(p: web.paint.Profile, cat: T, k: u64) u64 {
+            return p.ticks[@intFromEnum(cat)] / 1000 / k;
+        }
+    };
+    var paint_above: u64 = 0;
+    for ([_]T{ .text, .pictures, .rounded, .gradients, .layers, .filters, .fills, .borders }) |cat| paint_above += per_us.of(tprof, cat, nu);
+    std.debug.print("webshot: perf: tick ({s}, \"{s}\" {d} a step): {d} steps of {d} px, {d} frames between them ({d} whole) in {d} us each; a step {d} us: the band {d}, pinned layers {d}, the tile's sides {d}\n", .{ @tagName(mode), js_fmt, per, i, step, frames, frames_whole, if (frames > 0) @divTrunc(t_frames, @as(i64, @intCast(frames))) else 0, @divTrunc(t_total, n), @divTrunc(t_band, n), @divTrunc(t_pins, n), @divTrunc(t_sides, n) });
+    std.debug.print("webshot: perf: tick ({s}): that scroll's step, us: the paint above {d}, gathering {d}, rows moved {d}, pinned layers {d}, the tile's sides {d}; the walk {d}\n", .{ @tagName(mode), paint_above, per_us.of(tprof, .gather, nu), per_us.of(tprof, .moves, nu), per_us.of(tprof, .pinned, nu), per_us.of(tprof, .sides, nu), @as(u64, @intCast(@max(0, @divTrunc(t_total, n)))) -| (tprof.total() / 1000 / nu) });
+    std.debug.print("webshot: perf: tick ({s}): pinned layers a step: {d} px painted; translucent pins {d} kept, {d} painted ({d} twice); under them {d} px kept, {d} px painted; {d} steps' layers not held; {d} of {d} steps' frames differ from a whole paint ({d} of {d} frames between them), {d} steps' layers from layers painted afresh; pictures resampled {d} px a step\n", .{ @tagName(mode), lay_px / nu, kept_pins, painted_pins, twice, under_kept / nu, under_painted / nu, not_valid, differ, i, frames_differ, frames, lay_differ, tprof.scaled_px / nu });
 }
 
 // ------------------------------------------------------------ scripts
@@ -2356,7 +2625,11 @@ fn scriptWall() f64 {
 /// domain does after parsing, then report.
 fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style.Env, faces: *web.fonts.FaceFonts, vw: usize, vh: usize) !void {
     const settle_ms: f64 = if (std.c.getenv("WEBSHOT_SETTLE")) |v| @floatFromInt(try std.fmt.parseInt(u32, std.mem.span(v), 10)) else 3000;
-    var ctx: ScriptCtx = .{ .doc = doc, .ua = ua, .env = env, .faces = faces, .vw = vw, .vh = vh, .sheet_cache = web.sheetcache.Cache.init(gpa) };
+    // On the heap and kept: the page keeps a pointer to it, and the tick
+    // bench (WEBSHOT_TICKBENCH) lays out with it after the pictures.
+    const ctx = try gpa.create(ScriptCtx);
+    ctx.* = .{ .doc = doc, .ua = ua, .env = env, .faces = faces, .vw = vw, .vh = vh, .sheet_cache = web.sheetcache.Cache.init(gpa) };
+    script_ctx = ctx;
     // WEBSHOT_META_MB / WEBSHOT_HEAP_MB: the bookkeeping and cell heaps'
     // sizes (the page's: 32 and 16).
     const meta_mb: usize = if (std.c.getenv("WEBSHOT_META_MB")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 32;
@@ -2400,7 +2673,7 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
         p.deinit();
         prof = null;
     };
-    page.init(&vm, doc, meta, .{ .ctx = @ptrCast(&ctx), .log = scriptLog, .fetch = scriptFetch, .rect = scriptRect, .natural = scriptNatural, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .boxes = scriptBoxes, .request = scriptRequest, .navigate = scriptNavigate, .element_scroll = scriptElementScroll, .element_scroll_x = scriptElementScrollX, .scroll_size = scriptScrollSize, .ua_sheet = ua, .scratch = scriptScratch, .clock = hostClock, .ran = scriptRan }) catch {
+    page.init(&vm, doc, meta, .{ .ctx = @ptrCast(ctx), .log = scriptLog, .fetch = scriptFetch, .rect = scriptRect, .natural = scriptNatural, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .boxes = scriptBoxes, .request = scriptRequest, .navigate = scriptNavigate, .element_scroll = scriptElementScroll, .element_scroll_x = scriptElementScrollX, .scroll_size = scriptScrollSize, .ua_sheet = ua, .scratch = scriptScratch, .clock = hostClock, .ran = scriptRan }) catch {
         std.debug.print("webshot: the bindings did not fit\n", .{});
         return;
     };
@@ -2455,7 +2728,7 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
     while (true) : (ticks += 1) {
         // The observers' rendering opportunity (see `observerFrame`).
         if (fake_now >= next_frame or page.nextDue() == null) {
-            if (observerFrame(&ctx)) next_frame = fake_now + frame_ms;
+            if (observerFrame(ctx)) next_frame = fake_now + frame_ms;
         }
         const due = page.nextDue() orelse break;
         const at = @max(fake_now + 1, due);
@@ -2497,7 +2770,7 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
             // WEBSHOT_CLICK=#id: at the centre of that element's box, where
             // `tools/webref` has Chrome's pointer press (the hit test still
             // decides what is clicked).
-            if (at.len > 1 and at[0] == '#') if (elementById(doc, at[1..])) |el| if (scriptRect(@ptrCast(&ctx), el)) |r| {
+            if (at.len > 1 and at[0] == '#') if (elementById(doc, at[1..])) |el| if (scriptRect(@ptrCast(ctx), el)) |r| {
                 cx = r[0] + r[2] / 2;
                 cy = r[1] + r[3] / 2;
             };
@@ -2506,7 +2779,7 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
                 std.debug.print("webshot: click at {d},{d} hits <{s} class=\"{s}\" id=\"{s}\">\n", .{ cx, cy, n.name, doc.getAttr(hit, "class") orelse "", doc.getAttr(hit, "id") orelse "" });
                 const go_on = page.click(hit);
                 std.debug.print("webshot: click default {s}\n", .{if (go_on) "goes on" else "prevented"});
-                settleTo(&ctx, fake_now + settle_ms, 40_000, &ticks, frame_ms);
+                settleTo(ctx, fake_now + settle_ms, 40_000, &ticks, frame_ms);
             } else std.debug.print("webshot: click at {d},{d} hits nothing\n", .{ cx, cy });
         }
     }
@@ -2519,7 +2792,7 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
             ctx.scroll_y = y;
             ctx.scrolled = true;
             page.setScroll(0, y);
-            settleTo(&ctx, fake_now + settle_ms, ticks + 20_000, &ticks, frame_ms);
+            settleTo(ctx, fake_now + settle_ms, ticks + 20_000, &ticks, frame_ms);
             std.debug.print("webshot: scrolled to {d}: {d} nodes, {d} observed targets\n", .{ y, doc.nodes.len, page.obs.targets });
         }
     }
@@ -2532,7 +2805,7 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
         const step: f64 = @as(f64, @floatFromInt(secs)) * 100;
         var k: usize = 0;
         while (k < 10) : (k += 1) {
-            settleTo(&ctx, fake_now + step, ticks + 200_000, &ticks, frame_ms);
+            settleTo(ctx, fake_now + step, ticks + 200_000, &ticks, frame_ms);
             var rb: [600]u8 = undefined;
             std.debug.print("webshot: idle {d} ms: {d} nodes, {d} layouts, sheet cache {d} KB, cells {d} KB live, bookkeeping {s}\n", .{ @as(usize, @intFromFloat(step)) * (k + 1), doc.nodes.len, ctx.layouts, ctx.sheet_cache.bytes() / 1024, vm.heap.live_bytes / 1024, js_meta.report(&rb) });
         }
@@ -2540,9 +2813,9 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
     if (ctx.obs_updates > 0) std.debug.print("webshot: observers: {d} updates for {d} targets, {d} us each (worst {d}), {d} passes over the boxes in {d} layouts\n", .{ ctx.obs_updates, page.obs.targets, @divTrunc(ctx.obs_us, @as(i64, @intCast(ctx.obs_updates))), ctx.obs_worst_us, box_cache.passes, ctx.layouts });
     // WEBSHOT_EVAL=EXPR: what the page's scripts concluded, asked once
     // they have settled (an expression, its value printed as text).
-    if (std.c.getenv("WEBSHOT_PERF") != null) perfScenarios(&ctx);
-    if (std.c.getenv("WEBSHOT_STREAM")) |n| streamScenario(&ctx, std.mem.span(n));
-    if (std.c.getenv("WEBSHOT_LAYOUTMEM") != null) layoutMemory(&ctx);
+    if (std.c.getenv("WEBSHOT_PERF") != null) perfScenarios(ctx);
+    if (std.c.getenv("WEBSHOT_STREAM")) |n| streamScenario(ctx, std.mem.span(n));
+    if (std.c.getenv("WEBSHOT_LAYOUTMEM") != null) layoutMemory(ctx);
     if (std.c.getenv("WEBSHOT_EVAL")) |ez| {
         const out = page.evalText(std.mem.span(ez), gpa) orelse std.fmt.allocPrint(gpa, "(did not compile: {s})", .{js.compiler.last_error}) catch "(did not compile)";
         std.debug.print("webshot: eval: {s}\n", .{out});
@@ -2592,7 +2865,7 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
         std.debug.print("webshot: scripts: a layout for script reads: sheets {d} us, style {d} us, layout {d} us\n", .{ @divTrunc(ctx.sheets_us, nl), @divTrunc(ctx.style_us, nl), @divTrunc(ctx.layout_us, nl) });
         const ic = ctx.inc;
         std.debug.print("webshot: scripts: the layouts: {d} from scratch, {d} restyled and laid out again, {d} restyled and kept, {d} with nothing to do; the restyles cascaded {d} of {d} elements; all of them {d} ms (sheets {d}, styles {d}, layout {d})\n", .{ ic.full, ic.relaid, ic.kept, ic.nothing, ic.cascaded, ic.total, @divTrunc(ctx.sheets_us + ctx.style_us + ctx.layout_us, 1000), @divTrunc(ctx.sheets_us, 1000), @divTrunc(ctx.style_us, 1000), @divTrunc(ctx.layout_us, 1000) });
-        std.debug.print("webshot: scripts: the layouts made: {d} of {d} boxes laid out, {d} subtrees copied from the layout before{s}\n", .{ ic.laid_boxes, ic.all_boxes, ic.reused, describeFallbacks(&ctx) });
+        std.debug.print("webshot: scripts: the layouts made: {d} of {d} boxes laid out, {d} subtrees copied from the layout before{s}\n", .{ ic.laid_boxes, ic.all_boxes, ic.reused, describeFallbacks(ctx) });
         if (ic.checked > 0) std.debug.print("webshot: scripts: checked against a cascade and layout from scratch: {d} layouts, {d} mismatched\n", .{ ic.checked, ic.mismatched });
     }
     std.debug.print("webshot: scripts: {d} scripts ran in {d} ms, {d} errors; settled {d} ticks to {d} ms of page time in {d} ms wall ({d} timers left); {d} layouts for script reads ({d} ms); {d} requests; heap {d} KB of {d}, meta {d} KB of {d}\n", .{ page.scripts_run, @divTrunc(t0.durationTo(t_run).nanoseconds, std.time.ns_per_ms), page.script_errors, ticks, @as(u64, @intFromFloat(fake_now)), @divTrunc(t_run.durationTo(t_settle).nanoseconds, std.time.ns_per_ms), page.pendingTimers(), ctx.layouts, ctx.layout_ms, ctx.requests, vm.heap.live_bytes / 1024, js_region.len / 1024, js_meta.live / 1024, js_meta_buf.len / 1024 });

@@ -1362,7 +1362,10 @@ fn sheetsStale() bool {
 /// damage paint cannot show.
 fn scriptsDirty() bool {
     if (!scripts_up or !scripts.takeDirty()) return false;
-    if (scripts.taken_unseen) dirty_unseen = true;
+    if (scripts.taken_unseen) {
+        dirty_unseen = true;
+        paint_epoch +%= 1;
+    }
     var buf: [200]u8 = undefined;
     noteCause(scripts.describeTaken(&buf));
     return true;
@@ -1580,122 +1583,190 @@ fn paintTarget() [*]u32 {
 
 /// Take the second buffer after `px`; without one the page paints in
 /// place.
-/// The pinned layers' atlas (`attach_layers`): `lay_rows` rows a half,
-/// half 0 for the frames in `px`, half 1 for those in `back`; none
-/// without a tile or when the window had no room.
-var lay_base: ?[*]u32 = null;
+/// The pinned layers' atlas (`attach_layers`): `lay_rows` rows a half in
+/// `lay_n` segments (`wire.layerSegRowsOf`), each a buffer holding that
+/// segment of both halves — half 0 for the frames in `px`, half 1 for
+/// those in `back`; none without a tile or when the window had no room.
+var lay_segs: [wire.layer_segs_max][*]u32 = undefined;
+var lay_n: usize = 0;
 var lay_rows: usize = 0;
-/// The atlas was asked for at this size (the window makes it on the first
-/// ask: a page with no pinned box never costs one).
-var lay_asked = false;
+/// The rows last asked for (an atlas is asked again only for more), and
+/// whether the window gave none (then pinned boxes move with the page
+/// until the page's size changes).
+var lay_asked_rows: usize = 0;
+var lay_refused = false;
 /// The shown frame's pinned layers, and what the next commit's are.
 var pinned: web.scroll.Built = .{};
 var layers_fresh = false;
-/// The layout the shown frame's layers were painted from (a step's
-/// layers are moved from them while it stands: `stepLayers`).
-var pinned_gen: u64 = std.math.maxInt(u64);
+/// The last layers that held (`held_ok`), in atlas half `held_half`: the
+/// next frame's are made from them (`web.scroll.buildLayers`' prior) —
+/// a translucent layer whose content key is the same is copied, what is
+/// under each moved — with what the damage paints since changed
+/// (`lay_dmg`; `lay_dmg_whole`: a whole paint, anything may have).
+var held_layers: web.scroll.Built = .{};
+var held_half: usize = 0;
+var held_ok = false;
+var lay_dmg: [64]web.damage.Rect = undefined;
+var lay_dmg_n: usize = 0;
+var lay_dmg_whole = false;
+/// Changes that paint with no box saying so (a picture arrived, a script
+/// changed what is drawn without a box: `dirty_unseen`): a layer's key
+/// holds it, so a pin is painted again after one.
+var paint_epoch: u64 = 0;
 
-/// A scroll step's layers, into the frame being painted: moved from the
-/// shown frame's when the layout and the layers are the same (their
-/// pixels copied, what is under them moved and only the rows that came
-/// in painted), else painted afresh.
-fn stepLayers(before: f64) void {
-    const l = page.layout orelse return;
-    const target = paintTarget();
-    if (has_back and pinned_gen == costs.relayouts and pinned.state == .valid) {
-        if (atlasFor(target)) |dst| if (atlasFor(shownBuffer())) |src| {
-            var nb: web.scroll.Built = .{};
-            web.scroll.layersOf(l, &page.pins, vw, vh, over, page.scroll_y, &nb, vw, atlasRows());
-            var opts = paintOptsWith(true);
-            opts.visits = null;
-            opts.highlights = &.{};
-            const t0 = usys.cycles();
-            if (web.scroll.moveLayers(l, &pinned, src, &nb, before, page.scroll_y, dst, vw, lay_rows, pageGround(), opts) catch outOfMemory()) |_| {
-                pinned = nb;
-                lay_stats.moves += 1;
-                lay_stats.move_us += usSince(t0);
-                return;
-            }
-        };
+/// A frame painted where the document changed (`rs`, document rects) or
+/// whole (`null`): what is under the held layers may differ there.
+fn layerDamage(rs: ?[]const web.damage.Rect) void {
+    const list = rs orelse {
+        lay_dmg_whole = true;
+        return;
+    };
+    for (list) |r| {
+        if (lay_dmg_n == lay_dmg.len) {
+            lay_dmg_whole = true;
+            return;
+        }
+        lay_dmg[lay_dmg_n] = r;
+        lay_dmg_n += 1;
     }
-    buildLayers(target);
 }
-var lay_stats: struct { builds: u64 = 0, px: u64 = 0, us: u64 = 0, worst_us: u64 = 0, moves: u64 = 0, move_us: u64 = 0, said_sig: u64 = 0 } = .{};
 
-fn attachLayers() void {
-    if (lay_base) |b| _ = usys.shmUnmap(@intFromPtr(b));
-    lay_base = null;
+/// A scroll step's layers, into the frame being painted (`makeLayers`:
+/// what is the same as the last layers' kept, the rest painted).
+fn stepLayers() void {
+    makeLayers(paintTarget());
+}
+var lay_stats: struct { builds: u64 = 0, px: u64 = 0, us: u64 = 0, worst_us: u64 = 0, pins_kept: u64 = 0, pins_painted: u64 = 0, twice: u64 = 0, under_kept: u64 = 0, under_painted: u64 = 0, said_sig: u64 = 0 } = .{};
+
+/// Let the atlas's segments go (the window keeps its own until it makes
+/// another).
+fn dropAtlas() void {
+    for (lay_segs[0..lay_n]) |s| _ = usys.shmUnmap(@intFromPtr(s));
+    lay_n = 0;
     lay_rows = 0;
-    lay_asked = true;
+    held_ok = false;
+}
+
+/// Ask the window for an atlas of at least `rows` rows a half and map
+/// each of its segments; none when it gives none (said by the window).
+fn attachLayers(rows: usize) void {
+    dropAtlas();
+    lay_asked_rows = rows;
     if (over == 0) return;
-    const r = callCap(.attach_layers);
-    switch (r.rep) {
-        .pixels => |lp| if (r.cap != 0) {
-            const m = usys.shmMap(r.cap);
-            _ = usys.capDrop(r.cap);
-            if (m.err != .ok) return;
-            if (lp.w != vw or lp.w * lp.h * 2 * 4 > m.data[1] * 4096) {
-                _ = usys.shmUnmap(m.data[0]);
-                return;
-            }
-            lay_base = @ptrFromInt(m.data[0]);
-            lay_rows = @intCast(lp.h);
-        },
-        else => if (r.cap != 0) {
-            _ = usys.capDrop(r.cap);
-        },
+    var segs: [wire.layer_segs_max][*]u32 = undefined;
+    var n: usize = 1;
+    var total: u32 = 0;
+    var k: usize = 0;
+    while (k < n) : (k += 1) {
+        const r = callCap(.{ .attach_layers = .{ .rows = rows, .seg = k } });
+        const ok = switch (r.rep) {
+            .pixels => |lp| blk: {
+                if (r.cap == 0) break :blk false;
+                const m = usys.shmMap(r.cap);
+                _ = usys.capDrop(r.cap);
+                if (m.err != .ok) break :blk false;
+                if (k == 0) {
+                    total = @intCast(@min(lp.h, std.math.maxInt(u32)));
+                    n = wire.layerSegs(@intCast(vw), total);
+                    if (lp.w != vw or lp.over != wire.layerSegRows(@intCast(vw)) or n == 0 or n > wire.layer_segs_max) {
+                        _ = usys.shmUnmap(m.data[0]);
+                        break :blk false;
+                    }
+                }
+                const sr: u64 = wire.layerSegRowsOf(@intCast(vw), total, k);
+                if (lp.h != total or vw * sr * 2 * 4 > m.data[1] * 4096) {
+                    _ = usys.shmUnmap(m.data[0]);
+                    break :blk false;
+                }
+                segs[k] = @ptrFromInt(m.data[0]);
+                break :blk true;
+            },
+            else => blk: {
+                if (r.cap != 0) _ = usys.capDrop(r.cap);
+                break :blk false;
+            },
+        };
+        if (!ok) {
+            for (segs[0..k]) |s| _ = usys.shmUnmap(@intFromPtr(s));
+            lay_refused = true;
+            return;
+        }
     }
+    lay_segs = segs;
+    lay_n = n;
+    lay_rows = total;
 }
 
-/// The atlas half for the frame in `view` (`px` or `back`).
-fn atlasFor(view: [*]u32) ?[*]u32 {
-    const b = lay_base orelse return null;
-    const half: usize = if (has_back and view == back) 1 else 0;
-    return b + half * vw * lay_rows;
+fn halfOf(view: [*]u32) usize {
+    return if (has_back and view == back) 1 else 0;
 }
 
-/// The pinned layers of the frame in `view` at the page's offset,
-/// painted into its atlas half and checked against it (`web.scroll`'s
-/// `paintLayers`); without an atlas, pinned boxes move with the page.
-fn buildLayers(view: [*]u32) void {
+/// Atlas half `half`.
+fn atlasHalf(half: usize) web.scroll.Atlas {
+    var a: web.scroll.Atlas = .{ .n_segs = lay_n, .seg_rows = wire.layerSegRows(@intCast(vw)), .w = vw, .rows = lay_rows };
+    for (0..lay_n) |k| {
+        const sr: usize = wire.layerSegRowsOf(@intCast(vw), @intCast(lay_rows), k);
+        a.segs[k] = lay_segs[k] + half * vw * sr;
+    }
+    return a;
+}
+
+/// The pinned layers of the frame in `view` at the page's offset, into
+/// its atlas half (`web.scroll.buildLayers`: kept from the last layers
+/// where they are the same, the rest painted, checked against the
+/// frame); the atlas asked for, or for more, as they need it; without
+/// one, pinned boxes move with the page.
+fn makeLayers(view: [*]u32) void {
     const l = page.layout orelse return;
-    pinned_gen = costs.relayouts;
-    web.scroll.layersOf(l, &page.pins, vw, vh, over, page.scroll_y, &pinned, vw, atlasRows());
-    // Opaque boxes held in place need no atlas; anything else asks for it
-    // the first time.
+    // What they would take of the largest atlas the window makes.
+    const most: usize = if (lay_refused) lay_rows else wire.layerRows(@intCast(vw), @intCast(vh), std.math.maxInt(u32));
+    web.scroll.layersOf(l, &page.pins, vw, vh, over, page.scroll_y, &pinned, vw, most);
+    const need = web.scroll.atlasRowsOf(pinned.slice(), vw);
+    // Opaque boxes held in place need no atlas; anything else asks for it,
+    // and for more when it needs more (a quarter more than it needs, so a
+    // box that grows a little is not a new atlas).
+    if (pinned.state == .stale and need > lay_rows and need > lay_asked_rows and !lay_refused) attachLayers(need + need / 4);
+    if (most != lay_rows) web.scroll.layersOf(l, &page.pins, vw, vh, over, page.scroll_y, &pinned, vw, lay_rows);
     var need_atlas = false;
     for (pinned.slice()) |ly| need_atlas = need_atlas or ly.pieces() > 0;
-    if (pinned.state == .stale and need_atlas and lay_base == null and !lay_asked) attachLayers();
     if (pinned.state == .stale) {
-        const atlas: [*]u32 = if (!need_atlas) &no_atlas else atlasFor(view) orelse {
+        if (need_atlas and lay_n == 0) {
             pinned.state = .smear;
             pinned.why = "the window gave no atlas for pinned layers";
             return sayLayers();
-        };
+        }
+        const half = halfOf(view);
+        const atlas = if (need_atlas) atlasHalf(half) else web.scroll.Atlas.single(&no_atlas, vw, 0);
         const t0 = usys.cycles();
         var opts = paintOptsWith(true);
         opts.visits = null;
         opts.highlights = &.{};
-        web.scroll.paintLayers(l, &pinned, view, vw, vh, page.scroll_y, atlas, vw, lay_rows, pageGround(), opts) catch outOfMemory();
+        const prior: ?web.scroll.Prior = if (held_ok and need_atlas) .{ .built = &held_layers, .atlas = atlasHalf(held_half), .damage = lay_dmg[0..lay_dmg_n], .whole = lay_dmg_whole } else null;
+        web.scroll.buildLayers(l, &pinned, view, vw, vh, page.scroll_y, atlas, pageGround(), opts, .{ .epoch = paint_epoch, .prior = prior }) catch outOfMemory();
         const us = usSince(t0);
         lay_stats.builds += 1;
         lay_stats.px += pinned.painted;
         lay_stats.us += us;
         lay_stats.worst_us = @max(lay_stats.worst_us, us);
+        lay_stats.pins_kept += pinned.pins_kept;
+        lay_stats.pins_painted += pinned.pins_painted;
+        lay_stats.twice += pinned.twice;
+        lay_stats.under_kept += pinned.under_kept;
+        lay_stats.under_painted += pinned.under_painted;
+        // These are what the next are made from; layers that did not hold
+        // in the half the last ones are in leave nothing to make them from.
+        if (pinned.state == .valid and need_atlas) {
+            held_layers = pinned;
+            held_half = half;
+            held_ok = true;
+            lay_dmg_n = 0;
+            lay_dmg_whole = false;
+        } else if (half == held_half) held_ok = false;
     }
     sayLayers();
 }
 
-/// What layers fit in: the atlas the window gave, or the one it would
-/// give (`wire.layerRows`), before it is asked for.
-fn atlasRows() usize {
-    if (lay_base != null) return lay_rows;
-    if (lay_asked) return 0;
-    return wire.layerRows(@intCast(vw), @intCast(vh));
-}
-
 var no_atlas: [1]u32 = .{0};
-
 /// What became of each pinned box (held translucent in the atlas, held
 /// opaque in place, or moving with the page and why), said once a
 /// document and again when it changes; and a frame's layers that could
@@ -1850,7 +1921,8 @@ fn attach() void {
             over = pp.over;
             overdraw = .{ .m = over };
             attachBack();
-            lay_asked = false;
+            lay_asked_rows = 0;
+            lay_refused = false;
             viewportSelfTest();
         },
         else => {
@@ -2369,6 +2441,7 @@ fn fresh() void {
     stopScripts();
     ld = .{};
     pinned = .{};
+    held_ok = false;
     lay_stats.said_sig = 0;
     picture_shown = false;
     idle_not_before = 0;
@@ -3318,6 +3391,7 @@ fn prefetchPictures(l: *const web.layout.Layout, doc: *const dom.Document, base:
 /// A picture arrived for `node`: the next damage paint paints its box.
 fn pictureArrived(node: dom.NodeId) void {
     picture_shown = true;
+    paint_epoch +%= 1;
     if (n_damage_nodes == damage_nodes.len) {
         // More than are kept apart: the next paint is whole.
         dirty_unseen = true;
@@ -4162,14 +4236,21 @@ fn showDamage(l: *web.layout.Layout, sn_in: web.damage.Snapshot) bool {
     defer if (sn) |s| s.deinit(layOwned(.snapshot));
     if (!has_pixels or dirty_unseen) return false;
     var rs: web.damage.Rects = .{};
-    _ = web.damage.between(sn.?, l, page.pins.ink, &rs, true) orelse return false;
+    // What changed but inside the held pinned layers' boxes, apart: what
+    // is under those layers (painted without them) changed only there.
+    var under: web.damage.Rects = .{};
+    var hb: [web.scroll.max_layers]web.layout.BoxId = undefined;
+    const held_boxes = if (held_ok) web.scroll.heldBoxes(l, &page.pins, &held_layers, &hb) else &.{};
+    _ = web.damage.between(sn.?, l, page.pins.ink, &rs, true, .{ .scroll_y = page.scroll_y, .held = held_boxes, .under = &under }) orelse return false;
     for (damage_nodes[0..n_damage_nodes]) |node| {
         const bid = boxOfNode(l, node) orelse continue;
         const b = l.get(bid);
         if (!rs.add(.{ .x0 = b.x, .y0 = b.y, .x1 = b.x + b.w, .y1 = b.y + b.h })) return false;
+        _ = under.add(.{ .x0 = b.x, .y0 = b.y, .x1 = b.x + b.w, .y1 = b.y + b.h });
     }
     n_damage_nodes = 0;
     paint_owed = false;
+    layerDamage(under.items[0..under.n]);
     // What changed outside the viewport is not in the tile's sides any
     // more: they stop where the first change is.
     const above_was = overdraw.above;
@@ -4356,9 +4437,7 @@ fn resize(w: u64, h: u64) void {
         _ = usys.shmUnmap(@intFromPtr(tileOf(back)));
         has_back = false;
     }
-    if (lay_base) |b| _ = usys.shmUnmap(@intFromPtr(b));
-    lay_base = null;
-    lay_rows = 0;
+    dropAtlas();
     pinned = .{};
     over = 0;
     overdraw = .{};
@@ -4390,7 +4469,8 @@ fn resize(w: u64, h: u64) void {
                 over = @intCast(pp.over);
                 overdraw = .{ .m = over };
                 attachBack();
-                lay_asked = false;
+                lay_asked_rows = 0;
+                lay_refused = false;
             }
         },
         else => if (p.cap != 0) {
@@ -4409,6 +4489,8 @@ var paint_highlights: [max_highlights + 64]web.paint.Highlight = undefined;
 
 fn paintAll() void {
     // Whatever was owed is painted now, and the screen is the layout.
+    layerDamage(null);
+    if (dirty_unseen) paint_epoch +%= 1;
     paint_owed = false;
     dropOwed();
     owed_scroll_y = null;
@@ -4754,13 +4836,14 @@ fn sayScrollStats() void {
         over_stats = .{};
         _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll's tile: {d} rows each way; the steps painted {d} px a step into its sides; {d} fills painted {d} px in {d} us", .{ over, st.over_px / st.steps, os.fills, os.px, os.us }) catch "webpage: that scroll's tile");
         const lst = lay_stats;
-        lay_stats.builds = 0;
-        lay_stats.px = 0;
-        lay_stats.us = 0;
-        lay_stats.worst_us = 0;
-        lay_stats.moves = 0;
-        lay_stats.move_us = 0;
-        if (lst.builds + lst.moves > 0) _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll's pinned layers ({s}, {d} of them): {d} us a step, {d} px; {d} moved in {d} us, {d} built in {d} us (worst {d})", .{ @tagName(pinned.state), pinned.n, st.layer_us / st.steps, st.layer_px / st.steps, lst.moves, lst.move_us, lst.builds, lst.us, lst.worst_us }) catch "webpage: that scroll's pinned layers");
+        lay_stats = .{ .said_sig = lay_stats.said_sig };
+        // Each build's translucent layers kept (their content the same)
+        // or painted (`twice`: over black and white, for their alpha), and
+        // the rows under them kept (moved) or painted.
+        if (lst.builds > 0) {
+            _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll's pinned layers ({s}, {d} of them, an atlas of {d} rows a half): {d} us a step, {d} px painted; {d} built in {d} us (worst {d})", .{ @tagName(pinned.state), pinned.n, lay_rows, st.layer_us / st.steps, st.layer_px / st.steps, lst.builds, lst.us, lst.worst_us }) catch "webpage: that scroll's pinned layers");
+            _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll's layers built: translucent ones {d} kept, {d} painted ({d} twice); under them {d} px kept, {d} px painted", .{ lst.pins_kept, lst.pins_painted, lst.twice, lst.under_kept, lst.under_painted }) catch "webpage: that scroll's layers built");
+        }
     }
     {
         // Where a step's paint went (`web.paint.Profile`), a step's share.
@@ -4842,7 +4925,7 @@ fn scrollBy(dy: f64) void {
             const t_l = usys.cycles();
             const psp = web.paint.Profile.begin(&step_prof, .pinned);
             defer psp.end();
-            stepLayers(before);
+            stepLayers();
             scroll_stats.layer_us += usSince(t_l);
             scroll_stats.layer_px += pinned.painted;
             layers_fresh = true;
@@ -4922,7 +5005,7 @@ fn fillOverdraw() void {
     // none of it until told.
     var layers_built = false;
     if (pinned.state == .stale or (hasPins() and pinned.state == .none)) {
-        buildLayers(shownBuffer());
+        makeLayers(shownBuffer());
         layers_built = true;
     }
     var opts = paintOptsWith(true);
@@ -4983,7 +5066,7 @@ fn commitAll() void {
     // A frame not made by a scroll step owes its layers (the loop's
     // `overdraw` paints them); the window holds pinned content where it
     // is meanwhile.
-    if (!layers_fresh) pinned = .{ .state = if (!hasPins() or over == 0) .none else if (lay_base == null and lay_asked) .smear else .stale };
+    if (!layers_fresh) pinned = .{ .state = if (!hasPins() or over == 0) .none else if (lay_n == 0 and lay_refused) .smear else .stale };
     layers_fresh = false;
     if (has_pixels) sendLayers(false);
     if (has_pixels) sendTile(false);
@@ -6163,7 +6246,7 @@ fn loopWork() web.eventloop.Work {
         .idle_wanted = scripts_up and !load_tasks and scripts.idle_wanted and now >= idle_not_before,
         .frames = scripts_up and !load_tasks and scripts.framesWanted(),
         .observers = observersOwed(),
-        .overdraw = has_pixels and page.layout != null and (overdraw.owed(page.scroll_y, page.extent, vh) or (over > 0 and (lay_base != null or !lay_asked) and pinned.state == .stale)),
+        .overdraw = has_pixels and page.layout != null and (overdraw.owed(page.scroll_y, page.extent, vh) or (over > 0 and !lay_refused and pinned.state == .stale)),
     };
 }
 

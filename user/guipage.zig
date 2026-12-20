@@ -1032,8 +1032,7 @@ fn composeLayers(s: *Slot, p: *const webhost.Page, d: i64, ctx: *anyopaque, row:
         .s0 = @floatFromInt(p.tile.y),
         .S = @floatFromInt(@as(i64, @intCast(p.tile.y)) + d),
         .layers = ls,
-        .atlas = if (p.atlasVa() != 0) @ptrFromInt(p.atlasVa()) else &no_atlas,
-        .aw = s.w,
+        .atlas = if (p.lay_n > 0) p.atlas() else mosslib.web.scroll.Atlas.single(&no_atlas, s.w, 0),
         .origins = origins[0..n],
     };
     for (0..s.h) |index| {

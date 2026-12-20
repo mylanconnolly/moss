@@ -1323,7 +1323,7 @@ fn framesLikeWhole(frames: []const []const u8, y: f64, w: usize, h: usize) !usiz
         r = try layOut(a, src, w, h);
         ink = try cull.compute(a, r.l);
         var rs: damage.Rects = .{};
-        const rects = damage.between(snap, r.l, ink, &rs, false) orelse return error.TestUnexpectedResult;
+        const rects = damage.between(snap, r.l, ink, &rs, false, .{ .scroll_y = y }) orelse return error.TestUnexpectedResult;
         const f: Frame = .{ .dst = bufs[shown ^ 1].ptr, .src = bufs[shown].ptr, .w = w, .h = h };
         const res = try paintRects(r.l, f, y, rects, .{ .ink = ink });
         try std.testing.expect(!res.whole);
@@ -1336,6 +1336,23 @@ fn framesLikeWhole(frames: []const []const u8, y: f64, w: usize, h: usize) !usiz
         };
     }
     return painted;
+}
+
+test "scroll: a colour changing in a fixed bar and in a stuck sticky column, scrolled, equals whole paints" {
+    // The boxes' inks are where the painter tests them: a fixed bar's in
+    // the viewport's rows, a stuck column's child where the flow put it.
+    // Their damage is where they paint, scrolled 150 rows down.
+    const head = "<!DOCTYPE html><style>body{margin:0;background:#fff} .bar{position:fixed;left:0;bottom:0;width:120px;height:20px;background:#234} .bar i{display:block;width:30px;height:10px;background:";
+    const mid = "} .page{display:flex} .col{width:40px;flex:none} .stick{position:sticky;top:0;height:100px;background:#ddd} .stick i{display:block;height:12px;margin-top:20px;background:";
+    const tail = "} .feed{flex:1;height:2000px;background:linear-gradient(#a2c,#2ac)}</style><div class=bar><i></i></div><div class=page><div class=col><div class=stick><i></i></div></div><div class=feed></div></div>";
+    const frames = [_][]const u8{
+        head ++ "#f00" ++ mid ++ "#0a0" ++ tail,
+        head ++ "#ff0" ++ mid ++ "#0a0" ++ tail,
+        head ++ "#ff0" ++ mid ++ "#00a" ++ tail,
+        head ++ "#0ff" ++ mid ++ "#a0a" ++ tail,
+    };
+    _ = try framesLikeWhole(&frames, 150, 160, 120);
+    _ = try framesLikeWhole(&frames, 0, 160, 120);
 }
 
 test "scroll: a list opening frame by frame paints its edge and equals whole paints" {
@@ -1836,6 +1853,30 @@ pub fn pack(layers: []const Layer, w: usize, rows: usize, out: [][2]u32) ?usize 
     return n;
 }
 
+/// The rows of a `w`-wide atlas `layers` take, packed as `pack` packs
+/// them (its shelves, each `strip_rows`): what a page asks of the window.
+pub fn atlasRowsOf(layers: []const Layer, w: usize) usize {
+    var used: [max_strips]u32 = undefined;
+    var open: usize = 0;
+    var n: usize = 0;
+    for (layers) |ly| for (0..ly.pieces()) |pc| {
+        const pw: usize = ly.w;
+        if (pw > w) continue;
+        for (0..ly.strips(pc)) |_| {
+            if (n == max_strips) return open * strip_rows;
+            var shelf: usize = 0;
+            while (shelf < open and used[shelf] + pw > w) shelf += 1;
+            if (shelf == open) {
+                used[open] = 0;
+                open += 1;
+            }
+            used[shelf] += @intCast(pw);
+            n += 1;
+        }
+    };
+    return open * strip_rows;
+}
+
 /// Where row `q` of piece `piece` of layer `li` is in the atlas, by
 /// `origins` (`pack`).
 pub fn stripRow(layers: []const Layer, origins: []const [2]u32, li: usize, piece: usize, q: usize) [2]usize {
@@ -1847,6 +1888,41 @@ pub fn stripRow(layers: []const Layer, origins: []const [2]u32, li: usize, piece
     const o = origins[first + q / strip_rows];
     return .{ o[0], o[1] + q % strip_rows };
 }
+
+/// A layer atlas: rows of `w` pixels in up to `max_segs` segments of
+/// `seg_rows` rows each (each segment its own shared buffer: one buffer
+/// may be at most `display.shm_buffer_pages`), `rows` in all. A segment's
+/// rows are a whole number of shelves (`strip_rows`), so no strip lies
+/// across two; row `y` is row `y % seg_rows` of segment `y / seg_rows`.
+pub const max_segs = 4;
+pub const Atlas = struct {
+    segs: [max_segs][*]u32 = undefined,
+    n_segs: usize = 0,
+    seg_rows: usize = 1,
+    w: usize = 0,
+    rows: usize = 0,
+
+    /// One buffer of `rows` rows.
+    pub fn single(px: [*]u32, w: usize, rows: usize) Atlas {
+        var a: Atlas = .{ .n_segs = 1, .seg_rows = @max(1, rows), .w = w, .rows = rows };
+        a.segs[0] = px;
+        return a;
+    }
+    pub fn row(a: Atlas, y: usize) [*]u32 {
+        return a.segs[y / a.seg_rows] + (y % a.seg_rows) * a.w;
+    }
+    pub fn at(a: Atlas, xy: [2]usize) [*]u32 {
+        return a.row(xy[1]) + xy[0];
+    }
+    /// The same memory as `b` (a build that reads and writes one half).
+    pub fn same(a: Atlas, b: Atlas) bool {
+        return a.n_segs > 0 and b.n_segs > 0 and a.segs[0] == b.segs[0];
+    }
+    /// A canvas over the segment holding row `y`, and `y` in it.
+    fn canvasAt(a: Atlas, y: usize) struct { c: ui.Canvas, y: usize } {
+        return .{ .c = ui.Canvas.init(a.segs[y / a.seg_rows], a.w, a.seg_rows), .y = y % a.seg_rows };
+    }
+};
 
 /// Composes what the window shows of a frame scrolled to `S` (the frame
 /// is at `s0`): row `i` of the viewport, from the tile (`m` rows each
@@ -1864,8 +1940,7 @@ pub const Compose = struct {
     s0: f64,
     S: f64,
     layers: []const Layer = &.{},
-    atlas: [*]const u32 = undefined,
-    aw: usize = 0,
+    atlas: Atlas = .{},
     origins: []const [2]u32 = &.{},
 
     pub fn row(c: *const Compose, i: usize, out: []u32) void {
@@ -1883,7 +1958,7 @@ pub const Compose = struct {
             const q: usize = @intCast(r - ly.y);
             const at = stripRow(c.layers, c.origins, li, up, q);
             const x0: usize = @intCast(@max(0, ly.x));
-            @memcpy(out[x0 .. x0 + ly.w], c.atlas[at[1] * c.aw + at[0] ..][0..ly.w]);
+            @memcpy(out[x0 .. x0 + ly.w], c.atlas.at(at)[0..ly.w]);
         };
         const ii: i64 = @intCast(i);
         // The translucent layers where they stand, then the opaque ones
@@ -1897,7 +1972,7 @@ pub const Compose = struct {
             const x0: usize = @intCast(@max(0, ly.x));
             if (kind == .alpha) {
                 const at = stripRow(c.layers, c.origins, li, 0, q);
-                blendRow(out[x0 .. x0 + ly.w], c.atlas[at[1] * c.aw + at[0] ..][0..ly.w]);
+                blendRow(out[x0 .. x0 + ly.w], c.atlas.at(at)[0..ly.w]);
             } else {
                 const fr = @as(i64, ly.y) + @as(i64, @intCast(q));
                 if (fr < 0 or fr >= hh) continue;
@@ -1937,11 +2012,14 @@ pub const Fate = struct {
     h: u32,
     what: What,
     why: []const u8 = "",
+    /// Held translucent, painted twice for its alpha (over black and over
+    /// white): painted once over a clear canvas it was not the frame, or
+    /// it has what cannot be painted so (a backdrop filter).
+    twice: bool = false,
     pub const What = enum { alpha, in_place, moves };
 };
 
-/// The frame's pinned layers, as built (`layersOf`, then `paintLayers`
-/// or `moveLayers`).
+/// The frame's pinned layers, as built (`layersOf`, then `buildLayers`).
 pub const Built = struct {
     state: PinnedState = .none,
     n: usize = 0,
@@ -1949,11 +2027,27 @@ pub const Built = struct {
     origins: [max_strips][2]u32 = undefined,
     n_origins: usize = 0,
     why: []const u8 = "",
+    /// Pixels painted for this frame's layers (the rest were kept).
     painted: usize = 0,
     boxes: [max_layers]BoxId = undefined,
     /// Every pinned box considered, and what became of it.
     fates: [max_layers]Fate = undefined,
     n_fates: usize = 0,
+    /// What `buildLayers` made them from: the offset, the page's ground,
+    /// each layer's element (a layout's box ids are its own), and each
+    /// translucent layer's content key (`pinKey`).
+    at: f64 = 0,
+    ground: u32 = 0,
+    nodes: [max_layers]?layout.NodeId = undefined,
+    keys: [max_layers]u64 = undefined,
+    /// This build's work: translucent layers whose pixels were kept from
+    /// the layers before, and those painted (`twice`: of them, twice for
+    /// their alpha); rows of what is under them kept (moved) and painted.
+    pins_kept: u32 = 0,
+    pins_painted: u32 = 0,
+    twice: u32 = 0,
+    under_kept: usize = 0,
+    under_painted: usize = 0,
 
     pub fn slice(b: *const Built) []const Layer {
         return b.layers[0..b.n];
@@ -1969,8 +2063,13 @@ pub const Built = struct {
         for (b.fates[0..b.n_fates]) |f| {
             h = (h ^ f.box) *% 0x100000001b3;
             h = (h ^ @as(u64, @intFromEnum(f.what))) *% 0x100000001b3;
+            h = (h ^ @as(u64, @intFromBool(f.twice))) *% 0x100000001b3;
         }
         return h;
+    }
+    fn fateOf(b: *Built, box: BoxId) ?*Fate {
+        for (b.fates[0..b.n_fates]) |*f| if (f.box == box) return f;
+        return null;
     }
     fn fate(b: *Built, f: Fate) void {
         if (b.n_fates == b.fates.len) return;
@@ -2163,95 +2262,281 @@ fn hasBackdrop(l: *const Layout, id: BoxId) bool {
 
 /// Rows [q0, q1) of layer `li`'s under piece: the page without any held
 /// pinned box, beneath where the layer is on the frame at `s0`.
-fn paintUnder(l: *const Layout, built: *const Built, li: usize, q0: usize, q1: usize, s0: f64, atlas: [*]u32, aw: usize, rows: usize, ground: u32, opts: paint.Options) paint.Error!void {
+fn paintUnder(l: *const Layout, built: *const Built, li: usize, q0: usize, q1: usize, s0: f64, atlas: Atlas, ground: u32, opts: paint.Options) paint.Error!void {
     const ls = built.slice();
     const ly = ls[li];
     const up = ly.underPiece() orelse return;
-    var canvas = ui.Canvas.init(atlas, aw, rows);
     var q = (q0 / strip_rows) * strip_rows;
     while (q < q1) : (q += strip_rows) {
         const a = @max(q, q0);
         const b = @min(@min(q + strip_rows, ly.under_h), q1);
         if (b <= a) continue;
         const at = stripRow(ls, built.origins[0..built.n_origins], li, up, q);
+        const seg = atlas.canvasAt(at[1]);
+        var canvas = seg.c;
         canvas.clip_x0 = at[0];
         canvas.clip_x1 = at[0] + ly.w;
-        canvas.clip_y0 = at[1] + (a - q);
-        canvas.clip_y1 = at[1] + (b - q);
+        canvas.clip_y0 = seg.y + (a - q);
+        canvas.clip_y1 = seg.y + (b - q);
         canvas.fillRect(at[0], canvas.clip_y0, ly.w, b - a, ground);
         const ly_top: f64 = @floatFromInt(@as(i64, ly.y) + @as(i64, @intCast(q)));
         var uo = opts;
         uo.focus = null;
         uo.skip = built.boxes[0..built.n];
         uo.dx = @as(f64, @floatFromInt(ly.x)) - @as(f64, @floatFromInt(at[0]));
-        uo.view_top = @as(f64, @floatFromInt(at[1])) - ly_top;
-        try paint.paintWith(l, &canvas, s0 + ly_top - @as(f64, @floatFromInt(at[1])), uo);
+        uo.view_top = @as(f64, @floatFromInt(seg.y)) - ly_top;
+        try paint.paintWith(l, &canvas, s0 + ly_top - @as(f64, @floatFromInt(seg.y)), uo);
     }
 }
 
-/// The layers of a frame scrolled from `prev`'s (at `s_prev`, in
-/// `prev_atlas`) to `s_new`, the layout the same: when every layer is
-/// the same box at the same size, kind and hold, a translucent one's
-/// pixels are copied as they are and what is under each is moved by how
-/// far the content moved under it, only the rows that came in painted.
-/// Null when they differ (then `paintLayers` paints them afresh).
-pub fn moveLayers(l: *const Layout, prev: *const Built, prev_atlas: [*]const u32, built: *Built, s_prev: f64, s_new: f64, atlas: [*]u32, aw: usize, rows: usize, ground: u32, opts: paint.Options) paint.Error!?usize {
-    if (prev.state != .valid or built.state != .stale or prev.n != built.n) return null;
-    for (prev.slice(), built.slice()) |a, b| {
-        if (a.box != b.box or a.x != b.x or a.w != b.w or a.h != b.h or a.lo != b.lo or a.hi != b.hi or a.kind != b.kind or a.under_h != b.under_h) return null;
-    }
-    built.n_origins = pack(built.slice(), aw, rows, &built.origins) orelse return null;
-    if (built.n_origins != prev.n_origins) return null;
+/// Paint layer `li`'s pixels once, over a clear canvas that keeps alpha
+/// (`Canvas.alpha`): premultiplied, the coverage in the top byte. False
+/// when something in it cannot be painted so (a backdrop filter: the
+/// caller paints it twice).
+fn paintPinOnce(l: *const Layout, built: *const Built, li: usize, s0: f64, atlas: Atlas, opts: paint.Options) paint.Error!bool {
     const ls = built.slice();
-    var painted: usize = 0;
-    for (ls, prev.slice(), 0..) |ly, old, li| {
-        if (ly.pinPiece()) |pp| {
-            var q: usize = 0;
-            while (q < ly.h) : (q += 1) {
-                const at = stripRow(ls, built.origins[0..built.n_origins], li, pp, q);
-                @memcpy(atlas[at[1] * aw + at[0] ..][0..ly.w], prev_atlas[at[1] * aw + at[0] ..][0..ly.w]);
+    const ly = ls[li];
+    var notes: paint.Notes = .{};
+    var q: usize = 0;
+    while (q < ly.h) : (q += strip_rows) {
+        const n_rows: usize = @min(strip_rows, ly.h - q);
+        const at = stripRow(ls, built.origins[0..built.n_origins], li, 0, q);
+        const seg = atlas.canvasAt(at[1]);
+        var canvas = seg.c;
+        for (0..n_rows) |k| @memset(atlas.at(.{ at[0], at[1] + k })[0..ly.w], 0);
+        canvas.alpha = true;
+        canvas.clip_x0 = at[0];
+        canvas.clip_x1 = at[0] + ly.w;
+        canvas.clip_y0 = seg.y;
+        canvas.clip_y1 = seg.y + n_rows;
+        const ly_top: f64 = @floatFromInt(@as(i64, ly.y) + @as(i64, @intCast(q)));
+        var po = opts;
+        po.notes = &notes;
+        po.dx = @as(f64, @floatFromInt(ly.x)) - @as(f64, @floatFromInt(at[0]));
+        po.view_top = @as(f64, @floatFromInt(seg.y)) - ly_top;
+        try paint.paintPinned(l, &canvas, s0 + ly_top - @as(f64, @floatFromInt(seg.y)), po, ly.box);
+    }
+    if (opts.notes) |n| {
+        n.filters_dropped += notes.filters_dropped;
+        n.dropped_pixels = @max(n.dropped_pixels, notes.dropped_pixels);
+    }
+    return notes.alpha_lost == 0;
+}
+
+/// Paint layer `li`'s pixels twice — over white into its under piece's
+/// place, over black into its own — and take the alpha from the two (255
+/// less the most any channel rose over white), then paint what is under
+/// it (the white render's place). The way every layer was painted until
+/// 2026-12-20; now for one that cannot be painted once.
+fn paintPinTwice(l: *const Layout, built: *const Built, li: usize, s0: f64, atlas: Atlas, ground: u32, opts: paint.Options) paint.Error!void {
+    const ls = built.slice();
+    const ly = ls[li];
+    const origins = built.origins[0..built.n_origins];
+    var q: usize = 0;
+    while (q < ly.h) : (q += strip_rows) {
+        const n_rows: usize = @min(strip_rows, ly.h - q);
+        const pin_at = stripRow(ls, origins, li, 0, q);
+        const und_at = stripRow(ls, origins, li, 1, q);
+        const ly_top: f64 = @floatFromInt(@as(i64, ly.y) + @as(i64, @intCast(q)));
+        const lx: f64 = @floatFromInt(ly.x);
+        for ([_][2]usize{ und_at, pin_at }, [_]u32{ 0xffffff, 0 }) |at, bg| {
+            const seg = atlas.canvasAt(at[1]);
+            var canvas = seg.c;
+            canvas.clip_x0 = at[0];
+            canvas.clip_x1 = at[0] + ly.w;
+            canvas.clip_y0 = seg.y;
+            canvas.clip_y1 = seg.y + n_rows;
+            canvas.fillRect(at[0], seg.y, ly.w, n_rows, bg);
+            var po = opts;
+            po.dx = lx - @as(f64, @floatFromInt(at[0]));
+            po.view_top = @as(f64, @floatFromInt(seg.y)) - ly_top;
+            try paint.paintPinned(l, &canvas, s0 + ly_top - @as(f64, @floatFromInt(seg.y)), po, ly.box);
+        }
+        for (0..n_rows) |k| {
+            const bl = atlas.at(.{ pin_at[0], pin_at[1] + k })[0..ly.w];
+            const wh = atlas.at(.{ und_at[0], und_at[1] + k })[0..ly.w];
+            for (bl, wh) |*b, wv| {
+                var rise: u32 = 0;
+                inline for (.{ 16, 8, 0 }) |sh| {
+                    const bc = (b.* >> sh) & 0xff;
+                    const wc = (wv >> sh) & 0xff;
+                    rise = @max(rise, wc -| bc);
+                }
+                b.* = ((255 - rise) << 24) | (b.* & 0xffffff);
             }
         }
-        const up = ly.underPiece() orelse continue;
-        // What is under it moved by k rows.
-        const k: i64 = @as(i64, @intFromFloat(@round(s_new - s_prev))) + (@as(i64, ly.y) - @as(i64, old.y));
-        const hh: i64 = @intCast(ly.under_h);
-        var fresh0: i64 = 0;
-        var fresh1: i64 = 0;
-        if (@abs(k) >= hh) {
-            fresh1 = hh;
-        } else if (k > 0) {
-            fresh0 = hh - k;
-            fresh1 = hh;
-        } else if (k < 0) {
-            fresh1 = -k;
-        }
-        var q: usize = 0;
-        while (q < ly.under_h) : (q += 1) {
-            const qi: i64 = @intCast(q);
-            if (qi >= fresh0 and qi < fresh1) continue;
-            const from: usize = @intCast(qi + k);
-            const dst = stripRow(ls, built.origins[0..built.n_origins], li, up, q);
-            const src = stripRow(ls, built.origins[0..built.n_origins], li, up, from);
-            @memcpy(atlas[dst[1] * aw + dst[0] ..][0..ly.w], prev_atlas[src[1] * aw + src[0] ..][0..ly.w]);
-        }
-        if (fresh1 > fresh0) {
-            try paintUnder(l, built, li, @intCast(fresh0), @intCast(fresh1), s_new, atlas, aw, rows, ground, opts);
-            painted += @as(usize, @intCast(fresh1 - fresh0)) * ly.w;
-        }
     }
-    built.state = .valid;
-    built.painted = painted;
-    return painted;
+    try paintUnder(l, built, li, 0, ly.h, s0, atlas, ground, opts);
 }
 
-/// Paint `built`'s layers into `atlas` (`aw` x `rows`, the half for the
-/// frame `view` is), check them against the frame, and say whether they
-/// hold (`built.state`). `ground` is what the under pieces lie on.
-pub fn paintLayers(l: *const Layout, built: *Built, view: [*]const u32, w: usize, h: usize, s0: f64, atlas: [*]u32, aw: usize, rows: usize, ground: u32, opts_in: paint.Options) paint.Error!void {
+/// A word for what a translucent layer's pixels are a painting of: the
+/// box's subtree — every box's place relative to the pin, its edges, its
+/// text and what of its style paints, its lines and their fragments, its
+/// pictures and a control's value — the ancestors' paint (an opacity or a
+/// clip they give it), where the box falls on the layer's own rect (its
+/// fraction of a pixel too), the layer's size, the caret, and `epoch` (the
+/// host's count of changes that paint without a box saying so: a picture
+/// arrived, a script drew). Two layers with one key paint the same
+/// pixels, whatever else of the page changed between them, wherever the
+/// page is scrolled.
+pub fn pinKey(l: *const Layout, ly: Layer, s0: f64, epoch: u64, opts: paint.Options) u64 {
+    var h = std.hash.Wyhash.init(0x7069_6e73 ^ epoch);
+    var styles: StyleHashes = .{};
+    const b = l.get(ly.box);
+    const fixed = ly.lo < -1e14;
+    const off: f64 = if (fixed) 0 else layout.flowOffset(l, ly.box, s0) - s0;
+    hashF(&h, b.x - @as(f64, @floatFromInt(ly.x)));
+    hashF(&h, b.y + off - @as(f64, @floatFromInt(ly.y)));
+    h.update(std.mem.asBytes(&[_]u32{ ly.w, ly.h }));
+    if (opts.caret) |c| {
+        h.update(std.mem.asBytes(&[_]usize{ c.node, c.lo, c.hi, c.cursor, @intFromBool(c.shown), @intFromEnum(c.bias), c.color }));
+        hashF(&h, c.shift);
+    }
+    // The ancestors: what they give the pin (an opacity, a clip, a
+    // transform) is in their styles and their place around it.
+    var up = b.parent;
+    while (up) |u| : (up = l.get(u).parent) {
+        const a = l.get(u);
+        hashBox(&h, l, a, b, &styles);
+    }
+    h.update("|");
+    var stack: [256]BoxId = undefined;
+    var n: usize = 1;
+    stack[0] = ly.box;
+    while (n > 0) {
+        n -= 1;
+        const d = l.get(stack[n]);
+        hashBox(&h, l, d, b, &styles);
+        if (d.style.position == .sticky and stack[n] != ly.box) hashF(&h, layout.stickyOffset(l, stack[n], s0));
+        for (d.lines.items) |ln| {
+            for ([_]f64{ ln.x - b.x, ln.y - b.y, ln.w, ln.h, ln.baseline - b.y }) |v| hashF(&h, v);
+            for (ln.first_frag..ln.first_frag + ln.frag_count) |fi| {
+                const f = l.fragments.get(fi);
+                h.update(std.mem.asBytes(&[_]u32{ f.box, @intFromEnum(f.kind), @intFromBool(f.dead), f.level }));
+                for ([_]f64{ f.x - b.x, f.y - b.y, f.w, f.h, f.baseline - b.y }) |v| hashF(&h, v);
+                h.update(std.mem.asBytes(&f.text.len));
+                h.update(f.text);
+            }
+        }
+        if (d.node) |node| {
+            if (l.images) |imgs| if (imgs.get(node)) |bm| {
+                h.update(std.mem.asBytes(&[_]usize{ bm.w, bm.h, @intFromPtr(bm.rgba.ptr), bm.rgba.len }));
+                hashF(&h, bm.density);
+            };
+            h.update(std.mem.asBytes(&paint.controlKey(l.doc, node)));
+        }
+        for (d.children.items) |c| {
+            if (n == stack.len) {
+                // Deeper than the walk keeps: a key no other matches.
+                h.update(std.mem.asBytes(&s0));
+                h.update(std.mem.asBytes(&epoch));
+                return h.final() ^ 0x5eed;
+            }
+            stack[n] = c;
+            n += 1;
+        }
+    }
+    return h.final();
+}
+
+/// A box in a key: its kind, its element, its place relative to `rel`'s,
+/// its size, offsets, scroll, edges, text, and what of its style paints.
+fn hashBox(h: *std.hash.Wyhash, l: *const Layout, d: *const layout.Box, rel: *const layout.Box, styles: *StyleHashes) void {
+    _ = l;
+    h.update(std.mem.asBytes(&[_]u32{ @intFromEnum(d.kind), if (d.node) |nd| nd + 1 else 0 }));
+    for ([_]f64{ d.x - rel.x, d.y - rel.y, d.w, d.h, d.rel_dx, d.rel_dy, d.scroll_top, d.scroll_left }) |v| hashF(h, v);
+    for (d.border) |v| hashF(h, v);
+    for (d.padding) |v| hashF(h, v);
+    inline for (.{ d.text, d.marker_text }) |t| {
+        h.update(std.mem.asBytes(&t.len));
+        h.update(t);
+    }
+    h.update(std.mem.asBytes(&styles.of(d.style)));
+}
+
+fn hashF(h: *std.hash.Wyhash, v: f64) void {
+    const x: f64 = if (v == 0) 0 else v;
+    h.update(std.mem.asBytes(&x));
+}
+
+/// The paint hashes of the styles a key walk meets (a subtree's boxes
+/// share a few computed styles).
+const StyleHashes = struct {
+    keys: [64]usize = @splat(0),
+    vals: [64]u64 = undefined,
+    fn of(c: *StyleHashes, st: *const style.Computed) u64 {
+        const k = @intFromPtr(st);
+        const slot = (k >> 4) % c.keys.len;
+        if (c.keys[slot] == k) return c.vals[slot];
+        const v = damage.paintHash(st);
+        c.keys[slot] = k;
+        c.vals[slot] = v;
+        return v;
+    }
+};
+
+/// The boxes of `pins` (in their layout `l`) that are the elements
+/// `held`'s layers were made of: what a host's damage keeps apart from
+/// what is under the layers (`damage.At.held`).
+pub fn heldBoxes(l: *const Layout, pins: *const Pins, held: *const Built, out: *[max_layers]BoxId) []const BoxId {
+    var n: usize = 0;
+    for ([_][]const Pins.Pin{ pins.fixed, pins.sticky }) |list| for (list) |pin| {
+        const nd = l.get(pin.box).node orelse continue;
+        for (held.nodes[0..held.n]) |hn| if (hn != null and hn.? == nd) {
+            if (n < out.len) {
+                out[n] = pin.box;
+                n += 1;
+            }
+            break;
+        };
+    };
+    return out[0..n];
+}
+
+/// The layers a frame had (`built`, valid, in `atlas`), for the next
+/// frame's to be made from: what of the document changed since they were
+/// painted (`damage`, document rects of the scrolling content, from the
+/// host's damage paints; `whole`: anything may have).
+pub const Prior = struct {
+    built: *const Built,
+    atlas: Atlas,
+    damage: []const damage.Rect = &.{},
+    whole: bool = false,
+};
+
+/// How to build: the host's count of changes that paint with no box
+/// saying so (`pinKey`), the layers before, and whether to paint a
+/// translucent layer once over a clear canvas (else twice, over black and
+/// over white, as before 2026-12-20).
+pub const Build = struct {
+    epoch: u64 = 0,
+    prior: ?Prior = null,
+    once: bool = true,
+};
+
+/// Paint `built`'s layers (from `layersOf`, stale) into `atlas` (the half
+/// for the frame in `view`), check them against the frame, and say
+/// whether they hold (`built.state`). `ground` is what the under pieces
+/// lie on.
+///
+/// With `how.prior` (the layers of an earlier frame and where they are),
+/// what has not changed is kept rather than painted: a translucent
+/// layer's pixels when its content key (`pinKey`) is the one it had —
+/// whatever else of the page was laid out again — and the rows of what is
+/// under each layer that are still in the earlier piece, moved by how far
+/// the content moved beneath it, unless a damage rect crosses them. Only
+/// what was painted is checked against the frame (composed over what is
+/// under it at the frame's own offset, it must be the frame within 3 a
+/// channel on all but 0.5% of each layer's pixels): a layer painted once
+/// that is not the frame is painted again twice (said in its fate), and
+/// one that still is not, or is not for another reason (a box over it),
+/// makes the frame's pinned content move with the page.
+pub fn buildLayers(l: *const Layout, built: *Built, view: [*]const u32, w: usize, h: usize, s0: f64, atlas: Atlas, ground: u32, opts_in: paint.Options, how: Build) paint.Error!void {
     if (built.state != .stale) return;
     built.painted = 0;
-    const n_or = pack(built.slice(), aw, rows, &built.origins) orelse {
+    built.at = s0;
+    built.ground = ground;
+    const n_or = pack(built.slice(), atlas.w, atlas.rows, &built.origins) orelse {
         built.state = .smear;
         built.why = "the pinned boxes are larger than the layer atlas";
         return;
@@ -2261,97 +2546,245 @@ pub fn paintLayers(l: *const Layout, built: *Built, view: [*]const u32, w: usize
     opts.focus = null;
     opts.view_top = 0;
     opts.skip = &.{};
-    var canvas = ui.Canvas.init(atlas, aw, rows);
     const ls = built.slice();
     for (ls, 0..) |ly, li| {
-        if (ly.kind == .in_place) {
-            if (ly.under_h > 0) {
-                try paintUnder(l, built, li, 0, ly.under_h, s0, atlas, aw, rows, ground, opts);
-                built.painted +|= @as(usize, ly.under_h) * ly.w;
-            }
-            continue;
-        }
-        var q: usize = 0;
-        while (q < ly.h) : (q += strip_rows) {
-            const n_rows: usize = @min(strip_rows, ly.h - q);
-            const pin_at = stripRow(ls, built.origins[0..n_or], li, 0, q);
-            const und_at = stripRow(ls, built.origins[0..n_or], li, 1, q);
-            const strip = struct {
-                fn set(cv: *ui.Canvas, at: [2]usize, wd: usize, nr: usize) void {
-                    cv.clip_x0 = at[0];
-                    cv.clip_x1 = at[0] + wd;
-                    cv.clip_y0 = at[1];
-                    cv.clip_y1 = at[1] + nr;
-                }
-            };
-            const ly_top: f64 = @floatFromInt(@as(i64, ly.y) + @as(i64, @intCast(q)));
-            const lx: f64 = @floatFromInt(ly.x);
-            // Over white, into the under piece's place for now.
-            strip.set(&canvas, und_at, ly.w, n_rows);
-            canvas.fillRect(und_at[0], und_at[1], ly.w, n_rows, 0xffffff);
-            var po = opts;
-            po.dx = lx - @as(f64, @floatFromInt(und_at[0]));
-            po.view_top = @as(f64, @floatFromInt(und_at[1])) - ly_top;
-            try paint.paintPinned(l, &canvas, s0 + ly_top - @as(f64, @floatFromInt(und_at[1])), po, ly.box);
-            // Over black, in its own place.
-            strip.set(&canvas, pin_at, ly.w, n_rows);
-            canvas.fillRect(pin_at[0], pin_at[1], ly.w, n_rows, 0);
-            po.dx = lx - @as(f64, @floatFromInt(pin_at[0]));
-            po.view_top = @as(f64, @floatFromInt(pin_at[1])) - ly_top;
-            try paint.paintPinned(l, &canvas, s0 + ly_top - @as(f64, @floatFromInt(pin_at[1])), po, ly.box);
-            for (0..n_rows) |k| {
-                const bl = atlas[(pin_at[1] + k) * aw + pin_at[0] ..][0..ly.w];
-                const wh = atlas[(und_at[1] + k) * aw + und_at[0] ..][0..ly.w];
-                for (bl, wh) |*b, wv| {
-                    var rise: u32 = 0;
-                    inline for (.{ 16, 8, 0 }) |sh| {
-                        const bc = (b.* >> sh) & 0xff;
-                        const wc = (wv >> sh) & 0xff;
-                        rise = @max(rise, wc -| bc);
-                    }
-                    b.* = ((255 - rise) << 24) | (b.* & 0xffffff);
-                }
-            }
-            built.painted +|= 2 * n_rows * @as(usize, ly.w);
-        }
-        try paintUnder(l, built, li, 0, ly.h, s0, atlas, aw, rows, ground, opts);
-        built.painted +|= @as(usize, ly.h) * ly.w;
+        built.nodes[li] = l.get(ly.box).node;
+        built.keys[li] = if (ly.kind == .alpha) pinKey(l, ly, s0, how.epoch, opts) else 0;
     }
-    // Composed over what is under them, at the frame's own offset, the
-    // layers must be the frame.
+    // What of the layers before can be kept: the same memory only when
+    // every strip lies where it did (then a kept pin is left where it
+    // is, and what is under one moves in place).
+    const prior: ?Prior = if (how.prior) |p| blk: {
+        if (p.built.state != .valid or p.atlas.w != atlas.w) break :blk null;
+        if (p.atlas.same(atlas)) {
+            if (p.built.n_origins != n_or or p.built.n != built.n) break :blk null;
+            if (!std.mem.eql([2]u32, p.built.origins[0..n_or], built.origins[0..n_or])) break :blk null;
+            // And each layer the same element at the same index and size,
+            // so nothing is copied over a piece not yet read.
+            for (p.built.slice(), ls, 0..) |o, ly, i| {
+                if (p.built.nodes[i] == null or p.built.nodes[i] != built.nodes[i]) break :blk null;
+                if (o.kind != ly.kind or o.w != ly.w or o.h != ly.h or o.under_h != ly.under_h) break :blk null;
+            }
+        }
+        break :blk p;
+    } else null;
+    const in_place = if (prior) |p| p.atlas.same(atlas) else false;
+    // What is under the layers was painted without the boxes held then: it
+    // is kept only when they are the ones held now, over the same ground.
+    const same_held = if (prior) |p| p.built.ground == ground and sameNodes(p.built, built) else false;
+    var fresh_pin: [max_layers]bool = @splat(false);
+    var once: [max_layers]bool = @splat(false);
+    // Rows of each layer's under piece painted afresh (a bit a row).
+    var fresh_rows: [max_layers]RowSet = undefined;
+    for (&fresh_rows) |*fr| fr.* = .{};
+    for (ls, 0..) |ly, li| {
+        const old: ?struct { b: *const Built, i: usize } = if (prior) |p| blk: {
+            const nd = built.nodes[li] orelse break :blk null;
+            for (p.built.slice(), 0..) |o, oi| if (p.built.nodes[oi] == nd and o.kind == ly.kind) break :blk .{ .b = p.built, .i = oi };
+            break :blk null;
+        } else null;
+        // The pin's pixels.
+        if (ly.pinPiece()) |pp| {
+            const keep = if (old) |o| o.b.keys[o.i] == built.keys[li] and o.b.layers[o.i].w == ly.w and o.b.layers[o.i].h == ly.h else false;
+            if (keep) {
+                const o = old.?;
+                if (!in_place or o.i != li) {
+                    const src = prior.?.atlas;
+                    const olay = o.b.slice();
+                    for (0..ly.h) |q| {
+                        const d = stripRow(ls, built.origins[0..n_or], li, pp, q);
+                        const sr = stripRow(olay, o.b.origins[0..o.b.n_origins], o.i, olay[o.i].pinPiece().?, q);
+                        @memcpy(atlas.at(d)[0..ly.w], src.at(sr)[0..ly.w]);
+                    }
+                }
+                built.pins_kept += 1;
+            } else {
+                fresh_pin[li] = true;
+                built.pins_painted += 1;
+                built.painted +|= @as(usize, ly.w) * ly.h;
+                if (how.once and try paintPinOnce(l, built, li, s0, atlas, opts)) {
+                    once[li] = true;
+                } else {
+                    // Twice: its under piece is painted with it.
+                    try paintPinTwice(l, built, li, s0, atlas, ground, opts);
+                    built.twice += 1;
+                    if (built.fateOf(ly.box)) |f| f.twice = true;
+                    built.painted +|= @as(usize, ly.w) * ly.h * 2;
+                    built.under_painted +|= @as(usize, ly.w) * ly.h;
+                    fresh_rows[li].fill(0, ly.h);
+                    continue;
+                }
+            }
+        }
+        // What is under it: rows still in the earlier piece, where no
+        // damage crosses them, moved; the rest painted.
+        const up = ly.underPiece() orelse continue;
+        var kept_any = false;
+        if (old) |o| if (same_held and !prior.?.whole) {
+            const ol = o.b.layers[o.i];
+            const dsf = s0 - prior.?.built.at;
+            if (ol.underPiece() != null and ol.x == ly.x and ol.w == ly.w and @abs(dsf - @round(dsf)) < 1e-6) {
+                const k: i64 = @as(i64, @intFromFloat(@round(dsf))) + (@as(i64, ly.y) - @as(i64, ol.y));
+                const olay = o.b.slice();
+                const oup = ol.underPiece().?;
+                const src = prior.?.atlas;
+                const x0: f64 = @floatFromInt(ly.x);
+                const x1 = x0 + @as(f64, @floatFromInt(ly.w));
+                // In place, rows move toward where they came from: up
+                // (k > 0) top first, down bottom first.
+                var step: usize = 0;
+                while (step < ly.under_h) : (step += 1) {
+                    const q: usize = if (k >= 0) step else ly.under_h - 1 - step;
+                    const qo: i64 = @as(i64, @intCast(q)) + k;
+                    const doc_y = s0 + @as(f64, @floatFromInt(@as(i64, ly.y) + @as(i64, @intCast(q))));
+                    if (qo < 0 or qo >= ol.under_h or damaged(prior.?.damage, doc_y, x0, x1)) {
+                        fresh_rows[li].set(q);
+                        continue;
+                    }
+                    kept_any = true;
+                    if (in_place and o.i == li and k == 0) continue;
+                    const d = stripRow(ls, built.origins[0..n_or], li, up, q);
+                    const sr = stripRow(olay, o.b.origins[0..o.b.n_origins], o.i, oup, @intCast(qo));
+                    @memcpy(atlas.at(d)[0..ly.w], src.at(sr)[0..ly.w]);
+                }
+            }
+        };
+        if (!kept_any) fresh_rows[li].fill(0, ly.under_h);
+        // The fresh rows, a run at a time.
+        var q: usize = 0;
+        while (q < ly.under_h) {
+            if (!fresh_rows[li].has(q)) {
+                q += 1;
+                continue;
+            }
+            var e = q + 1;
+            while (e < ly.under_h and fresh_rows[li].has(e)) e += 1;
+            try paintUnder(l, built, li, q, e, s0, atlas, ground, opts);
+            built.painted +|= (e - q) * ly.w;
+            built.under_painted +|= (e - q) * ly.w;
+            q = e;
+        }
+        built.under_kept +|= (ly.under_h - fresh_rows[li].count(ly.under_h)) * ly.w;
+    }
+    // The check, of what was painted.
     var row: [4096]u32 = undefined;
     if (w > row.len) {
         built.state = .smear;
         built.why = "wider than a composed row";
         return;
     }
-    const c: Compose = .{ .tile = view, .w = w, .h = h, .m = 0, .above = 0, .below = 0, .ground = ground, .s0 = s0, .S = s0, .layers = ls, .atlas = atlas, .aw = aw, .origins = built.origins[0..n_or] };
-    var off: usize = 0;
-    var total: usize = 0;
-    for (ls) |ly| total += ly.w * ly.h;
+    var off: [max_layers]usize = @splat(0);
+    var tot: [max_layers]usize = @splat(0);
+    checkRows(built, view, w, h, s0, atlas, ground, &fresh_pin, &fresh_rows, null, &row, &off, &tot);
+    // A layer painted once that is not the frame: twice, and checked again.
+    var again: [max_layers]bool = @splat(false);
+    var any_again = false;
+    for (ls, 0..) |ly, li| if (once[li] and off[li] * 200 > tot[li] + 1) {
+        again[li] = true;
+        any_again = true;
+        try paintPinTwice(l, built, li, s0, atlas, ground, opts);
+        built.twice += 1;
+        if (built.fateOf(ly.box)) |f| f.twice = true;
+        built.painted +|= @as(usize, ly.w) * ly.h * 2;
+        fresh_rows[li].fill(0, ly.h);
+    };
+    if (any_again) {
+        @memset(&off, 0);
+        @memset(&tot, 0);
+        checkRows(built, view, w, h, s0, atlas, ground, &fresh_pin, &fresh_rows, &again, &row, &off, &tot);
+    }
+    for (ls, 0..) |_, li| if (off[li] * 200 > tot[li] + 1) {
+        built.state = .smear;
+        built.why = "composed, the pinned boxes are not the frame (painted over, or under an effect)";
+        return;
+    };
+    built.state = .valid;
+}
+
+/// The frame's rows that something painted this build reaches — a fresh
+/// translucent layer's, or a fresh row of what is under any layer — (of
+/// the layers in `only`, when given) composed at the frame's own offset
+/// and compared with the frame inside each translucent layer: `off`
+/// counts each layer's pixels more than 3 a channel off, `tot` its
+/// pixels checked.
+fn checkRows(built: *const Built, view: [*]const u32, w: usize, h: usize, s0: f64, atlas: Atlas, ground: u32, fresh_pin: *const [max_layers]bool, fresh_rows: *const [max_layers]RowSet, only: ?*const [max_layers]bool, row: *[4096]u32, off: *[max_layers]usize, tot: *[max_layers]usize) void {
+    const ls = built.slice();
+    const c: Compose = .{ .tile = view, .w = w, .h = h, .m = 0, .above = 0, .below = 0, .ground = ground, .s0 = s0, .S = s0, .layers = ls, .atlas = atlas, .origins = built.origins[0..built.n_origins] };
     for (0..h) |i| {
-        var touches = false;
-        for (ls) |ly| if (ly.kind == .alpha and @as(i64, @intCast(i)) >= ly.y and @as(i64, @intCast(i)) < ly.y + @as(i64, ly.h)) {
-            touches = true;
-        };
-        if (!touches) continue;
-        c.row(i, &row);
-        for (row[0..w], view[i * w ..][0..w]) |a, b| {
-            inline for (.{ 16, 8, 0 }) |sh| {
-                const x = @as(i32, @intCast((a >> sh) & 0xff)) - @as(i32, @intCast((b >> sh) & 0xff));
-                if (@abs(x) > 3) {
-                    off += 1;
-                    break;
+        const ii: i64 = @intCast(i);
+        var touched = false;
+        var alpha_here = false;
+        for (ls, 0..) |ly, li| {
+            if (ii < ly.y or ii >= ly.y + @as(i64, ly.h)) continue;
+            if (only) |o| if (!o[li]) continue;
+            if (ly.kind == .alpha) alpha_here = true;
+            if (fresh_pin[li]) touched = true;
+            const q: usize = @intCast(ii - ly.y);
+            if (q < ly.under_h and fresh_rows[li].has(q)) touched = true;
+        }
+        if (!touched or !alpha_here) continue;
+        c.row(i, row);
+        for (ls, 0..) |ly, li| {
+            if (ly.kind != .alpha or ii < ly.y or ii >= ly.y + @as(i64, ly.h)) continue;
+            if (only) |o| if (!o[li]) continue;
+            const x0: usize = @intCast(@max(0, ly.x));
+            const x1 = @min(w, x0 + ly.w);
+            tot[li] += x1 - x0;
+            for (row[x0..x1], view[i * w + x0 ..][0 .. x1 - x0]) |a, b| {
+                inline for (.{ 16, 8, 0 }) |sh| {
+                    const x = @as(i32, @intCast((a >> sh) & 0xff)) - @as(i32, @intCast((b >> sh) & 0xff));
+                    if (@abs(x) > 3) {
+                        off[li] += 1;
+                        break;
+                    }
                 }
             }
         }
     }
-    if (off * 200 > total + 1) {
-        built.state = .smear;
-        built.why = "composed, the pinned boxes are not the frame (painted over, or under an effect)";
-        return;
+}
+
+/// Whether the held boxes of two builds are the same elements.
+fn sameNodes(a: *const Built, b: *const Built) bool {
+    if (a.n != b.n) return false;
+    for (0..b.n) |i| {
+        var found = false;
+        for (0..a.n) |j| if (a.nodes[j] != null and a.nodes[j] == b.nodes[i]) {
+            found = true;
+        };
+        if (!found) return false;
     }
-    built.state = .valid;
+    return true;
+}
+
+/// Whether a damage rect crosses document row `y` between `x0` and `x1`.
+fn damaged(rs: []const damage.Rect, y: f64, x0: f64, x1: f64) bool {
+    for (rs) |r| if (r.y0 < y + 1 and r.y1 > y and r.x0 < x1 and r.x1 > x0) return true;
+    return false;
+}
+
+/// A bit a row of a piece (a view is at most `max_rows` tall).
+const max_rows = 4096;
+const RowSet = struct {
+    bits: std.StaticBitSet(max_rows) = .initEmpty(),
+    fn set(r: *RowSet, q: usize) void {
+        if (q < max_rows) r.bits.set(q);
+    }
+    fn has(r: *const RowSet, q: usize) bool {
+        return q >= max_rows or r.bits.isSet(q);
+    }
+    fn fill(r: *RowSet, a: usize, b: usize) void {
+        r.bits.setRangeValue(.{ .start = @min(a, max_rows), .end = @min(b, max_rows) }, true);
+    }
+    fn count(r: *const RowSet, n: usize) usize {
+        var k: usize = 0;
+        for (0..n) |q| k += @intFromBool(r.has(q));
+        return k;
+    }
+};
+
+/// `buildLayers` with nothing kept: every layer painted afresh.
+pub fn paintLayers(l: *const Layout, built: *Built, view: [*]const u32, w: usize, h: usize, s0: f64, atlas: Atlas, ground: u32, opts: paint.Options) paint.Error!void {
+    return buildLayers(l, built, view, w, h, s0, atlas, ground, opts, .{});
 }
 
 const LayerCase = struct { src: []const u8, s0: f64, S: f64, want: PinnedState, held: ?[4]i64 = null, arows: usize = 480, in_place: ?usize = null, moves: ?usize = null, skip_check: bool = false };
@@ -2381,7 +2814,7 @@ fn expectLayers(c: LayerCase) !void {
     _ = try paintWhole(r.l, .{ .dst = plain.ptr, .src = plain.ptr, .w = w, .h = h, .ground = ground }, c.s0, .{});
     try std.testing.expectEqualSlices(u32, plain, view[0 .. w * h]);
     const atlas = try a.alloc(u32, w * @max(1, arows));
-    try paintLayers(r.l, &built, view, w, h, c.s0, atlas.ptr, w, arows, ground, .{});
+    try paintLayers(r.l, &built, view, w, h, c.s0, Atlas.single(atlas.ptr, w, arows), ground, .{});
     if (built.state != c.want) {
         std.debug.print("state {s} ({s}), wanted {s}\n", .{ @tagName(built.state), built.why, @tagName(c.want) });
         return error.TestUnexpectedResult;
@@ -2395,13 +2828,16 @@ fn expectLayers(c: LayerCase) !void {
     };
     if (c.in_place) |want| try std.testing.expectEqual(want, n_in);
     if (c.moves) |want| try std.testing.expectEqual(want, n_moves);
+    // Every translucent layer here is painted once, its alpha kept by the
+    // painter (none needs the two paints over black and white).
+    try std.testing.expectEqual(@as(u32, 0), built.twice);
     if (c.skip_check) return;
     var o: Overdraw = .{ .m = m };
     _ = try o.fill(r.l, tile.ptr, w, h, c.s0, r.l.height, ground, .{ .skip = built.skip() });
     const want = try a.alloc(u32, w * h);
     _ = try paintWhole(r.l, .{ .dst = want.ptr, .src = want.ptr, .w = w, .h = h, .ground = ground }, c.S, .{});
     const layers: []const Layer = if (built.state == .valid) built.slice() else &.{};
-    const comp: Compose = .{ .tile = tile.ptr, .w = w, .h = h, .m = m, .above = o.above, .below = o.below, .ground = ground, .s0 = c.s0, .S = c.S, .layers = layers, .atlas = atlas.ptr, .aw = w, .origins = built.origins[0..built.n_origins] };
+    const comp: Compose = .{ .tile = tile.ptr, .w = w, .h = h, .m = m, .above = o.above, .below = o.below, .ground = ground, .s0 = c.s0, .S = c.S, .layers = layers, .atlas = Atlas.single(atlas.ptr, w, arows), .origins = built.origins[0..built.n_origins] };
     var row: [256]u32 = undefined;
     var bad: usize = 0;
     for (0..h) |i| {
@@ -2519,17 +2955,21 @@ test "scroll: a step's layers moved from the last frame's equal layers painted a
         _ = try paintWhole(r.l, .{ .dst = view.ptr, .src = view.ptr, .w = w, .h = h }, s0, .{});
         var prev: Built = .{};
         layersOf(r.l, &pins, w, h, 50, s0, &prev, w, arows);
-        try paintLayers(r.l, &prev, view.ptr, w, h, s0, at0.ptr, w, arows, 0xffffff, .{});
+        try paintLayers(r.l, &prev, view.ptr, w, h, s0, Atlas.single(at0.ptr, w, arows), 0xffffff, .{});
         try std.testing.expectEqual(PinnedState.valid, prev.state);
         for ([_]f64{ 7, 30, -12, 45 }) |dy| {
             const s1 = s0 + dy;
             _ = try paintWhole(r.l, .{ .dst = view.ptr, .src = view.ptr, .w = w, .h = h }, s1, .{});
             var moved: Built = .{};
             layersOf(r.l, &pins, w, h, 50, s1, &moved, w, arows);
-            _ = (try moveLayers(r.l, &prev, at0.ptr, &moved, s0, s1, at1.ptr, w, arows, 0xffffff, .{})) orelse return error.TestUnexpectedResult;
+            try buildLayers(r.l, &moved, view.ptr, w, h, s1, Atlas.single(at1.ptr, w, arows), 0xffffff, .{}, .{ .prior = .{ .built = &prev, .atlas = Atlas.single(at0.ptr, w, arows) } });
+            try std.testing.expectEqual(PinnedState.valid, moved.state);
+            var n_alpha: u32 = 0;
+            for (moved.slice()) |ly| n_alpha += @intFromBool(ly.kind == .alpha);
+            try std.testing.expectEqual(n_alpha, moved.pins_kept + moved.pins_painted);
             var fresh: Built = .{};
             layersOf(r.l, &pins, w, h, 50, s1, &fresh, w, arows);
-            try paintLayers(r.l, &fresh, view.ptr, w, h, s1, at2.ptr, w, arows, 0xffffff, .{});
+            try paintLayers(r.l, &fresh, view.ptr, w, h, s1, Atlas.single(at2.ptr, w, arows), 0xffffff, .{});
             try std.testing.expectEqual(PinnedState.valid, fresh.state);
             for (fresh.slice(), 0..) |ly, li| for (0..ly.pieces()) |piece| for (0..ly.pieceRows(piece)) |q| {
                 const p0 = stripRow(fresh.slice(), fresh.origins[0..fresh.n_origins], li, piece, q);
@@ -2542,6 +2982,129 @@ test "scroll: a step's layers moved from the last frame's equal layers painted a
     }
 }
 
+/// A page of a translucent fixed header, a translucent sticky column and
+/// a feed, its counter (in the feed far below, or in the column) set to
+/// `n`: a timer's change between scroll steps.
+fn tickingPage(a: std.mem.Allocator, n: usize, in_column: bool) ![]const u8 {
+    const feed_counter = if (in_column) 0 else n;
+    const col_counter = if (in_column) n else 0;
+    var bands: []const u8 = "";
+    for (0..12) |k| {
+        bands = try std.fmt.allocPrint(a, "{s}<div style='height:60px;background:#{x:0>3}'>{d}</div>", .{ bands, (k * 0x357) & 0xfff, k });
+        // The counter near the top: the steps take it under the header.
+        if (k == 1) bands = try std.fmt.allocPrint(a, "{s}<p id=c style='margin:0;height:30px;background:#{x:0>3}'>{d} new</p>", .{ bands, (feed_counter * 0x2b9 + 0x888) & 0xfff, 100 + feed_counter });
+    }
+    return std.fmt.allocPrint(a,
+        \\<!DOCTYPE html><body style='margin:0;background:#fff;font:16px sans-serif'>
+        \\<header style='position:fixed;top:0;left:0;right:0;height:40px;background:rgba(18,52,86,0.55);z-index:2'></header>
+        \\<div style='display:flex;padding-top:20px'>
+        \\<div style='flex:1'>{s}</div>
+        \\<div style='width:60px;flex:none'><div style='position:sticky;top:20px;height:100px;background:rgba(255,255,255,0.6)'><div style='height:10px;margin:20px 8px;background:#246'></div><div style='height:{d}px;margin:4px 8px;background:#a42'></div></div></div>
+        \\</div></body>
+    , .{ bands, 4 + col_counter % 20 });
+}
+
+test "scroll: layers kept between steps while the page lays out again elsewhere equal layers painted afresh, and the frames whole paints" {
+    // Between every two steps a timer changes the page (a counter far
+    // below, or one in the sticky column) and the page is laid out again
+    // and painted where it changed (`damage`). Each step's layers are made
+    // from the last ones (`buildLayers` with its prior and the damage
+    // since): a pin whose content is the same is kept, what is under each
+    // moved, and the rest painted. They must be the layers painted afresh
+    // at that place, piece for piece, and each frame a whole paint.
+    for ([_]bool{ false, true }) |in_column| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const w: usize = 200;
+        const h: usize = 120;
+        const m: usize = 50;
+        const arows: usize = 480;
+        var r = try layOut(a, try tickingPage(a, 0, in_column), w, h);
+        var pins = try Pins.collect(a, r.l);
+        const bufs = [2][]u32{ try a.alloc(u32, w * h), try a.alloc(u32, w * h) };
+        const atl = [2][]u32{ try a.alloc(u32, w * arows), try a.alloc(u32, w * arows) };
+        const fresh = try a.alloc(u32, w * arows);
+        const want = try a.alloc(u32, w * h);
+        var shown: usize = 0;
+        var y: f64 = 0;
+        _ = try paintWhole(r.l, .{ .dst = bufs[0].ptr, .src = bufs[0].ptr, .w = w, .h = h }, y, .{ .ink = pins.ink });
+        var held: Built = .{};
+        layersOf(r.l, &pins, w, h, m, y, &held, w, arows);
+        try buildLayers(r.l, &held, bufs[0].ptr, w, h, y, Atlas.single(atl[0].ptr, w, arows), 0xffffff, .{}, .{});
+        try std.testing.expectEqual(PinnedState.valid, held.state);
+        var held_half: usize = 0;
+        var dmg: [64]damage.Rect = undefined;
+        var n_dmg: usize = 0;
+        var whole = false;
+        var kept_pins: usize = 0;
+        var kept_under: usize = 0;
+        var tick: usize = 0;
+        // Down to where the header (40 rows) is over the counter, then
+        // steps shorter than it: rows under it are kept unless changed.
+        for ([_]f64{ 100, 5, 8, -6, 10, 7, -9, 12, 6, 30, -25 }) |dy| {
+            // Two timers' changes, each a layout and a frame where it changed.
+            for (0..2) |_| {
+                tick += 1;
+                const snap = try damage.snapshot(a, r.l, pins.ink);
+                r = try layOut(a, try tickingPage(a, tick, in_column), w, h);
+                pins = try Pins.collect(a, r.l);
+                var rs: damage.Rects = .{};
+                var under: damage.Rects = .{};
+                var hb: [max_layers]BoxId = undefined;
+                const dst = shown ^ 1;
+                const f: Frame = .{ .dst = bufs[dst].ptr, .src = bufs[shown].ptr, .w = w, .h = h };
+                if (damage.between(snap, r.l, pins.ink, &rs, false, .{ .scroll_y = y, .held = heldBoxes(r.l, &pins, &held, &hb), .under = &under })) |rects| {
+                    // What is under the layers: changes but those inside them.
+                    for (under.items[0..under.n]) |rc| {
+                        if (n_dmg == dmg.len) whole = true else {
+                            dmg[n_dmg] = rc;
+                            n_dmg += 1;
+                        }
+                    }
+                    const res = try paintRects(r.l, f, y, rects, .{ .ink = pins.ink });
+                    if (res.pixels > 0 or res.whole) shown = dst;
+                } else {
+                    whole = true;
+                    _ = try paintWhole(r.l, f, y, .{ .ink = pins.ink });
+                    shown = dst;
+                }
+            }
+            // The step.
+            const ny = @max(0, y + dy);
+            const dst = shown ^ 1;
+            _ = try scrollTo(r.l, &pins, .{ .dst = bufs[dst].ptr, .src = bufs[shown].ptr, .w = w, .h = h }, y, ny, .{ .ink = pins.ink });
+            var nb: Built = .{};
+            layersOf(r.l, &pins, w, h, m, ny, &nb, w, arows);
+            try buildLayers(r.l, &nb, bufs[dst].ptr, w, h, ny, Atlas.single(atl[dst].ptr, w, arows), 0xffffff, .{}, .{ .prior = .{ .built = &held, .atlas = Atlas.single(atl[held_half].ptr, w, arows), .damage = dmg[0..n_dmg], .whole = whole } });
+            try std.testing.expectEqual(PinnedState.valid, nb.state);
+            kept_pins += nb.pins_kept;
+            kept_under += nb.under_kept;
+            shown = dst;
+            y = ny;
+            _ = try paintWhole(r.l, .{ .dst = want.ptr, .src = want.ptr, .w = w, .h = h }, y, .{});
+            try std.testing.expectEqualSlices(u32, want, bufs[shown]);
+            var fb: Built = .{};
+            layersOf(r.l, &pins, w, h, m, y, &fb, w, arows);
+            try buildLayers(r.l, &fb, bufs[shown].ptr, w, h, y, Atlas.single(fresh.ptr, w, arows), 0xffffff, .{}, .{});
+            try std.testing.expectEqual(fb.n, nb.n);
+            for (fb.slice(), 0..) |ly, li| for (0..ly.pieces()) |piece| for (0..ly.pieceRows(piece)) |q| {
+                const p0 = stripRow(fb.slice(), fb.origins[0..fb.n_origins], li, piece, q);
+                const p1 = stripRow(nb.slice(), nb.origins[0..nb.n_origins], li, piece, q);
+                try std.testing.expectEqualSlices(u32, fresh[p0[1] * w + p0[0] ..][0..ly.w], atl[dst][p1[1] * w + p1[0] ..][0..ly.w]);
+            };
+            held = nb;
+            held_half = dst;
+            n_dmg = 0;
+            whole = false;
+        }
+        // Something was kept: the header always (its content never
+        // changes), the column when its counter is not in it; rows under.
+        try std.testing.expect(kept_pins >= 8);
+        try std.testing.expect(kept_under > 0);
+    }
+}
+
 test "scroll: the scroll fixtures' pinned boxes compose to their own frames, and hold" {
     // Fixed headers (one translated, one parked above the view), a fixed
     // foot, sticky columns: at several places, each frame composed from
@@ -2551,6 +3114,28 @@ test "scroll: the scroll fixtures' pinned boxes compose to their own frames, and
         try expectLayers(.{ .src = long_page, .s0 = at[0], .S = at[1], .want = .valid });
         try expectLayers(.{ .src = pinned_page, .s0 = at[0], .S = at[1], .want = .valid });
     }
+}
+
+test "scroll: a translucent layer with a backdrop filter is painted twice for its alpha, and says so" {
+    // A sticky box taller than the view (its pixels past the frame's rows:
+    // in the atlas, translucent) with a backdrop filter: over a clear
+    // canvas there is no backdrop, so it cannot be painted once.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = "<!DOCTYPE html><body style='margin:0;background:#fff'><div style='display:flex'><div style='width:50px;flex:none'><div style='position:sticky;top:0;height:200px;backdrop-filter:blur(3px);background:rgba(255,255,255,0.4)'></div></div><div style='flex:1'>" ++ bands_body ++ "</div></div>";
+    const r = try layOut(a, src, 200, 120);
+    const pins = try Pins.collect(a, r.l);
+    const view = try a.alloc(u32, r.w * r.h);
+    _ = try paintWhole(r.l, .{ .dst = view.ptr, .src = view.ptr, .w = r.w, .h = r.h }, 60, .{});
+    const atlas = try a.alloc(u32, r.w * 480);
+    var built: Built = .{};
+    layersOf(r.l, &pins, r.w, r.h, 50, 60, &built, r.w, 480);
+    try std.testing.expectEqual(@as(usize, 1), built.n);
+    try std.testing.expectEqual(Layer.Kind.alpha, built.layers[0].kind);
+    try buildLayers(r.l, &built, view.ptr, r.w, r.h, 60, Atlas.single(atlas.ptr, r.w, 480), 0xffffff, .{}, .{});
+    try std.testing.expectEqual(@as(u32, 1), built.twice);
+    try std.testing.expect(built.fates[0].twice);
 }
 
 test "scroll: a fixed box with a backdrop filter is held with its last backdrop" {

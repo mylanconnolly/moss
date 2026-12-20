@@ -373,6 +373,9 @@ fn freePx(a: std.mem.Allocator, s: []u32) void {
 pub const Notes = struct {
     filters_dropped: u32 = 0,
     dropped_pixels: usize = 0,
+    /// Paints on a canvas that keeps alpha (`Canvas.alpha`) that could
+    /// not keep it (a backdrop filter: there is no backdrop).
+    alpha_lost: u32 = 0,
 };
 
 /// Paint the whole layout, scrolled by `scroll_y` document pixels
@@ -521,6 +524,22 @@ fn mixWords(a: u32, b: u32, t: f64) u32 {
     if (cov >= 255) return b;
     var out: u32 = 0;
     inline for (.{ 0, 8, 16 }) |sh| {
+        const f = (b >> sh) & 0xff;
+        const d = (a >> sh) & 0xff;
+        out |= (((f * cov + d * (255 - cov)) / 255) & 0xff) << sh;
+    }
+    return out;
+}
+
+/// `mixWords` on a canvas that keeps alpha (`Canvas.alpha`): the top
+/// byte mixed as the colours are (both words premultiplied, so the mix
+/// of the two is too).
+fn mixWordsA(a: u32, b: u32, t: f64, alpha: bool) u32 {
+    if (!alpha) return mixWords(a, b, t);
+    const cov: u32 = @intFromFloat(@round(std.math.clamp(t, 0, 1) * 255));
+    if (cov >= 255) return b;
+    var out: u32 = 0;
+    inline for (.{ 0, 8, 16, 24 }) |sh| {
         const f = (b >> sh) & 0xff;
         const d = (a >> sh) & 0xff;
         out |= (((f * cov + d * (255 - cov)) / 255) & 0xff) << sh;
@@ -1085,14 +1104,14 @@ const Painter = struct {
                 // a premultiplied surface nothing.
                 if (white) |wh| {
                     if (opaque_layer and wh[i] == bl) {
-                        crow[cx] = bl & 0xffffff;
+                        crow[cx] = c.solid(bl & 0xffffff);
                         continue;
                     }
                 } else {
                     const a8 = bl >> 24;
                     if (a8 == 0) continue;
                     if (opaque_layer and a8 == 255) {
-                        crow[cx] = bl & 0xffffff;
+                        crow[cx] = c.solid(bl & 0xffffff);
                         continue;
                     }
                 }
@@ -1111,17 +1130,10 @@ const Painter = struct {
                 if (cov == 0) continue;
                 const at = &crow[cx];
                 if (cov >= 255) {
-                    at.* = fg;
+                    at.* = c.solid(fg);
                     continue;
                 }
-                const dst = at.*;
-                var out: u32 = 0;
-                inline for (.{ 0, 8, 16 }) |shf| {
-                    const f = (fg >> shf) & 0xff;
-                    const dd = (dst >> shf) & 0xff;
-                    out |= (((f * cov + dd * (255 - cov)) / 255) & 0xff) << shf;
-                }
-                at.* = out;
+                at.* = Canvas.blendWord(at.*, fg, cov, c.alpha);
             }
         }
     }
@@ -1151,6 +1163,12 @@ const Painter = struct {
     fn backdrop(p: *Painter, b: *const Box) void {
         const fl = b.style.backdrop_filter;
         if (fl.len == 0 or filter.isIdentity(fl)) return;
+        // Over a clear canvas there is no backdrop to filter, and what it
+        // puts back is opaque where the page's is not: a layer painted
+        // once for its alpha cannot hold this (the caller paints it twice).
+        if (p.canvas.alpha) if (p.opts.notes) |n| {
+            n.alpha_lost += 1;
+        };
         const cb = p.clipBounds(b.x, b.y, b.w, b.h);
         if (cb.x1 <= cb.x0 or cb.y1 <= cb.y0) return;
         const x0: usize = @intFromFloat(cb.x0);
@@ -1206,7 +1224,6 @@ const Painter = struct {
             at.* = mixWords(at.*, fg, cov * @as(f64, @floatFromInt(a)) / 255);
         };
     }
-
 
     fn paintPlain(p: *Painter, id: BoxId) Error!void {
         const b = p.l.get(id);
@@ -1521,7 +1538,7 @@ const Painter = struct {
                 at.* = before;
                 continue;
             }
-            at.* = mixWords(before, at.*, cov);
+            at.* = mixWordsA(before, at.*, cov, c.alpha);
         };
         if (p.opts.scratch) |scratch| freePx(scratch, sv.pix);
     }
@@ -2467,7 +2484,7 @@ const Painter = struct {
                     const a = bm.rgba[o + 3];
                     if (a == 0) continue;
                     const word = (@as(u32, bm.rgba[o]) << 16) | (@as(u32, bm.rgba[o + 1]) << 8) | bm.rgba[o + 2];
-                    if (a == 255 and p.canvas.offset_y == 0) row[tx] = word else p.canvas.blend(tx, ty, word, a);
+                    if (a == 255 and p.canvas.offset_y == 0) row[tx] = p.canvas.solid(word) else p.canvas.blend(tx, ty, word, a);
                 }
                 continue;
             }
@@ -2506,7 +2523,7 @@ const Painter = struct {
                     word |= ch << (16 - 8 * k);
                 }
                 const a = (asum + 32768) >> 16;
-                if (a >= 255 and p.canvas.offset_y == 0) row[tx] = word else p.canvas.blend(tx, ty, word, a);
+                if (a >= 255 and p.canvas.offset_y == 0) row[tx] = p.canvas.solid(word) else p.canvas.blend(tx, ty, word, a);
             }
         }
     }
@@ -2765,6 +2782,24 @@ pub fn controlOf(doc: *const Document, node: NodeId) ?Control {
     if (eq(t, "password")) return .password;
     if (eq(t, "hidden")) return null;
     return .text;
+}
+
+/// What of a control the painter draws from the document rather than
+/// from its box (its value, whether it is checked, its placeholder), as
+/// a word; 0 for an element that is not a control. A pinned layer's key
+/// (`scroll.pinKey`) holds it: a field typed into paints anew.
+pub fn controlKey(doc: *const Document, node: NodeId) u64 {
+    const kind = controlOf(doc, node) orelse return 0;
+    var h = std.hash.Wyhash.init(@intFromEnum(kind) + 1);
+    const value: []const u8 = switch (kind) {
+        .select => selectedOption(doc, node),
+        .button => doc.getAttr(node, "value") orelse "",
+        else => doc.controlValue(node) orelse "",
+    };
+    h.update(value);
+    h.update(&.{ @intFromBool(doc.isChecked(node)), 0 });
+    h.update(doc.getAttr(node, "placeholder") orelse "");
+    return h.final();
 }
 
 /// The text of a select's chosen option: the one marked `selected`,

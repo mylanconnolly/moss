@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<!--
+  The ticking-page performance fixture (DESIGN.md, "Pinned layers kept
+  by what they hold"): synthetic, written for moss. A tall feed under
+  three pinned boxes — an opaque fixed header 56 px tall, a translucent
+  fixed toolbar with rounded corners and a shadow, and a translucent
+  sticky sidebar 700 px wide as tall as the view below the header (more
+  than a third of a 1920x902 view) — on a page whose timers change its
+  layout between scroll steps, as a live site's do. `tick(n)` changes a
+  counter in a card far below the view (layout that has nothing to do
+  with what is pinned); `tickPinned(n)` changes a line inside the
+  sidebar (a pinned box's own content). `?live` runs `tick` every
+  250 ms. `zig build perf` scrolls it with each between every step.
+-->
+<html><head><meta charset="utf-8"><title>moss perf: ticking</title>
+<style>
+  body { margin: 0; background: #f4f5f7; font: 14px/1.4 sans-serif; color: #1a1a1b; }
+  header { position: fixed; top: 0; left: 0; right: 0; height: 56px; z-index: 10;
+    background: #ffffff; border-bottom: 1px solid #d8dadd; display: flex; align-items: center; padding: 0 16px; }
+  header .logo { width: 32px; height: 32px; border-radius: 16px; background: #0a7d5a; margin-right: 12px; }
+  header .title { font-weight: bold; font-size: 18px; }
+  .tools { position: fixed; left: 24px; bottom: 24px; width: 520px; height: 48px; z-index: 9; border-radius: 12px;
+    background: rgba(28, 30, 40, 0.62); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3); color: #fff;
+    display: flex; align-items: center; gap: 16px; padding: 0 16px; }
+  .page { display: flex; padding-top: 56px; }
+  .feed { flex: 1; min-width: 0; padding: 12px 24px; }
+  .side { width: 700px; flex: none; }
+  .side .stick { position: sticky; top: 56px; height: calc(100vh - 56px); overflow: hidden;
+    background: rgba(250, 250, 252, 0.78); border-left: 1px solid #e0e2e5; }
+  .side h2 { font-size: 16px; margin: 12px 16px; }
+  .side a { display: block; padding: 6px 16px; color: #1c1c1c; text-decoration: none; border-radius: 8px; margin: 2px 8px; }
+  .side a:nth-child(4n) { background: rgba(10, 125, 90, 0.08); }
+  #live { margin: 8px 16px; color: #576f76; }
+  .card { background: #fff; border-radius: 12px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12); margin: 0 0 16px; padding: 12px 16px; }
+  .card .meta { display: flex; align-items: center; gap: 8px; color: #576f76; font-size: 12px; }
+  .card .avatar { width: 24px; height: 24px; border-radius: 12px; background: linear-gradient(135deg, #0079d3, #24a0ed); }
+  .card h3 { font-size: 18px; margin: 8px 0; }
+  .card img { display: block; width: 100%; height: 260px; object-fit: cover; border-radius: 8px; }
+</style></head>
+<body>
+<header><div class="logo"></div><span class="title">Ticking</span></header>
+<div class="tools"><span>Home</span><span>Popular</span><span>Saved</span><span id="clock">0</span></div>
+<div class="page">
+  <div class="feed" id="feed"></div>
+  <div class="side"><div class="stick" id="side"><h2>Around the site</h2><div id="live">Updated just now</div></div></div>
+</div>
+<script>
+  var base = (document.currentScript && document.currentScript.getAttribute('data-img')) || '../../../../boot/web/img/';
+  var pics = ['grad.jpg', 'prog.jpg', 'solid.png'];
+  var side = document.getElementById('side');
+  for (var i = 0; i < 36; i++) {
+    var a = document.createElement('a');
+    a.href = '#s' + i;
+    a.textContent = 'A topic in the sidebar, number ' + i;
+    side.appendChild(a);
+  }
+  var feed = document.getElementById('feed');
+  for (var c = 0; c < 400; c++) {
+    var card = document.createElement('div');
+    card.className = 'card';
+    var meta = document.createElement('div');
+    meta.className = 'meta';
+    var av = document.createElement('div');
+    av.className = 'avatar';
+    meta.appendChild(av);
+    var who = document.createElement('span');
+    who.textContent = 'Posted by u/someone' + c;
+    meta.appendChild(who);
+    var n = document.createElement('span');
+    n.id = 'count-' + c;
+    n.textContent = (c % 7) + ' new';
+    meta.appendChild(n);
+    card.appendChild(meta);
+    var h = document.createElement('h3');
+    h.textContent = 'A card in the feed, number ' + c + ', with a title long enough to read as one';
+    card.appendChild(h);
+    if (c % 2 === 0) {
+      var img = document.createElement('img');
+      img.src = base + pics[c % pics.length];
+      img.alt = '';
+      card.appendChild(img);
+    } else {
+      var p = document.createElement('p');
+      p.textContent = 'Some text of the card, a paragraph of it, as a post that is words rather than a picture has. '.repeat(3);
+      card.appendChild(p);
+    }
+    feed.appendChild(card);
+  }
+  // A timer's work: a counter in a card far below the view (its line
+  // laid out again, its words as many), nothing pinned touched.
+  function tick(n) {
+    document.getElementById('count-' + (300 + n % 20)).textContent = (100 + n * 7 % 900) + ' new';
+  }
+  // The same with words added (the tree's fragments change: the page
+  // paints the frame whole).
+  function tickGrow(n) {
+    document.getElementById('count-' + (300 + n % 20)).textContent = (n * 7 % 1000) + ' new comments';
+  }
+  // A pinned box's own content changing: its text, or a colour in it.
+  function tickPinned(n) {
+    document.getElementById('live').textContent = 'Updated ' + (100 + n % 900) + ' seconds ago';
+  }
+  function tickFixed(n) {
+    document.getElementById('clock').textContent = String(100 + n % 900);
+  }
+  function tickFixedStyle(n) {
+    document.getElementById('clock').style.color = n % 2 ? '#ffd0d0' : '#ffffff';
+  }
+  function tickPinnedStyle(n) {
+    document.getElementById('live').style.color = n % 2 ? '#a03030' : '#576f76';
+  }
+  if (location.search.indexOf('live') >= 0) {
+    var k = 0;
+    setInterval(function () { tick(++k); document.getElementById('clock').textContent = String(k); }, 250);
+  }
+</script>
+</body></html>

@@ -10,7 +10,10 @@
 //! differ. Two layouts are compared box by box and fragment by fragment
 //! by index: the same document laid out twice makes its boxes and
 //! fragments in the same order, and when the counts or a box's node
-//! differ, the answer is "whole". A box that changed adds where it
+//! differ, the answer is "whole" — but for a text run whose node was
+//! replaced in its place (a script's `textContent`: a timer's counter),
+//! whose text its box and fragments hold: it adds where it painted and
+//! where it paints now (since 2026-12-20). A box that changed adds where it
 //! painted and where it paints now (its ink, `cull`, which holds its
 //! subtree); one that only grew or shrank in height, with nothing on it
 //! that depends on its height (a background picture or gradient, rounded
@@ -22,9 +25,8 @@
 //! its line box).
 //!
 //! What this does not see, so a host must not use it for: a change of
-//! the document (text, attributes, a picture that arrived, a field's
-//! value), which paints without any box moving. The host paints whole
-//! then.
+//! the document that paints without any box saying so (attributes, a
+//! picture that arrived, a field's value). The host paints whole then.
 const std = @import("std");
 const sorted = @import("sorted.zig");
 const layout = @import("layout.zig");
@@ -108,8 +110,10 @@ pub fn snapshot(a: std.mem.Allocator, l: *const Layout, ink: []const cull.Ink) e
 /// becomes `l`'s as it is compared (a frame's snapshot is the next
 /// frame's, without hashing every box's style twice) — when the answer
 /// is null it is half one and half the other: drop it.
-pub fn between(old: Snapshot, l: *const Layout, ink: []const cull.Ink, out: *Rects, keep: bool) ?[]const Rect {
+pub fn between(old: Snapshot, l: *const Layout, ink: []const cull.Ink, out: *Rects, keep: bool, where: At) ?[]const Rect {
     out.n = 0;
+    if (where.under) |u| u.n = 0;
+    const at: Place = .{ .l = l, .w = where };
     if (old.boxes.len != l.boxes.len or old.frags.len != l.fragments.len) {
         if (trace) |t| t(@intCast(l.boxes.len), 9, .{ .x0 = @floatFromInt(old.boxes.len), .y0 = @floatFromInt(old.frags.len), .x1 = @floatFromInt(l.boxes.len), .y1 = @floatFromInt(l.fragments.len) });
         return null;
@@ -119,11 +123,24 @@ pub fn between(old: Snapshot, l: *const Layout, ink: []const cull.Ink, out: *Rec
         const o = slot.*;
         const n = geomOf(l, @intCast(i), if (i < ink.len) ink[i] else cull.Ink.all, &hashes);
         if (keep) slot.* = n;
-        if (o.node != n.node or o.kind != n.kind) return null;
+        if (o.kind != n.kind) return null;
+        if (o.node != n.node) {
+            // A text run whose node was replaced (a script's
+            // `textContent`: a timer's counter, a clock) at the same place
+            // in the tree: its text is in its box and its fragments, which
+            // are compared — where it painted and where it paints now. Any
+            // other element replaced may paint what no box says (a
+            // picture's source): whole.
+            if (n.kind != @intFromEnum(layout.Kind.text)) return null;
+            if (o.ink.isAll() or n.ink.isAll()) return null;
+            if (trace) |t| t(@intCast(i), 3, .{ .x0 = @min(o.ink.x0, n.ink.x0), .y0 = @min(o.ink.y0, n.ink.y0), .x1 = @max(o.ink.x1, n.ink.x1), .y1 = @max(o.ink.y1, n.ink.y1) });
+            if (!at.addInk(out, @intCast(i), o.ink) or !at.addInk(out, @intCast(i), n.ink)) return null;
+            continue;
+        }
         if (sameBox(o, n)) continue;
         if (strip(o, n)) |r| {
             if (trace) |t| t(@intCast(i), 0, r);
-            if (!out.add(r)) return null;
+            if (!at.add(out, @intCast(i), r)) return null;
             continue;
         }
         if (o.ink.isAll() or n.ink.isAll()) {
@@ -131,7 +148,7 @@ pub fn between(old: Snapshot, l: *const Layout, ink: []const cull.Ink, out: *Rec
             return null;
         }
         if (trace) |t| t(@intCast(i), 1, .{ .x0 = @min(o.ink.x0, n.ink.x0), .y0 = @min(o.ink.y0, n.ink.y0), .x1 = @max(o.ink.x1, n.ink.x1), .y1 = @max(o.ink.y1, n.ink.y1) });
-        if (!out.addInk(o.ink) or !out.addInk(n.ink)) return null;
+        if (!at.addInk(out, @intCast(i), o.ink) or !at.addInk(out, @intCast(i), n.ink)) return null;
     }
     for (old.frags, 0..) |*slot, i| {
         const o = slot.*;
@@ -140,11 +157,71 @@ pub fn between(old: Snapshot, l: *const Layout, ink: []const cull.Ink, out: *Rec
         if (std.meta.eql(o, n)) continue;
         if (o.box != n.box) return null;
         const s = (if (n.box < old.boxes.len) old.boxes[n.box].font_size else 16) + 2;
-        if (!o.dead and !out.add(.{ .x0 = o.x - s, .y0 = o.y - s, .x1 = o.x + o.w + s, .y1 = o.y + o.h + s })) return null;
-        if (!n.dead and !out.add(.{ .x0 = n.x - s, .y0 = n.y - s, .x1 = n.x + n.w + s, .y1 = n.y + n.h + s })) return null;
+        if (!o.dead and !at.add(out, n.box, .{ .x0 = o.x - s, .y0 = o.y - s, .x1 = o.x + o.w + s, .y1 = o.y + o.h + s })) return null;
+        if (!n.dead and !at.add(out, n.box, .{ .x0 = n.x - s, .y0 = n.y - s, .x1 = n.x + n.w + s, .y1 = n.y + n.h + s })) return null;
     }
     return out.items[0..out.n];
 }
+
+/// Where the layouts are painted, and what a host keeps apart: `under`
+/// (when given) gets the rects of every change but those inside the
+/// `held` boxes' subtrees — what is under a scroll's pinned layers is
+/// painted without them, so what changes in them does not change it.
+pub const At = struct {
+    scroll_y: f64 = 0,
+    held: []const layout.BoxId = &.{},
+    under: ?*Rects = null,
+};
+
+/// Where a box's rect paints in document coordinates. A box's ink and
+/// its fragments are in the coordinates the painter tests them in: a box
+/// in a fixed subtree in the viewport's (its rows are the document's
+/// `scroll_y` further down), and one inside a sticky box where the flow
+/// put it (it paints anywhere that box can be moved to: `cull.travel`).
+/// Until 2026-12-20 the rect was taken as it was, so a colour changing
+/// in a fixed toolbar or a stuck sidebar was painted where the box would
+/// be unscrolled and unstuck — off the screen, the frame left as it was.
+const Place = struct {
+    l: *const Layout,
+    w: At,
+
+    fn of(p: Place, id: u32, r_in: Rect) Rect {
+        var r = r_in;
+        if (id >= p.l.boxes.len) return r;
+        if (layout.inFixed(p.l, id)) {
+            r.y0 += p.w.scroll_y;
+            r.y1 += p.w.scroll_y;
+        }
+        var up: ?layout.BoxId = id;
+        while (up) |u| : (up = p.l.get(u).parent) {
+            if (p.l.get(u).style.position != .sticky) continue;
+            const tr = cull.travel(p.l, u);
+            r.y0 += tr[0];
+            r.y1 += tr[1];
+        }
+        return r;
+    }
+    fn add(p: Place, out: *Rects, id: u32, r: Rect) bool {
+        const placed = p.of(id, r);
+        if (p.w.under) |u| if (!p.inHeld(id)) {
+            _ = u.add(placed);
+        };
+        return out.add(placed);
+    }
+    fn addInk(p: Place, out: *Rects, id: u32, r: cull.Ink) bool {
+        if (r.x1 <= r.x0 or r.y1 <= r.y0) return true; // paints nothing
+        return p.add(out, id, .{ .x0 = r.x0, .y0 = r.y0, .x1 = r.x1, .y1 = r.y1 });
+    }
+    /// Whether the box is one of `held` or inside one.
+    fn inHeld(p: Place, id: u32) bool {
+        if (p.w.held.len == 0 or id >= p.l.boxes.len) return false;
+        var up: ?layout.BoxId = id;
+        while (up) |u| : (up = p.l.get(u).parent) {
+            for (p.w.held) |hb| if (hb == u) return true;
+        }
+        return false;
+    }
+};
 
 fn sameBox(o: BoxGeom, n: BoxGeom) bool {
     var a = o;
@@ -179,7 +256,8 @@ fn strip(o: BoxGeom, n: BoxGeom) ?Rect {
 pub const Rect = struct { x0: f64, y0: f64, x1: f64, y1: f64 };
 
 /// A tool's look at what `between` adds and why (0: a strip, 1: a
-/// changed box's old and new inks, 2: a moved fragment).
+/// changed box's old and new inks, 2: a moved fragment, 3: a text run
+/// whose node was replaced; 7 and 9: why the answer is whole).
 pub var trace: ?*const fn (id: u32, why: u8, r: Rect) void = null;
 
 /// A few rects, joined when one is full.
@@ -380,7 +458,7 @@ test "damage: the same layout twice differs nowhere" {
     const y = try layOut(a, src, 300, 200);
     const snap = try snapshot(a, x.l, x.ink);
     var rs: Rects = .{};
-    const d = between(snap, y.l, y.ink, &rs, false) orelse return error.TestUnexpectedResult;
+    const d = between(snap, y.l, y.ink, &rs, false, .{}) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 0), d.len);
 }
 
@@ -392,7 +470,7 @@ test "damage: a box that grows paints only its moving edge" {
     const y = try layOut(a, "<style>body{margin:0} .list { overflow: hidden; max-height: 160px; background: #224 } .tall { height: 3000px }</style><div class=list><div class=tall>x</div></div><p>after</p>", 300, 200);
     const snap = try snapshot(a, x.l, x.ink);
     var rs: Rects = .{};
-    const d = between(snap, y.l, y.ink, &rs, false) orelse return error.TestUnexpectedResult;
+    const d = between(snap, y.l, y.ink, &rs, false, .{}) orelse return error.TestUnexpectedResult;
     try std.testing.expect(d.len > 0);
     // Nothing above the list's old bottom (100) but its edge's row.
     for (d) |r| try std.testing.expect(r.y0 >= 98);
@@ -406,12 +484,61 @@ test "damage: a colour that changed paints that box, not the page" {
     const y = try layOut(a, "<style>body{margin:0} div { height: 50px } #b { background: red }</style><div>a</div><div id=b>b</div><div>c</div>", 300, 200);
     const snap = try snapshot(a, x.l, x.ink);
     var rs: Rects = .{};
-    const d = between(snap, y.l, y.ink, &rs, false) orelse return error.TestUnexpectedResult;
+    const d = between(snap, y.l, y.ink, &rs, false, .{}) orelse return error.TestUnexpectedResult;
     try std.testing.expect(d.len > 0);
     for (d) |r| {
         try std.testing.expect(r.y0 >= 50 - 20);
         try std.testing.expect(r.y1 <= 100 + 20);
     }
+}
+
+test "damage: a text run replaced in its place paints where it was and is, an element replaced is whole" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = "<style>body{margin:0} p{margin:0;height:40px}</style><p>top</p><p><span id=c>123 new</span></p><p>end</p>";
+    const doc = try html.parse(a, src, .{});
+    const env: style.Env = .{ .width = 300, .height = 200 };
+    const lay = struct {
+        fn of(al: std.mem.Allocator, d: *dom.Document, e: style.Env) !Laid {
+            const sheets = try style.collectDocumentSheets(al, d, e);
+            const st = try al.create(style.Styles);
+            st.* = try style.compute(al, d, sheets, e);
+            const fx = try al.create(layout.FixedFonts);
+            fx.* = .{};
+            const l = try layout.layoutDocument(al, d, st, fx.fonts(), e.width, e.height);
+            return .{ .l = l, .ink = try cull.compute(al, l) };
+        }
+    };
+    const x = try lay.of(a, doc, env);
+    const snap = try snapshot(a, x.l, x.ink);
+    // The span's text node, as `textContent` replaces it.
+    var span: ?dom.NodeId = null;
+    var it = doc.walk(0);
+    while (it.next()) |id| if (doc.isHtml(id, "span")) {
+        span = id;
+    };
+    const old_text = doc.get(span.?).first_child.?;
+    doc.detach(old_text);
+    doc.appendChild(span.?, try doc.createText("456 new"));
+    const y = try lay.of(a, doc, env);
+    var rs: Rects = .{};
+    const d = between(snap, y.l, y.ink, &rs, false, .{}) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(d.len > 0);
+    // The second paragraph's rows, give or take a glyph's reach.
+    for (d) |r| {
+        try std.testing.expect(r.y0 >= 40 - 20);
+        try std.testing.expect(r.y1 <= 80 + 20);
+    }
+    // An element put in the span's place: whole.
+    const snap2 = try snapshot(a, y.l, y.ink);
+    const p = doc.get(span.?).parent.?;
+    doc.detach(span.?);
+    const em = try doc.createElement(.html, "span");
+    doc.appendChild(em, try doc.createText("456 new"));
+    doc.appendChild(p, em);
+    const z = try lay.of(a, doc, env);
+    try std.testing.expect(between(snap2, z.l, z.ink, &rs, false, .{}) == null);
 }
 
 test "damage: a different tree is whole" {
@@ -422,7 +549,7 @@ test "damage: a different tree is whole" {
     const y = try layOut(a, "<p>one</p><p>two</p>", 300, 200);
     const snap = try snapshot(a, x.l, x.ink);
     var rs: Rects = .{};
-    try std.testing.expect(between(snap, y.l, y.ink, &rs, false) == null);
+    try std.testing.expect(between(snap, y.l, y.ink, &rs, false, .{}) == null);
 }
 
 test "damage: the paint hash sees values, not addresses" {

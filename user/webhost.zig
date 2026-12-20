@@ -386,10 +386,13 @@ pub const Page = struct {
     focus_kind: [16]u8 = undefined,
     focus_kind_len: usize = 0,
     /// The pinned layers' atlas (`wire.layerRows` rows a half, one half
-    /// a pixel buffer, by its index; 0: none), and the frame's layers:
-    /// those of the frame shown, and those the next commit shows.
-    lay_shm: u64 = 0,
-    lay_va: u64 = 0,
+    /// a pixel buffer, by its index; 0: none), in `lay_n` segments (each
+    /// one shared buffer holding that segment of both halves), and the
+    /// frame's layers: those of the frame shown, and those the next
+    /// commit shows.
+    lay_shm: [wire.layer_segs_max]u64 = @splat(0),
+    lay_va: [wire.layer_segs_max]u64 = @splat(0),
+    lay_n: usize = 0,
     lay_rows: u32 = 0,
     layers: [mosslib.web.scroll.max_layers]mosslib.web.scroll.Layer = undefined,
     n_layers: usize = 0,
@@ -486,11 +489,16 @@ pub const Page = struct {
         if (va == 0) return &.{};
         return @as([*]const u32, @ptrFromInt(va))[@as(usize, p.w) * p.over .. @as(usize, p.w) * (p.over + p.h)];
     }
-    /// The atlas half of the frame shown.
-    pub fn atlasVa(p: *const Page) u64 {
-        if (p.lay_va == 0) return 0;
+    /// The atlas half of the frame shown (none: no segment).
+    pub fn atlas(p: *const Page) mosslib.web.scroll.Atlas {
+        if (p.lay_n == 0) return .{};
         const half: u64 = if (p.front == 1 and p.back_va != 0) 1 else 0;
-        return p.lay_va + half * @as(u64, p.w) * p.lay_rows * 4;
+        var a: mosslib.web.scroll.Atlas = .{ .n_segs = p.lay_n, .seg_rows = wire.layerSegRows(p.w), .w = p.w, .rows = p.lay_rows };
+        for (0..p.lay_n) |k| {
+            const sr: u64 = wire.layerSegRowsOf(p.w, p.lay_rows, k);
+            a.segs[k] = @ptrFromInt(p.lay_va[k] + half * @as(u64, p.w) * sr * 4);
+        }
+        return a;
     }
 
     /// The whole tile of the frame shown: `over` rows, the viewport,
@@ -1280,14 +1288,53 @@ pub const Host = struct {
     }
 
     fn dropLayers(p: *Page) void {
-        if (p.lay_va != 0) _ = usys.shmUnmap(p.lay_va);
-        if (p.lay_shm != 0) _ = usys.capDrop(p.lay_shm);
-        p.lay_va = 0;
-        p.lay_shm = 0;
-        p.lay_rows = 0;
+        dropAtlas(p);
         p.n_layers = 0;
         p.layer_state = .none;
         p.layers_next = null;
+    }
+
+    fn dropAtlas(p: *Page) void {
+        for (0..p.lay_n) |k| {
+            if (p.lay_va[k] != 0) _ = usys.shmUnmap(p.lay_va[k]);
+            if (p.lay_shm[k] != 0) _ = usys.capDrop(p.lay_shm[k]);
+            p.lay_va[k] = 0;
+            p.lay_shm[k] = 0;
+        }
+        p.lay_n = 0;
+        p.lay_rows = 0;
+    }
+
+    /// The atlas made (again) with `rows` rows a half, its segments' buffers
+    /// all made before the old ones go: false, and the old kept, when one
+    /// cannot be had. The layers the window holds were painted into the
+    /// old: it holds the frame where it is until the page's next.
+    fn makeAtlas(h: *Host, p: *Page, rows: u32) bool {
+        var shm: [wire.layer_segs_max]u64 = @splat(0);
+        var va: [wire.layer_segs_max]u64 = @splat(0);
+        const n = wire.layerSegs(p.w, rows);
+        for (0..n) |k| {
+            const sr: u64 = wire.layerSegRowsOf(p.w, rows, k);
+            const pages = (@as(u64, p.w) * sr * 2 * 4 + 4095) / 4096;
+            const lb = mapPages2(pages) orelse {
+                for (0..k) |j| {
+                    _ = usys.shmUnmap(va[j]);
+                    _ = usys.capDrop(shm[j]);
+                }
+                warnf(h.log, "webhost: page {d}: no atlas of {d}x{d} ({d} segments) for its pinned layers; {s}", .{ p.badge, p.w, rows * 2, n, if (p.lay_n > 0) "it keeps the one it has" else "they move with the page" });
+                return false;
+            };
+            shm[k] = lb[0];
+            va[k] = lb[1];
+        }
+        dropAtlas(p);
+        p.lay_shm = shm;
+        p.lay_va = va;
+        p.lay_n = n;
+        p.lay_rows = rows;
+        if (p.layer_state == .valid) p.layer_state = .stale;
+        p.layers_next = null;
+        return true;
     }
 
     fn dropPixels(h: *Host, p: *Page) void {
@@ -1714,21 +1761,19 @@ pub const Host = struct {
             .attach_data => h.reply(.{ .data_buf = .{ .pages = wire.data_pages } }, p.data_shm),
             .attach_pixels => if (p.px_shm != 0) h.reply(.{ .pixels = .{ .w = p.w, .h = p.h, .over = p.over } }, p.px_shm) else h.reply(.none, 0),
             .attach_back => if (p.back_shm != 0) h.reply(.{ .pixels = .{ .w = p.w, .h = p.h, .over = p.over } }, p.back_shm) else h.reply(.none, 0),
-            .attach_layers => {
+            .attach_layers => |q| {
                 // The pinned layers' atlas, made when a page with a tile
-                // first has pinned boxes (most pages never ask): its own
-                // buffer, two halves, one a frame. Without it the window
-                // moves pinned boxes with the page, as before, and says so.
-                if (p.lay_shm == 0 and p.over > 0 and p.px_va != 0) {
-                    const rows = wire.layerRows(p.w, p.h);
-                    const lp = (@as(u64, p.w) * rows * 2 * 4 + 4095) / 4096;
-                    if (mapPages2(lp)) |lb| {
-                        p.lay_shm = lb[0];
-                        p.lay_va = lb[1];
-                        p.lay_rows = rows;
-                    } else warnf(h.log, "webhost: page {d}: no atlas of {d}x{d} for its pinned layers; they move with the page", .{ p.badge, p.w, rows * 2 });
+                // first has pinned boxes (most pages never ask), as large
+                // as they need (`wire.layerRows`: two views at most), and
+                // again larger when they need more: segments of shared
+                // buffers, two halves each, one a frame. Without it the
+                // window moves pinned boxes with the page, as before, and
+                // says so.
+                if (p.over > 0 and p.px_va != 0) {
+                    const rows = wire.layerRows(p.w, p.h, q.rows);
+                    if (rows > p.lay_rows) _ = h.makeAtlas(p, rows);
                 }
-                if (p.lay_shm != 0) h.reply(.{ .pixels = .{ .w = p.w, .h = p.lay_rows } }, p.lay_shm) else h.reply(.none, 0);
+                if (q.seg < p.lay_n) h.reply(.{ .pixels = .{ .w = p.w, .h = p.lay_rows, .over = wire.layerSegRows(p.w) } }, p.lay_shm[q.seg]) else h.reply(.none, 0);
             },
             .attach_fonts => if (h.fonts_shm != 0) h.reply(.{ .fonts = .{ .len = h.fonts_len } }, h.fonts_shm) else h.reply(.none, 0),
             .attach_face => |q| if (h.faceFor(q.face)) |f| h.reply(.{ .fonts = .{ .len = f.len } }, f.shm) else h.reply(.none, 0),
@@ -2100,7 +2145,7 @@ pub const Host = struct {
         // worked out again where they are composed.
         // Layers with pieces in an atlas the window does not have are not
         // the page's (opaque ones in place need none).
-        if (nx.state == .valid and p.lay_va == 0) for (p.layers[0..p.n_layers]) |ly| if (ly.pieces() > 0) {
+        if (nx.state == .valid and p.lay_n == 0) for (p.layers[0..p.n_layers]) |ly| if (ly.pieces() > 0) {
             p.layer_state = .smear;
         };
     }
@@ -4159,7 +4204,6 @@ pub const Host = struct {
         warnf(h.log, "webhost: {s}: the exit on node {d} took too long to read", .{ tag, x.node });
         return .{ .len = 0, .end = .failed };
     }
-
 };
 
 /// A finished response: its connection is parked for the next request

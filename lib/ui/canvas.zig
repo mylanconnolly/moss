@@ -23,6 +23,12 @@ pub const Canvas = struct {
     clip_y0: usize = 0,
     clip_x1: usize = 0,
     clip_y1: usize = 0,
+    /// Pixels with their coverage in the top byte (premultiplied: the
+    /// colour is what the pixel is over black): every write sets it — a
+    /// fill or a full-coverage write 255, a blend `cov + A * (255 - cov)
+    /// / 255` — so a layer painted once over a clear canvas (all zero)
+    /// has its alpha. Off: the top byte is left as it falls.
+    alpha: bool = false,
 
     /// Paints nothing: the measuring pass, or a window with no surface.
     pub const empty: Canvas = .{};
@@ -51,15 +57,21 @@ pub const Canvas = struct {
         return x >= self.clip_x0 and x < self.clip_x1 and y >= self.clip_y0 and y < self.clip_y1;
     }
 
+    /// A word as this canvas stores an opaque pixel of it.
+    pub fn solid(self: *const Canvas, word: u32) u32 {
+        return if (self.alpha) word | 0xff000000 else word;
+    }
+
     pub fn fillAll(self: *const Canvas, word: u32) void {
-        for (0..self.w * self.h) |i| self.px[i] = word;
+        const w = self.solid(word);
+        for (0..self.w * self.h) |i| self.px[i] = w;
     }
 
     pub fn put(self: *const Canvas, x: usize, logical_y: usize, word: u32) void {
         const sy = self.screenY(logical_y);
         if (sy < 0) return;
         const y: usize = @intCast(sy);
-        if (x < self.w and y < self.h and self.inClip(x, y)) self.px[y * self.w + x] = word;
+        if (x < self.w and y < self.h and self.inClip(x, y)) self.px[y * self.w + x] = self.solid(word);
     }
 
     pub fn fillRect(self: *const Canvas, x: usize, y: usize, w: usize, h: usize, word: u32) void {
@@ -69,8 +81,9 @@ pub const Canvas = struct {
         const left = @max(x, self.clip_x0);
         const right = @min(x + w, @min(self.w, self.clip_x1));
         if (left >= right) return;
+        const sw = self.solid(word);
         for (@as(usize, @intCast(top))..@as(usize, @intCast(bottom))) |yy| {
-            @memset(self.px[yy * self.w + left .. yy * self.w + right], word);
+            @memset(self.px[yy * self.w + left .. yy * self.w + right], sw);
         }
     }
 
@@ -159,17 +172,25 @@ pub const Canvas = struct {
         if (!self.inClip(x, y)) return;
         const i = y * self.w + x;
         if (cov >= 255) {
-            self.px[i] = fg;
+            self.px[i] = self.solid(fg);
             return;
         }
-        const dst = self.px[i];
+        self.px[i] = blendWord(self.px[i], fg, cov, self.alpha);
+    }
+
+    /// `fg` over `dst` by coverage `cov` (below 255): each colour channel
+    /// `(f * cov + d * (255 - cov)) / 255`, which over a premultiplied
+    /// `dst` is the premultiplied result too; with `alpha`, the top byte
+    /// `cov + A * (255 - cov) / 255` (else 0).
+    pub fn blendWord(dst: u32, fg: u32, cov: u32, alpha: bool) u32 {
         var out: u32 = 0;
         inline for (.{ 0, 8, 16 }) |shf| {
             const f = (fg >> shf) & 0xff;
             const d = (dst >> shf) & 0xff;
             out |= (((f * cov + d * (255 - cov)) / 255) & 0xff) << shf;
         }
-        self.px[i] = out;
+        if (alpha) out |= ((255 * cov + (dst >> 24) * (255 - cov)) / 255) << 24;
+        return out;
     }
 
     /// Dim a rectangle: blend `word` over every pixel by `cov` (0..255) —

@@ -110,10 +110,13 @@ pub const PageReq = union(enum(u64)) {
     /// pictures) looks for input between its tasks without waiting.
     poll: void,
     /// The atlas the page paints its pinned layers into (fixed boxes,
-    /// stuck sticky ones: `Event.layers`), `pixels` with `h` the rows of
-    /// each of its two halves (one a pixel buffer, by the buffer's
-    /// index), or `none`.
-    attach_layers: void,
+    /// stuck sticky ones: `Event.layers`), with at least `rows` rows in
+    /// each of its two halves (one a pixel buffer, by the buffer's index)
+    /// as far as `layerRows` gives: segment `seg` of it, `pixels` with `h`
+    /// the rows a half in all and `over` a segment's (`layerSegRows`; the
+    /// last may have fewer), or `none`. An ask for more rows than the
+    /// atlas has makes it again (the page maps every segment anew).
+    attach_layers: struct { rows: u64, seg: u64 },
     /// Start a request and go on without waiting for it: the URL, body
     /// and origin as `open` lays them out (a script's own headers after
     /// them: `fetchHeadersLen`), `flags` as `open`'s plus a
@@ -385,26 +388,73 @@ pub fn unpackLayer(in: *const [layer_bytes]u8) WireLayer {
     return .{ .x = std.mem.readInt(i32, in[0..4], .little), .y = std.mem.readInt(i32, in[4..8], .little), .w = std.mem.readInt(u32, in[8..12], .little), .h = std.mem.readInt(u32, in[12..16], .little), .lo = @bitCast(std.mem.readInt(u64, in[16..24], .little)), .hi = @bitCast(std.mem.readInt(u64, in[24..32], .little)), .in_place = std.mem.readInt(u64, in[32..40], .little) & 1 != 0, .under_h = @truncate(std.mem.readInt(u64, in[32..40], .little) >> 1) };
 }
 
-/// The rows of each half of a page's layer atlas: as many as the
-/// viewport, and both halves in one shared buffer
-/// (`display.shm_buffer_pages`): 600 rows at 1920 wide, 520 for a
-/// 1000x520 viewport.
-pub fn layerRows(w: u32, h: u32) u32 {
-    if (w == 0 or h == 0) return 0;
+/// A page's layer atlas is made of segments, each one shared buffer
+/// holding that segment of both halves; a half has at most this many.
+pub const layer_segs_max = 4;
+/// A layer atlas's strips are this many rows (`web.scroll.strip_rows`).
+pub const layer_strip_rows = 32;
+
+/// The rows a half of one segment of a `w`-wide layer atlas: both halves
+/// within one shared buffer (`display.shm_buffer_pages`), a whole number
+/// of strips: 576 at 1920 wide, 1152 at 1000.
+pub fn layerSegRows(w: u32) u32 {
+    if (w == 0) return 0;
     const fit = @import("display.zig").shm_buffer_pages * 4096 / (4 * @as(u64, w) * 2);
-    return @intCast(@min(@as(u64, h), fit));
+    return @intCast(fit / layer_strip_rows * layer_strip_rows);
 }
 
-test "a layer packs and unpacks; an atlas fits one shared buffer" {
+/// The rows a half of a `w` x `h` page's layer atlas has when the page
+/// asks for `want`: `want` in whole strips, at most two views (pinned
+/// boxes as much as a view, translucent: their pixels and what is under
+/// them) and `layer_segs_max` segments — 1,792 rows at 1920x902, in four
+/// segments, 27.5 MB for both halves; what a page's pinned boxes need, it
+/// asks (a header alone, one strip: 0.5 MB). Until 2026-12-20 every
+/// atlas was one buffer, 600 rows a half at 1920 wide, and a translucent
+/// sidebar beside a header did not fit.
+pub fn layerRows(w: u32, h: u32, want: u64) u32 {
+    if (w == 0 or h == 0) return 0;
+    const most = @min(2 * @as(u64, h), @as(u64, layer_segs_max) * layerSegRows(w)) / layer_strip_rows * layer_strip_rows;
+    const strips = (want + layer_strip_rows - 1) / layer_strip_rows;
+    return @intCast(@min(most, strips * layer_strip_rows));
+}
+
+/// The rows a half of segment `k` of an atlas of `rows` a half.
+pub fn layerSegRowsOf(w: u32, rows: u32, k: usize) u32 {
+    const sr = layerSegRows(w);
+    if (sr == 0) return 0;
+    const start = @as(u64, sr) * k;
+    if (start >= rows) return 0;
+    return @intCast(@min(@as(u64, sr), rows - start));
+}
+
+/// How many segments an atlas of `rows` a half has.
+pub fn layerSegs(w: u32, rows: u32) usize {
+    const sr = layerSegRows(w);
+    if (sr == 0) return 0;
+    return (rows + sr - 1) / sr;
+}
+
+test "a layer packs and unpacks; an atlas's segments each fit one shared buffer" {
     const l: WireLayer = .{ .x = 3, .y = -40, .w = 1920, .h = 64, .lo = 150, .hi = 654.5, .in_place = true, .under_h = 149 };
     var b: [layer_bytes]u8 = undefined;
     packLayer(l, &b);
     try std.testing.expectEqual(l, unpackLayer(&b));
-    try std.testing.expectEqual(@as(u32, 600), layerRows(1920, 902));
-    try std.testing.expectEqual(@as(u32, 520), layerRows(1000, 520));
-    for ([_][2]u32{ .{ 1920, 1200 }, .{ 1920, 902 }, .{ 1000, 520 }, .{ 640, 2000 } }) |wh| {
-        const pages = (@as(u64, wh[0]) * layerRows(wh[0], wh[1]) * 2 * 4 + 4095) / 4096;
-        try std.testing.expect(pages <= @import("display.zig").shm_buffer_pages);
+    try std.testing.expectEqual(@as(u32, 576), layerSegRows(1920));
+    try std.testing.expectEqual(@as(u32, 1792), layerRows(1920, 902, 1_000_000));
+    try std.testing.expectEqual(@as(u32, 32), layerRows(1920, 902, 20));
+    try std.testing.expectEqual(@as(u32, 1024), layerRows(1000, 520, 1_000_000));
+    for ([_][2]u32{ .{ 1920, 1200 }, .{ 1920, 902 }, .{ 1000, 520 }, .{ 640, 2000 }, .{ 3840, 2160 } }) |wh| {
+        const rows = layerRows(wh[0], wh[1], 1 << 20);
+        const n = layerSegs(wh[0], rows);
+        try std.testing.expect(n <= layer_segs_max);
+        var total: u64 = 0;
+        for (0..n) |k| {
+            const sr = layerSegRowsOf(wh[0], rows, k);
+            total += sr;
+            const pages = (@as(u64, wh[0]) * sr * 2 * 4 + 4095) / 4096;
+            try std.testing.expect(pages <= @import("display.zig").shm_buffer_pages);
+        }
+        try std.testing.expectEqual(@as(u64, rows), total);
     }
 }
 

@@ -2043,6 +2043,24 @@ pub fn build(b: *std.Build) void {
             r.step.dependOn(&prun.step);
             pstep.dependOn(&r.step);
         }
+        // And the ticking fixture (tools/testdata/web/perf/ticking.html):
+        // an opaque fixed header, a translucent fixed toolbar and a
+        // translucent sticky sidebar a third of the view, scrolled with
+        // three timer ticks laid out and painted between every two steps
+        // — a counter far below, then one in the sidebar — each step's
+        // pinned layers as the page made them before 2026-12-20 and now.
+        for ([_][]const u8{ "tick", "tickPinned" }) |fn_name| {
+            const r = b.addRunArtifact(wexe);
+            r.setEnvironmentVariable("WEBSHOT_SCRIPTS", "1");
+            r.setEnvironmentVariable("WEBSHOT_TICKBENCH", fn_name);
+            r.setEnvironmentVariable("WEBSHOT_VH", "902");
+            r.setEnvironmentVariable("WEBSHOT_ALLOW_HOSTS", "none.invalid");
+            r.addArg(b.fmt("file://{s}", .{b.pathFromRoot("tools/testdata/web/perf/ticking.html")}));
+            r.addArg(b.pathJoin(&.{ b.install_prefix, b.fmt("perf-ticking-{s}.ppm", .{fn_name}) }));
+            r.addArgs(&.{ "1920", "902" });
+            r.step.dependOn(&prun.step);
+            pstep.dependOn(&r.step);
+        }
     }
 
     // test262: the JavaScript engine against the conformance suite at its
