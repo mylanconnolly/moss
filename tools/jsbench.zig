@@ -132,22 +132,31 @@ var cur_doc: ?*heapalloc.Allocator = null;
 
 /// A memory case's levels: each `mem:` line the page logs collects and
 /// notes the heaps (`JSBENCH_MEM=1` prints them).
-const Level = struct { live: usize, largest: usize, free: usize, meta_top: usize, meta_live: usize, ms: f64 };
+/// A `mem+:` line is a level that grows by design (a thread loading
+/// more): noted and said, not held to the level after round 2.
+const Level = struct { live: usize, largest: usize, free: usize, meta_top: usize, meta_live: usize, ms: f64, grows: bool = false };
 var levels: std.ArrayList(Level) = .empty;
 var mem_t0: f64 = 0;
+var mem_gcs: usize = 0;
+var mem_gc_ns: u64 = 0;
 
 fn noteLevel(text: []const u8) void {
     const vm = cur_vm orelse return;
+    // The collections since the last line (before this line's own).
+    const gcs = vm.heap.collections - mem_gcs;
+    const gc_ms = @as(f64, @floatFromInt(vm.heap.gc_ns - mem_gc_ns)) / 1e6;
     if (vm.heap.hold == 0) vm.heap.collect();
+    mem_gcs = vm.heap.collections;
+    mem_gc_ns = vm.heap.gc_ns;
     const fs = vm.heap.freeStats();
     const m = cur_meta.?;
     const t = hostNow();
-    const lv: Level = .{ .live = vm.heap.live_bytes, .largest = fs.largest, .free = fs.free, .meta_top = m.top, .meta_live = m.live, .ms = t - mem_t0 };
+    const lv: Level = .{ .live = vm.heap.live_bytes, .largest = fs.largest, .free = fs.free, .meta_top = m.top, .meta_live = m.live, .ms = t - mem_t0, .grows = std.mem.startsWith(u8, text, "mem+: ") };
     mem_t0 = t;
     levels.append(gpa, lv) catch {};
     if (std.c.getenv("JSBENCH_MEM") != null) {
         var rb: [512]u8 = undefined;
-        std.debug.print("  {s}: {d:.0} ms; cells {d} KB live of {d}, {d} KB free in {d} runs, largest {d} KB; bookkeeping {s}\n", .{ text, lv.ms, lv.live / 1024, vm.heap.region.len / 1024, fs.free / 1024, fs.runs, fs.largest / 1024, m.report(&rb) });
+        std.debug.print("  {s}: {d:.0} ms ({d} collections, {d:.0} ms); cells {d} KB live of {d}, {d} KB free in {d} runs, largest {d} KB; bookkeeping {s}\n", .{ text, lv.ms, gcs, gc_ms, lv.live / 1024, vm.heap.region.len / 1024, fs.free / 1024, fs.runs, fs.largest / 1024, m.report(&rb) });
     }
 }
 
@@ -184,7 +193,7 @@ var chunk_turn: usize = 0;
 
 const PageHost = struct {
     fn log(_: *anyopaque, level: web.script.Level, text: []const u8) void {
-        if (std.mem.startsWith(u8, text, "mem: ")) return noteLevel(text);
+        if (std.mem.startsWith(u8, text, "mem: ") or std.mem.startsWith(u8, text, "mem+: ")) return noteLevel(text);
         if (level == .err and failure_len == 0) {
             fail("{s}", .{text[0..@min(text.len, 200)]});
             if (std.c.getenv("JSBENCH_MEM") != null) if (cur_doc) |d| {
@@ -238,6 +247,9 @@ fn runOnce(b: Bench, src: []const u8, prof: ?*Prof) !void {
     try vm.initWith(heaps.region, heaps.meta.allocator(), .{ .stack_values = 1 << 16, .max_frames = 4000, .meta_stride = heaps.meta_buf.len / 8 });
     defer vm.deinit();
     vm.heap.stack_hi = @frameAddress();
+    vm.heap.gc_clock = monoNs;
+    mem_gcs = 0;
+    mem_gc_ns = 0;
     vm.host_now = hostNow;
     // JSBENCH_GC_STRESS=1: a collection at every safe point, freed cells poisoned.
     vm.heap.stress = std.c.getenv("JSBENCH_GC_STRESS") != null;
@@ -308,13 +320,38 @@ fn runOnce(b: Bench, src: []const u8, prof: ?*Prof) !void {
         const due = page.nextDue() orelse break;
         _ = page.runDue(@max(due, page.now()));
     }
+    // JSBENCH_CENSUS=1: what is live at the end, by kind, and per node
+    // of the document in its tree.
+    if (std.c.getenv("JSBENCH_CENSUS") != null) printCensus(vm, &page);
     // A memory case: the level after its last round within reach of the
     // level after its second (what a feed loading forever must keep).
-    if (levels.items.len >= 3 and failure_len == 0) {
+    var grows = false;
+    for (levels.items) |lv| grows = grows or lv.grows;
+    if (levels.items.len >= 3 and failure_len == 0 and !grows) {
         const two = levels.items[1];
         const last = levels.items[levels.items.len - 1];
         if (last.live > two.live + @max(two.live / 8, 1 << 20)) fail("the cell heap grew: {d} KB live after round 2, {d} KB after round {d}", .{ two.live / 1024, last.live / 1024, levels.items.len });
     }
+}
+
+fn printCensus(vm: *Vm, page: *web.script.Page) void {
+    const cs = gpa.create(js.heap.Census) catch return;
+    defer gpa.destroy(cs);
+    vm.census(cs);
+    defer cs.deinit();
+    const d = page.main_doc;
+    var in_tree: usize = 0;
+    var id: u32 = 0;
+    while (id < d.nodes.len) : (id += 1) {
+        if (d.get(id).flags.freed) continue;
+        if (d.isConnected(id)) in_tree += 1;
+    }
+    std.debug.print("  census: {d} nodes in the tree ({d} made); {d} cells, {d} bytes a node in the tree\n", .{ in_tree, d.nodes.len, cs.total_cells / @max(in_tree, 1), cs.total_bytes / @max(in_tree, 1) });
+    cs.lines(30, @as(u8, 0), struct {
+        fn say(_: u8, text: []const u8) void {
+            std.debug.print("  {s}\n", .{text});
+        }
+    }.say);
 }
 
 fn clockMs() u64 {

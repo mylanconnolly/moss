@@ -41,6 +41,9 @@ pub const Cell = extern struct {
 pub const Root = struct {
     ctx: *anyopaque,
     trace: *const fn (ctx: *anyopaque, gc: *Marker) void,
+    /// What the census calls what this root holds (`Marker.section`
+    /// names its parts more finely).
+    name: []const u8 = "a root",
 };
 
 /// Weak references' hooks: `ephemerons` runs once the mark stack drains
@@ -58,28 +61,206 @@ pub const WeakHooks = struct {
 pub const Marker = struct {
     heap: *Heap,
     stack: std.ArrayList(*Cell),
+    /// A census in progress (`Heap.census`): every cell marked is counted
+    /// under its label, held by what marked it.
+    census: ?*Census = null,
 
     pub fn markValue(m: *Marker, v: Value) void {
         if (v.isCell()) m.markCell(v.asCell());
+    }
+    /// A root's tracer names the part of it that marks next: what the
+    /// census says holds the cells it reaches ("frames", "timers").
+    pub inline fn section(m: *Marker, name: []const u8) void {
+        if (m.census) |cs| cs.holdBy(name);
     }
     pub fn markCell(m: *Marker, c: ?*Cell) void {
         const cell = c orelse return;
         if (cell.marked) return;
         cell.marked = true;
+        if (m.census) |cs| cs.note(cell);
         m.stack.append(m.heap.meta, cell) catch {
             // Out of mark-stack memory: mark eagerly instead (deep, but
             // never wrong).
-            m.heap.traceCell(cell, m);
+            m.trace(cell);
         };
+    }
+    /// Trace one marked cell's references (in a census, as their holder).
+    fn trace(m: *Marker, cell: *Cell) void {
+        if (m.census) |cs| {
+            const saved_l = cs.holder;
+            const saved_c = cs.holder_cell;
+            cs.holder = cell._pad;
+            cs.holder_cell = cell;
+            m.heap.traceCell(cell, m);
+            cs.holder = saved_l;
+            cs.holder_cell = saved_c;
+            return;
+        }
+        m.heap.traceCell(cell, m);
     }
 };
 
-/// Size classes, in bytes, header included.
-const classes = [_]u32{ 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048 };
+/// What is live, by kind (`Heap.census`): cells and bytes under labels
+/// the embedder gives (`label`: "wrapper HTMLDivElement", "scope",
+/// "object Foo"), and for each label which label first reached its bytes
+/// in the mark — a cell's, or a root's part (`Marker.section`) — as a
+/// hint of who holds them. A cell's label is kept in its header's spare
+/// byte while the census runs (`Cell._pad`), cleared after. The board's
+/// cell heap filled on a 40,000-node page and its log said only how full
+/// (2026-12-19).
+pub const Census = struct {
+    pub const max_labels = 256;
+    /// The embedder's name for a cell, given what reached it (null: a
+    /// root) and that one's name; `buf` for a name it makes.
+    label: Labeler,
+    ctx: *anyopaque,
+    a: std.mem.Allocator,
+    /// Label 0 is the overflow's ("other").
+    names: [max_labels][]const u8 = undefined,
+    n: usize = 1,
+    index: std.StringHashMapUnmanaged(u8) = .empty,
+    cells: [max_labels]u64 = @splat(0),
+    bytes: [max_labels]u64 = @splat(0),
+    /// Bytes by (label << 8 | holder label).
+    held: std.AutoHashMapUnmanaged(u16, u64) = .empty,
+    /// What reaches the cells marked now: a cell's label, or a root's
+    /// part's (`Marker.section`, a label nothing is counted under).
+    holder: u8 = 0,
+    holder_cell: ?*Cell = null,
+    total_cells: u64 = 0,
+    total_bytes: u64 = 0,
+    /// Long strings' units outside the region (`Heap.externals`).
+    external_bytes: u64 = 0,
+    names_buf: [16 << 10]u8 = undefined,
+    names_len: usize = 0,
+
+    pub const Labeler = *const fn (ctx: *anyopaque, c: *Cell, holder: ?*Cell, holder_name: []const u8, buf: []u8) []const u8;
+
+    pub fn init(a: std.mem.Allocator, ctx: *anyopaque, label: Labeler) Census {
+        var cs: Census = .{ .a = a, .ctx = ctx, .label = label };
+        cs.names[0] = "(other)";
+        return cs;
+    }
+    pub fn deinit(cs: *Census) void {
+        cs.index.deinit(cs.a);
+        cs.held.deinit(cs.a);
+    }
+
+    fn intern(cs: *Census, name: []const u8) u8 {
+        if (cs.index.get(name)) |i| return i;
+        if (cs.n >= max_labels or cs.names_len + name.len > cs.names_buf.len) return 0;
+        const copy = cs.names_buf[cs.names_len .. cs.names_len + name.len];
+        @memcpy(copy, name);
+        cs.names_len += name.len;
+        const i: u8 = @intCast(cs.n);
+        cs.index.put(cs.a, copy, i) catch return 0;
+        cs.names[cs.n] = copy;
+        cs.n += 1;
+        return i;
+    }
+
+    fn holdBy(cs: *Census, name: []const u8) void {
+        cs.holder = cs.intern(name);
+        cs.holder_cell = null;
+    }
+
+    fn note(cs: *Census, c: *Cell) void {
+        var buf: [96]u8 = undefined;
+        const l = cs.intern(cs.label(cs.ctx, c, cs.holder_cell, cs.names[cs.holder], &buf));
+        c._pad = l;
+        cs.cells[l] += 1;
+        cs.bytes[l] += c.size;
+        cs.total_cells += 1;
+        cs.total_bytes += c.size;
+        const k = (@as(u16, l) << 8) | cs.holder;
+        const gop = cs.held.getOrPut(cs.a, k) catch return;
+        if (!gop.found_existing) gop.value_ptr.* = 0;
+        gop.value_ptr.* += c.size;
+    }
+
+    /// The labels by bytes, most first: up to `out.len` of them.
+    pub fn top(cs: *const Census, out: []u8) []u8 {
+        var n: usize = 0;
+        for (0..cs.n) |li| {
+            const l: u8 = @intCast(li);
+            if (cs.cells[l] == 0) continue;
+            var at = n;
+            while (at > 0 and cs.bytes[out[at - 1]] < cs.bytes[l]) at -= 1;
+            if (at >= out.len) continue;
+            if (n < out.len) n += 1;
+            var j = n - 1;
+            while (j > at) : (j -= 1) out[j] = out[j - 1];
+            out[at] = l;
+        }
+        return out[0..n];
+    }
+
+    /// The bytes and cells under the label `name` (0 when none).
+    pub fn of(cs: *const Census, name: []const u8) struct { bytes: u64, cells: u64 } {
+        const l = cs.index.get(name) orelse return .{ .bytes = 0, .cells = 0 };
+        return .{ .bytes = cs.bytes[l], .cells = cs.cells[l] };
+    }
+
+    /// The holder that reached most of `l`'s bytes, and its share (%).
+    pub fn mainHolder(cs: *const Census, l: u8) struct { name: []const u8, pct: u64 } {
+        var best: u8 = 0;
+        var best_b: u64 = 0;
+        var it = cs.held.iterator();
+        while (it.next()) |e| {
+            if (e.key_ptr.* >> 8 != l) continue;
+            if (e.value_ptr.* > best_b) {
+                best_b = e.value_ptr.*;
+                best = @truncate(e.key_ptr.*);
+            }
+        }
+        return .{ .name = cs.names[best], .pct = if (cs.bytes[l] == 0) 0 else best_b * 100 / cs.bytes[l] };
+    }
+
+    /// The census as a few lines, each handed to `say`: the totals, then
+    /// the top `ntop` labels by bytes, three a line, each with its bytes,
+    /// its cells and what held most of it.
+    pub fn lines(cs: *const Census, ntop: usize, ctx: anytype, comptime say: fn (@TypeOf(ctx), []const u8) void) void {
+        var line: [480]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&line);
+        w.print("census: {d} KB live in {d} cells (and {d} KB of long strings' units outside); the most by bytes (KB/cells, held by):", .{ cs.total_bytes / 1024, cs.total_cells, cs.external_bytes / 1024 }) catch {};
+        say(ctx, w.buffered());
+        var tb: [48]u8 = undefined;
+        const t = cs.top(tb[0..@min(ntop, tb.len)]);
+        var i: usize = 0;
+        while (i < t.len) {
+            w = .fixed(&line);
+            w.print("census:", .{}) catch {};
+            var k: usize = 0;
+            while (k < 3 and i < t.len) : ({
+                k += 1;
+                i += 1;
+            }) {
+                const l = t[i];
+                const h = cs.mainHolder(l);
+                w.print("{s} {s} {d}/{d} ({s} {d}%)", .{ if (k == 0) "" else ";", cs.names[l], cs.bytes[l] / 1024, cs.cells[l], h.name, h.pct }) catch {};
+            }
+            say(ctx, w.buffered());
+        }
+    }
+};
+
+/// Size classes, in bytes, header included: every 16 bytes to 256, then
+/// four to each doubling. Until 2026-12-19 they doubled by halves from 64
+/// (64, 96, 128, 192, ...): a plain object is 72 bytes and took 96, a
+/// function 144 and took 192, a promise 104 and took 128 — a fifth of a
+/// comment thread's live cells were the rounding (`Heap.census`).
+const classes = [_]u32{ 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048 };
+/// The classes below this size are every 16 bytes (`classOf` computes them).
+const fine_max: u32 = 256;
 const large_threshold: u32 = 2048;
 const align_bytes = 16;
 
 const FreeCell = extern struct { header: Cell, next: ?*FreeCell };
+
+comptime {
+    for (classes[0 .. fine_max / align_bytes], 0..) |c, i| std.debug.assert(c == (i + 1) * align_bytes);
+    std.debug.assert(classes.len < run_class);
+}
 
 pub const External = struct { lo: usize, hi: usize, cell: *Cell };
 
@@ -160,6 +341,10 @@ pub const Heap = struct {
     finalizer: ?*const fn (heap: *Heap, cell: *Cell) void = null,
     weak: ?WeakHooks = null,
     collections: usize = 0,
+    /// The embedder's clock (nanoseconds) for the time collections take
+    /// (`gc_ns`, their sum): a page's log says what collecting cost.
+    gc_clock: ?*const fn () u64 = null,
+    gc_ns: u64 = 0,
     live_bytes: usize = 0,
     /// Set when an allocation found no room (after a collection): the
     /// embedder can tell the cell heap's exhaustion from its own.
@@ -317,7 +502,8 @@ pub const Heap = struct {
     }
 
     fn classOf(size: u32) ?u8 {
-        for (classes, 0..) |c, i| if (size <= c) return @intCast(i);
+        if (size <= fine_max) return @intCast((@max(size, 1) + align_bytes - 1) / align_bytes - 1);
+        for (classes[fine_max / align_bytes ..], fine_max / align_bytes..) |c, i| if (size <= c) return @intCast(i);
         return null;
     }
 
@@ -717,9 +903,81 @@ pub const Heap = struct {
         _ = v;
     }
 
+    /// The mark: every root, the native stack, then the drain and the
+    /// ephemerons to their fixpoint. A collection's, and a census's.
+    fn markAll(h: *Heap, m: *Marker) void {
+        const prof = h.prof;
+        {
+            const g = profile.enter(prof, "gc mark: roots", false);
+            defer g.leave();
+            m.section("cells natives hold (temps)");
+            for (h.temps.items) |c| m.markCell(c);
+            for (h.roots.items) |r| {
+                m.section(r.name);
+                r.trace(r.ctx, m);
+            }
+        }
+        // The native stack, registers included (spilled here first).
+        if (h.stack_hi != 0 and h.cell_map.len > 0) {
+            const g = profile.enter(prof, "gc mark: native stack", false);
+            defer g.leave();
+            m.section("the native stack");
+            var spill: [16]usize = @splat(0);
+            spillRegisters(&spill);
+            const lo = @min(@intFromPtr(&spill), @frameAddress());
+            if (!h.externals_sorted) {
+                std.mem.sortUnstable(External, h.externals.items, {}, struct {
+                    fn lt(_: void, a: External, b: External) bool {
+                        return a.lo < b.lo;
+                    }
+                }.lt);
+                h.externals_sorted = true;
+            }
+            h.scanStack(m, lo, h.stack_hi);
+        }
+        // Drain; then let weak tables mark what their live keys keep,
+        // and drain again, until nothing new is marked.
+        while (true) {
+            {
+                const g = profile.enter(prof, "gc mark: trace", false);
+                defer g.leave();
+                while (m.stack.pop()) |c| m.trace(c);
+            }
+            const w = h.weak orelse break;
+            const g = profile.enter(prof, "gc mark: weak", false);
+            defer g.leave();
+            m.section("ephemerons (weak tables' live keys, detached trees)");
+            if (!w.ephemerons(w.ctx, m)) break;
+        }
+    }
+
+    /// A census of what is live (see `Census`): a mark as a collection's,
+    /// counting each cell under its label as it is reached, then the marks
+    /// cleared — nothing is swept, no weak entry dropped. The embedder
+    /// undoes what its tracers note in passing (a dead realm's `seen`).
+    /// Run it after a collection, so what it walks is what was live.
+    pub fn census(h: *Heap, cs: *Census) void {
+        var m: Marker = .{ .heap = h, .stack = h.mark_stack, .census = cs };
+        m.stack.clearRetainingCapacity();
+        defer h.mark_stack = m.stack;
+        h.markAll(&m);
+        for (h.externals.items) |e| if (e.cell.marked) {
+            cs.external_bytes += e.hi - e.lo;
+        };
+        var w = h.walk();
+        while (w.next()) |c| {
+            c.marked = false;
+            c._pad = 0;
+        }
+    }
+
     /// Mark from every root, sweep every cell not marked onto its free
     /// list.
     pub fn collect(h: *Heap) void {
+        const c0: u64 = if (h.gc_clock) |clk| clk() else 0;
+        defer if (h.gc_clock) |clk| {
+            h.gc_ns += clk() -% c0;
+        };
         const prof = h.prof;
         const t0: u64 = if (prof) |p| p.clock() else 0;
         const g_mark = profile.enter(prof, "gc mark", true);
@@ -740,42 +998,7 @@ pub const Heap = struct {
         var m: Marker = .{ .heap = h, .stack = h.mark_stack };
         m.stack.clearRetainingCapacity();
         defer h.mark_stack = m.stack;
-        {
-            const g = profile.enter(prof, "gc mark: roots", false);
-            defer g.leave();
-            for (h.temps.items) |c| m.markCell(c);
-            for (h.roots.items) |r| r.trace(r.ctx, &m);
-        }
-        // The native stack, registers included (spilled here first).
-        if (h.stack_hi != 0 and h.cell_map.len > 0) {
-            const g = profile.enter(prof, "gc mark: native stack", false);
-            defer g.leave();
-            var spill: [16]usize = @splat(0);
-            spillRegisters(&spill);
-            const lo = @min(@intFromPtr(&spill), @frameAddress());
-            if (!h.externals_sorted) {
-                std.mem.sortUnstable(External, h.externals.items, {}, struct {
-                    fn lt(_: void, a: External, b: External) bool {
-                        return a.lo < b.lo;
-                    }
-                }.lt);
-                h.externals_sorted = true;
-            }
-            h.scanStack(&m, lo, h.stack_hi);
-        }
-        // Drain; then let weak tables mark what their live keys keep,
-        // and drain again, until nothing new is marked.
-        while (true) {
-            {
-                const g = profile.enter(prof, "gc mark: trace", false);
-                defer g.leave();
-                while (m.stack.pop()) |c| h.traceCell(c, &m);
-            }
-            const w = h.weak orelse break;
-            const g = profile.enter(prof, "gc mark: weak", false);
-            defer g.leave();
-            if (!w.ephemerons(w.ctx, &m)) break;
-        }
+        h.markAll(&m);
         if (h.weak) |w| w.clear(w.ctx);
         // The payloads of the cells about to die leave the registry (the
         // sweep's finaliser frees them).

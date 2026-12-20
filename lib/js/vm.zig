@@ -46,6 +46,9 @@ pub const Error = error{ OutOfMemory, Exception };
 /// (undefined for a call).
 pub const NativeFn = *const fn (vm: *Vm, this: Value, args: []const Value, new_target: Value) Error!Value;
 
+/// A census's cached class name for a prototype (`Vm.censusClassName`).
+pub const CensusProto = struct { proto: ?*Object = null, name: [48]u8 = undefined, len: u8 = 0 };
+
 /// The internal slots of a function object (`Class.function`).
 pub const FunctionData = extern struct {
     code: ?*Code,
@@ -340,6 +343,11 @@ pub const Vm = struct {
     /// Called for a `.dom` object the collector frees: the embedder
     /// forgets the wrapper.
     dom_finalizer: ?*const fn (vm: *Vm, o: *Object) void = null,
+    /// A census's label for a `.dom` object (`census`): the embedder
+    /// knows what its objects stand for.
+    host_census_label: ?*const fn (vm: *Vm, o: *Object, buf: []u8) []const u8 = null,
+    /// The census's names by prototype (`censusClassName`), reset per census.
+    census_protos: [64]CensusProto = @splat(.{}),
     /// Bumped when a global lexical binding is added: global-site caches
     /// carry the epoch they were filled at.
     global_lex_epoch: usize = 1,
@@ -490,7 +498,7 @@ pub const Vm = struct {
         try vm.frames.ensureTotalCapacityPrecise(vm.meta, limits.max_frames);
         vm.strings = Strings.init(&vm.heap, vm.meta);
         vm.objects = Objects.init(&vm.heap, &vm.strings, vm.meta);
-        try vm.heap.addRoot(.{ .ctx = vm, .trace = traceRoots });
+        try vm.heap.addRoot(.{ .ctx = vm, .trace = traceRoots, .name = "the engine" });
         vm.heap.weak = .{ .ctx = vm, .ephemerons = weakEphemerons, .clear = weakClear };
         // The first realm: the shared atoms and symbols, then its own
         // intrinsics and global, kept in the VM's live fields.
@@ -598,6 +606,126 @@ pub const Vm = struct {
                 // Slot and element vectors: traced by their owners.
             },
         }
+    }
+
+    // -------------------------------------------------------- census
+
+    /// A census of the live cells (`heap.Census`), under the engine's
+    /// labels (`censusLabel`) and the embedder's for its objects
+    /// (`host_census_label`). Runs a collection first, so a dead cell is
+    /// not counted; the caller deinits `cs`.
+    pub fn census(vm: *Vm, cs: *heap.Census) void {
+        cs.* = heap.Census.init(vm.meta, vm, censusLabel);
+        if (vm.heap.hold != 0) return;
+        vm.heap.collect();
+        vm.census_protos = @splat(.{});
+        vm.heap.census(cs);
+        // A dead realm's `seen` was set by the mark; the clear pass that
+        // resets it did not run.
+        for (vm.realms.items) |r| r.seen = false;
+    }
+
+    /// An own data property's value, read without a getter, an
+    /// allocation or a table built (the census reads names with it).
+    fn peekOwn(o: *Object, key: object.Key) ?Value {
+        const sh = o.shape;
+        if (sh.table) |t| {
+            const e = t.map.get(key) orelse return null;
+            if (e.attrs.accessor) return null;
+            return o.slot(e.slot).*;
+        }
+        if (sh.dictionary) return null;
+        var s: ?*Shape = sh;
+        while (s) |x| : (s = x.parent) {
+            const k = x.key() orelse break;
+            if (k.eql(key)) return if (x.attrs.accessor) null else o.slot(x.slot).*;
+        }
+        return null;
+    }
+
+    /// The name a census gives objects with prototype `proto`: its
+    /// constructor's `name` ("Object", a class's), or "" when it has none
+    /// readable. Cached by prototype for the census's length.
+    pub fn censusClassName(vm: *Vm, proto: Value, buf: []u8) []const u8 {
+        if (!proto.isObject()) return "";
+        const p = proto.asCell().as(Object);
+        const slot = &vm.census_protos[(@intFromPtr(p) >> 4) % vm.census_protos.len];
+        if (slot.proto == p) return slot.name[0..slot.len];
+        var name: []const u8 = "";
+        if (peekOwn(p, .{ .atom = vm.atoms.constructor })) |c| if (c.isObject()) {
+            const f = c.asCell().as(Object);
+            if (peekOwn(f, .{ .atom = vm.atoms.name })) |n| if (n.isString()) {
+                const s = n.asCell().as(String);
+                if (s.latin1()) |l| {
+                    const k = @min(l.len, buf.len, slot.name.len);
+                    @memcpy(buf[0..k], l[0..k]);
+                    name = buf[0..k];
+                }
+            };
+        };
+        slot.proto = p;
+        slot.len = @intCast(name.len);
+        @memcpy(slot.name[0..name.len], name);
+        return name;
+    }
+
+    fn censusLabel(ctx: *anyopaque, c: *heap.Cell, holder: ?*heap.Cell, holder_name: []const u8, buf: []u8) []const u8 {
+        const vm: *Vm = @ptrCast(@alignCast(ctx));
+        return switch (c.kind) {
+            .string => blk: {
+                const s = c.as(String);
+                break :blk if (s.form == .rope) "string (rope)" else if (s.atom) "string (atom)" else if (s.external) "string (long, units outside)" else "string";
+            },
+            .symbol => "symbol",
+            .bigint => "bigint",
+            .env => "scope (closure environment)",
+            .code => "code",
+            .shape => if (c.as(Shape).dictionary) "shape (an object's own)" else "shape",
+            .accessor => "accessor pair",
+            .binding => "module binding",
+            .free => "free",
+            .bytes => blk: {
+                const h = holder orelse break :blk "bytes";
+                if (h.kind != .object) break :blk if (h.kind == .env) "bytes (of a scope)" else "bytes";
+                const o = h.as(Object);
+                if (o.overflow != null and @intFromPtr(o.overflow.?) == @intFromPtr(c)) break :blk "object slots (past the fourth)";
+                if (o.elements != null and @intFromPtr(o.elements.?) == @intFromPtr(c)) {
+                    // A collection's or a promise's own list, said as theirs.
+                    if (std.mem.eql(u8, holder_name, "array (a Map's or Set's entries)")) break :blk "elements (a Map's or Set's entries)";
+                    if (std.mem.eql(u8, holder_name, "array (a promise's reactions)")) break :blk "elements (a promise's reactions)";
+                    break :blk if (o.class == .array) "array elements" else "elements (of a non-array)";
+                }
+                break :blk switch (o.class) {
+                    .generator => "bytes (a suspended function's frame)",
+                    else => "bytes (an object's internal store)",
+                };
+            },
+            .object => blk: {
+                const o = c.as(Object);
+                switch (o.class) {
+                    .dom => if (vm.host_census_label) |f| break :blk f(vm, o, buf),
+                    .array => if (holder) |h| if (h.kind == .object) switch (h.as(Object).class) {
+                        .map, .set, .weak_map, .weak_set => break :blk "array (a Map's or Set's entries)",
+                        .promise => break :blk "array (a promise's reactions)",
+                        else => {},
+                    },
+                    .function => {
+                        const fd = o.internal(FunctionData);
+                        if (fd.native != null) break :blk "function (native)";
+                        if (fd.env != null) break :blk "function (closure)";
+                        break :blk "function";
+                    },
+                    .ordinary => {
+                        var nb: [64]u8 = undefined;
+                        const n = vm.censusClassName(o.shape.proto, &nb);
+                        if (n.len == 0) break :blk if (o.shape.proto.isObject()) "object (unnamed class)" else "object (no prototype)";
+                        break :blk std.fmt.bufPrint(buf, "object {s}", .{n}) catch "object";
+                    },
+                    else => {},
+                }
+                break :blk @tagName(o.class);
+            },
+        };
     }
 
     /// A dead realm something still refers to: its state is marked
@@ -712,13 +840,19 @@ pub const Vm = struct {
 
     fn traceRoots(ctx: *anyopaque, m: *heap.Marker) void {
         const vm: *Vm = @ptrCast(@alignCast(ctx));
+        m.section("the engine: kept and rejected");
         for (vm.kept.items) |v| m.markValue(v);
         for (vm.rejected.items) |v| m.markValue(v);
+        m.section("the atom table");
         vm.strings.markRoots(m);
+        m.section("root shapes");
         vm.objects.markRoots(m);
+        m.section("realm intrinsics");
         realm.traceShared(vm, m);
         realm.traceIntrinsics(&vm.intrinsics, m);
+        m.section("the global object");
         m.markCell(vm.global.cell());
+        m.section("global let/const/class");
         var it = vm.global_lex.iterator();
         while (it.next()) |e| {
             m.markCell(e.key_ptr.*.cell());
@@ -726,6 +860,7 @@ pub const Vm = struct {
         }
         // The other realms' state, kept in their records (a dead one's
         // only through what refers to it: `markRealm`).
+        m.section("other realms");
         for (vm.realms.items) |r| if (r != vm.realm and !r.dead) {
             realm.traceIntrinsics(&r.intrinsics, m);
             m.markCell(r.global.cell());
@@ -746,6 +881,7 @@ pub const Vm = struct {
         for (&vm.null_ring) |*o| o.* = .{};
         vm.null_hit = null;
         // Frames and their register windows.
+        m.section("running frames");
         for (vm.frames.items) |f| {
             m.markCell(f.code.cell());
             vm.markRealm(f.realm, m);
@@ -759,10 +895,12 @@ pub const Vm = struct {
             for (vm.stack[f.args_base .. f.args_base + f.argc]) |v| m.markValue(v);
         }
         for (vm.handlers.items) |h| if (h.env) |e| m.markCell(e.cell());
+        m.section("queued promise jobs");
         for (vm.jobs.items[vm.job_head..]) |j| {
             m.markValue(j.func);
             for (j.args[0..j.argc]) |a| m.markValue(a);
         }
+        m.section("modules");
         for (vm.modules.values()) |mod| mod.trace(m);
         for (vm.pending_imports.items) |pi| {
             m.markValue(pi.specifier);
@@ -771,7 +909,10 @@ pub const Vm = struct {
             m.markValue(pi.cap.resolve);
             m.markValue(pi.cap.reject);
         }
-        if (vm.embedder_roots) |r| r.trace(r.ctx, m);
+        if (vm.embedder_roots) |r| {
+            m.section(r.name);
+            r.trace(r.ctx, m);
+        }
     }
 
     /// One unit of the embedder's execution budget (a backward jump, a

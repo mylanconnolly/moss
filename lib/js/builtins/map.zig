@@ -207,7 +207,10 @@ fn newCollectionWithProto(vm: *Vm, class: vmod.Class, proto: *Object) Error!*Obj
 fn initCollection(vm: *Vm, o: *Object) Error!void {
     const ix = try vm.meta.create(Index);
     ix.* = .empty;
-    o.internal(CollectionData).* = .{ .entries = (try vm.newArray(0)).asValue(), .index = ix, .size = 0 };
+    // The entry list is made by the first entry: a page's empty Maps
+    // (a component's changed-properties map, made anew after every
+    // update) each carried an empty array, 96 bytes (2026-12-19).
+    o.internal(CollectionData).* = .{ .entries = Value.undefined_, .index = ix, .size = 0 };
     if (o.class == .weak_map or o.class == .weak_set) try vm.weak_objects.append(vm.meta, o);
 }
 
@@ -226,8 +229,15 @@ fn lookup(vm: *Vm, d: *CollectionData, key: Value) ?u32 {
     return d.index.?.getContext(normalize(key), .{ .vm = vm });
 }
 
+/// The entry list: made by the first entry (`insert`); a slot found by
+/// `lookup` is in it.
 fn entriesArr(d: *CollectionData) *Object {
     return asObject(d.entries);
+}
+
+/// The entry list's length in values (two an entry): 0 before the first.
+fn entriesLen(d: *CollectionData) u32 {
+    return if (d.entries.isObject()) Vm.arrayLength(asObject(d.entries)) else 0;
 }
 
 fn insert(vm: *Vm, d: *CollectionData, key: Value, value: Value) Error!void {
@@ -237,6 +247,10 @@ fn insert(vm: *Vm, d: *CollectionData, key: Value, value: Value) Error!void {
         vm.heap.writeBarrier(&entriesArr(d).header, value);
         items[slot * 2 + 1] = value;
         return;
+    }
+    if (!d.entries.isObject()) {
+        const made = try vm.newArray(0);
+        d.entries = made.asValue();
     }
     const arr = entriesArr(d);
     const slot: u32 = Vm.arrayLength(arr) / 2;
@@ -258,10 +272,9 @@ fn remove(vm: *Vm, d: *CollectionData, key: Value) bool {
 }
 
 fn clearAll(vm: *Vm, d: *CollectionData) void {
-    const arr = entriesArr(d);
-    const n = Vm.arrayLength(arr);
+    const n = entriesLen(d);
     if (n > 0) {
-        const items = arr.elements.?.items();
+        const items = entriesArr(d).elements.?.items();
         @memset(items[0..n], Value.empty);
     }
     d.index.?.clearRetainingCapacity();
@@ -391,7 +404,7 @@ fn mapForEach(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const f = arg(args, 0);
     if (!vm.isCallable(f)) return vm.throwTypeError("Map.prototype.forEach callback is not a function");
     var i: u32 = 0;
-    while (i < Vm.arrayLength(entriesArr(d))) : (i += 2) {
+    while (i < entriesLen(d)) : (i += 2) {
         const items = entriesArr(d).elements.?.items();
         const k = items[i];
         if (k.isEmpty()) continue;
@@ -432,7 +445,7 @@ fn iteratorNext(vm: *Vm, this: Value, proto: *Object) Error!Value {
     const it = asObject(this).internal(IterData);
     if (it.target.isUndefined()) return vm.iterResult(Value.undefined_, true);
     const d = asObject(it.target).internal(CollectionData);
-    while (it.index < Vm.arrayLength(entriesArr(d))) {
+    while (it.index < entriesLen(d)) {
         const items = entriesArr(d).elements.?.items();
         const i = it.index;
         it.index += 2;
@@ -515,7 +528,7 @@ fn setForEach(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
     const f = arg(args, 0);
     if (!vm.isCallable(f)) return vm.throwTypeError("Set.prototype.forEach callback is not a function");
     var i: u32 = 0;
-    while (i < Vm.arrayLength(entriesArr(d))) : (i += 2) {
+    while (i < entriesLen(d)) : (i += 2) {
         const items = entriesArr(d).elements.?.items();
         const k = items[i];
         if (k.isEmpty()) continue;
@@ -548,7 +561,7 @@ fn newSetFrom(vm: *Vm, d: *CollectionData) Error!*Object {
     const out = try newCollectionWithProto(vm, .set, vm.intrinsics.set_prototype);
     const od = out.internal(CollectionData);
     var i: u32 = 0;
-    while (i < Vm.arrayLength(entriesArr(d))) : (i += 2) {
+    while (i < entriesLen(d)) : (i += 2) {
         const k = entriesArr(d).elements.?.items()[i];
         if (k.isEmpty()) continue;
         try insert(vm, od, k, k);
@@ -585,7 +598,7 @@ fn setIntersection(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Va
     const od = out.internal(CollectionData);
     if (@as(f64, @floatFromInt(d.size)) <= rec.size) {
         var i: u32 = 0;
-        while (i < Vm.arrayLength(entriesArr(d))) : (i += 2) {
+        while (i < entriesLen(d)) : (i += 2) {
             const k = entriesArr(d).elements.?.items()[i];
             if (k.isEmpty()) continue;
             if (try otherHas(vm, rec, k)) {
@@ -608,7 +621,7 @@ fn setDifference(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Valu
     const od = out.internal(CollectionData);
     if (@as(f64, @floatFromInt(d.size)) <= rec.size) {
         var i: u32 = 0;
-        while (i < Vm.arrayLength(entriesArr(d))) : (i += 2) {
+        while (i < entriesLen(d)) : (i += 2) {
             const k = entriesArr(d).elements.?.items()[i];
             if (k.isEmpty()) continue;
             if (try otherHas(vm, rec, k)) _ = remove(vm, od, k);
@@ -639,7 +652,7 @@ fn setIsSubsetOf(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Valu
     const rec = try getSetRecord(vm, arg(args, 0));
     if (@as(f64, @floatFromInt(d.size)) > rec.size) return Value.false_;
     var i: u32 = 0;
-    while (i < Vm.arrayLength(entriesArr(d))) : (i += 2) {
+    while (i < entriesLen(d)) : (i += 2) {
         const k = entriesArr(d).elements.?.items()[i];
         if (k.isEmpty()) continue;
         if (!try otherHas(vm, rec, k)) return Value.false_;
@@ -666,7 +679,7 @@ fn setIsDisjointFrom(vm: *Vm, this: Value, args: []const Value, _: Value) Error!
     const rec = try getSetRecord(vm, arg(args, 0));
     if (@as(f64, @floatFromInt(d.size)) <= rec.size) {
         var i: u32 = 0;
-        while (i < Vm.arrayLength(entriesArr(d))) : (i += 2) {
+        while (i < entriesLen(d)) : (i += 2) {
             const k = entriesArr(d).elements.?.items()[i];
             if (k.isEmpty()) continue;
             if (try otherHas(vm, rec, k)) return Value.false_;

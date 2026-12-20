@@ -1182,6 +1182,8 @@ pub const Page = struct {
     /// tree), for the ephemeron pass that keeps a detached tree's
     /// wrappers together (`detachedEphemerons`); rebuilt per collection.
     gc_detached: std.ArrayList(u64) = .empty,
+    /// In a census, the wrappers the table roots, marked after the rest.
+    census_rooted: std.ArrayList(*Object) = .empty,
     /// The page's own document (the one `reclaim` sweeps), whatever
     /// `doc` currently is.
     main_doc: *dom.Document = undefined,
@@ -1416,6 +1418,9 @@ pub const Page = struct {
     /// The atoms of `absent_apis`, kept alive while they are watched.
     watched: std.ArrayList(*js.vm.String) = .empty,
     navigator_obj: ?*Object = null,
+    /// The census has been said (`logCensus`: once, the first time the
+    /// cell heap is full).
+    census_said: bool = false,
 
     /// Install the bindings into `vm` for `doc`. The VM's `host_data`
     /// becomes this page and its embedder roots this page's tables.
@@ -1425,7 +1430,8 @@ pub const Page = struct {
         vm.host_data = p;
         vm.host_ephemerons = madeEphemerons;
         vm.track_rejections = true;
-        vm.embedder_roots = .{ .ctx = p, .trace = trace };
+        vm.embedder_roots = .{ .ctx = p, .trace = trace, .name = "the page" };
+        vm.host_census_label = censusLabel;
         vm.on_budget = budgetHook;
         vm.on_terminate = terminateHook;
         // The interrupt: a task (a timer, a delivery, an event, a script,
@@ -1481,6 +1487,7 @@ pub const Page = struct {
         p.docs.deinit(p.a);
         p.net_realms.deinit(p.a);
         p.wrappers.deinit(p.a);
+        p.census_rooted.deinit(p.a);
         p.gc_detached.deinit(p.a);
         p.timers.deinit(p.a);
         for (p.history.items) |h| p.a.free(h.url);
@@ -1537,6 +1544,7 @@ pub const Page = struct {
         // document was a root, so no made document ever went: WPT's
         // Range-deleteContents kept 1,364 of them, 64 MB.
         p.gc_detached.clearRetainingCapacity();
+        m.section("the page: wrappers of nodes in a tree");
         var it = p.wrappers.iterator();
         while (it.next()) |e| {
             const k = e.key_ptr.*;
@@ -1550,8 +1558,15 @@ pub const Page = struct {
                 p.inDocTree(di, id)
             else
                 false;
-            if (rooted) m.markCell(e.value_ptr.*.cell()) else p.gc_detached.append(p.a, k) catch {};
+            if (!rooted) {
+                p.gc_detached.append(p.a, k) catch {};
+            } else if (m.census != null) {
+                // A census marks these last (`madeEphemerons`): what else
+                // holds them is what it says holds them.
+                p.census_rooted.append(p.a, e.value_ptr.*) catch m.markCell(e.value_ptr.*.cell());
+            } else m.markCell(e.value_ptr.*.cell());
         }
+        m.section("the page: interfaces and its own objects");
         for (p.protos) |o| m.markCell(o.cell());
         for (p.ctors) |o| m.markCell(o.cell());
         m.markCell(&p.sym_listeners.header);
@@ -1561,10 +1576,12 @@ pub const Page = struct {
         m.markCell(p.document_obj.cell());
         m.markCell(p.location_obj.cell());
         m.markValue(p.dom_exception_proto);
+        m.section("the page: timers");
         for (p.timers.items) |t| {
             m.markValue(t.func);
             for (t.args[0..t.argc]) |v| m.markValue(v);
         }
+        m.section("the page: posted tasks, history, observers");
         for (p.posted.items) |f| m.markValue(f);
         for (p.history.items) |h| m.markValue(h.state);
         for (p.observers.items) |o| m.markValue(o.observer);
@@ -1576,6 +1593,7 @@ pub const Page = struct {
         m.markValue(p.slot_fn);
         observers.trace(&p.obs, m);
         for (p.watched.items) |s| m.markCell(s.cell());
+        m.section("the page: documents, frames, messages");
         for (p.docs.items) |d| {
             m.markValue(d.view);
             m.markValue(d.loc);
@@ -1598,7 +1616,49 @@ pub const Page = struct {
         // (`domFinalizer` drops it from the list), or every Range a page
         // ever made would live, and every mutation walk them all.
         for (p.iterators.items) |r| m.markValue(r);
+        m.section("the page: custom element registry and reactions");
         ceTrace(p, m);
+    }
+
+    /// A census's name for one of the page's objects (`Vm.census`): a
+    /// node's wrapper by its interface, or a custom element's by its
+    /// class; the rest by what their slot says.
+    fn censusLabel(vm: *Vm, o: *Object, buf: []u8) []const u8 {
+        const p: *Page = @ptrCast(@alignCast(vm.host_data orelse return "dom object"));
+        const s = o.internal(Slot);
+        return switch (s.kind) {
+            slot_node => blk: {
+                const proto = o.shape.proto;
+                for (p.protos, 0..) |pr, i| if (proto.isObject() and Vm.asObject(proto) == pr) {
+                    break :blk std.fmt.bufPrint(buf, "wrapper {s}", .{interfaces[i].name}) catch "wrapper";
+                };
+                var nb: [48]u8 = undefined;
+                const n = vm.censusClassName(proto, &nb);
+                break :blk std.fmt.bufPrint(buf, "wrapper of a custom element {s}", .{n}) catch "wrapper";
+            },
+            slot_tokens => "DOMTokenList",
+            slot_event => "event",
+            slot_style => "style declaration",
+            slot_storage => "Storage",
+            slot_sheet => "CSSStyleSheet",
+            slot_traversal => "NodeIterator/TreeWalker",
+            slot_range => "Range",
+            else => "dom object (other)",
+        };
+    }
+
+    /// The census as lines in the page's log (`Vm.census`): the first
+    /// time the cell heap is full, and when a host asks.
+    pub fn logCensus(p: *Page, ntop: usize) void {
+        const cs = p.a.create(js.heap.Census) catch return;
+        defer p.a.destroy(cs);
+        p.vm.census(cs);
+        defer cs.deinit();
+        cs.lines(ntop, p, struct {
+            fn say(pg: *Page, text: []const u8) void {
+                pg.logf(.warn, "{s}", .{text});
+            }
+        }.say);
     }
 
     fn isCustomNode(p: *const Page, id: NodeId) bool {
@@ -3058,6 +3118,12 @@ pub const Page = struct {
     /// listeners and expandos are the document's).
     fn madeEphemerons(vm: *Vm, m: *js.heap.Marker) bool {
         const p: *Page = @ptrCast(@alignCast(vm.host_data orelse return false));
+        if (p.census_rooted.items.len > 0) {
+            m.section("the page's wrapper table alone");
+            for (p.census_rooted.items) |o| m.markCell(o.cell());
+            p.census_rooted.clearRetainingCapacity();
+            return true;
+        }
         const detached = p.detachedEphemerons(m);
         return p.madeDocEphemerons(m) or detached;
     }
@@ -4042,7 +4108,13 @@ pub const Page = struct {
         switch (e) {
             error.OutOfMemory => {
                 var rb: [200]u8 = undefined;
+                const cells_full = p.vm.heap.exhausted;
                 p.logf(.err, "script: out of memory in {s} ({s})", .{ where, p.vm.heap.refusal(&rb) });
+                // The first time the cell heap is full, what fills it.
+                if (cells_full and !p.census_said) {
+                    p.census_said = true;
+                    p.logCensus(15);
+                }
                 // What the failed task made and dropped goes now, before
                 // the next task asks: a failure leaves no flag behind
                 // that keeps the next one from collecting.
@@ -13559,7 +13631,12 @@ fn domException(vm: *Vm, name: []const u8, msg: []const u8) Error!Value {
     const here = p.realmDocument();
     const own = if (here != 0 and here < p.docs.items.len) p.docs.items[here].dom_exc else p.dom_exception_proto;
     const proto = if (own.isObject()) own else if (p.dom_exception_proto.isObject()) p.dom_exception_proto else vm.intrinsics.error_prototype.asValue();
-    const o = try vm.objects.create(proto, .error_, 0);
+    // An error object has its ErrorData (no stack is captured: none was
+    // before). Made without it, the collector read the throw site's code
+    // past the cell's end — zeros only while a size class rounded the
+    // cell up to cover them (found by the finer classes, 2026-12-19).
+    const o = try vm.objects.create(proto, .error_, @sizeOf(js.vm.ErrorData));
+    o.internal(js.vm.ErrorData).* = .{ .pos = 0, .code = null };
     try vm.defineValue(o, "name", try vm.str(name), .hidden);
     try vm.defineValue(o, "message", try vm.str(msg), .hidden);
     try vm.defineValue(o, "code", Value.fromInt(domCodeOf(name)), .hidden);

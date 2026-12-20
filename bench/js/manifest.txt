@@ -33,3 +33,4 @@ dom-build       page/dom-build.js        yes
 dom-query       page/dom-query.js        yes
 dom-events      page/dom-events.js       yes
 feed-mem        page/feed-mem.js         yes
+comments-mem    page/comments-mem.js     yes

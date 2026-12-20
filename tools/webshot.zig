@@ -2361,6 +2361,25 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
         const out = page.evalText(std.mem.span(ez), gpa) orelse std.fmt.allocPrint(gpa, "(did not compile: {s})", .{js.compiler.last_error}) catch "(did not compile)";
         std.debug.print("webshot: eval: {s}\n", .{out});
     }
+    // WEBSHOT_CENSUS=1: what the cell heap holds, by kind (`Vm.census`),
+    // and per node of the document in its tree.
+    if (std.c.getenv("WEBSHOT_CENSUS") != null) {
+        const csus = try gpa.create(js.heap.Census);
+        defer gpa.destroy(csus);
+        vm.census(csus);
+        defer csus.deinit();
+        var in_tree: usize = 0;
+        var id: u32 = 0;
+        while (id < doc.nodes.len) : (id += 1) {
+            if (!doc.get(id).flags.freed and doc.isConnected(id)) in_tree += 1;
+        }
+        std.debug.print("webshot: census: {d} nodes in the tree; {d} cells, {d} bytes of cells a node\n", .{ in_tree, csus.total_cells / @max(in_tree, 1), csus.total_bytes / @max(in_tree, 1) });
+        csus.lines(30, @as(u8, 0), struct {
+            fn say(_: u8, text: []const u8) void {
+                std.debug.print("webshot: {s}\n", .{text});
+            }
+        }.say);
+    }
     const t_settle = std.Io.Clock.awake.now(io);
     var rbuf: [1024]u8 = undefined;
     std.debug.print("webshot: scripts: meta {s}; cell heap {s}\n", .{ js_meta.report(&rbuf), if (vm.heap.exhausted) "EXHAUSTED" else "fit" });
