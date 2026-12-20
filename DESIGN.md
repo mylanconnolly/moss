@@ -27775,6 +27775,17 @@ the cell heap).
 (The bookkeeping at a quarter, 24 MB, still runs out: the parse of a
 700 KB reply asks it for more than 18 MB at once — ROADMAP.)
 
+The rest held: jsbench interleaved A/B against fdfceba, best of
+three runs of three, geometric mean 1.007 over 21 benchmarks
+(destructuring 4% slower on re-runs, the rest within noise); WPT
+53322/69831 as before, every floor held; under `WPT_GC_STRESS` over
+dom/ 5369/7589, 0 crashed, 24 hung, as before; `TODOMVC_GC_STRESS`
+passes; feed-mem under `JSBENCH_GC_STRESS_ALLOC` passes, and so do
+dom-events and dom-query. The heaps' sizes are the budget's (nothing
+new taken: the large space and the room between are the cell heap's
+48 MB; long strings are charged to the bookkeeping heap's 96 MB); the
+page image is 5,147,240 bytes on aarch64, 5,871,336 on x86_64.
+
 Lessons:
 - A non-moving heap without coalescing is a heap that runs out with
   most of it free: the free space must be put back together where it
