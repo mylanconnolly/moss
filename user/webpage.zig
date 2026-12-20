@@ -5886,8 +5886,12 @@ fn dump(what: wire.Dump, selector: []const u8) void {
         event(.dumped, 0, 0);
         return;
     };
-    // Serialized in the layout arena's scratch: a dump is not the document's.
-    var scratch = std.heap.ArenaAllocator.init(layoutArena());
+    // Serialized in the layout heap: a dump is not the document's. Not
+    // on the layout stack: an `eval` dump runs a script, and the relayout
+    // after it gives the stack back down to the cascade's mark
+    // (`relayoutFrom`), this scratch's chunks with it — the x86_64 drill
+    // freed them twice (2026-12-20).
+    var scratch = std.heap.ArenaAllocator.init(layOwned(.none));
     defer scratch.deinit();
     const sa = scratch.allocator();
     var out: std.ArrayList(u8) = .empty;

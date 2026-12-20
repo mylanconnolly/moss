@@ -98,6 +98,26 @@ fn loadPage(id: webhost.PageId, url: []const u8) void {
     fail("the fixture never answered", 25);
 }
 
+/// One message served, or — the page parked with nothing queued — its
+/// timer's tick sent when it is due (a page whose only work is its
+/// timers or a frame owed waits on a wake: the window's thread ticks it
+/// in the browser; nothing else here does).
+fn stepTicking(id: webhost.PageId, code: u32) void {
+    const p = host.page(id);
+    if (p.parked != null and p.qlen == 0) {
+        if (host.wakeDelay(id)) |d| {
+            if (d > 0) usys.sleepMs(@min(d, 30));
+            host.tickWakes();
+        } else usys.sleepMs(5);
+        if (host.page(id).parked != null and host.page(id).qlen == 0) return;
+    }
+    switch (host.step()) {
+        .dead => fail("the page died", code),
+        .failed, .idle => fail("the host stopped", code + 1),
+        else => {},
+    }
+}
+
 /// Serve what the page says after a command until it asks for the next.
 fn serveUntilParked(id: webhost.PageId) void {
     var n: usize = 0;
@@ -741,11 +761,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
                 moves += 1;
                 _ = host.send(e, .{ .pointer = .{ .kind = .move, .x = @intCast(100 + moves % 200), .y = 40 } });
             }
-            switch (host.step()) {
-                .dead => fail("the busy page died", 207),
-                .failed, .idle => fail("the host stopped", 208),
-                else => {},
-            }
+            stepTicking(e, 207);
         }
         const busy_ms = usys.nowMs() - t_busy;
         webhost.logf(glog, "webpagecli: busy: {d} pointer moves over {d} ms: \"{s}\"", .{ moves, busy_ms, host.page(e).titleText() });
@@ -756,11 +772,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
         demand(host.send(e, .{ .load = "http://10.0.2.100:9003/spin.html" }), "send load", 216);
         const t_spin = usys.nowMs();
         while (usys.nowMs() - t_spin < 20_000 and !std.mem.startsWith(u8, host.page(e).titleText(), "moss fixture: spin done")) {
-            switch (host.step()) {
-                .dead => fail("the spinning page died", 217),
-                .failed, .idle => fail("the host stopped", 218),
-                else => {},
-            }
+            stepTicking(e, 217);
         }
         webhost.logf(glog, "webpagecli: spin: \"{s}\"", .{host.page(e).titleText()});
         demand(std.mem.startsWith(u8, host.page(e).titleText(), "moss fixture: spin done"), "the spinning page's answer never came", 219);
@@ -773,11 +785,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
         demand(host.send(e, .{ .load = "http://10.0.2.100:9003/stream.html" }), "send load", 220);
         const t_stream = usys.nowMs();
         while (usys.nowMs() - t_stream < 120_000 and !std.mem.startsWith(u8, host.page(e).titleText(), "moss fixture: stream done")) {
-            switch (host.step()) {
-                .dead => fail("the streamed page died", 221),
-                .failed, .idle => fail("the host stopped", 222),
-                else => {},
-            }
+            stepTicking(e, 221);
         }
         webhost.logf(glog, "webpagecli: stream: \"{s}\" ({d} ms by the drill's clock)", .{ host.page(e).titleText(), usys.nowMs() - t_stream });
         demand(std.mem.startsWith(u8, host.page(e).titleText(), "moss fixture: stream done: 50 chunks"), "the streamed page did not take its fifty chunks", 223);
@@ -795,22 +803,14 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
                 sent += 1;
                 _ = if (sent % 3 == 0) host.send(e, .{ .scroll = 120 }) else host.send(e, .{ .pointer = .{ .kind = .move, .x = @intCast(50 + sent % 300), .y = 200 } });
             }
-            switch (host.step()) {
-                .dead => fail("the observed page died", 224),
-                .failed, .idle => fail("the host stopped", 225),
-                else => {},
-            }
+            stepTicking(e, 224);
         }
         demand(host.send(e, .idle), "send idle", 226);
         // The page is never idle (its timers): served a while, not until
         // it parks.
         const t_idle = usys.nowMs();
         while (usys.nowMs() - t_idle < 500) {
-            switch (host.step()) {
-                .dead => fail("the observed page died", 228),
-                .failed, .idle => fail("the host stopped", 229),
-                else => {},
-            }
+            stepTicking(e, 228);
         }
         webhost.logf(glog, "webpagecli: observe: {d} commands: \"{s}\"", .{ sent, host.page(e).titleText() });
         demand(std.mem.indexOf(u8, host.page(e).titleText(), " intersections") != null and std.mem.indexOf(u8, host.page(e).titleText(), " 0 intersections") == null, "the observed page's intersections never came", 227);

@@ -28184,6 +28184,17 @@ then what is under it, then composes the frame to check. An unchanged
 layer could be copied from the shown atlas half when its subtree's boxes
 and styles are the ones it was painted from; ROADMAP.
 
+*Two things the drills found on the way.* On x86_64 the page died in a
+`dump` (general protection, in an arena's `deinit`): an `eval` dump's
+scratch lived on the layout stack, its script's changes were laid out
+incrementally inside the dump (now that a page's restyle stays
+incremental more often), and `relayoutFrom` gave the stack back down to
+the cascade's mark, the dump's chunks with it; the arena then freed them
+again. The scratch is in the layout heap now. And the drill's own loops
+hung once the observers waited for their frame: a page with nothing but
+timers parks on `next` and waits for a tick, which the window's thread
+sends in the browser and nothing did in the drill (`stepTicking`).
+
 *What the board's log will show next time*: the bodies' lines without
 the 45 s (`webhost: … body N KB in M ms` at the wire's speed, and
 `paused … at the page's bound` if a page sits on 4 MB); each fetch line's
