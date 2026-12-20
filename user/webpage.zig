@@ -92,7 +92,16 @@ var reg_hi: usize = layout_region.len;
 fn setHi(hi: usize) void {
     reg_hi = hi;
     lay_heap.region.len = hi;
+    stack_low = @min(stack_low, hi);
+    heap_high = @max(heap_high, lay_heap.top);
 }
+
+/// How far the layout heap and the stack have reached since the region
+/// started over: the pages between stay mapped once touched (a page has
+/// no way to give them back), so their sum is what the page holds of
+/// the machine for its layouts (said at each navigation).
+var heap_high: usize = 0;
+var stack_low: usize = std.math.maxInt(usize);
 
 fn regionOffset(p: [*]u8) usize {
     return @intFromPtr(p) - @intFromPtr(&layout_region);
@@ -413,6 +422,11 @@ fn resetDocument() void {
 /// The layout heap starts over with the stack: called once nothing in
 /// either is alive (a navigation).
 fn resetLayoutHeap() void {
+    heap_high = @max(heap_high, lay_heap.top);
+    if (heap_high > 0) {
+        var line: [160]u8 = undefined;
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: the layout region reached: the heap {d} KB, the stack {d} KB, of {d} KB", .{ heap_high / 1024, (layout_region.len -| @min(stack_low, layout_region.len)) / 1024, layout_region.len / 1024 }) catch "webpage: the layout region reached");
+    }
     lay_heap = mosslib.heapalloc.Allocator.init(layout_region[0..reg_hi]);
     lay_census.reset();
 }
@@ -3961,7 +3975,13 @@ fn relayoutFrom(base: *const web.style.Styles, now_ms: f64, snap: ?web.damage.Sn
     // layout made from the one before: they go first when that makes the
     // room (each a sixth of a layout's bytes, 2026-12-20).
     const need = layout_bytes + layout_bytes / 8 + (4 << 20);
-    if (room < need and room + snapshotsBytes() >= need) {
+    // And when the heap's holes cannot hold the new layout, so that it
+    // would reach past the heap's top into pages never touched: a page
+    // keeps every page it touched, and on the drill's 512 MB machine the
+    // streamed page's layouts and a snapshot beside them reached the
+    // whole region and left the next page no frame (2026-12-20).
+    const holes = lay_heap.freeInPieces(piece);
+    if ((room < need and room + snapshotsBytes() >= need) or (holes < need and layout_bytes >= 8 << 20)) {
         dropKeptSnapshot();
         dropOwed();
         room = (reg_hi - lay_heap.top) + lay_heap.freeInPieces(piece);
@@ -4029,19 +4049,29 @@ fn dropLayout() void {
     page.styles = null;
 }
 
-/// A layout from scratch the stack had no room for (the layout heap's top
-/// stands where its newest block is): made in the layout heap instead.
-fn layoutInHeap(styles: *const web.style.Styles, snap: ?web.damage.Snapshot, later: bool, t_layout: u64) void {
+/// A layout from scratch in the layout heap (a layout arena): false when
+/// the heap has no room for it (nothing is kept then).
+fn layoutInHeap(styles: *const web.style.Styles, snap: ?web.damage.Snapshot, later: bool, t_layout: u64) bool {
     const doc = page.doc.?;
     freeLayoutArenas();
     lay_arenas[0] = mosslib.bumparena.BumpArena.init(layOwned(.layout_a));
     const ar = &lay_arenas[0].?;
     const a = ar.allocator();
-    const l = web.layout.layoutDocumentWith(a, doc, styles, page_fonts.fonts(), imagesProvider(), @floatFromInt(vw), @floatFromInt(vh)) catch outOfMemory();
-    const pins = web.scroll.Pins.collect(a, l) catch outOfMemory();
+    const made: ?struct { l: *web.layout.Layout, pins: web.scroll.Pins } = blk: {
+        const l = web.layout.layoutDocumentWith(a, doc, styles, page_fonts.fonts(), imagesProvider(), @floatFromInt(vw), @floatFromInt(vh)) catch break :blk null;
+        const pins = web.scroll.Pins.collect(a, l) catch break :blk null;
+        break :blk .{ .l = l, .pins = pins };
+    };
+    const m = made orelse {
+        web.layout.in_progress = null;
+        ar.deinit();
+        lay_arenas[0] = null;
+        return false;
+    };
     lay_cur = 0;
     layout_bytes = ar.queryCapacity();
-    showLayout(l, pins, snap, later, t_layout);
+    showLayout(m.l, m.pins, snap, later, t_layout);
+    return true;
 }
 /// Where the layout arena stood once the last restyle's cascade was
 /// done: an animation frame starts over from there. 0: no restyle yet.
@@ -4180,19 +4210,14 @@ fn layoutAndShow(styles: *const web.style.Styles, snap: ?web.damage.Snapshot, la
     const doc = page.doc.?;
     const a = layoutArena();
     const t_layout = usys.cycles();
-    const mark = reg_hi;
-    const made: ?struct { l: *web.layout.Layout, pins: web.scroll.Pins } = blk: {
-        const l = web.layout.layoutDocumentWith(a, doc, styles, page_fonts.fonts(), imagesProvider(), @floatFromInt(vw), @floatFromInt(vh)) catch break :blk null;
-        const pins = web.scroll.Pins.collect(a, l) catch break :blk null;
-        break :blk .{ .l = l, .pins = pins };
-    };
-    const m = made orelse {
-        web.layout.in_progress = null;
-        setHi(mark);
-        return layoutInHeap(styles, snap, later, t_layout);
-    };
-    const l = m.l;
-    const pins = m.pins;
+    // In the layout heap first, where the layouts made from one another
+    // live: the region's pages stay mapped once touched, and a layout in
+    // the stack's top as well as two in the heap's bottom touched it all
+    // (the drill's 512 MB machine had no frame left after the streamed
+    // page, 2026-12-20). The stack is the fallback.
+    if (layoutInHeap(styles, snap, later, t_layout)) return;
+    const l = web.layout.layoutDocumentWith(a, doc, styles, page_fonts.fonts(), imagesProvider(), @floatFromInt(vw), @floatFromInt(vh)) catch outOfMemory();
+    const pins = web.scroll.Pins.collect(a, l) catch outOfMemory();
     // In the stack under `style_mark`: what the next layout made from it
     // needs room for beside it.
     layout_bytes = style_mark -| reg_hi;
