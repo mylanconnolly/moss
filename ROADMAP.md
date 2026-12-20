@@ -193,6 +193,43 @@ is a plan.
 
 ### Open
 
+**Layouts that fit twice (2026-12-20; DESIGN, "Layouts that fit
+twice").** Built: a census of what a layout is made of
+(`WEBSHOT_LAYOUTMEM`, `layout.memCensus`); the page's arenas on
+`lib/bumparena.zig` (Zig 0.16's arena over the layout heap held twice
+what it handed out); no box for white space the tree leaves out (a
+heavy site's page 2,218 boxes to 1,346); children's and lines' lists as
+long as they are; the widths cache, dead baselines and damage snapshots
+smaller (677 to 541-552 bytes a box, a snapshot 232+72 to 80+48); the
+restyles' per-node lists apart from the overlay, and a full overlay
+cascaded again whole while the layout is still made from the one
+before, and a whole restyle (a sheet that left, more changes than the
+log holds) made the same way, its layout from the one before; no room
+for two layouts lays out from scratch in the heap, the snapshots going
+first; the forced-layout line in three lines that fit the kernel's 256
+bytes, with the whole restyles' reasons. The drill's streamed page: 27
+of its 50 forced layouts from scratch to none, 494 ms a forced read to
+193. Left: (1) *a
+layout that changes in place*: the copying walk needs the layout before
+alive while the next is built, so the region holds two layouts to about
+75,000 boxes; past that every layout is from scratch. Changing a
+layout in place (ids that outlive a layout, dirty subtrees laid out
+into fresh storage, clean ones left where they are, freed storage
+reused) needs the readers that take the list to be in tree order — the
+damage comparison and `firstDifference` by index, the absolutes' and
+floats' sort by id, lines' and selections' fragment ranges — to learn
+otherwise. Or the region grows (a budget decision; the 120,000-box case
+needs about 190 MB). (2) *the board's next log*: why its whole
+restyles were whole (`of its forced layouts; K whole for …`; the post
+page had 24 in one script's span), now each laid out from the layout
+before, and whether `laid out whole: no room` or `the restyles' memory
+was full` appear. (3) `content-visibility: auto` is not honoured
+(`hidden` is): none of the cached site's sheets use it, so it was not
+the lever here. (4) The fragment (64 bytes, about two a box) and the box (304) are the
+rest: a fragment's text as an offset into its box's, the box's rarely
+set fields (`scroll_top`/`scroll_left`, `marker_text`, `stretched_h`)
+apart.
+
 **A busy page's bodies, a streamed document, observers (2026-12-20;
 DESIGN, "Bodies at the wire's speed, a streamed document, observers once
 a frame").** Built: the host reads a body at the wire's speed up to 4 MB
@@ -202,13 +239,8 @@ input and never twice in a row; a stream of input gives the page's own
 work a turn once a frame; a document sheet that joins restyles what its
 rules' subjects can match; a restyle's scratch leaves the restyles'
 memory; the load's commands and answers are broken down; observers are
-updated once a frame, in the rendering. Left: (1) *layout memory*: an
-incremental layout needs room for two layouts, and at about 850 bytes a
-box two do not fit the 128 MB layout region past some 25,000 boxes (the
-board's post page had 123,509): every layout of a big document is then
-from scratch (`webpage: laid out whole: no room for a second layout`).
-Shrink the box, change a layout in place, or grow the region (a budget
-decision: it is charged at spawn). (2) *a document sheet that leaves*
+updated once a frame, in the rendering. Left: (1) *layout memory*:
+taken up by "Layouts that fit twice" (below). (2) *a document sheet that leaves*
 still restyles everything (its rules are gone; keep its subjects' keys
 in the sheet list). (3) *the pinned layers*: every scroll step on a
 page that relays out between steps builds them afresh (two paints of

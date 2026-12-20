@@ -28215,6 +28215,212 @@ passes and owed work.
 - A bounded arena that holds both what lasts and a pass's scratch fills
   with the scratch.
 
+### Layouts that fit twice (as built, 2026-12-20)
+
+The last section ended on memory: an incremental layout copies what it
+keeps from the layout before into a new one, so both are alive while it
+is built, and past some 25,000 boxes two did not fit the page's 128 MB
+layout region; every layout was then from scratch. The board's post page
+was read as having 123,509 boxes. It did not: `its forced layouts: …
+87565 of 123509 boxes laid out` is a sum over every relayout between two
+script elements' lines (`Costs`, `countRestyle`), and the page's
+`layout 27113 KB` at load was one layout of perhaps ten to thirty
+thousand boxes. Of that span's restyles 24 were whole, each a layout
+from scratch, for reasons the line did not say; whether the others had
+room for two layouts that build did not log either. Both are said now
+(below). The memory question stood on its own, and was measured.
+
+**What a layout is made of** (`WEBSHOT_LAYOUTMEM=1`, `layout.memCensus`:
+the page as it stands laid out from scratch in a heap that frees, in a
+bump region as the page's stack, from that layout with nothing changed,
+and in an arena over a `heapalloc` heap as the page's layouts A and B;
+each part's bytes a box). The streamed document (`WEBSHOT_STREAM=N` on
+`tools/testdata/web/perf/stream.html`):
+
+| a box's bytes, by part | 50 chunks, 76,065 boxes | 80 chunks, 121,695 boxes |
+|---|---|---|
+| the box itself (`Box`, 336 B) | 337 | 336 |
+| its children's list | 65 | 65 |
+| its lines | 31 | 31 |
+| fragments (64 B, ~2 a box) | 125 | 125 |
+| intrinsic widths (`?Widths` twice) | 48 | 48 |
+| keyed calls' records (160 B a block) | 46 | 46 |
+| all, in a bump region | 677 (51.2 MB) | 677 (80.5 MB) |
+| in the page's arena A or B | — | 1,339 (159.2 MB) |
+
+Boxes are about one a node there (text runs half of them), not four;
+on a heavy site's saved front page 2,218 boxes for 10,272 nodes, of
+which 1,451 were white space only, 160 of them boxes no tree walk
+reached.
+
+Four things, in the order of what they gave:
+
+- *The page's arenas held twice what they handed out.* Zig 0.16's
+  `std.heap.ArenaAllocator` reserves a request by adding it to its
+  node's end before it knows it fits; when it does not, the path that
+  grows the node in place through its child sizes the growth from the
+  already-advanced end. Over a child that grows its newest block in
+  place (`heapalloc`'s top block), every allocation that crosses the
+  node's end is paid twice, and an arena fed by appends crosses it each
+  time: 159 MB of the layout heap for an 80 MB layout, and 18,185 KB for
+  9,092 KB in the test that shows it. `lib/bumparena.zig` is an arena of
+  fixed 1 MB chunks (a request over a quarter chunk gets its own, put
+  behind the current one), the newest allocation growing, shrinking and
+  freeing in place; the page's layouts A and B, the restyles' overlay
+  and lists, a cascade for new sheets, a restyle's pass and a dump's
+  scratch use it. Its chunks also fit the holes a freed layout leaves
+  below the heap's top, which `relayoutFrom` now counts as room
+  (`heapalloc.freeInPieces`).
+- *A box is not built for white space the tree leaves out*
+  (`blankDropped`, `blockFollows`). The fix-ups dropped white space
+  between blocks and in flex and grid containers from their parents'
+  lists after the box was made; it is now known at the text node: a flex
+  or grid parent, a block parent whose last child so far is an in-flow
+  block that is not a table part, or, before the first child, a next
+  sibling that makes such a block. The heavy site's page: 2,218 boxes to
+  1,346, 119 white-space boxes still unreached (before a sibling not yet
+  known: `display: contents`, an inline custom element). Every reftest,
+  fixture and both saved site pages render to the same pixels and
+  geometry as before (`webshot`, PPM and `WEBSHOT_GEOM` compared byte
+  for byte, 154 pages, with and without scripts).
+- *Lists as long as they are.* A box's children were an `ArrayList`
+  grown by appends during the depth-first build: 16 ids at the first
+  growth (64 bytes for a parent of one), and a bump arena kept every
+  buffer a growth left. The build now pushes ids on a stack in the
+  layout's scratch and gives each box its list exactly at its close
+  (`addBox`, `openBox`, `closeBox`); the anonymous-box fix-ups gather
+  theirs there too (`Rewrap`), and a box's lines are gathered in the
+  scratch and copied out once. 65 bytes a box to 3; lines 31 to 10.
+- *Smaller parts*: the intrinsic-widths cache is a NaN-marked pair, not
+  an optional (48 to 32 bytes a box); a box's first and last baselines
+  were kept up to date everywhere and read nowhere but the comparison
+  (32 bytes): gone. And a damage snapshot (a copy of the layout on the
+  screen's geometry, one or two alive, 232 bytes a box and 72 a
+  fragment, 16 MB of the region at 57,000 boxes) holds what `between`
+  reads as values and the rest as one hash: 80 and 48.
+
+The box is 304 bytes; a layout is 541-552 bytes a box (the streamed page:
+121,692 boxes in 64.3 MB, the arena 68.0 MB, from 159.2).
+
+**The restyles' memory, made again instead of thrown away.** Each
+incremental restyle made a whole new list of style pointers (8 bytes a
+node) and a copy of the generated boxes' map in the overlay, which keeps
+everything until a whole restyle; so the overlay's bound was met every
+thirteenth chunk of the streamed page and the next restyle was whole —
+and a whole restyle lays out from scratch (the layout before lives with
+the styles it was made from). Now the lists go to an arena of their own,
+two kept (`style.restyleInto`, `style_lists`: the layout on the screen's
+styles share the map of the restyle before), and the overlay holds only
+the styles a restyle made. When it is still full, the styles are
+cascaded again whole into a fresh overlay, the old one kept until the
+layout made from the one before stands, then dropped (`compacting`;
+`webpage: the restyles' memory was full (N KB): the styles made again
+whole (M KB), the layout still made from the one before`).
+
+*A whole restyle keeps the layout.* The same path takes a change that
+asks for everything (a document sheet that left, one that joined with
+faces or keyframes, more changes than the log holds): a whole cascade
+into a fresh overlay, the layout made from the one before, which
+matches styles by value. Before, such a restyle went to the stack,
+which drops the layout before with the styles it was made from: a
+layout from scratch every time (the board's post page had 24 whole
+restyles in one script's span). A sheet's faces are loaded with the
+page (`loadFontFaces`, once), so no measurement changes under equal
+styles; a load, a resize, a zoom and an appearance change are still
+whole and from scratch (`relayout`). `webshot` does the same
+(`WEBSHOT_WHOLESCRATCH=1` for the old way); the heavy site's saved page
+lays out 5,830 of 15,454 boxes over its load (6,108 with whole restyles
+from scratch, 15,911 at 5eb65d0), 14 layouts compared with layouts
+from scratch, 0 differ.
+
+**No room, then from scratch in the heap.** With too little room for a
+second layout, the kept and owed damage snapshots go first (they are a
+cache of the screen; without them the next paint is whole); still too
+little, the layout on the screen goes and the new one is made from
+scratch in a layout arena, whose chunks fill the heap's holes. Before,
+it went to the stack, which ends at the heap's top: a heap whose top a
+snapshot held high left the stack 22 MB and the drill's streamed page
+died there once the room was counted honestly. The stack is the last
+resort, and a layout from scratch it has no room for goes to the heap
+(`layoutInHeap`). The line says what holds the region: `webpage: laid
+out whole: no room for a second layout (N KB a layout, M KB free; the
+stack S KB, the layout heap's blocks H KB: layouts L, restyles R,
+snapshots P; K times so far)`.
+
+**What the board could not say.** The script element's forced-layout
+line was one line of up to 400 bytes, and the kernel takes 256 of a
+line: the board's lost its end. It is three now: `its forced layouts: N
+relayouts, …, restyled X of Y elements in all (W whole), …, A of B boxes
+laid out in all (C subtrees copied)`; `of its forced layouts; K whole
+for REASON …` (the first four reasons with counts); and the costliest
+with its cause.
+
+**Measured.**
+
+| the streamed page, host (`webshot`, 1920x902) | before | after |
+|---|---|---|
+| 50 chunks: a layout (bump region) | 51.2 MB, 677 B a box | 41.0 MB, 552 B a box |
+| 80 chunks: a layout (bump region) | 80.5 MB | 64.3 MB |
+| 80 chunks: a layout in the page's arena A or B | 159.2 MB | 68.0 MB |
+| 50 chunks: layout per forced read | 13.1 ms | 11.1 ms |
+| 80 chunks: layout per forced read | 21.4 ms | 17.2 ms |
+| layouts from scratch (no memory bound on the host) | 1 of 50, 1 of 80 | 1 of 50, 1 of 80 |
+| compared with layouts from scratch (`WEBSHOT_CHECKINC`) | | 80 of 80, 0 differ |
+
+| the webpage drill's streamed page (aarch64 under TCG; 50 chunks, 37,712 elements, 76,062 boxes at the end) | 5eb65d0 | after |
+|---|---|---|
+| its 50 forced layouts from scratch | 27 (7 whole restyles, 20 for want of room) | none |
+| layout per forced read | 494 ms | 193 ms |
+| the chunks inserted | 38,724 ms | 20,133 ms |
+
+*A cost on a small machine.* Two layouts kept in the heap touch more of
+the layout region than one layout from scratch did, and the region's
+pages stay mapped once touched (a page has no way to give them back).
+With whole restyles also laid out from the one before, the drill's
+streamed page reached the whole region (the heap to 121 MB, the stack 8
+MB) and the next page's script heap found no frame on the 512 MB
+machine, three runs in three. Two answers: a layout from scratch goes
+to the layout heap first (the stack is the fallback), so the stack's
+top is not touched as well; and when the heap's holes cannot hold the
+next layout, the kept and owed snapshots go before it grows past its
+top. The heap reaches 117 MB, the page domain touches 167 MB (5eb65d0:
+173), and the drill passes; `webpage: the layout region reached: the
+heap N KB, the stack M KB` is said at each navigation. Under
+`-Dweb-check` the webpage drill's
+page domain compared 10 layouts with layouts from scratch (0
+mismatched, one after a compaction) and then the 768 MB drill machine
+had no frame for it at the streamed page's 45th chunk: the check's own
+cascade and layout from scratch in the stack were the last straw
+(5eb65d0 touched 173 MB there and passed). The drill without the check
+passes.
+
+*What is left.* The copying walk needs the layout before alive while
+the next is built, so a document's room is a little over two layouts:
+at 552 bytes a box and with the restyles and a snapshot beside them,
+the 128 MB region holds that to about 75,000 boxes (a layout on the page
+is some 680 bytes a box with its copy of the styles, its pins and its
+scratch); past it every
+layout is from scratch again (in the heap now, and said). A layout that
+changes in place — boxes whose ids outlive a layout, dirty subtrees laid
+out into fresh storage and the clean ones left where they are — would
+need every reader that takes a layout's list to be in tree order to
+learn otherwise: the damage comparison and `firstDifference` pair boxes
+by index, the absolutes and floats are put in tree order by sorting box
+ids, lines hold ranges of one fragment list (and a selection holds
+ranges of those); ROADMAP has it. The board's next log says how often
+its restyles are whole and why, and now each of those is laid out from
+the layout before.
+
+*Lessons.*
+- A sum over many events printed beside a per-page count reads as a
+  per-page count: say "in all", and how many events.
+- Measure an allocator by what its child gave it: the arena's own count
+  looked right and the heap under it held twice that.
+- A list built by appends in a bump arena costs its growth's leavings;
+  a list whose length is known at its close should be made then.
+- A cache's memory (a snapshot of the screen) is worth less than the
+  work it saves only until it costs the work it was meant to save.
+
 ## Distribution: the fabric
 
 **No single system image.** Sprite/MOSIX/OpenSSI-style transparency fails on
