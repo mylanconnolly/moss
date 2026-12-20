@@ -337,6 +337,7 @@ var layout_bytes: usize = 0;
 /// layout before, laid out whole for want of room or out of memory
 /// partway (each then laid out whole in the stack).
 var inc_layout: struct { made: u64 = 0, no_room: u64 = 0, oom: u64 = 0 } = .{};
+var no_room_said_ms: u64 = 0;
 
 fn freeLayoutArenas() void {
     for (&lay_arenas) |*la| if (la.*) |*x| {
@@ -448,6 +449,8 @@ const Costs = struct {
     style_us: u64 = 0,
     layout_us: u64 = 0,
     paint_us: u64 = 0,
+    /// Decoding pictures.
+    pictures_us: u64 = 0,
     /// Relayouts a script's read forced (`getBoundingClientRect`,
     /// `getComputedStyle`, offsets) and what they cost in all.
     forced: u64 = 0,
@@ -649,6 +652,10 @@ fn scriptClock() u64 {
     return usys.nowMs();
 }
 
+fn scriptNsClock() u64 {
+    return usys.cycles() * 1000 / @max(usys.cycleHz() / 1_000_000, 1);
+}
+
 /// A script asks where an element is: the layout is brought up to date
 /// first (a browser flushes layout on such a read), then the box in CSS
 /// pixels relative to the viewport.
@@ -719,7 +726,7 @@ fn netDeliver(js_id: u32, d: pagenet.Delivery) void {
 /// what a delivery asked for (a timer, a navigation).
 fn netNews(mask: u64) void {
     const t0 = usys.nowMs();
-    net_page.pump(mask);
+    net_page.pump(mask, web.eventloop.frame_ms);
     if (!scripts_up) return;
     const ms = usys.nowMs() - t0;
     if (ms > 0) noteTask("network answers", ms);
@@ -1134,7 +1141,7 @@ fn runScripts(doc: *dom.Document) void {
     // The bindings cascade a frame's document themselves (the page lays
     // out only its own): they need the user-agent sheet, parsed once.
     _ = uaSheet(env());
-    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .natural = scriptNatural, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .element_scroll_x = scriptElementScrollX, .scroll_size = scriptScrollSize, .boxes = scriptBoxes, .request = scriptRequest, .frame_load = scriptFrameLoad, .start = scriptStart, .abort = scriptAbort, .wait = scriptWait, .note = scriptNote, .prefetch = scriptPrefetch, .ready = scriptReady, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .focused = scriptFocused, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock }) catch {
+    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .natural = scriptNatural, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .element_scroll_x = scriptElementScrollX, .scroll_size = scriptScrollSize, .boxes = scriptBoxes, .request = scriptRequest, .frame_load = scriptFrameLoad, .start = scriptStart, .abort = scriptAbort, .wait = scriptWait, .note = scriptNote, .prefetch = scriptPrefetch, .ready = scriptReady, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .focused = scriptFocused, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock, .ns_clock = scriptNsClock }) catch {
         _ = usys.warn(glog, "webpage: the bindings did not fit");
         return;
     };
@@ -1198,8 +1205,11 @@ var observers_owed = false;
 /// Where the observed elements' boxes are in the current layout (in the
 /// layout arena, so gone with it; `costs.relayouts` names the layout).
 var box_cache: web.boxes.Cache = .{};
+/// Relayouts that kept the layout, its boxes only restyled (a colour on
+/// hover): the boxes did not move, so the observers' places stand.
+var kept_layouts: u64 = 0;
 /// What the observer updates cost, said on the `idle` after them.
-var obs_stats: struct { updates: u64 = 0, us: u64 = 0, worst_us: u64 = 0, targets: u64 = 0 } = .{};
+var obs_stats: struct { updates: u64 = 0, us: u64 = 0, worst_us: u64 = 0, targets: u64 = 0, passes: u64 = 0, after_us: u64 = 0, forced_us: u64 = 0 } = .{};
 
 /// The observers ask where their targets are: from the layout as it is
 /// (laid out first only when a script changed the document since, as for
@@ -1209,7 +1219,7 @@ fn scriptBoxes(_: *anyopaque, q: []const script.BoxQuery, out: []script.BoxAnswe
     if (scriptsDirty()) forcedRelayout();
     const l = page.layout orelse return;
     const s = zoomScale();
-    box_cache.answer(layoutArena(), l, costs.relayouts, .{ .scroll_y = page.scroll_y, .scale = s, .width = @as(f64, @floatFromInt(vw)) / s, .height = @as(f64, @floatFromInt(vh)) / s }, q, out);
+    box_cache.answer(layoutArena(), l, costs.relayouts - kept_layouts, .{ .scroll_y = page.scroll_y, .scale = s, .width = @as(f64, @floatFromInt(vw)) / s, .height = @as(f64, @floatFromInt(vh)) / s }, q, out);
 }
 
 /// A rendering opportunity's observer step (HTML's "update the
@@ -1221,7 +1231,11 @@ fn renderObservers() void {
     observers_owed = false;
     if (!scripts_up or !scripts.observing()) return;
     const t = usys.cycles();
+    const passes = box_cache.passes;
+    const forced_before = costs.forced_us;
     scripts.updateObservers();
+    const t_after = usys.cycles();
+    // What a callback changed, laid out and painted in this frame.
     if (scriptsDirty()) relayoutChanged() else if (paint_owed) paintOwed();
     observers_owed = false;
     const us = usSince(t);
@@ -1229,6 +1243,9 @@ fn renderObservers() void {
     obs_stats.us += us;
     obs_stats.worst_us = @max(obs_stats.worst_us, us);
     obs_stats.targets = scripts.obs.targets;
+    obs_stats.passes += box_cache.passes - passes;
+    obs_stats.after_us += usSince(t_after);
+    obs_stats.forced_us += costs.forced_us -| forced_before;
     scheduleWake();
     runPendingNavigation();
 }
@@ -1237,8 +1254,8 @@ fn sayObserverStats() void {
     const st = obs_stats;
     obs_stats = .{};
     if (st.updates == 0) return;
-    var line: [192]u8 = undefined;
-    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: observers updated {d} times for {d} targets: {d} us each (worst {d})", .{ st.updates, st.targets, st.us / st.updates, st.worst_us }) catch "webpage: observers updated");
+    var line: [256]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: observers updated {d} times for {d} targets: {d} us each (worst {d}); {d} passes over the boxes, the layouts callbacks' reads forced {d} us, what callbacks changed laid out and painted {d} us", .{ st.updates, st.targets, st.us / st.updates, st.worst_us, st.passes, st.forced_us, st.after_us }) catch "webpage: observers updated");
 }
 
 /// The document's sheets, each source parsed once and filtered by what
@@ -2442,6 +2459,7 @@ const Load = struct {
     /// (ms since boot), and where its time went from then.
     active_at: u64 = 0,
     spent: Spent = .{},
+    cmd_parts: CmdParts = .{},
 };
 var ld: Load = .{};
 
@@ -2471,6 +2489,54 @@ const Spent = struct {
     /// after a task).
     rest: u64 = 0,
 };
+
+/// What the host's commands and answers did, in microseconds, so the
+/// load's "its commands and answers" sums (the board's 53 s of them on a
+/// soft navigation said nothing more, 2026-12-20): parsing markup a
+/// script handed over (`innerHTML`, `createContextualFragment`, …), the
+/// scripts themselves (what the profiler saw run, less the layouts and
+/// parses inside them), style (with the sheets), layout, paint, decoding
+/// pictures, taking bodies from the host, and the rest.
+const CmdParts = struct {
+    parse: u64 = 0,
+    script: u64 = 0,
+    style: u64 = 0,
+    layout: u64 = 0,
+    paint: u64 = 0,
+    pictures: u64 = 0,
+    taking: u64 = 0,
+    all: u64 = 0,
+};
+
+const PartsAt = struct { costs: Costs, parse_ns: u64, js_ns: u64, take_us: u64, cycles: u64 };
+
+fn partsNow() PartsAt {
+    return .{
+        .costs = costs,
+        .parse_ns = if (scripts_up) scripts.parse_ns else 0,
+        .js_ns = if (scripts_up) prof.sampled_ns else 0,
+        .take_us = net_page.take_us,
+        .cycles = usys.cycles(),
+    };
+}
+
+fn partsSince(t0: PartsAt) void {
+    if (!ld.active) return;
+    const d = costs.since(t0.costs);
+    const p = &ld.cmd_parts;
+    const parse_us = ((if (scripts_up) scripts.parse_ns else 0) -| t0.parse_ns) / 1000;
+    const js_us = ((if (scripts_up) prof.sampled_ns else 0) -| t0.js_ns) / 1000;
+    p.parse += parse_us;
+    // The profiler's time in scripts holds the layouts their reads forced
+    // and the markup they parsed: counted where they belong.
+    p.script += js_us -| (d.forced_us + parse_us);
+    p.style += d.sheets_us + d.style_us;
+    p.layout += d.layout_us;
+    p.paint += d.paint_us;
+    p.pictures += d.pictures_us;
+    p.taking += net_page.take_us -| t0.take_us;
+    p.all += usSince(t0.cycles);
+}
 
 fn spend(acc: *u64, t0: u64) void {
     // A turn the load's account began in counts from its start (the
@@ -2596,6 +2662,10 @@ fn sayWallTime() void {
     var line: [300]u8 = undefined;
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: the load's {d} ms: to the first paint {d}; then waiting for the host {d}, its commands and answers {d}, load tasks {d}, timers and events {d}", .{ usys.nowMs() -| load_t0, ld.active_at -| load_t0, sp.waiting, sp.commands, sp.load_tasks, sp.tasks }) catch "webpage: the load's time");
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: and frames and renders {d}, fonts and pictures {d}, idle callbacks {d}, observers {d}, overdraw {d}, between turns {d}; collecting {d} ms in {d} collections (in the scripts' parts)", .{ sp.renders, sp.fonts_pictures, sp.idle, sp.observers, sp.overdraw, sp.rest, gc_ms, gcs }) catch "webpage: the load's time");
+    // Of the commands and answers: their parts, and what is left.
+    const cp = ld.cmd_parts;
+    const named = cp.parse + cp.script + cp.style + cp.layout + cp.paint + cp.pictures + cp.taking;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: of its commands and answers' {d} ms: parse {d}, script {d}, style {d}, layout {d}, paint {d}, pictures {d}, taking bodies {d}, other {d}", .{ cp.all / 1000, cp.parse / 1000, cp.script / 1000, cp.style / 1000, cp.layout / 1000, cp.paint / 1000, cp.pictures / 1000, cp.taking / 1000, (cp.all -| named) / 1000 }) catch "webpage: the commands' parts");
 }
 
 fn sayLoadTimes() void {
@@ -2872,6 +2942,8 @@ const Decoded = struct { bm: web.layout.Bitmap, size: [2]f64 };
 /// picture scratch it had used: Wikipedia's sprite failed on the board
 /// as "svg not drawn: OutOfMemory" and nothing more (2026-12-15).
 fn decodePicture(scratch: std.mem.Allocator, bytes: []const u8, href: []const u8, want: [2]u32) ?Decoded {
+    const t_dec = usys.cycles();
+    defer costs.pictures_us += usSince(t_dec);
     var line: [320]u8 = undefined;
     if (mosslib.svg.sniff(bytes)) {
         var size: [2]usize = .{ 0, 0 };
@@ -3453,7 +3525,14 @@ var styled_scale: f64 = 0;
 fn freeOverlay() void {
     if (overlay) |*o| o.deinit();
     overlay = null;
+    if (cascade_arena) |*c| c.deinit();
+    cascade_arena = null;
 }
+
+/// The cascade an incremental restyle made for a new list of sheets, and
+/// what goes with it (`deps`, `sheet_list`): replaced by the next one,
+/// freed with the overlay.
+var cascade_arena: ?std.heap.ArenaAllocator = null;
 
 /// The last restyle, for the log: how many elements it cascaded of how
 /// many, how many boxes it laid out (0: the layout was kept, its boxes
@@ -3606,27 +3685,41 @@ fn restyleIncremental(doc: *dom.Document, inc: Inc, show: Show, snap_in: ?web.da
     if (cascade == null or style_mark == 0) return false;
     const changes = inc.changes orelse return false;
     if (styled_env == null or !std.meta.eql(styled_env.?, env()) or styled_scale != web.style.px_scale) return false;
-    if (overlay) |*o| if (o.queryCapacity() > overlay_max) {
+    // What the restyles keep grows by a style pointer a node each: the
+    // bound grows with the document (a fixed 4 MB held two restyles of a
+    // 75,000-node page).
+    if (overlay) |*o| if (o.queryCapacity() > @max(overlay_max, doc.nodes.len * 96)) {
         last_restyle.why = "the restyles' memory is full";
         return false;
     };
     if (overlay == null) overlay = std.heap.ArenaAllocator.init(layOwned(.restyles));
     const oa = overlay.?.allocator();
+    // The pass's own scratch, given back when it is done.
+    var pass = std.heap.ArenaAllocator.init(layOwned(.restyles));
+    defer pass.deinit();
     const t_layout = usys.nowMs();
     const t_style = usys.cycles();
-    const marks = oa.alloc(u8, doc.nodes.len) catch outOfMemory();
+    const marks = pass.allocator().alloc(u8, doc.nodes.len) catch outOfMemory();
     @memset(marks, 0);
-    // A new list of sheets: what it can restyle, by its own rules.
+    // A new list of sheets: what it can restyle, by its own rules. The
+    // cascade made for it replaces the last one made here, whose memory
+    // goes once this restyle is done (each chunk of a streamed page
+    // brings a sheet: a cascade each in the restyles' memory filled it).
     var diff: ?web.invalidate.SheetDiff = null;
     const sk = &sheets_kept.?;
+    var retired: ?std.heap.ArenaAllocator = null;
+    defer if (retired) |*r| r.deinit();
     if (cascade_gen != sk.gen) {
         diff = .{ .old = sheet_list, .new = page.sheets, .new_serials = sk.serials, .appeared = sk.appeared.items, .roots = key_roots };
-        const cas = oa.create(web.style.Cascade) catch outOfMemory();
-        cas.* = web.style.Cascade.of(oa, page.sheets) catch outOfMemory();
+        retired = cascade_arena;
+        cascade_arena = std.heap.ArenaAllocator.init(layOwned(.restyles));
+        const ca = cascade_arena.?.allocator();
+        const cas = ca.create(web.style.Cascade) catch outOfMemory();
+        cas.* = web.style.Cascade.of(ca, page.sheets) catch outOfMemory();
         cascade = cas;
-        deps = web.invalidate.Deps.build(oa, page.sheets) catch outOfMemory();
+        deps = web.invalidate.Deps.build(ca, page.sheets) catch outOfMemory();
         cascade_gen = sk.gen;
-        sheet_list = web.invalidate.SheetList.of(oa, page.sheets, sk.serials) catch outOfMemory();
+        sheet_list = web.invalidate.SheetList.of(ca, page.sheets, sk.serials) catch outOfMemory();
     }
     const plan = web.invalidate.mark(&deps, doc, old, changes, diff, marks);
     if (plan.full) {
@@ -3637,7 +3730,7 @@ fn restyleIncremental(doc: *dom.Document, inc: Inc, show: Show, snap_in: ?web.da
     var changed: std.ArrayList(dom.NodeId) = .empty;
     var rs: web.style.RestyleStats = .{};
     const base = oa.create(web.style.Styles) catch outOfMemory();
-    base.* = web.style.restyle(oa, doc, cascade.?, env(), old, marks, &changed, &rs) catch outOfMemory();
+    base.* = web.style.restyleIn(oa, pass.allocator(), doc, cascade.?, env(), old, marks, &changed, &rs) catch outOfMemory();
     const now_ms: f64 = @floatFromInt(usys.nowMs());
     const was_running = anim.running();
     anim.onRestyle(oa, doc, page.sheets, base, now_ms);
@@ -3662,6 +3755,8 @@ fn restyleIncremental(doc: *dom.Document, inc: Inc, show: Show, snap_in: ?web.da
             applyContainerScrolls();
             if (page.find_len > 0) collectMatches();
             costs.relayouts += 1;
+            // The boxes are where they were: the observers' places stand.
+            kept_layouts += 1;
             if (show == .later) {
                 paint_owed = true;
                 if (owed_snap != null and owed_scroll_y == null) owed_scroll_y = page.scroll_y;
@@ -3728,6 +3823,14 @@ fn relayoutFrom(base: *const web.style.Styles, now_ms: f64, snap: ?web.damage.Sn
     // Room for a second layout the size of the first, and its scratch.
     if (reg_hi - lay_heap.top < layout_bytes + layout_bytes / 4 + (4 << 20)) {
         inc_layout.no_room += 1;
+        // Said at most every ten seconds: the board could not tell this
+        // from a change that asks for everything.
+        const now = usys.nowMs();
+        if (now -| no_room_said_ms >= 10_000) {
+            no_room_said_ms = now;
+            var line: [200]u8 = undefined;
+            _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: laid out whole: no room for a second layout ({d} KB a layout, {d} KB free; {d} times so far)", .{ layout_bytes / 1024, (reg_hi - lay_heap.top) / 1024, inc_layout.no_room }) catch "webpage: laid out whole: no room");
+        }
         return false;
     }
     const idx: u1 = if (lay_cur) |c| c ^ 1 else 0;
@@ -5843,6 +5946,7 @@ fn loopWork() web.eventloop.Work {
         .render_owed = (scripts_up and scripts.dirty) or paint_owed,
         .idle_wanted = scripts_up and !load_tasks and scripts.idle_wanted and now >= idle_not_before,
         .frames = scripts_up and !load_tasks and scripts.framesWanted(),
+        .observers = observersOwed(),
         .overdraw = has_pixels and page.layout != null and (overdraw.owed(page.scroll_y, page.extent, vh) or (over > 0 and (lay_base != null or !lay_asked) and pinned.state == .stale)),
     };
 }
@@ -5870,8 +5974,10 @@ fn serve() noreturn {
         switch (act) {
             .poll => {
                 defer spend(&ld.spent.commands, t_act);
+                const parts_at = partsNow();
+                defer partsSince(parts_at);
                 const cmd = call(.poll);
-                loop.polledQueue(cmd != .none);
+                loop.polledQueue(cmd != .none, usys.nowMs());
                 switch (cmd) {
                     .none => {},
                     // No command waits, and answers came: taken, then the
@@ -5884,10 +5990,14 @@ fn serve() noreturn {
                 // A request that waits here for room at the host has no
                 // news to wake the page: a tick will look again.
                 if (net_page.waitingHere()) event(.wake, 20, 0);
+                // Observers owed an update wait for the frame's time.
+                if (observersOwed()) event(.wake, (loop.last_render_ms + web.eventloop.frame_ms) -| usys.nowMs(), 0);
                 const cmd = call(.next);
                 spend(&ld.spent.waiting, t_act);
                 const t_cmd = usys.nowMs();
                 defer spend(&ld.spent.commands, t_cmd);
+                const parts_at = partsNow();
+                defer partsSince(parts_at);
                 loop.waited();
                 switch (cmd) {
                     .fetches => |f| netNews(f.mask),
@@ -5896,7 +6006,6 @@ fn serve() noreturn {
             },
             .render => {
                 const t0 = usys.nowMs();
-                defer spend(&ld.spent.renders, t0);
                 // HTML's order: the animation frame callbacks, then style,
                 // layout and paint of what they and the tasks changed.
                 if (scripts_up and scripts.framesWanted()) {
@@ -5907,6 +6016,17 @@ fn serve() noreturn {
                 // Nothing the render could do is left owed: the loop must
                 // not come back to it at once.
                 paint_owed = false;
+                spend(&ld.spent.renders, t0);
+                // The observers, in the rendering opportunity and only
+                // there: once a frame however many commands, layouts and
+                // scroll steps came between (they ran after every turn,
+                // a pass over the boxes and an owed paint each: 1,739
+                // updates in seconds on the board, 2026-12-20).
+                if (observersOwed()) {
+                    const t_obs = usys.nowMs();
+                    renderObservers();
+                    spend(&ld.spent.observers, t_obs);
+                }
                 loop.rendered(usys.nowMs(), usys.nowMs() - t0);
             },
             .fonts, .pictures => {
@@ -5956,14 +6076,17 @@ fn serve() noreturn {
                 loop.ranTask();
             },
         }
-        // The turn's rendering opportunity, for the observers: once the
-        // command's layouts and scroll steps are done.
-        if (observers_owed or (scripts_up and scripts.observersWanted())) {
-            const t_obs = usys.nowMs();
-            renderObservers();
-            spend(&ld.spent.observers, t_obs);
-        }
     }
+}
+
+/// A layout or a scroll since the observers were updated, or an
+/// `observe` since: the next rendering opportunity updates them.
+fn observersOwed() bool {
+    if (!scripts_up or !scripts.observing()) {
+        observers_owed = false;
+        return false;
+    }
+    return observers_owed or scripts.observersWanted();
 }
 
 /// A command from the host: input, a navigation, a resize, a tick.

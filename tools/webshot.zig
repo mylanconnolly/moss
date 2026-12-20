@@ -1219,6 +1219,20 @@ fn perfScenarios(c: *ScriptCtx) void {
     scrollBusyBench(l, c.vw, c.vh) catch {};
 }
 
+/// WEBSHOT_STREAM=N (with scripts, on tools/testdata/web/perf/stream.html
+/// or a page with a `perf.stream(n)`): a document streamed in as N chunks,
+/// each inserted and its inline script reading the layout at once — what
+/// the forced layouts cost in all and how they went (`zig build perf`).
+fn streamScenario(c: *ScriptCtx, n_text: []const u8) void {
+    const n = std.fmt.parseInt(usize, n_text, 10) catch 50;
+    const before = c.*;
+    const t0 = clockNs();
+    var buf: [48]u8 = undefined;
+    const out = page.evalText(std.fmt.bufPrint(&buf, "perf.stream({d})", .{n}) catch "perf.stream(50)", gpa) orelse "(did not compile)";
+    const ms = (clockNs() - t0) / std.time.ns_per_ms;
+    std.debug.print("webshot: stream: {d} chunks in {d} ms ({s} elements): {d} forced layouts, sheets {d} ms, styles {d}, layout {d}; {d} from scratch, {d} laid out again, {d} kept, {d} with nothing to do; restyled {d} of {d} elements; {d} of {d} boxes laid out\n", .{ n, ms, out, c.layouts - before.layouts, @divTrunc(c.sheets_us - before.sheets_us, 1000), @divTrunc(c.style_us - before.style_us, 1000), @divTrunc(c.layout_us - before.layout_us, 1000), c.inc.full - before.inc.full, c.inc.relaid - before.inc.relaid, c.inc.kept - before.inc.kept, c.inc.nothing - before.inc.nothing, c.inc.cascaded - before.inc.cascaded, c.inc.total - before.inc.total, c.inc.laid_boxes - before.inc.laid_boxes, c.inc.all_boxes - before.inc.all_boxes });
+}
+
 fn sayPerf(c: *const ScriptCtx, name: []const u8, us: u64) void {
     const r = c.last;
     var wb: [96]u8 = undefined;
@@ -2357,6 +2371,7 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
     // WEBSHOT_EVAL=EXPR: what the page's scripts concluded, asked once
     // they have settled (an expression, its value printed as text).
     if (std.c.getenv("WEBSHOT_PERF") != null) perfScenarios(&ctx);
+    if (std.c.getenv("WEBSHOT_STREAM")) |n| streamScenario(&ctx, std.mem.span(n));
     if (std.c.getenv("WEBSHOT_EVAL")) |ez| {
         const out = page.evalText(std.mem.span(ez), gpa) orelse std.fmt.allocPrint(gpa, "(did not compile: {s})", .{js.compiler.last_error}) catch "(did not compile)";
         std.debug.print("webshot: eval: {s}\n", .{out});

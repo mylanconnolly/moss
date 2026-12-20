@@ -101,6 +101,9 @@ pub const Req = struct {
     t_hosted: u64 = 0,
     t_end: u64 = 0,
     queued_ms: u64 = 0,
+    /// How long its end had been in at the host when the page took it:
+    /// a busy page, not a slow network.
+    held_ms: u64 = 0,
     bytes: u64 = 0,
     /// How a script read the body (`note`), for its line.
     read_how: ?[]const u8 = null,
@@ -129,6 +132,12 @@ pub const Net = struct {
     said_n: u32 = 0,
     said_since: u64 = 0,
     said_cut: u32 = 0,
+    /// Taking bodies from the host (the takes that did not wait, and the
+    /// copies), in microseconds: the page's account of its commands.
+    take_us: u64 = 0,
+    /// The deliveries inside the take at hand (the scripts' time, not
+    /// the take's).
+    deliver_us: u64 = 0,
 
     pub fn init(n: *Net, reqs: *[max_reqs]Req) void {
         n.reqs = reqs;
@@ -266,13 +275,22 @@ pub const Net = struct {
         return false;
     }
 
-    /// The host's news (`fetches`): one take of each request it names.
-    /// From the loop, between tasks: a stream's arrivals are delivered.
-    pub fn pump(n: *Net, mask: u64) void {
+    /// The host's news (`fetches`): what it holds of each request it
+    /// names. From the loop, between tasks. A subresource's bytes are
+    /// taken all (they are copied, nothing runs); a script's request's
+    /// arrivals are delivered — each a task of the script's — for
+    /// `budget_ms`, and what is left waits for the loop's next turn (the
+    /// host says so again). The host reads at the wire's speed whatever
+    /// the page does (DESIGN.md "Bodies at the wire's speed"), so after a
+    /// long task this is one pass, not a take a turn of 64 KB.
+    pub fn pump(n: *Net, mask: u64, budget_ms: u64) void {
+        const t0 = usys.nowMs();
         for (n.reqs) |*r| {
             const hid = r.host_id orelse continue;
             if (mask & (@as(u64, 1) << @intCast(hid & 0x3f)) == 0) continue;
-            n.takeOnce(r, false);
+            while (n.takeOnce(r, false)) {
+                if (r.kind == .stream and usys.nowMs() -| t0 >= budget_ms) break;
+            }
         }
         n.pumpLocal();
         n.kick();
@@ -285,16 +303,24 @@ pub const Net = struct {
         for (n.reqs) |*r| if (r.used and r.kind == .stream and r.host_id == null and r.end != .more) n.deliverEnd(r);
     }
 
-    fn takeOnce(n: *Net, r: *Req, wait: bool) void {
-        const hid = r.host_id orelse return;
+    /// One take of request `r`: whether the host may hold more of it now
+    /// (the take filled the page's buffer, and it has not ended).
+    fn takeOnce(n: *Net, r: *Req, wait: bool) bool {
+        const hid = r.host_id orelse return false;
         const d = n.cb.data();
+        const c0 = usys.cycles();
+        n.deliver_us = 0;
+        defer if (!wait) {
+            n.take_us += (usys.cycles() -| c0) / @max(usys.cycleHz() / 1_000_000, 1) -| n.deliver_us;
+            n.deliver_us = 0;
+        };
         const t = switch (n.cb.call(.{ .fetch_take = .{ .id = hid, .max = d.len, .wait = @intFromBool(wait) } })) {
             .taken => |t| t,
             else => {
                 r.host_id = null;
                 n.endLocal(r, .protocol);
                 if (r.kind == .stream) n.deliverEnd(r);
-                return;
+                return false;
             },
         };
         const info = wire.Taken.unpack(t.info);
@@ -325,10 +351,10 @@ pub const Net = struct {
             const gen = r.gen;
             const copy: ?[]u8 = if (len > 0) (a.dupe(u8, bytes) catch null) else null;
             defer if (copy) |c| a.free(c);
-            if (info.head) n.cb.deliver(r.js, .{ .head = .{ .status = r.status, .url = r.final_url, .ct = r.ct, .redirected = r.redirected, .headers = r.hdrs, .@"opaque" = r.@"opaque" } });
-            if (!r.used or r.gen != gen) return;
-            if (copy) |c| n.cb.deliver(r.js, .{ .chunk = c });
-            if (!r.used or r.gen != gen) return;
+            if (info.head) n.give(r.js, .{ .head = .{ .status = r.status, .url = r.final_url, .ct = r.ct, .redirected = r.redirected, .headers = r.hdrs, .@"opaque" = r.@"opaque" } });
+            if (!r.used or r.gen != gen) return false;
+            if (copy) |c| n.give(r.js, .{ .chunk = c });
+            if (!r.used or r.gen != gen) return false;
         }
         switch (r.kind) {
             .whole => if (len > 0) {
@@ -336,13 +362,13 @@ pub const Net = struct {
                     _ = n.cb.call(.{ .fetch_drop = .{ .id = hid, .keep = 0 } });
                     r.host_id = null;
                     n.endLocal(r, .too_large);
-                    return;
+                    return false;
                 }
                 r.acc.appendSlice(a, bytes) catch {
                     _ = n.cb.call(.{ .fetch_drop = .{ .id = hid, .keep = 0 } });
                     r.host_id = null;
                     n.endLocal(r, .memory);
-                    return;
+                    return false;
                 };
             },
             .stream, .detached => {},
@@ -353,15 +379,25 @@ pub const Net = struct {
             r.end = info.end;
             r.code = info.code;
             r.t_end = usys.nowMs();
+            r.held_ms = wire.takenHeldMs(t.status);
             n.completions += 1;
             if (r.kind == .stream) n.deliverEnd(r);
             if (r.kind == .detached) n.free(n.indexOf(r));
+            return false;
         }
+        return at + len >= d.len;
+    }
+
+    /// A delivery to the script layer, timed apart from the take.
+    fn give(n: *Net, js: u32, d: Delivery) void {
+        const c0 = usys.cycles();
+        n.cb.deliver(js, d);
+        n.deliver_us += (usys.cycles() -| c0) / @max(usys.cycleHz() / 1_000_000, 1);
     }
 
     fn deliverEnd(n: *Net, r: *Req) void {
         const why: ?[]const u8 = if (r.end == .done) null else @tagName(std.enums.fromInt(wire.RefuseCode, r.code) orelse .protocol);
-        n.cb.deliver(r.js, .{ .end = why });
+        n.give(r.js, .{ .end = why });
         n.sayIfRead(r);
     }
 
@@ -402,7 +438,7 @@ pub const Net = struct {
                 return .not_started;
             }
         }
-        while (r.end == .more and r.host_id != null) n.takeOnce(r, true);
+        while (r.end == .more and r.host_id != null) _ = n.takeOnce(r, true);
         if (r.end != .done) {
             // Not reached (the network service out of sockets, a
             // connection refused): the page's own open tries it once,
@@ -435,7 +471,7 @@ pub const Net = struct {
             n.deliverEnd(r);
             return;
         }
-        while (r.end == .more and r.host_id != null) n.takeOnce(r, true);
+        while (r.end == .more and r.host_id != null) _ = n.takeOnce(r, true);
         if (r.end != .more and n.local_news) n.pumpLocal();
     }
 
@@ -547,7 +583,10 @@ pub const Net = struct {
             if (r.redirected) w.print(" (redirected)", .{}) catch {};
             if (r.end == .failed) w.print(", cut short: {s}", .{@tagName(std.enums.fromInt(wire.RefuseCode, r.code) orelse .protocol)}) catch {};
         }
-        w.print(" in {d} ms (waited {d} ms in queue); {s}", .{ (if (r.t_end > 0) r.t_end else now) -| r.t_start, r.queued_ms, how }) catch {};
+        w.print(" in {d} ms (waited {d} ms in queue", .{ (if (r.t_end > 0) r.t_end else now) -| r.t_start, r.queued_ms }) catch {};
+        // Its end was in at the host this long before the page took it.
+        if (r.held_ms >= 100) w.print("; at the host {d} ms before the page took its end", .{r.held_ms}) catch {};
+        w.print("); {s}", .{how}) catch {};
         if (n.said_cut > 0) {
             w.print(" [{d} lines left out]", .{n.said_cut}) catch {};
             n.said_cut = 0;

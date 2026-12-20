@@ -49,6 +49,9 @@ pub const Host = struct {
     /// (the VM's `host_now` is the page's own clock, which a tool may
     /// drive by hand). Without one, no line.
     clock: ?*const fn () u64 = null,
+    /// A finer clock, in nanoseconds, for what the page counts in small
+    /// pieces (`Page.parse_ns`). Without one, nothing is counted.
+    ns_clock: ?*const fn () u64 = null,
     fetch: ?*const fn (ctx: *anyopaque, abs_url: []const u8) ?[]const u8 = null,
     /// A fetched body is done with (the code keeps its own copy): the
     /// host may free it.
@@ -1308,6 +1311,10 @@ pub const Page = struct {
     key_listeners: u32 = 0,
     /// When no host clock is set: the time the tests advance by hand.
     fake_now: f64 = 0,
+    /// Parsing markup a script handed over (`innerHTML`, a fragment, a
+    /// range's `createContextualFragment`) and adopting its nodes, in all
+    /// (by `host.ns_clock`).
+    parse_ns: u64 = 0,
     scripts_run: u32 = 0,
     script_errors: u32 = 0,
     /// The last classic script's compile and run, by the host's clock
@@ -6748,6 +6755,10 @@ fn parseInto(p: *Page, markup: []const u8, ctx: NodeId) Error!NodeId {
 }
 
 fn parseIntoWith(p: *Page, markup: []const u8, ctx: NodeId, declarative_shadow: bool) Error!NodeId {
+    const t0: u64 = if (p.host.ns_clock) |c| c() else 0;
+    defer if (p.host.ns_clock) |c| {
+        p.parse_ns += c() -| t0;
+    };
     const doc = p.doc;
     const cn = doc.get(ctx);
     const name: []const u8 = if (cn.kind == .element) cn.name else "body";

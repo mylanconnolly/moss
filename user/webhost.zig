@@ -91,6 +91,9 @@ const pump_stack_pages: u64 = 64;
 pub const relay_stale_ms: u64 = 15_000;
 
 const stall_ms: u64 = 10_000;
+/// A page's requests' news waits at most this long behind its input: a
+/// frame (`web.eventloop.frame_ms`).
+const news_every_ms: u64 = 16;
 /// A body slower than this gets a line in the log.
 const slow_body_ms: u64 = 250;
 const max_redirects = 10;
@@ -418,6 +421,11 @@ pub const Page = struct {
     focus_rect: u64 = 0,
     /// When the page asked to be woken (its next timer), or null.
     wake_at: ?u64 = null,
+    /// When the page was last told of its requests' news, or last found
+    /// to have none: news older than a frame goes before its input. And
+    /// whether the last answer to a `poll` was news.
+    news_ms: u64 = 0,
+    news_last: bool = false,
     // Relay mode: this host serves the page for a window on another
     // node (stage 12). The request the page is parked on until the
     // window's broker answers it; the records the window has not taken;
@@ -440,6 +448,18 @@ pub const Page = struct {
     last_pump_ms: u64 = 0,
     /// Window side: the page lives on another node.
     remote: ?Remote = null,
+
+    /// The page's news has waited a frame (`news_every_ms`) behind its
+    /// input.
+    fn newsOverdue(p: *const Page) bool {
+        return p.heard_ms -| p.news_ms >= news_every_ms;
+    }
+
+    /// The page was told of its news (`told`), or has none waiting.
+    fn newsGiven(p: *Page, told: bool) void {
+        p.news_ms = p.heard_ms;
+        if (told) p.news_last = true;
+    }
 
     pub fn titleText(p: *const Page) []const u8 {
         return p.title[0..p.title_len];
@@ -1717,18 +1737,40 @@ pub const Host = struct {
                 h.flush_ready = true;
                 p.busy_since = 0;
                 p.asked_ms = p.heard_ms;
-                if (p.qlen > 0) h.answerNext(id, r.token) else if (webfetch.news(h, id)) |m| {
-                    h.reply(.{ .fetches = .{ .mask = m } }, 0);
-                } else p.parked = r.token;
+                // A page with nothing else to do takes its news before it
+                // waits (input first, unless the news has waited a frame).
+                const m = webfetch.news(h, id);
+                if (m != null and (p.qlen == 0 or p.newsOverdue())) {
+                    p.newsGiven(true);
+                    h.reply(.{ .fetches = .{ .mask = m.? } }, 0);
+                } else if (p.qlen > 0) {
+                    if (m == null) p.newsGiven(false);
+                    h.answerNext(id, r.token);
+                } else {
+                    p.newsGiven(false);
+                    p.parked = r.token;
+                }
             },
             // The page looks for input between its own tasks: a command
             // if one waits, else `none` at once. It is working, not
-            // waiting: the watchdog counts from here.
+            // waiting: the watchdog counts from here. Its news comes
+            // between: input first, but news never waits more than a
+            // frame behind a stream of it (the board's pointer moves held
+            // a script's body for 46 s, 2026-12-20), and never twice in
+            // a row — the page's own tasks and frames have their turn.
             .poll => {
                 p.asked_ms = p.heard_ms;
-                if (p.qlen > 0) h.answerNext(id, r.token) else if (webfetch.news(h, id)) |m| {
-                    h.reply(.{ .fetches = .{ .mask = m } }, 0);
+                const m = webfetch.news(h, id);
+                if (m != null and !p.news_last and (p.qlen == 0 or p.newsOverdue())) {
+                    p.newsGiven(true);
+                    h.reply(.{ .fetches = .{ .mask = m.? } }, 0);
+                } else if (p.qlen > 0) {
+                    if (m == null) p.newsGiven(false);
+                    p.news_last = false;
+                    h.answerNext(id, r.token);
                 } else {
+                    if (m == null) p.newsGiven(false);
+                    p.news_last = false;
                     p.busy_since = p.heard_ms;
                     p.busy_cmd = "its own tasks";
                     h.reply(.none, 0);

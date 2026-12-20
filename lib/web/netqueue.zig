@@ -28,10 +28,16 @@
 //! - `per_page_slots`: a page's requests at the host, queued or open; past
 //!   it the host says `busy` and the page keeps the rest in its own queue,
 //!   in its own priority order.
-//! - `ring`: the bytes the host holds for one request the page has not
-//!   taken: the socket is not read past them (the request is `paused` and
-//!   its worker goes to another). A page that never reads costs the host
-//!   `per_page_slots × ring` at most.
+//! - The bytes the host holds that the page has not taken (`Chain`): each
+//!   request its own 64 KB block, and past it extra blocks from the
+//!   host's pool (`Pool`, 8 MB in 1 MB slabs mapped as needed), at most
+//!   `per_page_extra` (4 MB) for one page's requests together. So a body
+//!   is read at the wire's speed whatever the page is doing — a long
+//!   script, a stream of input — up to the page's bound; there the
+//!   request is `paused` (its worker goes to another), the network
+//!   service's socket buffer fills, and then TCP's window holds the
+//!   server. A page that never reads costs the host
+//!   `per_page_slots × ring + per_page_extra × block_len` at most.
 //!
 //! Fairness: a worker takes the next page round the table that has work
 //! it may start (round robin), and that page's best request: its priority
@@ -63,7 +69,23 @@ pub const max_conns = 6;
 pub const per_page_conns = 4;
 pub const max_slots = 24;
 pub const per_page_slots = 12;
+/// A request's own block: what it may always hold that the page has not
+/// taken (the whole of what it could hold before 2026-12-20).
 pub const ring = 64 << 10;
+pub const block_len = ring;
+/// Blocks past their own that one page's requests may hold together:
+/// 4 MB the page has not taken. Past it they pause, and the network
+/// service's socket buffer (a megabyte a connection) and then TCP's
+/// window hold the rest at the server.
+pub const per_page_extra = 64;
+/// The host's extra blocks for all its pages, mapped a slab (1 MB) at a
+/// time as bodies need them and kept for the host's life: 8 MB.
+pub const slab_blocks = 16;
+pub const pool_slabs = 8;
+pub const pool_extra = slab_blocks * pool_slabs;
+/// The most blocks one request's chain holds: its own and the page's
+/// extra ones.
+pub const chain_max = 1 + per_page_extra;
 
 pub const State = enum(u8) {
     free,
@@ -74,7 +96,8 @@ pub const State = enum(u8) {
     /// Its buffer is full and its connection open: the page has not
     /// taken the bytes yet.
     paused,
-    /// Paused, and the page has taken enough to read on.
+    /// Paused, and there is room again (the page took some, or another
+    /// of its requests gave blocks back): it reads on.
     resumable,
     /// The answer is all in (or failed); the page has not taken it all.
     done,
@@ -168,58 +191,139 @@ pub fn pageSlots(entries: []const Entry, pg: u8) usize {
     return n;
 }
 
-/// A request's buffer at the host: what the worker read and the page has
-/// not taken, oldest first. The socket is not read while it is full.
-pub const Ring = struct {
-    buf: []u8,
+/// The blocks requests' bytes wait in at the host. Block `i` below
+/// `own.len` is request slot `i`'s own; the rest are extra, in slabs the
+/// host maps when a body first needs one (`addSlab`) and keeps.
+pub const Pool = struct {
+    own: [][block_len]u8,
+    slabs: [pool_slabs]?*[slab_blocks][block_len]u8 = @splat(null),
+    n_slabs: usize = 0,
+    used: std.StaticBitSet(pool_extra) = .initEmpty(),
+
+    pub fn mem(p: *const Pool, id: u16) *[block_len]u8 {
+        if (id < p.own.len) return &p.own[id];
+        const k = id - p.own.len;
+        return &p.slabs[k / slab_blocks].?[k % slab_blocks];
+    }
+
+    /// An extra block from the slabs mapped, or null (none free: the host
+    /// may map another while it has fewer than `pool_slabs`).
+    pub fn takeExtra(p: *Pool) ?u16 {
+        var k: usize = 0;
+        while (k < p.n_slabs * slab_blocks) : (k += 1) {
+            if (!p.used.isSet(k)) {
+                p.used.set(k);
+                return @intCast(p.own.len + k);
+            }
+        }
+        return null;
+    }
+
+    pub fn give(p: *Pool, id: u16) void {
+        if (id < p.own.len) return;
+        p.used.unset(id - p.own.len);
+    }
+
+    /// Whether every extra block mapped is held.
+    pub fn full(p: *const Pool) bool {
+        return p.used.count() >= p.n_slabs * slab_blocks;
+    }
+
+    pub fn mayMap(p: *const Pool) bool {
+        return p.n_slabs < pool_slabs;
+    }
+
+    pub fn addSlab(p: *Pool, slab: *[slab_blocks][block_len]u8) void {
+        p.slabs[p.n_slabs] = slab;
+        p.n_slabs += 1;
+    }
+
+    pub fn extrasUsed(p: *const Pool) usize {
+        return p.used.count();
+    }
+};
+
+/// A request's bytes at the host that the page has not taken, oldest
+/// first: its own block, then extra ones as the page's budget allows. The
+/// worker writes into the last block only (`freeRun`, then `wrote`), the
+/// table's lock let go meanwhile; a take never gives back the last block,
+/// so the run handed out stays the writer's.
+pub const Chain = struct {
+    ids: [chain_max]u16 = undefined,
+    n: usize = 0,
+    /// Where the first block's untaken bytes begin.
     head: usize = 0,
+    /// The bytes written into the last block.
+    tail: usize = 0,
     len: usize = 0,
+    /// Extra blocks held (the page's budget counts them).
+    extras: usize = 0,
 
-    pub fn room(r: *const Ring) usize {
-        return r.buf.len - r.len;
+    /// Where the next bytes go: the last block's free run, or a new block
+    /// — the slot's own when the chain has not got it, else an extra one
+    /// when `extra_ok` (the page's budget) and the pool has one mapped.
+    /// Empty when none may be had: the request pauses. Holding the
+    /// table's lock, and never while a run handed out is being written.
+    pub fn freeRun(c: *Chain, pool: *Pool, slot: u16, extra_ok: bool) []u8 {
+        if (c.len == 0 and c.n > 0) c.release(pool);
+        if (c.n > 0 and c.tail < block_len) return pool.mem(c.ids[c.n - 1])[c.tail..];
+        if (c.n == chain_max) return &.{};
+        const id: u16 = if (!c.holds(slot)) slot else if (extra_ok) (pool.takeExtra() orelse return &.{}) else return &.{};
+        if (id != slot) c.extras += 1;
+        c.ids[c.n] = id;
+        c.n += 1;
+        c.tail = 0;
+        return pool.mem(id)[0..];
     }
 
-    /// Append what fits of `bytes`; how much did.
-    pub fn put(r: *Ring, bytes: []const u8) usize {
-        const n = @min(bytes.len, r.room());
-        var i: usize = 0;
-        while (i < n) {
-            const at = (r.head + r.len) % r.buf.len;
-            const run = @min(n - i, r.buf.len - at);
-            @memcpy(r.buf[at .. at + run], bytes[i .. i + run]);
-            r.len += run;
-            i += run;
+    /// Whether `freeRun` would hand out room now.
+    pub fn mayGrow(c: *const Chain, pool: *const Pool, slot: u16, extra_ok: bool) bool {
+        if (c.len == 0) return true;
+        if (c.n > 0 and c.tail < block_len) return true;
+        if (c.n == chain_max) return false;
+        return !c.holds(slot) or (extra_ok and (!pool.full() or pool.mayMap()));
+    }
+
+    fn holds(c: *const Chain, id: u16) bool {
+        for (c.ids[0..c.n]) |x| if (x == id) return true;
+        return false;
+    }
+
+    pub fn wrote(c: *Chain, n: usize) void {
+        c.tail += n;
+        c.len += n;
+    }
+
+    /// Move up to `out.len` bytes out; how many. A block emptied before
+    /// the last goes back to the pool.
+    pub fn take(c: *Chain, pool: *Pool, out: []u8) usize {
+        var got: usize = 0;
+        while (got < out.len and c.len > 0) {
+            const end = if (c.n == 1) c.tail else block_len;
+            const run = @min(out.len - got, end - c.head);
+            @memcpy(out[got .. got + run], pool.mem(c.ids[0])[c.head .. c.head + run]);
+            c.head += run;
+            c.len -= run;
+            got += run;
+            if (c.head == block_len and c.n > 1) c.popFirst(pool);
         }
-        return n;
+        return got;
     }
 
-    /// The contiguous free run where the next bytes go (for a decoder that
-    /// writes in place), and `wrote` to commit them.
-    pub fn freeRun(r: *const Ring) []u8 {
-        if (r.len == r.buf.len) return r.buf[0..0];
-        const at = (r.head + r.len) % r.buf.len;
-        const end = if (at >= r.head) r.buf.len else r.head;
-        return r.buf[at..end];
+    fn popFirst(c: *Chain, pool: *Pool) void {
+        const id = c.ids[0];
+        if (id >= pool.own.len) c.extras -= 1;
+        pool.give(id);
+        std.mem.copyForwards(u16, c.ids[0 .. c.n - 1], c.ids[1..c.n]);
+        c.n -= 1;
+        c.head = 0;
     }
 
-    pub fn wrote(r: *Ring, n: usize) void {
-        r.len += n;
-    }
-
-    /// Move up to `out.len` bytes out; how many.
-    pub fn take(r: *Ring, out: []u8) usize {
-        const n = @min(out.len, r.len);
-        var i: usize = 0;
-        while (i < n) {
-            const run = @min(n - i, r.buf.len - r.head);
-            @memcpy(out[i .. i + run], r.buf[r.head .. r.head + run]);
-            r.head = (r.head + run) % r.buf.len;
-            r.len -= run;
-            i += run;
-        }
-        // The head is never reset when it empties: a free run handed out
-        // before a take stays where `wrote` will commit it.
-        return n;
+    /// Every block back (the request is free, or its bytes go nowhere).
+    /// Never while a worker writes into it.
+    pub fn release(c: *Chain, pool: *Pool) void {
+        for (c.ids[0..c.n]) |id| pool.give(id);
+        c.* = .{};
     }
 };
 
@@ -267,25 +371,64 @@ test "the bounds: per origin, per page, for the host" {
     try std.testing.expectEqual(@as(?usize, null), pick(&u, &last, 4));
 }
 
-test "a request's ring holds what the page has not taken, in order" {
-    var mem: [8]u8 = undefined;
-    var r: Ring = .{ .buf = &mem };
-    try std.testing.expectEqual(@as(usize, 5), r.put("hello"));
-    var out: [3]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 3), r.take(&out));
-    try std.testing.expectEqualStrings("hel", &out);
-    // Wraps: 2 left + 6 = full.
-    try std.testing.expectEqual(@as(usize, 6), r.put("world!!!"));
-    try std.testing.expectEqual(@as(usize, 0), r.room());
-    var all: [8]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 8), r.take(&all));
-    try std.testing.expectEqualStrings("loworld!", &all);
-    // The free run for an in-place decoder.
-    const run = r.freeRun();
-    @memcpy(run[0..2], "ab");
-    r.wrote(2);
-    try std.testing.expectEqual(@as(usize, 2), r.take(&out));
-    try std.testing.expectEqualStrings("ab", out[0..2]);
+test "a request's chain: its own block, then extras within the page's budget, in order" {
+    const own = try std.testing.allocator.alloc([block_len]u8, 2);
+    defer std.testing.allocator.free(own);
+    const slab = try std.testing.allocator.create([slab_blocks][block_len]u8);
+    defer std.testing.allocator.destroy(slab);
+    var pool: Pool = .{ .own = own };
+    var c: Chain = .{};
+    // Its own block first, with no extra allowed.
+    var run = c.freeRun(&pool, 1, false);
+    try std.testing.expectEqual(@as(usize, block_len), run.len);
+    try std.testing.expect(run.ptr == &own[1]);
+    @memset(run, 'a');
+    c.wrote(run.len);
+    // Full, and no extra allowed: it pauses.
+    try std.testing.expectEqual(@as(usize, 0), c.freeRun(&pool, 1, false).len);
+    try std.testing.expect(!c.mayGrow(&pool, 1, false));
+    // Allowed, but no slab mapped: it pauses too, and the host may map.
+    try std.testing.expectEqual(@as(usize, 0), c.freeRun(&pool, 1, true).len);
+    try std.testing.expect(pool.mayMap());
+    try std.testing.expect(c.mayGrow(&pool, 1, true));
+    pool.addSlab(slab);
+    run = c.freeRun(&pool, 1, true);
+    try std.testing.expectEqual(@as(usize, block_len), run.len);
+    @memset(run[0..100], 'b');
+    c.wrote(100);
+    try std.testing.expectEqual(@as(usize, 1), c.extras);
+    try std.testing.expectEqual(@as(usize, 1), pool.extrasUsed());
+    // A second request of another slot takes its own, then an extra.
+    var d: Chain = .{};
+    _ = d.freeRun(&pool, 0, true);
+    d.wrote(block_len);
+    _ = d.freeRun(&pool, 0, true);
+    d.wrote(10);
+    try std.testing.expectEqual(@as(usize, 2), pool.extrasUsed());
+    // A take across the blocks gives the first back (the slot's own:
+    // nothing to the pool) and keeps the last.
+    const out = try std.testing.allocator.alloc(u8, block_len + 50);
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqual(out.len, c.take(&pool, out));
+    try std.testing.expectEqual(@as(u8, 'a'), out[block_len - 1]);
+    try std.testing.expectEqual(@as(u8, 'b'), out[block_len]);
+    try std.testing.expectEqual(@as(usize, 1), c.n);
+    try std.testing.expectEqual(@as(usize, 50), c.len);
+    // The rest; the chain empty, its last block kept until the writer's
+    // next run, which starts afresh in the slot's own block.
+    try std.testing.expectEqual(@as(usize, 50), c.take(&pool, out));
+    try std.testing.expectEqual(@as(usize, 2), pool.extrasUsed());
+    run = c.freeRun(&pool, 1, false);
+    try std.testing.expect(run.ptr == &own[1]);
+    try std.testing.expectEqual(@as(usize, 1), pool.extrasUsed());
+    try std.testing.expectEqual(@as(usize, 0), c.extras);
+    // The other's first block, its own, taken: its extra stays its last.
+    try std.testing.expectEqual(@as(usize, block_len), d.take(&pool, out[0..block_len]));
+    try std.testing.expectEqual(@as(usize, 1), d.n);
+    try std.testing.expectEqual(@as(usize, 1), d.extras);
+    d.release(&pool);
+    c.release(&pool);
+    try std.testing.expectEqual(@as(usize, 0), pool.extrasUsed());
     try std.testing.expectEqual(originHash("http://a:8080/x?y"), originHash("http://a:8080/z"));
     try std.testing.expect(originHash("http://a:8080/x") != originHash("http://a:8081/x"));
 }

@@ -724,6 +724,96 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
         webhost.logf(glog, "webpagecli: slow: the loader page (10 bundles of 3 fetches, 200 ms each) done in {d} ms: \"{s}\"", .{ loader_ms, host.page(e).titleText() });
         demand(std.mem.startsWith(u8, host.page(e).titleText(), "moss fixture: loader done"), "the loader never finished", 204);
         demand(loader_ms < 5000, "the loader's bundles and fetches went one after another", 205);
+
+        // Bodies at the wire's speed (2026-12-20). A page that is never
+        // idle — a 10 ms timer task again and again — with the pointer
+        // moving over it all the while loads a 900 KB inserted script and
+        // reads a 600 KB answer as a stream. Before, the host held 64 KB
+        // of each and told the page of them only when no input waited:
+        // the board's script took 46 s, and here neither ever came.
+        demand(host.send(e, .{ .load = "http://10.0.2.100:9003/busy.html" }), "send load", 206);
+        const t_busy = usys.nowMs();
+        var moves: usize = 0;
+        while (usys.nowMs() - t_busy < 20_000) {
+            const title = host.page(e).titleText();
+            if (std.mem.startsWith(u8, title, "moss fixture: busy done") or std.mem.startsWith(u8, title, "moss fixture: busy failed")) break;
+            if (host.page(e).qlen == 0) {
+                moves += 1;
+                _ = host.send(e, .{ .pointer = .{ .kind = .move, .x = @intCast(100 + moves % 200), .y = 40 } });
+            }
+            switch (host.step()) {
+                .dead => fail("the busy page died", 207),
+                .failed, .idle => fail("the host stopped", 208),
+                else => {},
+            }
+        }
+        const busy_ms = usys.nowMs() - t_busy;
+        webhost.logf(glog, "webpagecli: busy: {d} pointer moves over {d} ms: \"{s}\"", .{ moves, busy_ms, host.page(e).titleText() });
+        demand(std.mem.startsWith(u8, host.page(e).titleText(), "moss fixture: busy done"), "a busy page's bodies did not come while the pointer moved", 209);
+
+        // One task of three seconds while a 3 MB answer comes: the host
+        // reads it meanwhile, so the page has it moments after.
+        demand(host.send(e, .{ .load = "http://10.0.2.100:9003/spin.html" }), "send load", 216);
+        const t_spin = usys.nowMs();
+        while (usys.nowMs() - t_spin < 20_000 and !std.mem.startsWith(u8, host.page(e).titleText(), "moss fixture: spin done")) {
+            switch (host.step()) {
+                .dead => fail("the spinning page died", 217),
+                .failed, .idle => fail("the host stopped", 218),
+                else => {},
+            }
+        }
+        webhost.logf(glog, "webpagecli: spin: \"{s}\"", .{host.page(e).titleText()});
+        demand(std.mem.startsWith(u8, host.page(e).titleText(), "moss fixture: spin done"), "the spinning page's answer never came", 219);
+
+        // A document streamed in (2026-12-20): fifty chunks of 600
+        // elements, each with a sheet link and a style block and a
+        // script that reads the layout, inserted as they arrive. The
+        // page's lines say what the forced layouts cost (a joined sheet
+        // restyled everything and laid out from scratch, before).
+        demand(host.send(e, .{ .load = "http://10.0.2.100:9003/stream.html" }), "send load", 220);
+        const t_stream = usys.nowMs();
+        while (usys.nowMs() - t_stream < 120_000 and !std.mem.startsWith(u8, host.page(e).titleText(), "moss fixture: stream done")) {
+            switch (host.step()) {
+                .dead => fail("the streamed page died", 221),
+                .failed, .idle => fail("the host stopped", 222),
+                else => {},
+            }
+        }
+        webhost.logf(glog, "webpagecli: stream: \"{s}\" ({d} ms by the drill's clock)", .{ host.page(e).titleText(), usys.nowMs() - t_stream });
+        demand(std.mem.startsWith(u8, host.page(e).titleText(), "moss fixture: stream done: 50 chunks"), "the streamed page did not take its fifty chunks", 223);
+
+        // Observers once a frame (2026-12-20): 3,000 observed items, a
+        // timer restyling one every 30 ms and adding one every 300, and
+        // four seconds of scrolling and pointer moves over them. The
+        // page's `observers updated` line, said at the idle, is the
+        // number; here, that their entries came.
+        loadPage(e, "http://10.0.2.100:9003/observe.html");
+        const t_obs = usys.nowMs();
+        var sent: usize = 0;
+        while (usys.nowMs() - t_obs < 4000) {
+            if (host.page(e).qlen == 0) {
+                sent += 1;
+                _ = if (sent % 3 == 0) host.send(e, .{ .scroll = 120 }) else host.send(e, .{ .pointer = .{ .kind = .move, .x = @intCast(50 + sent % 300), .y = 200 } });
+            }
+            switch (host.step()) {
+                .dead => fail("the observed page died", 224),
+                .failed, .idle => fail("the host stopped", 225),
+                else => {},
+            }
+        }
+        demand(host.send(e, .idle), "send idle", 226);
+        // The page is never idle (its timers): served a while, not until
+        // it parks.
+        const t_idle = usys.nowMs();
+        while (usys.nowMs() - t_idle < 500) {
+            switch (host.step()) {
+                .dead => fail("the observed page died", 228),
+                .failed, .idle => fail("the host stopped", 229),
+                else => {},
+            }
+        }
+        webhost.logf(glog, "webpagecli: observe: {d} commands: \"{s}\"", .{ sent, host.page(e).titleText() });
+        demand(std.mem.indexOf(u8, host.page(e).titleText(), " intersections") != null and std.mem.indexOf(u8, host.page(e).titleText(), " 0 intersections") == null, "the observed page's intersections never came", 227);
         host.destroy(e);
     }
 

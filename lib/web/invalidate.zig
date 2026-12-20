@@ -454,6 +454,55 @@ pub fn mark(deps: *const Deps, doc: *const Document, old: *const style.Styles, c
     return p;
 }
 
+/// A rule's subject, as a joined sheet's invalidation asks it: a key an
+/// element must have to match (its id, else a class, else an attribute's
+/// name, else its tag), `:root`, or nothing to go by.
+const SubjectKey = union(enum) {
+    none,
+    root,
+    key: struct { kind: u8, name: []const u8 },
+};
+
+fn subjectKey(simples: []const selectors.Simple) SubjectKey {
+    var best: SubjectKey = .none;
+    var rank: u8 = 0;
+    for (simples) |sm| {
+        const r: u8, const k: SubjectKey = switch (sm) {
+            .id => |v| .{ 5, .{ .key = .{ .kind = '#', .name = v } } },
+            .class => |v| .{ 4, .{ .key = .{ .kind = '.', .name = v } } },
+            .attr => |at| .{ 3, .{ .key = .{ .kind = 'a', .name = at.name } } },
+            .type => |v| if (std.mem.eql(u8, v, "*")) continue else .{ 2, .{ .key = .{ .kind = 't', .name = v } } },
+            .pseudo => |p| switch (p) {
+                .root => .{ 1, .root },
+                else => continue,
+            },
+            else => continue,
+        };
+        if (r > rank) {
+            rank = r;
+            best = k;
+        }
+    }
+    return best;
+}
+
+/// The first element child of the document.
+fn rootElement(doc: *const Document) ?NodeId {
+    var c = doc.get(dom.document_id).first_child;
+    while (c) |cid| : (c = doc.get(cid).next) if (doc.get(cid).kind == .element) return cid;
+    return null;
+}
+
+/// A 4096-bit filter of hashed keys, two bits a key.
+fn bigAdd(b: *[64]u64, h: u64) void {
+    b[(h >> 6) & 63] |= @as(u64, 1) << @intCast(h & 63);
+    b[(h >> 18) & 63] |= @as(u64, 1) << @intCast((h >> 12) & 63);
+}
+
+fn bigHas(b: *const [64]u64, h: u64) bool {
+    return b[(h >> 6) & 63] & (@as(u64, 1) << @intCast(h & 63)) != 0 and b[(h >> 18) & 63] & (@as(u64, 1) << @intCast((h >> 12) & 63)) != 0;
+}
+
 const Marker = struct {
     deps: *const Deps,
     doc: *const Document,
@@ -535,7 +584,7 @@ const Marker = struct {
                 if (sd.new_serials[k] == old.serials[i] and std.mem.eql(NodeId, old.scopes[i], sd.new[k].scopes)) break true;
             } else false;
             if (j < sd.new.len and (i >= old.serials.len or later)) {
-                m.sheetAt(sd.new[j].scopes);
+                if (sd.new[j].scopes.len == 0) m.documentSheetJoined(&sd.new[j]) else m.sheetAt(sd.new[j].scopes);
                 j += 1;
             } else {
                 m.sheetAt(old.scopes[i]);
@@ -574,6 +623,56 @@ const Marker = struct {
                 q.m.apply(q.x, f | F.subj, "rules a new key let in");
             };
             return false;
+        }
+    };
+
+    /// A document's sheet that joined: what it can restyle is the
+    /// elements its rules' subjects can match, found by the subject's
+    /// key — its id, a class, an attribute's name or its tag — and their
+    /// descendants through inheritance (`style.restyle` cascades the
+    /// children of a style that changed). A streamed page's every chunk
+    /// brings a `<style>` and a `<link>` (one of each 50 times on the
+    /// board's soft navigation, each a whole restyle and a layout from
+    /// scratch, 2026-12-20). A rule whose subject has no key (`*`,
+    /// `:root`'s kin, a lone pseudo-class) or a sheet that declares faces
+    /// or keyframes restyles everything, as before. Browsers do the same
+    /// (Blink's style sheet invalidation analysis: a new sheet's rules
+    /// invalidate by their rightmost compound's id, class or tag).
+    fn documentSheetJoined(m: *Marker, sh: *const style.Sheet) void {
+        m.why = "a document's sheet joined: its rules' subjects";
+        if (sh.font_faces.len > 0 or sh.keyframes.len > 0) return m.full("a document's sheet with faces or keyframes joined");
+        // The subjects' keys, hashed into a filter: a false hit restyles
+        // an element more, never one less.
+        var bloom: [64]u64 = @splat(0);
+        var root = false;
+        for (sh.rules) |r| {
+            const comps = r.selector.compounds;
+            if (comps.len == 0) continue;
+            switch (subjectKey(comps[comps.len - 1].simples)) {
+                .none => return m.full("a joined sheet's rule whose subject has no key"),
+                .root => root = true,
+                .key => |k| bigAdd(&bloom, keyHash(k.kind, k.name)),
+            }
+        }
+        if (root) if (rootElement(m.doc)) |re| m.set(re, Mark.self);
+        var w = m.doc.shadowWalk(dom.document_id);
+        while (w.next()) |x| {
+            if (m.doc.get(x).kind != .element) continue;
+            style.DocKeys.elementKeys(m.doc, x, true, Hit{ .m = m, .x = x, .bloom = &bloom }, Hit.ask) catch {};
+        }
+        m.p.broaden(.self, "a document's sheet joined: its rules' subjects");
+    }
+
+    const Hit = struct {
+        m: *Marker,
+        x: NodeId,
+        bloom: *const [64]u64,
+        fn ask(q: Hit, kind: u8, name: []const u8, lower: bool) style.Error!bool {
+            _ = lower;
+            if (kind == 'v') return false;
+            if (!bigHas(q.bloom, keyHash(kind, name))) return false;
+            q.m.set(q.x, Mark.self);
+            return true;
         }
     };
 
@@ -982,6 +1081,50 @@ fn attrChange(doc: *Document, id: NodeId, n: []const u8, value: []const u8) !Cha
     }
     try doc.setAttr(id, n, value);
     return c;
+}
+
+test "invalidate: a document's sheet that joins restyles what its rules' subjects can match" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f = try Fixture.init(a,
+        \\<style>p { color: red } .meta { margin: 1px }</style>
+        \\<div id=d><p id=p1 class=meta>a <em>b</em></p><p id=p2>c</p><span id=s class=other>d</span></div>
+    );
+    const old_serials = try a.alloc(u32, f.sheets.len);
+    for (old_serials, 0..) |*s, i| s.* = @intCast(i + 1);
+    const old_list = try SheetList.of(a, f.sheets, old_serials);
+    // A chunk's <style>: a rule for `.meta` under `.k5`, one for `#s`.
+    var with = try a.alloc(style.Sheet, f.sheets.len + 1);
+    @memcpy(with[0..f.sheets.len], f.sheets);
+    with[f.sheets.len] = try style.parseSheet(a, ".k5 .meta { color: blue } #s { color: green }", .author, test_env);
+    const new_serials = try a.alloc(u32, with.len);
+    @memcpy(new_serials[0..old_serials.len], old_serials);
+    new_serials[old_serials.len] = 99;
+    try f.doc.setAttr(f.byId("d"), "class", "k5");
+    const cascade = try style.Cascade.of(a, with);
+    const deps = try Deps.build(a, with);
+    const marks = try a.alloc(u8, f.doc.nodes.len);
+    @memset(marks, 0);
+    // (The class on #d is its own change, `.k5` left of a combinator.)
+    var cls: Change = .{ .kind = .attribute, .node = f.byId("d") };
+    cls.setName("class");
+    const plan = mark(&deps, f.doc, &f.old, &.{cls}, .{ .old = old_list, .new = with, .new_serials = new_serials, .appeared = &.{}, .roots = &.{} }, marks);
+    try std.testing.expect(!plan.full);
+    try std.testing.expect(marks[f.byId("p1")] != 0);
+    try std.testing.expect(marks[f.byId("s")] != 0);
+    // Not a `.meta`, not `#s`: left alone by the sheet.
+    try std.testing.expectEqual(@as(u8, 0), marks[f.byId("p2")]);
+    var stats: style.RestyleStats = .{};
+    const new = try style.restyle(a, f.doc, &cascade, test_env, &f.old, marks, null, &stats);
+    const fresh = try style.computeWith(a, f.doc, &cascade, test_env);
+    var w = f.doc.flatWalk(dom.document_id);
+    while (w.next()) |id| try std.testing.expect(style.computedEql(new.get(id), fresh.get(id)));
+    // A rule whose subject has no key: everything.
+    with[f.sheets.len] = try style.parseSheet(a, "* { color: blue }", .author, test_env);
+    @memset(marks, 0);
+    const all = mark(&deps, f.doc, &f.old, &.{}, .{ .old = old_list, .new = with, .new_serials = new_serials, .appeared = &.{}, .roots = &.{} }, marks);
+    try std.testing.expect(all.full);
 }
 
 test "invalidate: a class on a leaf restyles the leaf alone, one on a list's parent its subtree" {

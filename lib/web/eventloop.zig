@@ -68,6 +68,11 @@ pub const Work = struct {
     /// Animation frame callbacks wait for the next rendering opportunity
     /// (they run in it, before style and layout: `render`).
     frames: bool = false,
+    /// The page's observers want an update: a layout or a scroll since
+    /// the last, or an `observe`. They are updated in the rendering, once
+    /// a frame, not after every command (Intersection Observer §3.2.8 and
+    /// Resize Observer run in HTML's "update the rendering").
+    observers: bool = false,
 
     /// Some task or slice of the load waits: the loop must not block.
     pub fn busy(w: Work) bool {
@@ -99,6 +104,14 @@ pub const Loop = struct {
     last_render_ms: u64 = 0,
     /// What the last rendering cost (ms).
     render_cost_ms: u64 = 0,
+    /// When the host's commands began to come one after another with no
+    /// task or rendering between (null: the last poll found none). A
+    /// stream of input — the pointer moving over a busy page — served a
+    /// frame's worth gives way to one turn of the page's own work: input
+    /// first, but not input only (the board's timers and inserted
+    /// scripts waited behind pointer moves, 2026-12-20). Browsers deliver
+    /// such input once a frame for the same reason.
+    input_since: ?u64 = null,
 
     /// A rendering opportunity: a frame since the last, or twice the
     /// last one's cost if longer — never more than half the page's time
@@ -109,10 +122,15 @@ pub const Loop = struct {
 
     pub fn next(l: *const Loop, w: Work, now: u64) Action {
         const busy = w.busy() or w.idle_wanted;
-        // Input first: the queue is looked at before any work.
-        if (!l.polled) return if (busy or w.render_owed) .poll else .wait;
+        // Input first: the queue is looked at before any work — unless
+        // commands have come one after another for a frame, when one
+        // turn of work goes first.
+        const streak = if (l.input_since) |s| now -| s >= frame_ms else false;
+        const owed = w.render_owed or w.observers;
+        if (!l.polled and !(streak and (w.busy() or owed or w.frames))) return if (busy or owed) .poll else .wait;
         // A frame, when due — or now, when nothing else would run first.
-        if ((w.render_owed or w.frames) and l.frameDue(now)) return .render;
+        if ((owed or w.frames) and l.frameDue(now)) return .render;
+        // (Observers alone wait for the frame: the host wakes the page.)
         if (w.render_owed and !w.busy()) return .render;
         // The tile's sides before any task: a frame owed but not due yet
         // must not starve them (on a live site a timer or a picture damages
@@ -130,8 +148,9 @@ pub const Loop = struct {
 
     /// The host's queue was looked at: `got` when it held a command (the
     /// loop serves it and looks again).
-    pub fn polledQueue(l: *Loop, got: bool) void {
+    pub fn polledQueue(l: *Loop, got: bool, now: u64) void {
         l.polled = !got;
+        if (!got) l.input_since = null else if (l.input_since == null) l.input_since = now;
     }
 
     /// A command came in answer to `wait`.
@@ -144,11 +163,13 @@ pub const Loop = struct {
         l.last_render_ms = now;
         l.render_cost_ms = cost_ms;
         l.polled = false;
+        l.input_since = null;
     }
 
     /// A task or a slice ran: input is looked for again before the next.
     pub fn ranTask(l: *Loop) void {
         l.polled = false;
+        l.input_since = null;
     }
 };
 
@@ -186,7 +207,7 @@ const Sim = struct {
                 .poll => {
                     const got = s.input_after != null and s.tasks_run >= s.input_after.? and s.input_served_after == null;
                     if (got) s.input_served_after = s.tasks_run;
-                    s.loop.polledQueue(got);
+                    s.loop.polledQueue(got, s.now);
                 },
                 .wait => return s.out[0..s.n],
                 .render => {
@@ -281,4 +302,41 @@ test "eventloop: a frame waits for its due time while tasks run, not when they a
     l.polled = false;
     try std.testing.expectEqual(Action.poll, l.next(.{ .tasks_due = true }, 101));
     try std.testing.expectEqual(Action.wait, l.next(.{}, 101));
+}
+
+test "eventloop: a stream of input gives way to the page's own work once a frame" {
+    var l: Loop = .{};
+    const w: Work = .{ .tasks_due = true };
+    var now: u64 = 100;
+    // A command at every poll: each served, and the queue looked at again
+    // while less than a frame of them has gone by.
+    var k: usize = 0;
+    while (k < 4) : (k += 1) {
+        try std.testing.expectEqual(Action.poll, l.next(w, now));
+        l.polledQueue(true, now);
+        now += 5;
+    }
+    // A frame of input: the page's due task runs before the next poll.
+    try std.testing.expectEqual(Action.tasks, l.next(w, now));
+    l.ranTask();
+    try std.testing.expectEqual(Action.poll, l.next(w, now));
+    // With nothing of its own to do, the page goes on serving input (it
+    // waits for the next command).
+    l.polledQueue(true, now);
+    now += 20;
+    try std.testing.expectEqual(Action.wait, l.next(.{}, now));
+    // An empty queue ends the streak.
+    l.polledQueue(false, now);
+    try std.testing.expectEqual(@as(?u64, null), l.input_since);
+}
+
+test "eventloop: the observers are updated in a frame, not after every command" {
+    var l: Loop = .{ .polled = true, .last_render_ms = 100, .render_cost_ms = 2 };
+    // Owed, the frame not due: nothing else to do, so the loop waits
+    // (the page asks the host to wake it at the frame).
+    try std.testing.expectEqual(Action.wait, l.next(.{ .observers = true }, 105));
+    // Due: a rendering.
+    try std.testing.expectEqual(Action.render, l.next(.{ .observers = true }, 116));
+    // Owed with a task due, the frame not: the task first.
+    try std.testing.expectEqual(Action.tasks, l.next(.{ .observers = true, .tasks_due = true }, 105));
 }

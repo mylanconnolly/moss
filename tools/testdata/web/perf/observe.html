@@ -1,0 +1,14 @@
+<!DOCTYPE html><html><head><title>moss perf: observers</title>
+<!-- 3,000 items each watched by an IntersectionObserver, every tenth by
+     a ResizeObserver (DESIGN.md "Observers once a frame", 2026-12-20);
+     the webpage drill's /observe.html without its timers. Run with
+     WEBSHOT_SCRIPTS=1 WEBSHOT_SCROLLTO=… and read the observers line. -->
+<style>body { margin: 0; font: 14px sans-serif } .item { height: 40px; border-bottom: 1px solid #ddd; padding: 4px 8px } .hot { color: #b00 }</style>
+</head><body><div id="feed"></div>
+<script>
+  var feed = document.getElementById('feed'), seen = 0, sized = 0, n = 0;
+  var io = new IntersectionObserver(function (es) { seen += es.length; }, { threshold: [0, 1] });
+  var ro = new ResizeObserver(function (es) { sized += es.length; });
+  function add() { var d = document.createElement('div'); d.className = 'item'; d.textContent = 'Item ' + n; feed.appendChild(d); io.observe(d); if (n % 10 === 0) ro.observe(d); n++; return d; }
+  for (var i = 0; i < 3000; i++) add();
+</script></body></html>

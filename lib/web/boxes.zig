@@ -44,6 +44,14 @@ pub const View = struct {
 /// Ancestors followed from a target (deeper is clipped short).
 const max_depth = 1024;
 
+/// `Cache.one`'s walk up a target's ancestors (a page is one thread).
+var walk_scratch: struct {
+    chain: [max_depth]BoxId = undefined,
+    off: [max_depth]f64 = undefined,
+    off_x: [max_depth]f64 = undefined,
+    fixed: [max_depth]bool = undefined,
+} = .{};
+
 pub const Cache = struct {
     layout: ?*const Layout = null,
     gen: u64 = 0,
@@ -163,7 +171,14 @@ pub const Cache = struct {
         // The box and its ancestors, then each one's offset and whether
         // it is fixed, from the top down (`flowOffset` and `inFixed` per
         // ancestor would be a walk each).
-        var chain: [max_depth]BoxId = undefined;
+        // Kept between calls, not on the stack: a safe build fills a
+        // local array declared `undefined`, and these four were 21 KB
+        // filled per target — two thirds of an update over 3,300
+        // targets (2026-12-20).
+        const chain = &walk_scratch.chain;
+        const off = &walk_scratch.off;
+        const off_x = &walk_scratch.off_x;
+        const fixed = &walk_scratch.fixed;
         var n: usize = 0;
         var cur: ?BoxId = bid;
         while (cur) |id| : (cur = l.get(id).parent) {
@@ -171,9 +186,6 @@ pub const Cache = struct {
             chain[n] = id;
             n += 1;
         }
-        var off: [max_depth]f64 = undefined;
-        var off_x: [max_depth]f64 = undefined;
-        var fixed: [max_depth]bool = undefined;
         const moved = l.has_sticky or l.has_scrolled;
         var acc: f64 = 0;
         var acc_x: f64 = 0;

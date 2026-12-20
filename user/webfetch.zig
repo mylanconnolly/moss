@@ -56,8 +56,6 @@ const origin_max = 512;
 const ct_max = 256;
 /// The most a worker reads at once (one receive's worth, decoded).
 const read_max = 32 << 10;
-/// A paused request reads on once the page has left this much room.
-const resume_room = 16 << 10;
 /// TLS sessions the program may hold: every connection the table may,
 /// the pool, and the host's own (a page's navigation, its parked one).
 const tls_sessions = 4 + nq.max_conns + pool_len + webhost.max_pages;
@@ -94,11 +92,17 @@ pub const Slot = struct {
     head_sent: bool = false,
     end: wire.Taken.End = .more,
     code: wire.RefuseCode = .protocol,
-    ring: nq.Ring = .{ .buf = &.{} },
+    /// The bytes read and not taken yet (`netqueue.Chain`).
+    chain: nq.Chain = .{},
     /// The page let it go while a worker had it: the worker frees it.
     cancelled: bool = false,
     t_start: u64 = 0,
     queued_ms: u64 = 0,
+    /// When it last paused at the page's bound (0: reading), and the time
+    /// it has spent paused in all; when its last byte was in.
+    paused_at: u64 = 0,
+    paused_ms: u64 = 0,
+    t_done: u64 = 0,
 };
 
 const Kept = struct {
@@ -168,7 +172,11 @@ pub const Fetches = struct {
     lock: webhost.Lock,
     entries: [nq.max_slots]nq.Entry,
     slots: [nq.max_slots]Slot,
+    /// Each slot's own block, and the extra blocks' slabs.
     rings: [nq.max_slots][nq.ring]u8,
+    blocks: nq.Pool,
+    /// A slab could not be mapped: the pool is what it is.
+    blocks_capped: bool,
     workers: [nq.workers]Worker,
     last_page: u8,
     seq: u32,
@@ -194,6 +202,7 @@ var said_none = false;
 /// reads as before, which it is told (`none`). Holding the host's lock.
 pub fn ensure(h: *Host) ?*Fetches {
     if (h.fx) |fx| return fx;
+    const fresh = spare == null;
     const fx: *Fetches = spare orelse blk: {
         const block = usys.lifeBlock(@sizeOf(Fetches)) orelse {
             if (!said_none) webhost.warnf(h.log, "webhost: no memory for {d} KB of request table; pages wait for their requests", .{@sizeOf(Fetches) / 1024});
@@ -208,9 +217,13 @@ pub fn ensure(h: *Host) ?*Fetches {
     fx.lock = .{};
     fx.entries = @splat(.{});
     fx.preflights = @splat(.{});
-    for (&fx.slots, 0..) |*s, i| {
+    if (fresh) {
+        fx.blocks = .{ .own = &fx.rings };
+        fx.blocks_capped = false;
+    } else fx.blocks.used = .initEmpty();
+    for (&fx.slots) |*s| {
         s.gen = 0;
-        s.ring = .{ .buf = &fx.rings[i] };
+        s.chain = .{};
         s.client = .{};
     }
     fx.last_page = 0;
@@ -467,17 +480,24 @@ fn run(w: *Worker, i: usize) void {
             fx.lock.release();
             return;
         }
-        var into: []u8 = if (s.detached) w.scratch[0..read_max] else s.ring.freeRun();
+        // Its bytes go nowhere now: the blocks it held go back.
+        if (s.detached and s.chain.n > 0) s.chain.release(&fx.blocks);
+        if (s.paused_at != 0) {
+            s.paused_ms += usys.nowMs() -| s.paused_at;
+            s.paused_at = 0;
+        }
+        var into: []u8 = if (s.detached) w.scratch[0..read_max] else roomFor(fx, i);
         if (into.len > read_max) into = into[0..read_max];
         if (into.len == 0) {
             fx.entries[i].state = .paused;
+            s.paused_at = usys.nowMs();
             fx.lock.release();
             return;
         }
         fx.lock.release();
         const r = h.readBody(&w.net, &s.client, into, tag, .some);
         fx.lock.acquire();
-        if (!s.detached) s.ring.wrote(r.len);
+        if (!s.detached) s.chain.wrote(r.len);
         switch (r.end) {
             .more => {},
             .done => s.end = .done,
@@ -489,6 +509,10 @@ fn run(w: *Worker, i: usize) void {
         const over = s.end != .more;
         if (over) {
             fx.entries[i].state = .done;
+            s.t_done = usys.nowMs();
+            // A body that waited on the page's bound says so: the line
+            // that tells a busy page from a slow network.
+            if (s.paused_ms >= 1000) webhost.logf(h.log, "webhost: {s}: paused {d} ms in all at the page's bound ({d} KB it had not taken)", .{ tag, s.paused_ms, pageHeld(fx, pg) / 1024 });
             putKept(w, s);
             if (s.detached or s.cancelled or fx.stop) {
                 dropConnsOn(s, &w.net);
@@ -585,20 +609,74 @@ fn dropConnsOn(s: *Slot, net: *Net) void {
 /// are closed already.
 fn freeLocked(fx: *Fetches, i: usize) void {
     const s = &fx.slots[i];
+    const pg = fx.entries[i].page;
     fx.entries[i] = .{};
     s.cancelled = false;
     s.detached = false;
-    s.ring.head = 0;
-    s.ring.len = 0;
+    s.chain.release(&fx.blocks);
+    s.paused_at = 0;
+    s.paused_ms = 0;
+    resumeRoom(fx, pg);
     for (&fx.parked) |*pk| if (pk.*) |x| {
         if (x.slot == i) pk.* = null;
     };
 }
 
+/// The extra blocks page `pg`'s requests hold. Holding the table's lock.
+fn pageExtras(fx: *const Fetches, pg: u8) usize {
+    var n: usize = 0;
+    for (fx.entries, 0..) |e, i| {
+        if (e.state != .free and e.page == pg) n += fx.slots[i].chain.extras;
+    }
+    return n;
+}
+
+/// The bytes page `pg`'s requests hold that it has not taken.
+fn pageHeld(fx: *const Fetches, pg: u8) usize {
+    var n: usize = 0;
+    for (fx.entries, 0..) |e, i| {
+        if (e.state != .free and e.page == pg) n += fx.slots[i].chain.len;
+    }
+    return n;
+}
+
+/// Where request `i`'s next bytes go: its chain's room, or a block more
+/// within the page's bound — a slab of the pool mapped when those mapped
+/// are all held — or nothing (it pauses). Holding the table's lock, from
+/// the worker that has the request.
+fn roomFor(fx: *Fetches, i: usize) []u8 {
+    const s = &fx.slots[i];
+    const extra_ok = pageExtras(fx, fx.entries[i].page) < nq.per_page_extra;
+    const room = s.chain.freeRun(&fx.blocks, @intCast(i), extra_ok);
+    if (room.len > 0 or !extra_ok or !fx.blocks.full() or !fx.blocks.mayMap() or fx.blocks_capped) return room;
+    // A slab more: a megabyte of the host's, kept for its life (and the
+    // next host's: `spare`).
+    const block = usys.lifeBlock(nq.slab_blocks * nq.block_len) orelse {
+        fx.blocks_capped = true;
+        webhost.warnf(fx.host.log, "webhost: no memory for another {d} KB of request blocks; bodies wait at {d} KB", .{ nq.slab_blocks * nq.block_len / 1024, fx.blocks.n_slabs * nq.slab_blocks * nq.block_len / 1024 });
+        return room;
+    };
+    fx.blocks.addSlab(@ptrCast(@alignCast(block.ptr)));
+    return s.chain.freeRun(&fx.blocks, @intCast(i), extra_ok);
+}
+
+/// Page `pg`'s paused requests that could read on now (it took some, or
+/// another of its requests gave blocks back) are woken. Holding the
+/// table's lock.
+fn resumeRoom(fx: *Fetches, pg: u8) void {
+    const extra_ok = pageExtras(fx, pg) < nq.per_page_extra;
+    for (&fx.entries, 0..) |*e, i| {
+        if (e.state != .paused or e.page != pg) continue;
+        if (!fx.slots[i].chain.mayGrow(&fx.blocks, @intCast(i), extra_ok)) continue;
+        e.state = .resumable;
+        wakeOne(fx);
+    }
+}
+
 fn hasNews(fx: *const Fetches, i: usize) bool {
     const s = &fx.slots[i];
     if (fx.entries[i].state == .free or s.detached or s.cancelled) return false;
-    return (s.head and !s.head_sent) or s.ring.len > 0 or s.end != .more;
+    return (s.head and !s.head_sent) or s.chain.len > 0 or s.end != .more;
 }
 
 /// The page's requests with news, by slot. Holding the table's lock.
@@ -696,11 +774,13 @@ pub fn start(h: *Host, pg: u8, off_word: u64, len: u64, flags: u64) void {
     s.head_sent = false;
     s.end = .more;
     s.code = .protocol;
-    s.ring.head = 0;
-    s.ring.len = 0;
+    s.chain = .{};
     s.cancelled = false;
     s.t_start = usys.nowMs();
     s.queued_ms = 0;
+    s.paused_at = 0;
+    s.paused_ms = 0;
+    s.t_done = 0;
     fx.seq +%= 1;
     const prio = std.enums.fromInt(nq.Priority, wire.fetchPriority(flags)) orelse .rest;
     fx.entries[i] = .{ .state = .queued, .page = pg, .prio = prio, .seq = fx.seq, .origin = nq.originHash(url) };
@@ -769,16 +849,18 @@ fn replyTake(fx: *Fetches, h: *Host, pg: u8, i: usize, max: u64, token: u64) voi
         t.redirected = s.redirected;
         s.head_sent = true;
     }
-    const n = s.ring.take(d[at..limit]);
-    if (s.ring.len == 0 and s.end != .more) {
+    const n = s.chain.take(&fx.blocks, d[at..limit]);
+    // How long its end had been in when the page took it (the page's
+    // line says so: a busy page, not a slow network).
+    var held: u64 = 0;
+    if (s.chain.len == 0 and s.end != .more) {
         t.end = s.end;
         t.code = @intCast(@intFromEnum(s.code));
+        if (s.t_done != 0) held = @min(usys.nowMs() -| s.t_done, 0xffff);
         freeLocked(fx, i);
-    } else if (fx.entries[i].state == .paused and s.ring.room() >= resume_room) {
-        fx.entries[i].state = .resumable;
-        wakeOne(fx);
-    }
-    _ = usys.replyTypedTo(wire.HostResp, h.chan, .{ .taken = .{ .len = n, .info = t.pack(), .status = if (s.@"opaque") wire.taken_opaque else @as(u64, s.status) | (@as(u64, hdr_len) << 16) } }, 0, token);
+    } else resumeRoom(fx, pg);
+    const status: u64 = if (s.@"opaque") wire.taken_opaque else @as(u64, s.status) | (@as(u64, hdr_len) << 16);
+    _ = usys.replyTypedTo(wire.HostResp, h.chan, .{ .taken = .{ .len = n, .info = t.pack(), .status = status | (held << 48) } }, 0, token);
 }
 
 /// `fetch_drop`: holding the host's lock.
@@ -797,14 +879,14 @@ fn dropLocked(h: *Host, fx: *Fetches, i: usize, keep: bool) void {
         .running => {
             // The worker that has it lets it go (or, kept, carries it
             // on with nowhere for its bytes).
+            // It gives the blocks back, not this thread: it may be
+            // writing into the last.
             if (keep) s.detached = true else s.cancelled = true;
-            s.ring.head = 0;
-            s.ring.len = 0;
         },
         .queued, .paused, .resumable => if (keep) {
             s.detached = true;
-            s.ring.head = 0;
-            s.ring.len = 0;
+            s.chain.release(&fx.blocks);
+            resumeRoom(fx, fx.entries[i].page);
             if (fx.entries[i].state == .paused) {
                 fx.entries[i].state = .resumable;
                 wakeOne(fx);

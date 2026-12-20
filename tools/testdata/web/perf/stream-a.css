@@ -1,0 +1,4 @@
+/* The streamed page's component sheet (stream.html), linked by every chunk. */
+.flair { background: #eef; border-radius: 4px; padding: 0 4px }
+.post h3 { margin: 4px 0; font-size: 16px }
+.post button { border: 0; background: none; color: inherit; padding: 0 }

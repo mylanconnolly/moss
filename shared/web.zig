@@ -187,6 +187,11 @@ pub fn takenStatus(status: u64) u16 {
 pub fn takenHeadersLen(status: u64) usize {
     return @intCast((status >> 16) & 0xffff);
 }
+/// With the end: how long (ms, at most 65535) the host had had it when
+/// the page took it.
+pub fn takenHeldMs(status: u64) u64 {
+    return (status >> 48) & 0xffff;
+}
 
 test "a take's word packs and unpacks" {
     const t: Taken = .{ .head = true, .url_len = 4000, .type_len = 300, .end = .failed, .code = 9, .redirected = true, .queued_ms = 1234 };

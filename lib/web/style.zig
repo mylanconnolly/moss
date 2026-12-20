@@ -3904,7 +3904,7 @@ pub fn computeWith(a: std.mem.Allocator, doc: *const Document, c: *const Cascade
 }
 
 fn computeIndexed(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet, index: *const RuleIndex, env: Env) Error!Styles {
-    var k = try Cascader.init(a, doc, sheets, index, env, doc.nodes.len);
+    var k = try Cascader.init(a, a, doc, sheets, index, env, doc.nodes.len);
     root_font_size = 16 * px_scale;
     defer selectors.match_host = null;
     var w = doc.flatWalk(dom.document_id);
@@ -3950,17 +3950,27 @@ pub const RestyleStats = struct {
 /// takes from its parent). `changed` (when given) gets every node whose
 /// style or generated boxes' style differ from `old`'s.
 pub fn restyle(a: std.mem.Allocator, doc: *const Document, c: *const Cascade, env: Env, old: *const Styles, marks: []const u8, changed: ?*std.ArrayList(NodeId), stats: *RestyleStats) Error!Styles {
+    return restyleIn(a, a, doc, c, env, old, marks, changed, stats);
+}
+
+/// `restyle` with what only the pass needs — a filter, a byte and a tree
+/// per node, the candidates, the `var()` scratch — in `scratch`, which
+/// the caller gives back after: what stays in `a` is the styles. A page
+/// that keeps its restyles in a bounded arena filled it with the per-node
+/// scratch of a 75,000-node document in one restyle and restyled whole
+/// every other chunk of a streamed one (2026-12-20).
+pub fn restyleIn(a: std.mem.Allocator, scratch: std.mem.Allocator, doc: *const Document, c: *const Cascade, env: Env, old: *const Styles, marks: []const u8, changed: ?*std.ArrayList(NodeId), stats: *RestyleStats) Error!Styles {
     const n = doc.nodes.len;
     // Nothing marked and no node new: the styles stand as they are.
     if (n == old.computed.len and std.mem.indexOfNone(u8, marks, &.{0}) == null) return old.*;
-    var k = try Cascader.init(a, doc, c.sheets, &c.index, env, n);
+    var k = try Cascader.init(a, scratch, doc, c.sheets, &c.index, env, n);
     defer selectors.match_host = null;
     const old_n = @min(n, old.computed.len);
     @memcpy(k.computed[0..old_n], old.computed[0..old_n]);
     k.pseudo = try old.pseudo.clone(a);
     // Per node: 1, its children cascade (its style changed); 2, its
     // whole subtree does (a mark).
-    const down = try a.alloc(u8, n);
+    const down = try scratch.alloc(u8, n);
     @memset(down, 0);
     root_font_size = 16 * px_scale;
     var root_el: ?NodeId = null;
@@ -4111,6 +4121,10 @@ fn docStyle(a: std.mem.Allocator) Error!*Computed {
 /// nodes (`restyle`) as long as it enters every one in flat-tree order.
 const Cascader = struct {
     a: std.mem.Allocator,
+    /// What a pass needs only while it runs (each node's ancestor filter
+    /// and tree, the rule candidates, `var()` scratch): a restyle's, given
+    /// back after it (`restyleIn`), not kept with the styles.
+    s: std.mem.Allocator,
     doc: *const Document,
     sheets: []const Sheet,
     index: *const RuleIndex,
@@ -4141,7 +4155,7 @@ const Cascader = struct {
     scoped: bool,
     tree: []NodeId,
 
-    fn init(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet, index: *const RuleIndex, env: Env, n: usize) Error!Cascader {
+    fn init(a: std.mem.Allocator, scratch: std.mem.Allocator, doc: *const Document, sheets: []const Sheet, index: *const RuleIndex, env: Env, n: usize) Error!Cascader {
         const computed = try a.alloc(*const Computed, n);
         // Every slot reads: a node the walk does not reach (one a script
         // made and never inserted, one under `display: none`) has the
@@ -4152,16 +4166,17 @@ const Cascader = struct {
         const scoped = doc.shadow_roots > 0;
         var k: Cascader = .{
             .a = a,
+            .s = scratch,
             .doc = doc,
             .sheets = sheets,
             .index = index,
             .env = env,
             .computed = computed,
             .placeholder = doc_style,
-            .pending_scratch = try ScratchFallback.init(a, 64 << 10),
-            .ancestors = try a.alloc(Bloom, n),
+            .pending_scratch = try ScratchFallback.init(scratch, 64 << 10),
+            .ancestors = try scratch.alloc(Bloom, n),
             .scoped = scoped,
-            .tree = try a.alloc(NodeId, if (scoped) n else 0),
+            .tree = try scratch.alloc(NodeId, if (scoped) n else 0),
         };
         k.ancestors[dom.document_id] = @splat(0);
         return k;
@@ -4196,7 +4211,7 @@ const Cascader = struct {
         k.custom_winners.clearRetainingCapacity();
         k.flips.clearRetainingCapacity();
         var order: u32 = 0;
-        try index.candidatesFor(a, doc, id, &k.candidates);
+        try index.candidatesFor(k.s, doc, id, &k.candidates);
         const have = k.ancestors[id];
         pe_rules[0].clearRetainingCapacity();
         pe_rules[1].clearRetainingCapacity();
