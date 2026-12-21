@@ -119,6 +119,7 @@ pub const Owner = enum(u8) {
     restyles,
     snapshot,
     fetched,
+    frames,
     pub fn name(o: Owner) []const u8 {
         return switch (o) {
             .none => "?",
@@ -128,6 +129,7 @@ pub const Owner = enum(u8) {
             .restyles => "the restyles' overlay",
             .snapshot => "damage snapshots",
             .fetched => "fetched bodies",
+            .frames => "the frames' styles and layouts",
         };
     }
 };
@@ -283,6 +285,16 @@ fn relieve(h: *HeapOwner, len: usize) bool {
         kept_snap = null;
         any = true;
         _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: memory low ({s} heap, {d} KB wanted): dropped the kept damage snapshot ({d} KB)", .{ h.census.label, len / 1024, bytes / 1024 }) catch "webpage: memory low: dropped the kept snapshot");
+    }
+    // The frames' layouts are made again from their documents: under
+    // pressure they go, and stay gone (painted empty) until the next
+    // document, said — the page's own layout comes first.
+    if (frames.total > 0 and h.owner != .frames) {
+        const bytes = frames.total;
+        frames.dropAll(true);
+        frame_dmg_all = true;
+        any = true;
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: memory low ({s} heap, {d} KB wanted): dropped the frames' layouts ({d} KB); frames are painted empty until the next document", .{ h.census.label, len / 1024, bytes / 1024 }) catch "webpage: memory low: dropped the frames' layouts");
     }
     if (!any) _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: memory low ({s} heap, {d} KB wanted): nothing kept could go", .{ h.census.label, len / 1024 }) catch "webpage: memory low");
     return any;
@@ -646,8 +658,12 @@ var next_dest: wire.Dest = .empty;
 /// the `off` word's high half (`wire.Req`). The host answers for that
 /// document only as it recorded it.
 fn reqNow() wire.Req {
-    return .{ .doc = if (scripts_up) scripts.requestDoc() else 0, .dest = next_dest };
+    return .{ .doc = if (force_req_doc) |d| d else if (scripts_up) scripts.requestDoc() else 0, .dest = next_dest };
 }
+
+/// Set around a request made for a frame's document by the page itself
+/// (its linked sheet): the frame's slot, whatever realm runs.
+var force_req_doc: ?u4 = null;
 
 fn scriptFetch(_: *anyopaque, abs_url: []const u8) ?[]const u8 {
     next_dest = .script;
@@ -740,9 +756,25 @@ fn scriptNsClock() u64 {
 /// pixels relative to the viewport.
 fn scriptRect(_: *anyopaque, id: dom.NodeId) ?[4]f64 {
     if (scriptsDirty()) forcedRelayout();
+    if (scripts.cur != 0) return frameRect(scripts.cur, id);
     const r = nodeRect(id) orelse return null;
     const s = zoomScale();
     return .{ r[0] / s, (r[1] - page.scroll_y) / s, r[2] / s, r[3] / s };
+}
+
+/// `elementFromPoint`: the current document's layout hit at a viewport
+/// point (CSS pixels) — a frame's own when a frame's script asks.
+fn scriptHit(_: *anyopaque, x: f64, y: f64) ?dom.NodeId {
+    if (scriptsDirty()) forcedRelayout();
+    const s = zoomScale();
+    if (scripts.cur != 0) {
+        frameLayoutNow(scripts.cur);
+        const v = frames.ofDoc(scripts.cur) orelse return null;
+        const l = v.l orelse return null;
+        return web.layout.hitTest(l, x * s, y * s + v.scroll_y, v.scroll_y);
+    }
+    const l = page.layout orelse return null;
+    return web.layout.hitTest(l, x * s, y * s + page.scroll_y, page.scroll_y);
 }
 
 /// The bindings' heavy scratch: the layout region's top, a stack the
@@ -755,20 +787,21 @@ fn scriptScratch(_: *anyopaque) std.mem.Allocator {
 /// or layout; null while none is decoded for it (not yet, broken, or
 /// just inserted), which reads as 0.
 fn scriptNatural(_: *anyopaque, id: dom.NodeId) ?[2]f64 {
+    if (scripts.cur != 0) return null; // a frame has no pictures yet
     for (page.pictures[0..page.n_pictures]) |p| if (p.node == id) return pstore.pics[p.pic].size;
     return null;
 }
 
 fn scriptComputed(_: *anyopaque, id: dom.NodeId, name: []const u8, buf: []u8) ?[]const u8 {
     if (scriptsDirty()) forcedRelayout();
-    const styles = page.styles orelse return null;
+    const styles = if (scripts.cur != 0) (frameStyles(scripts.cur) orelse return null) else page.styles orelse return null;
     if (id >= styles.computed.len) return null;
     return web.style.propertyText(styles.get(id), name, buf);
 }
 
 fn scriptComputedPseudo(_: *anyopaque, id: dom.NodeId, pe: u8, name: []const u8, buf: []u8) ?[]const u8 {
     if (scriptsDirty()) forcedRelayout();
-    const styles = page.styles orelse return null;
+    const styles = if (scripts.cur != 0) (frameStyles(scripts.cur) orelse return null) else page.styles orelse return null;
     if (id >= styles.computed.len) return null;
     return web.style.pseudoPropertyText(styles, id, @enumFromInt(pe), name, buf);
 }
@@ -1061,6 +1094,7 @@ fn scriptChanged(_: *anyopaque, what: script.Changed, text: []const u8) void {
 }
 
 fn scriptSubmit(_: *anyopaque, form: dom.NodeId) void {
+    if (scripts.cur != 0) return frameSubmitOf(scripts.cur, form, null);
     const was = from_script;
     from_script = true;
     defer from_script = was;
@@ -1071,7 +1105,7 @@ fn scriptActivate(_: *anyopaque, id: dom.NodeId) void {
     const was = from_script;
     from_script = true;
     defer from_script = was;
-    activate(id, false);
+    activateIn(scripts.cur, id, false);
 }
 
 /// A value longer than one data buffer, read back by pieces: the
@@ -1151,6 +1185,13 @@ fn scriptStorage(_: *anyopaque, op: script.StorageOp, session: bool, k: []const 
 }
 
 fn scriptScroll(_: *anyopaque, _: f64, y: f64) void {
+    if (scripts.cur != 0) {
+        // A frame's own `scrollTo`: its view moves, its box is damage.
+        frameLayoutNow(scripts.cur);
+        frames.scrollTo(&scripts, scripts.cur, y * zoomScale(), zoomScale());
+        takeFrameDamage();
+        return;
+    }
     if (scrollTo(y * zoomScale())) paintAll();
     if (scripts_up) scripts.setScroll(0, page.scroll_y / zoomScale());
 }
@@ -1220,7 +1261,7 @@ fn runScripts(doc: *dom.Document) void {
     // The bindings cascade a frame's document themselves (the page lays
     // out only its own): they need the user-agent sheet, parsed once.
     _ = uaSheet(env());
-    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .natural = scriptNatural, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .element_scroll_x = scriptElementScrollX, .scroll_size = scriptScrollSize, .boxes = scriptBoxes, .request = scriptRequest, .frame_load = scriptFrameLoad, .start = scriptStart, .abort = scriptAbort, .wait = scriptWait, .note = scriptNote, .prefetch = scriptPrefetch, .ready = scriptReady, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .focused = scriptFocused, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock, .ns_clock = scriptNsClock }) catch {
+    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .natural = scriptNatural, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .element_scroll_x = scriptElementScrollX, .scroll_size = scriptScrollSize, .boxes = scriptBoxes, .request = scriptRequest, .frame_load = scriptFrameLoad, .start = scriptStart, .abort = scriptAbort, .wait = scriptWait, .note = scriptNote, .prefetch = scriptPrefetch, .ready = scriptReady, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .focused = scriptFocused, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock, .ns_clock = scriptNsClock, .hit = scriptHit, .frames = true }) catch {
         _ = usys.warn(glog, "webpage: the bindings did not fit");
         return;
     };
@@ -1235,6 +1276,15 @@ fn runScripts(doc: *dom.Document) void {
 }
 
 fn stopScripts() void {
+    // The frames' views die with the documents they show.
+    frames.dropAll(false);
+    frames.release();
+    frame_dmg_n = 0;
+    frame_dmg_all = false;
+    focus_di = 0;
+    press_di = 0;
+    press_frame_node = null;
+    hover_di = 0;
     if (!scripts_up) return;
     js.profile.Profiler.detach(&vm);
     prof.deinit();
@@ -1251,11 +1301,19 @@ fn afterScript() void {
     // added one, filtered again only for a key a dropped rule waits for)
     // and the change painted where the layout says it shows — whole
     // when it shows where no box says (`dirty_unseen`).
-    if (scriptsDirty()) relayoutChanged() else if (paint_owed) {
+    // A frame's change alone lays that frame out and paints its box
+    // (`refreshFrames`).
+    const frames_changed = scripts.takeFramesDirty();
+    if (scriptsDirty()) {
+        relayoutChanged();
+        // A restyle that found nothing to lay out did not sync the frames.
+        if (frames_changed) refreshFrames();
+    } else if (paint_owed) {
         // A read forced a layout and nothing changed after it: the
         // paint it put off, where it differs from the screen.
+        if (frames_changed) syncFrames();
         paintOwed();
-    }
+    } else if (frames_changed) refreshFrames();
     scheduleWake();
     // A listener added since may cancel a wheel or take a key: the
     // window hears it (when it changed).
@@ -3969,6 +4027,7 @@ fn restyleIncremental(doc: *dom.Document, inc: Inc, show: Show, snap_in: ?web.da
             page.layout = l;
             page.pins = web.scroll.Pins.collect(layoutArena(), l) catch outOfMemory();
             applyContainerScrolls();
+            syncFrames();
             if (page.find_len > 0) collectMatches();
             costs.relayouts += 1;
             // The boxes are where they were: the observers' places stand.
@@ -4253,6 +4312,13 @@ fn showDamage(l: *web.layout.Layout, sn_in: web.damage.Snapshot) bool {
         _ = under.add(.{ .x0 = b.x, .y0 = b.y, .x1 = b.x + b.w, .y1 = b.y + b.h });
     }
     n_damage_nodes = 0;
+    // The frames laid out or scrolled since: their boxes.
+    if (frame_dmg_all) return false;
+    for (frame_dmg[0..frame_dmg_n]) |r| {
+        if (!rs.add(r)) return false;
+        _ = under.add(r);
+    }
+    frame_dmg_n = 0;
     paint_owed = false;
     layerDamage(under.items[0..under.n]);
     // What changed outside the viewport is not in the tile's sides any
@@ -4320,6 +4386,7 @@ fn showLayout(l: *web.layout.Layout, pins: web.scroll.Pins, snap_in: ?web.damage
     page.pins = pins;
     applyContainerScrolls();
     page.extent = l.get(l.root).h;
+    syncFrames();
     const max_y = @max(0, page.extent - @as(f64, @floatFromInt(vh)));
     const scroll_before = page.scroll_y;
     page.scroll_y = @min(page.scroll_y, max_y);
@@ -4500,6 +4567,8 @@ fn paintAll() void {
     owed_scroll_y = null;
     dirty_unseen = false;
     n_damage_nodes = 0;
+    frame_dmg_n = 0;
+    frame_dmg_all = false;
     const l = page.layout orelse return;
     if (!has_pixels) return;
     shown_stats.pixels += vw * vh;
@@ -4562,6 +4631,10 @@ fn stateMatters(doc: *const dom.Document, was: ?dom.NodeId, now: ?dom.NodeId) bo
 /// A wheel: the innermost scroll container under the pointer takes it
 /// while it can move that way; else the page scrolls.
 fn scrollWheel(dy: f64, shown: bool) void {
+    if (frames.count() > 0) {
+        const h = frameHit(page.ptr_x, page.ptr_y);
+        if (h.di != 0) return frameWheel(h, dy, shown);
+    }
     // A page's `wheel` listeners hear it first; one that is not passive
     // may cancel it, unless the window already showed it (an
     // asynchronous scroll: UI Events §5.1.2's wheel is cancelable only
@@ -4669,6 +4742,7 @@ fn applyContainerScrolls() void {
 /// snapped to its snap positions (CSS Scroll Snap 1 §5.2: a
 /// programmatic scroll is snapped as a user's is).
 fn scriptElementScroll(_: *anyopaque, id: dom.NodeId, set: ?f64) f64 {
+    if (scripts.cur != 0) return 0; // a frame's scroll containers: not yet (DESIGN)
     if (set) |v| {
         const l = page.layout orelse return 0;
         const bid = boxOfNode(l, id) orelse return 0;
@@ -4686,6 +4760,7 @@ fn scriptElementScroll(_: *anyopaque, id: dom.NodeId, set: ?f64) f64 {
 
 /// `element.scrollLeft`: the same across.
 fn scriptElementScrollX(_: *anyopaque, id: dom.NodeId, set: ?f64) f64 {
+    if (scripts.cur != 0) return 0;
     if (set) |v| {
         const l = page.layout orelse return 0;
         const bid = boxOfNode(l, id) orelse return 0;
@@ -4705,6 +4780,7 @@ fn scriptElementScrollX(_: *anyopaque, id: dom.NodeId, set: ?f64) f64 {
 /// box and what overflows it.
 fn scriptScrollSize(_: *anyopaque, id: dom.NodeId) ?[2]f64 {
     if (scriptsDirty()) forcedRelayout();
+    if (scripts.cur != 0) return null;
     const l = page.layout orelse return null;
     const bid = boxOfNode(l, id) orelse return null;
     const b = l.get(bid);
@@ -4729,7 +4805,581 @@ fn paintOptsWith(keep: bool) web.paint.Options {
     if (!keep) kept_surfaces.drop();
     picture_scratch_fba = std.heap.FixedBufferAllocator.init(picture_scratch[0..split]);
     noteFilters();
-    return .{ .highlights = highlightsNow(), .focus = page.focus, .caret = caretOpts(), .scratch = picture_scratch_fba.allocator(), .ink = if (page.pins.ink.len > 0) page.pins.ink else null, .surfaces = &kept_surfaces, .notes = &paint_notes };
+    frames.caret = if (focus_di != 0) caretOpts() else null;
+    return .{ .highlights = highlightsNow(), .focus = if (focus_di == 0) page.focus else null, .caret = if (focus_di == 0) caretOpts() else null, .scratch = picture_scratch_fba.allocator(), .ink = if (page.pins.ink.len > 0) page.pins.ink else null, .surfaces = &kept_surfaces, .notes = &paint_notes, .frames = if (frames.count() > 0) frames.painter() else null };
+}
+
+// ------------------------------------------------------------- frames
+//
+// An `<iframe>`'s document is laid out and painted at its element's
+// content box (`web.frameview`, DESIGN "Frames laid out, painted and
+// handed input"): its styles and layout in the layout heap
+// (`Owner.frames`), each frame within its budget; painted as part of the
+// page's content (in the tile, under the pinned layers like any box), so
+// a frame's change is a damage rectangle — its box — of the page's.
+
+var frames: web.frameview.Views = .{};
+/// The frames' boxes painted since the last paint took them (document
+/// rectangles of the page's), and whether more changed than fit.
+var frame_dmg: [16]web.damage.Rect = undefined;
+var frame_dmg_n: usize = 0;
+var frame_dmg_all = false;
+/// The document the user's focus is in: 0, the page's own; a frame's,
+/// its element then the page's focus (`page.focus`) and the focused
+/// element inside it `frames.focus`.
+var focus_di: u32 = 0;
+var frame_stats: struct { layouts: u64 = 0, us: u64 = 0, worst_us: u64 = 0 } = .{};
+
+/// What the frames' layouts cost since the last idle, said there: how
+/// many, their time, what they hold.
+fn sayFrameStats() void {
+    const st = frame_stats;
+    frame_stats = .{};
+    if (st.layouts == 0) return;
+    var line: [240]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: frames: {d} shown, {d} layouts of them in {d} us (worst sync {d} us); their styles and layouts hold {d} KB", .{ frames.count(), st.layouts, st.us, st.worst_us, frames.total / 1024 }) catch "webpage: frames laid out");
+}
+
+fn frameHost() web.frameview.Host {
+    return .{ .ctx = @ptrCast(&page), .alloc = layOwned(.frames), .fonts = page_fonts.fonts(), .ua = uaSheet(env()), .env = env(), .scale = zoomScale(), .sheet = frameSheet, .log = frameLog };
+}
+
+fn frameLog(_: *anyopaque, text: []const u8) void {
+    logLine("webpage: ", text);
+}
+
+/// A frame's linked sheet, fetched as the frame's document (its slot:
+/// the host answers for the frame it navigated, with that frame's
+/// cookies and Fetch Metadata), into the frame's arena.
+fn frameSheet(_: *anyopaque, di: u32, abs: []const u8, a: std.mem.Allocator) ?[]const u8 {
+    if (!scripts_up) return null;
+    force_req_doc = scripts.slotOf(di);
+    defer force_req_doc = null;
+    next_dest = .style;
+    defer next_dest = .empty;
+    const bytes = fetchResourceInto(a, abs, max_sheet_bytes) orelse {
+        logLine("webpage: a frame's sheet not loaded: ", abs);
+        return null;
+    };
+    return web.encoding.decode(a, web.encoding.detect(bytes, res_type[0..res_type_len]), bytes) catch null;
+}
+
+/// The frames brought up to the page's layout: each laid out again when
+/// its document or its size changed, its box noted as damage.
+fn syncFrames() void {
+    if (!scripts_up or scripts.live_frames == 0) {
+        if (frames.count() > 0) {
+            frames.dropAll(false);
+            frame_dmg_all = true;
+        }
+        return;
+    }
+    const l = page.layout orelse return;
+    const t = usys.cycles();
+    const s = frames.sync(&scripts, l, page.scroll_y, frameHost());
+    if (s.laid_out > 0) {
+        const us = usSince(t);
+        frame_stats.layouts += s.laid_out;
+        frame_stats.us += us;
+        frame_stats.worst_us = @max(frame_stats.worst_us, us);
+    }
+    takeFrameDamage();
+}
+
+// ------------------------------------------------- frames: input
+//
+// A point over a frame is the frame's (`frameview.Views.hit`): its press,
+// release, click, hover, wheel and the keys after it go to the frame's
+// document alone (`script.Page.inputTo`), its links and forms act in the
+// frame (navigating it, never the page, but for `target=_top` by the
+// user's own click, which a sandbox may refuse), and the page hears only
+// that its frame element took the focus.
+
+/// The frame a press began in (0: none) and the node pressed there.
+var press_di: u32 = 0;
+var press_frame_node: ?dom.NodeId = null;
+/// The frame whose element the pointer was last over, and the element
+/// under it there (its `:hover`).
+var hover_di: u32 = 0;
+
+/// The document the focus is in, its layout, its focused element.
+fn fdoc() ?*dom.Document {
+    if (focus_di == 0) return page.doc;
+    if (!scripts_up or !scripts.liveFrame(focus_di)) return null;
+    return scripts.docAt(focus_di);
+}
+fn flay() ?*const web.layout.Layout {
+    if (focus_di == 0) return page.layout;
+    const v = frames.ofDoc(focus_di) orelse return null;
+    return v.l;
+}
+fn ffocus() ?dom.NodeId {
+    return if (focus_di == 0) page.focus else frames.focus;
+}
+/// Where the focus document's viewport is in the page's (device pixels):
+/// its top left, and its scroll.
+fn focusOrigin() [2]f64 {
+    if (focus_di == 0) return .{ 0, 0 };
+    const v = frames.ofDoc(focus_di) orelse return .{ 0, 0 };
+    const o = frames.origin(v);
+    return .{ o[0], o[1] - page.scroll_y };
+}
+fn focusScroll() f64 {
+    if (focus_di == 0) return page.scroll_y;
+    const v = frames.ofDoc(focus_di) orelse return 0;
+    return v.scroll_y;
+}
+
+/// Where a viewport point lands through the frames.
+fn frameHit(x: u64, y: u64) web.frameview.Hit {
+    const l = page.layout orelse return .{};
+    if (frames.count() == 0) return .{ .node = hitNode(x, y) };
+    return frames.hit(l, page.scroll_y, @floatFromInt(x), @as(f64, @floatFromInt(y)) + page.scroll_y);
+}
+
+/// The page's own element at a viewport point (a frame's element when the
+/// point is in a frame).
+fn frameElementAt(x: u64, y: u64) ?dom.NodeId {
+    return hitNode(x, y);
+}
+
+/// The pointer is over `h` in a frame: its document's hovered element
+/// (restyled when its sheets care), and the one it left let go.
+fn frameHover(h: web.frameview.Hit) void {
+    if (!scripts_up) return;
+    if (hover_di != 0 and hover_di != h.di and scripts.liveFrame(hover_di)) {
+        const d = scripts.docAt(hover_di);
+        if (d.hovered != null) {
+            d.hovered = null;
+            if (frames.ofDoc(hover_di)) |v| if (v.interactive) scripts.markFrameChanged(hover_di);
+        }
+    }
+    hover_di = h.di;
+    if (h.di == 0 or !scripts.liveFrame(h.di)) {
+        if (scripts_up and scripts.takeFramesDirty()) refreshFrames();
+        return;
+    }
+    const d = scripts.docAt(h.di);
+    if (d.hovered != h.node) {
+        d.hovered = h.node;
+        if (frames.ofDoc(h.di)) |v| if (v.interactive) scripts.markFrameChanged(h.di);
+    }
+    if (scripts.takeFramesDirty()) refreshFrames();
+}
+
+/// The link `start` is in, in frame `di`: its URL resolved against the
+/// frame's document, and its `target`.
+const FrameLink = struct { href: []const u8, target: []const u8 };
+fn frameLink(di: u32, start: dom.NodeId) ?FrameLink {
+    if (!scripts.liveFrame(di)) return null;
+    const doc = scripts.docAt(di);
+    var id = start;
+    while (true) {
+        if (doc.isHtml(id, "a") or doc.isHtml(id, "area")) if (doc.getAttr(id, "href")) |href| {
+            const base = web.url.parse(arena(), scripts.docUrl(di), null) catch return null;
+            const u = web.url.resolve(arena(), href, &base) catch return null;
+            return .{ .href = u.href(arena()) catch outOfMemory(), .target = doc.getAttr(id, "target") orelse "" };
+        };
+        id = doc.flatParent(id) orelse return null;
+    }
+}
+fn frameLinkOf(di: u32, start: dom.NodeId) ?[]const u8 {
+    const l = frameLink(di, start) orelse return null;
+    return l.href;
+}
+
+/// A script of frame `di` reads its geometry: the frame laid out first
+/// when its document changed since.
+fn frameLayoutNow(di: u32) void {
+    if (scripts.takeFramesDirty()) syncFrames();
+    _ = di;
+}
+
+/// `getBoundingClientRect` of a frame's node: from the frame's layout, in
+/// its viewport, CSS pixels.
+fn frameRect(di: u32, id: dom.NodeId) ?[4]f64 {
+    frameLayoutNow(di);
+    const v = frames.ofDoc(di) orelse return null;
+    const l = v.l orelse return null;
+    const r = nodeRectIn(l, id, v.scroll_y) orelse return null;
+    const s = zoomScale();
+    return .{ r[0] / s, (r[1] - v.scroll_y) / s, r[2] / s, r[3] / s };
+}
+
+fn frameStyles(di: u32) ?*const web.style.Styles {
+    frameLayoutNow(di);
+    const v = frames.ofDoc(di) orelse return null;
+    return v.styles;
+}
+
+/// The focus leaves the frame it was in (a press or Tab into the page's
+/// own document): the frame's focused element blurs in its document.
+fn leaveFrameFocus() void {
+    if (focus_di == 0) return;
+    const was = focus_di;
+    focus_di = 0;
+    frames.focus_di = 0;
+    frames.focus = null;
+    field_node = null;
+    if (scripts_up and scripts.liveFrame(was)) {
+        scripts.inputTo(was);
+        scripts.moveFocus(null);
+        scripts.inputTo(0);
+        scripts.markFrameChanged(was);
+    }
+    if (scripts_up) scripts.inputTo(0);
+}
+
+/// The focus goes to `target` (null: the frame's viewport) in frame
+/// `di`: in each document above it, the element of the frame below takes
+/// the focus (its `focus` event, the only thing the page hears), the
+/// frame's own focus moves to `target`, and the keys go there.
+fn focusFrame(di: u32, target: ?dom.NodeId, select_all: bool) void {
+    if (!scripts_up or !scripts.liveFrame(di)) return;
+    if (focus_di != di) {
+        if (focus_di != 0 and scripts.liveFrame(focus_di)) {
+            scripts.inputTo(focus_di);
+            scripts.moveFocus(null);
+            scripts.markFrameChanged(focus_di);
+        }
+        // The chain of frame elements, from the page's down.
+        var chain: [web.frameview.max_depth + 1]FocusStop = undefined;
+        var n: usize = 0;
+        var cur = di;
+        while (cur != 0 and n < chain.len) : (n += 1) {
+            const v = frames.ofDoc(cur) orelse break;
+            chain[n] = .{ .di = v.parent, .node = v.node };
+            cur = v.parent;
+        }
+        var k = n;
+        while (k > 0) {
+            k -= 1;
+            const c = chain[k];
+            if (scripts.focusedIn(c.di) == c.node) continue;
+            scripts.inputTo(c.di);
+            scripts.moveFocus(c.node);
+            if (c.di == 0) page.focus = c.node;
+        }
+    }
+    focus_di = di;
+    frames.focus_di = di;
+    scripts.inputTo(di);
+    if (scripts.focusedIn(di) != target) scripts.moveFocus(target);
+    frames.focus = scripts.focusedIn(di);
+    scripts.markFrameChanged(di);
+    showFrameFocus(frames.focus, select_all);
+    afterScript();
+}
+
+/// The focus is on `target` in the focus frame: the field's editor, the
+/// window's focus event (its rect where it shows), the frame painted.
+fn showFrameFocus(target: ?dom.NodeId, select_all: bool) void {
+    field_node = null;
+    var name: []const u8 = "";
+    var rect: u64 = 0;
+    if (target) |id| {
+        if (fieldKind(id) != null) {
+            fieldSync(id);
+            if (select_all) field.apply(.select_all);
+            caret_on = true;
+            caret_turned_ms = usys.nowMs();
+        }
+        if (fdoc()) |doc| {
+            name = kindName(doc, id);
+            if (doc.getAttr(id, "name")) |nm| name = nm;
+        }
+        if (flay()) |l| if (nodeRectIn(l, id, focusScroll())) |r| {
+            const o = focusOrigin();
+            const vx = o[0] + r[0];
+            const vy = o[1] + r[1] - focusScroll();
+            rect = wire.packRect(@intFromFloat(@max(0, vx)), @intFromFloat(@max(0, vy)), @intFromFloat(@max(0, r[2])), @intFromFloat(@max(0, r[3])));
+            var line: [160]u8 = undefined;
+            _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: focus {s} in frame {d} at {d},{d} size {d}x{d}", .{ name, focus_di, @as(i64, @intFromFloat(vx)), @as(i64, @intFromFloat(vy)), @as(i64, @intFromFloat(r[2])), @as(i64, @intFromFloat(r[3])) }) catch "webpage: focus");
+        };
+    }
+    const n = @min(name.len, data_len);
+    @memcpy(data[0..n], name[0..n]);
+    event(.focus, n, rect);
+    // The page's own ring went, the frame's came: both repainted.
+    if (scripts_up and scripts.takeFramesDirty()) syncFrames();
+    paintAll();
+    scheduleWake();
+}
+
+/// A press in frame `h.di`: the frame's element and then what takes the
+/// focus there get it, a field its caret; the release decides the click.
+fn framePress(h: web.frameview.Hit, x: u64, _: u64) void {
+    press_di = h.di;
+    press_frame_node = h.node;
+    page.pressed = null;
+    page.dragging = false;
+    const had = page.sel_from != null;
+    page.sel_from = null;
+    page.sel_to = null;
+    if (had) paintAll();
+    const doc = scripts.docAt(h.di);
+    var target: ?dom.NodeId = h.node;
+    while (target) |t| : (target = doc.flatParent(t)) if (isFocusable(doc, t)) break;
+    focusFrame(h.di, target, false);
+    if (focus_di == h.di) if (target) |t| if (fieldKind(t) != null) fieldPress(t, x);
+}
+
+/// The release of a press that began in a frame: on the element pressed,
+/// a click in the frame's document (its count for a double click), then
+/// what the element does, in the frame.
+fn frameRelease(x: u64, y: u64) void {
+    const di = press_di;
+    const was = press_frame_node;
+    press_di = 0;
+    press_frame_node = null;
+    field_drag = false;
+    if (!scripts_up or !scripts.liveFrame(di)) return;
+    const h = frameHit(x, y);
+    const node = h.node orelse return;
+    if (h.di != di or was == null or was.? != node) return;
+    const t_ms = usys.nowMs();
+    const count: u32 = if (last_click == node and last_click_di == di and t_ms -| last_click_ms < multi_click_ms) last_click_count + 1 else 1;
+    last_click = node;
+    last_click_di = di;
+    last_click_ms = t_ms;
+    last_click_count = count;
+    var nb: [96]u8 = undefined;
+    var line: [200]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: click in frame {d} on {s}", .{ di, describe(scripts.docAt(di), node, &nb) }) catch "webpage: click in a frame");
+    scripts.inputTo(di);
+    const go_on = scripts.clickCounted(node, count);
+    scripts.inputTo(focus_di);
+    afterScript();
+    if (!go_on or !scripts.liveFrame(di)) return;
+    const doc = scripts.docAt(di);
+    var target: ?dom.NodeId = node;
+    while (target) |t| : (target = doc.flatParent(t)) if (isFocusable(doc, t)) break;
+    if (target) |t| frameActivate(di, t, false);
+    if (count == 2 and scripts.liveFrame(di)) {
+        scripts.inputTo(di);
+        _ = scripts.dblclick(node);
+        scripts.inputTo(focus_di);
+        afterScript();
+    }
+}
+var last_click_di: u32 = 0;
+
+/// What a control or link of frame `di` does: a link navigates the frame
+/// (or the page, `target=_top`, unless the frame's sandbox forbids it); a
+/// box toggles (the page's scripts did, for a click); a select steps; a
+/// submit button and Enter in a field submit the frame's form.
+fn frameActivate(di: u32, id: dom.NodeId, from_keyboard: bool) void {
+    if (!scripts.liveFrame(di)) return;
+    if (frameLink(di, id)) |lk| return followFrameLink(di, lk);
+    const doc = scripts.docAt(di);
+    const kind = web.paint.controlOf(doc, id) orelse return;
+    switch (kind) {
+        .checkbox, .radio => if (from_keyboard) {
+            scripts.inputTo(di);
+            _ = scripts.click(id);
+            scripts.inputTo(focus_di);
+            afterScript();
+        },
+        .select => {
+            var first: ?dom.NodeId = null;
+            var chosen: ?dom.NodeId = null;
+            var next: ?dom.NodeId = null;
+            var take_next = false;
+            var w = doc.walk(id);
+            while (w.next()) |o| if (doc.isHtml(o, "option")) {
+                if (first == null) first = o;
+                if (take_next and next == null) next = o;
+                if (doc.hasAttr(o, "selected")) {
+                    chosen = o;
+                    take_next = true;
+                }
+            };
+            if (chosen) |c| doc.removeAttr(c, "selected");
+            const pick = next orelse first orelse return;
+            doc.setAttr(pick, "selected", "") catch outOfMemory();
+            scripts.markFrameChanged(di);
+            scripts.inputTo(di);
+            scripts.fireChange(id);
+            scripts.inputTo(focus_di);
+            afterScript();
+        },
+        .button => {
+            const t = doc.getAttr(id, "type") orelse "submit";
+            if (std.ascii.eqlIgnoreCase(t, "reset") or std.ascii.eqlIgnoreCase(t, "button")) return;
+            frameSubmit(di, id);
+        },
+        .text, .password => if (from_keyboard) frameSubmit(di, id),
+        .textarea => {},
+    }
+}
+
+/// A link followed in frame `di` by the user.
+fn followFrameLink(di: u32, lk: FrameLink) void {
+    const sb = scripts.sandboxOf(di);
+    var line: [400]u8 = undefined;
+    if (std.ascii.startsWithIgnoreCase(lk.href, "javascript:")) {
+        _ = usys.log(glog, "webpage: a frame's javascript: link is not followed");
+        return;
+    }
+    const t = lk.target;
+    if (t.len == 0 or std.ascii.eqlIgnoreCase(t, "_self")) {
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: frame {d} navigates to {s}", .{ di, lk.href[0..@min(lk.href.len, 200)] }) catch "webpage: a frame navigates");
+        scripts.navigateFrame(di, lk.href);
+        scheduleWake();
+        return;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "_parent") and scripts.parentOf(di) != 0) {
+        scripts.navigateFrame(scripts.parentOf(di), lk.href);
+        scheduleWake();
+        return;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "_top") or std.ascii.eqlIgnoreCase(t, "_parent")) {
+        // The user's own click: a frame may navigate the page (HTML
+        // §7.4.2.2's allowed-by-sandboxing check), unless sandboxed
+        // without allow-top-navigation.
+        if (sb.on and !sb.top_nav) {
+            _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: a sandboxed frame (no allow-top-navigation) may not navigate the page to {s}", .{lk.href[0..@min(lk.href.len, 200)]}) catch "webpage: a sandboxed frame may not navigate the page");
+            return;
+        }
+        go(lk.href, false, "");
+        return;
+    }
+    // `_blank` or a name: a window of its own, which this browser does
+    // not open from a page (no popups); a sandbox without allow-popups
+    // would refuse it anyway.
+    _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: a frame's link to a new window ({s}) is not opened: {s}", .{ t[0..@min(t.len, 40)], if (sb.on and !sb.popups) "the frame's sandbox has no allow-popups" else "no page opens windows here" }) catch "webpage: a frame's popup is not opened");
+}
+
+/// The user submitted a form of frame `di` (a button, Enter): the sandbox
+/// asked, `submit` heard in the frame, then the frame navigated.
+fn frameSubmit(di: u32, from: dom.NodeId) void {
+    const doc = scripts.docAt(di);
+    var form: ?dom.NodeId = null;
+    var id: ?dom.NodeId = from;
+    while (id) |i| : (id = doc.get(i).parent) if (doc.isHtml(i, "form")) {
+        form = i;
+        break;
+    };
+    const f = form orelse return;
+    if (!frameFormsAllowed(di)) return;
+    scripts.inputTo(di);
+    const go_on = scripts.fireSubmit(f);
+    scripts.inputTo(focus_di);
+    afterScript();
+    if (!go_on or !scripts.liveFrame(di)) return;
+    frameSubmitOf(di, f, from);
+}
+
+fn frameFormsAllowed(di: u32) bool {
+    const sb = scripts.sandboxOf(di);
+    if (sb.on and !sb.forms) {
+        _ = usys.warn(glog, "webpage: a sandboxed frame's form (no allow-forms) is not submitted");
+        return false;
+    }
+    return true;
+}
+
+/// Form `f` of frame `di` submitted: a GET navigates the frame (or the
+/// page, for `target=_top`), resolved against the frame's URL. A POST
+/// from a frame is not sent (a frame's navigation carries no body yet).
+fn frameSubmitOf(di: u32, f: dom.NodeId, submitter: ?dom.NodeId) void {
+    if (!scripts_up or !scripts.liveFrame(di)) return;
+    if (!frameFormsAllowed(di)) return;
+    const doc = scripts.docAt(di);
+    const query = formQuery(doc, f, submitter);
+    const post = std.ascii.eqlIgnoreCase(doc.getAttr(f, "method") orelse "get", "post");
+    const base = web.url.parse(arena(), scripts.docUrl(di), null) catch return;
+    var action = web.url.resolve(arena(), doc.getAttr(f, "action") orelse "", &base) catch return;
+    var line: [400]u8 = undefined;
+    if (post) {
+        _ = usys.warn(glog, "webpage: a frame's POST form is not submitted (a frame's navigation carries no body yet)");
+        return;
+    }
+    action.query = query.items;
+    action.fragment = null;
+    const target = action.href(arena()) catch outOfMemory();
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: frame {d}'s form submits GET to {s}", .{ di, target[0..@min(target.len, 200)] }) catch "webpage: a frame's form submits");
+    followFrameLink(di, .{ .href = target, .target = doc.getAttr(f, "target") orelse "" });
+}
+
+/// The wheel over frame `h.di`: its listeners hear it first (in its
+/// document), then the frame scrolls and what it cannot take goes to the
+/// frame around it, and at last to the page (scroll chaining).
+fn frameWheel(h: web.frameview.Hit, dy: f64, shown: bool) void {
+    if (scripts_up and scripts.wheel_listeners > 0 and scripts.liveFrame(h.di)) {
+        scripts.inputTo(h.di);
+        const on = scripts.wheel(h.node, @intFromFloat(@max(0, h.x)), @intFromFloat(@max(0, h.y)), dy / zoomScale(), !shown);
+        scripts.inputTo(focus_di);
+        afterScript();
+        if (!on) {
+            _ = usys.log(glog, "webpage: a frame's wheel listener cancelled the scroll");
+            return;
+        }
+    }
+    var left = dy;
+    var v_opt = frames.ofDoc(h.di);
+    var guard: usize = 0;
+    while (v_opt) |v| : (guard += 1) {
+        if (guard > web.frameview.max_depth or left == 0) break;
+        left = frames.scrollBy(&scripts, v, left, zoomScale());
+        v_opt = if (v.parent == 0) null else frames.ofDoc(v.parent);
+    }
+    if (left != dy) {
+        takeFrameDamage();
+        paintFrameDamage();
+        scheduleWake();
+    }
+    if (left != 0) scrollBy(left);
+}
+
+fn takeFrameDamage() void {
+    var rs: [16][4]f64 = undefined;
+    var n: usize = 0;
+    if (!frames.takeDamage(&rs, &n)) frame_dmg_all = true;
+    if (n == 0) return;
+    // What a frame shows may be in a pinned layer's box: the layers are
+    // painted again.
+    paint_epoch +%= 1;
+    for (rs[0..n]) |r| {
+        if (frame_dmg_n == frame_dmg.len) {
+            frame_dmg_all = true;
+            return;
+        }
+        frame_dmg[frame_dmg_n] = .{ .x0 = r[0], .y0 = r[1], .x1 = r[0] + r[2], .y1 = r[1] + r[3] };
+        frame_dmg_n += 1;
+    }
+}
+
+/// A frame's document changed and the page's did not: the frame laid out
+/// again and its box painted, nothing else.
+fn refreshFrames() void {
+    syncFrames();
+    paintFrameDamage();
+}
+
+/// The frames' damage painted now (their boxes in the page's picture).
+fn paintFrameDamage() void {
+    if (frame_dmg_n == 0 and !frame_dmg_all) return;
+    const l = page.layout orelse return;
+    if (!has_pixels or paint_owed) return; // the owed paint takes it
+    if (frame_dmg_all) return paintAll();
+    const rects = frame_dmg[0..frame_dmg_n];
+    layerDamage(rects);
+    overdraw.cut(page.scroll_y, vh, rects);
+    const frame: web.scroll.Frame = .{ .dst = paintTarget(), .src = shownBuffer(), .w = vw, .h = vh };
+    const t0 = usys.nowMs();
+    const r = web.scroll.paintRects(l, frame, page.scroll_y, rects, paintOpts()) catch outOfMemory();
+    frame_dmg_n = 0;
+    last_paint_ms = usys.nowMs() - t0;
+    shown_stats.pixels += r.pixels;
+    if (r.whole) {
+        shown_stats.whole += 1;
+        overdraw.above = 0;
+        overdraw.below = 0;
+        over_fresh = true;
+    }
+    if (r.pixels == 0 and !r.whole) return;
+    commitAll();
 }
 
 /// A filter painted without its effect (a layer past the painter's
@@ -5045,6 +5695,19 @@ fn sayScrolling() void {
         h = (h ^ w[1]) *% 0x100000001b3;
         n += 1;
     }
+    // A frame that scrolls is a scroll container: a wheel over it is the
+    // page's to give the frame.
+    for (&frames.list) |*v| {
+        if (!v.used or v.maxScroll() <= 0) continue;
+        if ((n + 1) * 16 > data_len or n == 16) break;
+        const r = frames.rootRect(v) orelse continue;
+        const w = wire.packScroller(.{ .x = @intFromFloat(@max(0, r[0])), .y = @intFromFloat(@max(0, r[1])), .w = @intFromFloat(@max(0, @min(65535, r[2]))), .h = @intFromFloat(@max(0, @min(4e9, r[3]))), .fixed = false });
+        std.mem.writeInt(u64, data[n * 16 ..][0..8], w[0], .little);
+        std.mem.writeInt(u64, data[n * 16 + 8 ..][0..8], w[1], .little);
+        h = (h ^ w[0]) *% 0x100000001b3;
+        h = (h ^ w[1]) *% 0x100000001b3;
+        n += 1;
+    }
     var flags: u64 = 0;
     if (scripts_up and scripts.wheel_cancelable > 0) flags |= 1;
     if (scripts_up and (scripts.key_listeners > 0 or scripts.windowKeyHandler())) flags |= 2;
@@ -5116,6 +5779,11 @@ fn scrollTo(y_in: f64) bool {
 /// fragments for an inline one.
 fn nodeRect(id: dom.NodeId) ?[4]f64 {
     const l = page.layout orelse return null;
+    return nodeRectIn(l, id, page.scroll_y);
+}
+
+/// `nodeRect` in layout `l` scrolled by `scroll_y` (a frame's).
+fn nodeRectIn(l: *const web.layout.Layout, id: dom.NodeId, scroll_y: f64) ?[4]f64 {
     var have = false;
     var r: [4]f64 = .{ 0, 0, 0, 0 };
     for (0..l.boxes.len) |i| {
@@ -5149,7 +5817,7 @@ fn nodeRect(id: dom.NodeId) ?[4]f64 {
     for (0..l.boxes.len) |i| if (l.boxes.get(i).node == id) {
         var t = web.layout.transformedRect(l, @intCast(i), r);
         t[0] += web.layout.flowOffsetX(l, @intCast(i));
-        t[1] += web.layout.flowOffset(l, @intCast(i), page.scroll_y);
+        t[1] += web.layout.flowOffset(l, @intCast(i), scroll_y);
         return t;
     };
     return r;
@@ -5226,22 +5894,45 @@ fn kindName(doc: *const dom.Document, id: dom.NodeId) []const u8 {
 /// wrapping around.
 fn moveFocus(backwards: bool) void {
     const doc = page.doc orelse return;
-    var list: [512]dom.NodeId = undefined;
+    // In document order, a frame's focusables where its element is (HTML
+    // §6.6.3's sequential navigation goes into a frame's document and out).
+    var list: [512]FocusStop = undefined;
     var n: usize = 0;
-    var w = doc.walk(dom.document_id);
-    while (w.next()) |id| if (isFocusable(doc, id) and nodeRect(id) != null) {
-        if (n < list.len) {
-            list[n] = id;
-            n += 1;
-        }
-    };
+    focusStops(doc, 0, page.layout, &list, &n, 0);
     if (n == 0) return;
     var at: ?usize = null;
-    if (page.focus) |f| for (list[0..n], 0..) |id, i| if (id == f) {
+    if (ffocus()) |f| for (list[0..n], 0..) |s, i| if (s.node == f and s.di == focus_di) {
         at = i;
     };
     const next = if (at) |i| (if (backwards) (i + n - 1) % n else (i + 1) % n) else (if (backwards) n - 1 else 0);
-    setFocus(list[next], true);
+    const s = list[next];
+    if (s.di == 0) {
+        leaveFrameFocus();
+        setFocus(s.node, true);
+    } else focusFrame(s.di, s.node, true);
+}
+
+const FocusStop = struct { di: u32, node: dom.NodeId };
+
+/// The focusable elements of document `di` that have a box in its layout
+/// `l`, in tree order, a shown frame's own where its element is.
+fn focusStops(doc: *const dom.Document, di: u32, l: ?*const web.layout.Layout, list: []FocusStop, n: *usize, depth: u32) void {
+    const lay = l orelse return;
+    var w = doc.walk(dom.document_id);
+    while (w.next()) |id| {
+        if (n.* == list.len) return;
+        if (doc.get(id).kind != .element) continue;
+        if (doc.isHtml(id, "iframe") and scripts_up and depth < web.frameview.max_depth) {
+            if (frames.find(doc, id)) |v| if (v.l) |fl| {
+                focusStops(scripts.docAt(v.di), v.di, fl, list, n, depth + 1);
+                continue;
+            };
+        }
+        if (isFocusable(doc, id) and nodeRectIn(lay, id, 0) != null) {
+            list[n.*] = .{ .di = di, .node = id };
+            n.* += 1;
+        }
+    }
 }
 
 /// Focus moves to `target` (none: away). A field reached by the
@@ -5261,6 +5952,21 @@ fn setFocus(target: ?dom.NodeId, select_all: bool) void {
 /// A script moved the focus (`el.focus()`, `el.blur()`): the page has
 /// fired its events; the caret and the window follow.
 fn scriptFocused(_: *anyopaque, id: ?dom.NodeId) void {
+    if (scripts.cur != 0) {
+        // A frame's script moved its own focus: shown when the user's
+        // focus is in that frame.
+        if (scripts.cur != focus_di) return;
+        frames.focus = id;
+        showFrameFocus(id, false);
+        return;
+    }
+    // The page's script moved the focus: out of any frame.
+    if (focus_di != 0) {
+        focus_di = 0;
+        frames.focus_di = 0;
+        frames.focus = null;
+        scripts.inputTo(0);
+    }
     showFocus(id, false);
 }
 
@@ -5301,7 +6007,8 @@ fn showFocus(target: ?dom.NodeId, select_all: bool) void {
 // -------------------------------------------------------------- forms
 
 fn setValue(id: dom.NodeId, value: []const u8) void {
-    const doc = page.doc orelse return;
+    const doc = fdoc() orelse return;
+    if (focus_di != 0) scripts.markFrameChanged(focus_di);
     // The control's own value (it keeps a copy); its `value` attribute
     // stays the default a script may rewrite.
     doc.setControlValue(id, value) catch outOfMemory();
@@ -5348,21 +6055,22 @@ const field_dots: [256]u8 = @splat('*');
 /// The control, if `id` is a text control (a field, a password, a
 /// textarea).
 fn fieldKind(id: dom.NodeId) ?web.paint.Control {
-    const doc = page.doc orelse return null;
+    const doc = fdoc() orelse return null;
+    if (id >= doc.nodes.len) return null;
     const k = web.paint.controlOf(doc, id) orelse return null;
     return if (k == .text or k == .password or k == .textarea) k else null;
 }
 
 /// The focused element, if it is a field.
 fn focusedField() ?dom.NodeId {
-    const f = page.focus orelse return null;
+    const f = ffocus() orelse return null;
     if (fieldKind(f) == null) return null;
     return f;
 }
 
 /// The field's value as the DOM has it.
 fn fieldValue(id: dom.NodeId) []const u8 {
-    const doc = page.doc orelse return "";
+    const doc = fdoc() orelse return "";
     return doc.controlValue(id) orelse (if (doc.isHtml(id, "textarea")) (doc.textContent(id, arena()) catch "") else "");
 }
 
@@ -5386,7 +6094,7 @@ fn fieldSync(id: dom.NodeId) void {
 
 /// The focused field's text as a bidi line (`paint.fieldVisual`).
 fn fieldVisualLine(_: *anyopaque, text: []const u8, out: []mosslib.textrun.Cell) mosslib.textrun.Visual {
-    const l = page.layout orelse return .{ .cells = out[0..0] };
+    const l = flay() orelse return .{ .cells = out[0..0] };
     const id = field_node orelse return .{ .cells = out[0..0] };
     const bid = boxOfNode(l, id) orelse return .{ .cells = out[0..0] };
     const st = l.get(bid).style;
@@ -5397,7 +6105,7 @@ fn fieldVisualLine(_: *anyopaque, text: []const u8, out: []mosslib.textrun.Cell)
 
 /// The focused field's editor's cluster steps: its font's stops.
 fn fieldClusterStops(_: *anyopaque, text: []const u8, out: []mosslib.textrun.Stop) []const mosslib.textrun.Stop {
-    const l = page.layout orelse return out[0..0];
+    const l = flay() orelse return out[0..0];
     const id = field_node orelse return out[0..0];
     const bid = boxOfNode(l, id) orelse return out[0..0];
     return l.fonts.stops(web.layout.fontOf(l.get(bid).style), text, out).list;
@@ -5454,7 +6162,7 @@ fn fieldKey(id: dom.NodeId, ch: u8, cp: u21) bool {
                 scripts.commitField(id);
                 afterScript();
             }
-            activate(id, true);
+            activateIn(focus_di, id, true);
         }
         return true;
     }
@@ -5489,7 +6197,7 @@ fn pasteText(text: []const u8) void {
 /// selects the word there, a third the line; a drag from the first
 /// extends the selection.
 fn fieldPress(id: dom.NodeId, x: u64) void {
-    if (page.focus != id) setFocus(id, false);
+    if (focus_di == 0 and page.focus != id) setFocus(id, false);
     fieldSync(id);
     const now = usys.nowMs();
     click_count = if (click_node == id and now - click_ms < multi_click_ms) click_count + 1 else 1;
@@ -5509,9 +6217,11 @@ fn fieldPress(id: dom.NodeId, x: u64) void {
 /// it, measured with the field's font — on a bidi line, the display edge
 /// nearest and the caret drawn there (its bias says which side of a
 /// direction boundary).
-fn fieldPosAt(id: dom.NodeId, x: u64) mosslib.textrun.Caret {
+fn fieldPosAt(id: dom.NodeId, x_view: u64) mosslib.textrun.Caret {
     const end: mosslib.textrun.Caret = .{ .offset = field.len, .bias = .prev };
-    const l = page.layout orelse return end;
+    const l = flay() orelse return end;
+    // In a frame: from its viewport's left.
+    const x: u64 = if (focus_di == 0) x_view else @intFromFloat(@max(0, @as(f64, @floatFromInt(x_view)) - focusOrigin()[0]));
     const bid = boxOfNode(l, id) orelse return end;
     const b = l.get(bid);
     const fnt = web.layout.fontOf(b.style);
@@ -5551,7 +6261,7 @@ noinline fn fieldBidiCaret(l: *const web.layout.Layout, fnt: web.layout.Font, sh
 fn caretOpts() ?web.paint.Caret {
     const id = focusedField() orelse return null;
     if (field_node != id) return null;
-    if (page.layout) |l| if (boxOfNode(l, id)) |bid| {
+    if (flay()) |l| if (boxOfNode(l, id)) |bid| {
         const b = l.get(bid);
         const fnt = web.layout.fontOf(b.style);
         const cw = b.w - b.border[1] - b.border[3] - b.padding[1] - b.padding[3];
@@ -5578,13 +6288,23 @@ fn caretOpts() ?web.paint.Caret {
 fn paintField(id: dom.NodeId) void {
     const l = page.layout orelse return;
     if (!has_pixels) return;
-    const bid = boxOfNode(l, id) orelse return paintAll();
-    const b = l.get(bid);
-    const y0 = b.y - page.scroll_y;
-    const x0 = @max(0, @floor(b.x - 2));
-    const x1 = @min(@as(f64, @floatFromInt(vw)), @ceil(b.x + b.w + 2));
-    const ry0 = @max(0, @floor(y0 - 2));
-    const ry1 = @min(@as(f64, @floatFromInt(vh)), @ceil(y0 + b.h + 2));
+    const fl = flay() orelse return;
+    const bid = boxOfNode(fl, id) orelse return paintAll();
+    const b = fl.get(bid);
+    // In a frame: where its viewport is, and only inside it.
+    const o = focusOrigin();
+    const y0 = o[1] + b.y - focusScroll();
+    const bx = o[0] + b.x;
+    var x0 = @max(0, @floor(bx - 2));
+    var x1 = @min(@as(f64, @floatFromInt(vw)), @ceil(bx + b.w + 2));
+    var ry0 = @max(0, @floor(y0 - 2));
+    var ry1 = @min(@as(f64, @floatFromInt(vh)), @ceil(y0 + b.h + 2));
+    if (focus_di != 0) if (frames.ofDoc(focus_di)) |v| if (frames.rootRect(v)) |rr| {
+        x0 = @max(x0, @floor(rr[0]));
+        x1 = @min(x1, @ceil(rr[0] + rr[2]));
+        ry0 = @max(ry0, @floor(rr[1] - page.scroll_y));
+        ry1 = @min(ry1, @ceil(rr[1] + rr[3] - page.scroll_y));
+    };
     if (x1 <= x0 or ry1 <= ry0) return;
     const t_paint = usys.nowMs();
     defer last_paint_ms = usys.nowMs() - t_paint;
@@ -5688,6 +6408,25 @@ fn submitForm(from: dom.NodeId) void {
 /// it (its name and value count), null for a script's `submit()`.
 fn submitFormOf(f: dom.NodeId, submitter: ?dom.NodeId) void {
     const doc = page.doc orelse return;
+    const query = formQuery(doc, f, submitter);
+    const method = doc.getAttr(f, "method") orelse "get";
+    const post = std.ascii.eqlIgnoreCase(method, "post");
+    const base = &(page.base orelse return);
+    const action_text = doc.getAttr(f, "action") orelse "";
+    var action = web.url.resolve(arena(), action_text, base) catch return;
+    if (!post) {
+        action.query = query.items;
+        action.fragment = null;
+    }
+    const target = action.href(arena()) catch outOfMemory();
+    var line: [1024]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: form submits {s} to {s}", .{ if (post) "POST" else "GET", target[0..@min(target.len, 180)] }) catch "webpage: form submits");
+    go(target, post, if (post) query.items else "");
+}
+
+/// Form `f`'s successful controls in document `doc`, form-urlencoded
+/// (`submitter`, the button that did it, counts).
+fn formQuery(doc: *const dom.Document, f: dom.NodeId, submitter: ?dom.NodeId) std.ArrayList(u8) {
     var query: std.ArrayList(u8) = .empty;
     var w = doc.walk(f);
     while (w.next()) |c| {
@@ -5716,19 +6455,13 @@ fn submitFormOf(f: dom.NodeId, submitter: ?dom.NodeId) void {
             addPair(&query, name, doc.getAttr(c, "value") orelse "");
         }
     }
-    const method = doc.getAttr(f, "method") orelse "get";
-    const post = std.ascii.eqlIgnoreCase(method, "post");
-    const base = &(page.base orelse return);
-    const action_text = doc.getAttr(f, "action") orelse "";
-    var action = web.url.resolve(arena(), action_text, base) catch return;
-    if (!post) {
-        action.query = query.items;
-        action.fragment = null;
-    }
-    const target = action.href(arena()) catch outOfMemory();
-    var line: [1024]u8 = undefined;
-    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: form submits {s} to {s}", .{ if (post) "POST" else "GET", target[0..@min(target.len, 180)] }) catch "webpage: form submits");
-    go(target, post, if (post) query.items else "");
+    return query;
+}
+
+/// A control or link of document `di` activated (0: the page's own).
+fn activateIn(di: u32, id: dom.NodeId, from_keyboard: bool) void {
+    if (di == 0) return activate(id, from_keyboard);
+    frameActivate(di, id, from_keyboard);
 }
 
 /// A control or link activated (a click, Enter, Space).
@@ -5795,7 +6528,7 @@ fn key(ch: u8, cp: u21) void {
     // The script sees the key first: a listener that prevents the
     // default keeps it from typing, moving focus or scrolling.
     if (scripts_up) {
-        const go_on = scripts.fireKey(page.focus, keyInfo(ch));
+        const go_on = scripts.fireKey(ffocus(), keyInfo(ch));
         afterScript();
         if (!go_on) return;
     }
@@ -5844,7 +6577,7 @@ fn keyWord(ch: u8, cp: u21, w: u64) void {
         if (press == 0) return;
         held[at] = 0;
         if (scripts_up) {
-            scripts.fireKeyUp(page.focus, web.keys.releaseOf(press, w, &buf));
+            scripts.fireKeyUp(ffocus(), web.keys.releaseOf(press, w, &buf));
             afterScript();
         }
         return;
@@ -5852,12 +6585,12 @@ fn keyWord(ch: u8, cp: u21, w: u64) void {
     if (e.phase == .press or held[at] == 0) held[at] = w;
     const k = web.keys.fromWord(w, &buf);
     if (scripts_up) {
-        const go_on = scripts.fireKeyDown(page.focus, k);
+        const go_on = scripts.fireKeyDown(ffocus(), k);
         afterScript();
         if (!go_on) return;
     }
     if (ch == 0 and cp == 0) return; // a modifier alone, a dead key pending
-    if (e.text() != null) if (page.focus) |f| if (fieldKind(f) != null and scripts_up) {
+    if (e.text() != null) if (ffocus()) |f| if (fieldKind(f) != null and scripts_up) {
         if (!scripts.fireBeforeInput(f, k.key, "insertText")) {
             afterScript();
             return;
@@ -5887,14 +6620,35 @@ fn keyDefault(ch: u8, cp: u21) void {
         kb.back_tab => return moveFocus(true),
         else => {},
     }
-    if (page.focus) |f| {
+    if (ffocus()) |f| {
         if (fieldKind(f) != null) {
             if (fieldKey(f, ch, cp)) return;
         } else if (ch == '\n' or ch == ' ') {
-            activate(f, true);
+            activateIn(focus_di, f, true);
             return;
         }
     }
+    // Focus in a frame that scrolls: the frame takes the scrolling keys
+    // first, what it cannot take goes to the page.
+    if (focus_di != 0) if (frames.ofDoc(focus_di)) |v| if (v.maxScroll() > 0) {
+        const fh = v.h;
+        const want: ?f64 = switch (ch) {
+            kb.up => -40,
+            kb.down => 40,
+            0x1e => -fh * 0.9,
+            0x1f, ' ' => fh * 0.9,
+            kb.home => -v.scroll_y,
+            kb.end => v.maxScroll() - v.scroll_y,
+            else => null,
+        };
+        if (want) |d| {
+            const left = frames.scrollBy(&scripts, v, d, zoomScale());
+            takeFrameDamage();
+            paintFrameDamage();
+            if (left == 0 or ch == kb.home or ch == kb.end) return;
+            return scrollBy(left);
+        }
+    };
     switch (ch) {
         kb.up => scrollBy(-40),
         kb.down => scrollBy(40),
@@ -5961,8 +6715,12 @@ var hover_stale = false;
 /// What the pointer is over: the hovered element (a restyle when a
 /// sheet cares) and the link, told to the app only when it changed.
 fn hoverAt(x: u64, y: u64) void {
-    hoverChanged(hitNode(x, y));
-    const link = linkAt(x, y) orelse "";
+    const h = frameHit(x, y);
+    // Over a frame: the page's hovered element is the frame's element,
+    // the frame's own is what is under the pointer in it.
+    hoverChanged(if (h.di != 0) frameElementAt(x, y) else h.node);
+    frameHover(h);
+    const link = (if (h.di != 0) (if (h.node) |n| frameLinkOf(h.di, n) else null) else linkAt(x, y)) orelse "";
     if (std.mem.eql(u8, link, page.hover_buf[0..page.hover_len])) return;
     page.hover_len = @min(link.len, page.hover_buf.len);
     @memcpy(page.hover_buf[0..page.hover_len], link[0..page.hover_len]);
@@ -6001,6 +6759,22 @@ fn sayClick(name: []const u8, release_us: u64, script_us: u64, c0: Costs, t0: u6
 fn pointer(kind: wire.PointerKind, x: u64, y: u64) void {
     page.ptr_x = x;
     page.ptr_y = y;
+    // A press that began in a frame is the frame's to the release.
+    if (press_di != 0 and kind == .up) return frameRelease(x, y);
+    if (press_di != 0 and kind == .move) {
+        if (field_drag) if (focusedField()) |id| {
+            const pos = fieldPosAt(id, x).offset;
+            if (pos != field.cursor) {
+                field.move(pos, true);
+                fieldChanged(id);
+            }
+        };
+        return;
+    }
+    if (kind == .down and frames.count() > 0) {
+        const h = frameHit(x, y);
+        if (h.di != 0) return framePress(h, x, y);
+    }
     switch (kind) {
         .move => {
             if (field_drag) {
@@ -6054,7 +6828,10 @@ fn pointer(kind: wire.PointerKind, x: u64, y: u64) void {
                 if (page.doc) |doc| {
                     while (target) |t| : (target = doc.flatParent(t)) if (isFocusable(doc, t)) break;
                 } else target = null;
-                if (target != page.focus) setFocus(target, false);
+                // Out of a frame the focus was in: its element lets go.
+                const was_in_frame = focus_di != 0;
+                leaveFrameFocus();
+                if (target != page.focus or was_in_frame) setFocus(target, false);
             }
             press_us = usSince(t_down);
             const had = page.sel_from != null;
@@ -6440,6 +7217,7 @@ fn serveCommand(cmd: wire.HostResp) void {
                 const scrolled = scroll_stats.steps > 0;
                 sayScrollStats();
                 sayObserverStats();
+                sayFrameStats();
                 // The content moved under the pointer: what it is over
                 // is found once, now the scroll is over (`pointer`).
                 if (scrolled or hover_stale) {

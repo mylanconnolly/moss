@@ -62,6 +62,7 @@ pub const netqueue = @import("web/netqueue.zig");
 pub const sitestore = @import("web/sitestore.zig");
 pub const cookies = @import("web/cookies.zig");
 pub const framing = @import("web/framing.zig");
+pub const frameview = @import("web/frameview.zig");
 
 test {
     _ = url;
@@ -70,6 +71,7 @@ test {
     _ = sitestore;
     _ = cookies;
     _ = framing;
+    _ = frameview;
     _ = keys;
     _ = invalidate;
     _ = sorted;

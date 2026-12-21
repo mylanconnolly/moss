@@ -61,6 +61,8 @@ let pages = [
   { path: "/families.html", file: "families.html" }
   { path: "/frames.html", file: "frames.html" }
   { path: "/widget.html", file: "widget.html" }
+  { path: "/frameclick.html", file: "frameclick.html" }
+  { path: "/framebtn.html", file: "framebtn.html" }
 
   { path: "/churn.html", file: "churn.html" }
   { path: "/app.js", file: "app.js" }

@@ -528,11 +528,19 @@ pub const source =
     \\    def(g, 'cancelIdleCallback', function (id) { clearTimeout(id); });
     \\  }
     \\  // Observers, for a frame's window (the page's own has the real ones):
-    \\  // its document is not laid out, so a target's first observation says
-    \\  // it is not in view, and none has a size a resize observer reports.
+    \\  // against the frame's own viewport, by its geometry (a host that lays
+    \\  // frames out answers it; one that does not says 0x0, not in view),
+    \\  // at the first turn after `observe` and after each scroll and resize
+    \\  // of the frame — a threshold of 0 only, an entry when the target
+    \\  // comes into view or leaves it. A resize observer reports each
+    \\  // target's size then and when it changes at a resize.
+    \\  var obsRect = function (el) { var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null; return r ? { x: r.left, y: r.top, width: r.width, height: r.height, top: r.top, left: r.left, right: r.right, bottom: r.bottom } : { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }; };
     \\  if (miss('IntersectionObserver')) {
-    \\    var IO = function IntersectionObserver(cb, o) { this._cb = cb; this.root = (o && o.root) || null; this.rootMargin = (o && o.rootMargin) || '0px'; this.thresholds = [0]; this._t = []; };
-    \\    IO.prototype = { constructor: IO, observe: function (el) { if (this._t.indexOf(el) >= 0) return; this._t.push(el); var s = this; setTimeout(function () { if (s._t.indexOf(el) < 0) return; var z = { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }; s._cb([{ target: el, isIntersecting: false, intersectionRatio: 0, time: performance.now(), boundingClientRect: z, intersectionRect: z, rootBounds: null }], s); }, 0); }, unobserve: function (el) { this._t = this._t.filter(function (x) { return x !== el; }); }, disconnect: function () { this._t = []; }, takeRecords: function () { return []; } };
+    \\    var ioAll = [], ioCheck = function () { ioAll.forEach(function (s) { s._check(); }); };
+    \\    g.addEventListener('scroll', ioCheck); g.addEventListener('resize', ioCheck);
+    \\    var IO = function IntersectionObserver(cb, o) { this._cb = cb; this.root = (o && o.root) || null; this.rootMargin = (o && o.rootMargin) || '0px'; this.thresholds = [0]; this._t = []; this._on = []; };
+    \\    IO.prototype = { constructor: IO, observe: function (el) { if (this._t.indexOf(el) >= 0) return; this._t.push(el); this._on.push(null); if (ioAll.indexOf(this) < 0) ioAll.push(this); var s = this; setTimeout(function () { if (g.__frameLaid !== false) s._check(); }, 0); }, unobserve: function (el) { var i = this._t.indexOf(el); if (i >= 0) { this._t.splice(i, 1); this._on.splice(i, 1); } }, disconnect: function () { this._t = []; this._on = []; }, takeRecords: function () { return []; },
+    \\      _check: function () { var out = [], vw = g.innerWidth, vh = g.innerHeight; for (var i = 0; i < this._t.length; i++) { var el = this._t[i], b = obsRect(el); var on = el.isConnected && b.width + b.height > 0 && b.right >= 0 && b.bottom >= 0 && b.left <= vw && b.top <= vh; if (this._on[i] === on) continue; this._on[i] = on; var x0 = Math.max(0, b.left), y0 = Math.max(0, b.top), x1 = Math.min(vw, b.right), y1 = Math.min(vh, b.bottom); var ix = on ? { x: x0, y: y0, width: x1 - x0, height: y1 - y0, top: y0, left: x0, right: x1, bottom: y1 } : { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }; var area = b.width * b.height; out.push({ target: el, isIntersecting: on, intersectionRatio: on ? (area > 0 ? (ix.width * ix.height) / area : 1) : 0, time: performance.now(), boundingClientRect: b, intersectionRect: ix, rootBounds: { x: 0, y: 0, width: vw, height: vh, top: 0, left: 0, right: vw, bottom: vh } }); } if (out.length) this._cb(out, this); } };
     \\    def(g, 'IntersectionObserver', IO);
     \\    var IOE = function IntersectionObserverEntry() {};
     \\    // A site decides whether to load its polyfill by these names on the prototype.
@@ -558,8 +566,13 @@ pub const source =
     \\    Object.defineProperty(g.HTMLScriptElement, 'supports', { value: function supports(t) { return t === 'classic' || t === 'module' || t === 'importmap'; }, writable: true, configurable: true });
     \\  }
     \\  if (miss('ResizeObserver')) {
-    \\    var RO = function ResizeObserver(cb) { this._cb = cb; this._t = []; };
-    \\    RO.prototype = { constructor: RO, observe: function (el) { if (this._t.indexOf(el) < 0) this._t.push(el); }, unobserve: function (el) { this._t = this._t.filter(function (x) { return x !== el; }); }, disconnect: function () { this._t = []; } };
+    \\    var roAll = [], roCheck = function () { roAll.forEach(function (s) { s._check(); }); };
+    \\    g.addEventListener('resize', roCheck);
+    \\    // The host laid the frame out (again): both kinds look.
+    \\    if (typeof ioCheck === 'function') Object.defineProperty(g, '__obsCheck', { value: function () { ioCheck(); roCheck(); }, configurable: true });
+    \\    var RO = function ResizeObserver(cb) { this._cb = cb; this._t = []; this._sz = []; };
+    \\    RO.prototype = { constructor: RO, observe: function (el) { if (this._t.indexOf(el) >= 0) return; this._t.push(el); this._sz.push(null); if (roAll.indexOf(this) < 0) roAll.push(this); var s = this; setTimeout(function () { if (g.__frameLaid !== false) s._check(); }, 0); }, unobserve: function (el) { var i = this._t.indexOf(el); if (i >= 0) { this._t.splice(i, 1); this._sz.splice(i, 1); } }, disconnect: function () { this._t = []; this._sz = []; },
+    \\      _check: function () { var out = []; for (var i = 0; i < this._t.length; i++) { var el = this._t[i], b = obsRect(el), k = b.width + 'x' + b.height; if (this._sz[i] === k) continue; this._sz[i] = k; var box = [{ inlineSize: b.width, blockSize: b.height }]; out.push({ target: el, contentRect: { x: 0, y: 0, width: b.width, height: b.height, top: 0, left: 0, right: b.width, bottom: b.height }, borderBoxSize: box, contentBoxSize: box, devicePixelContentBoxSize: box }); } if (out.length) this._cb(out, this); } };
     \\    def(g, 'ResizeObserver', RO);
     \\  }
     \\  if (miss('ReportingObserver')) { var RpO = function ReportingObserver() {}; RpO.prototype = { observe: function () {}, disconnect: function () {}, takeRecords: function () { return []; } }; def(g, 'ReportingObserver', RpO); }

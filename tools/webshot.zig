@@ -391,7 +391,22 @@ fn paintOptsWith(keep: bool) web.paint.Options {
     }
     paint_scratch.?.reset();
     if (!keep) surfaces.drop();
-    return .{ .scratch = paint_scratch.?.allocator(), .surfaces = &surfaces, .notes = &paint_notes };
+    return .{ .scratch = paint_scratch.?.allocator(), .surfaces = &surfaces, .notes = &paint_notes, .frames = if (frame_views.count() > 0) frame_views.painter() else null };
+}
+
+/// The page's frames (with scripts: a frame's document is the engine's),
+/// laid out at their elements' boxes and painted in them, as the page
+/// domain does (`web.frameview`): synced with the final layout.
+var frame_views: web.frameview.Views = .{};
+
+fn frameSheet(_: *anyopaque, _: u32, abs: []const u8, a: std.mem.Allocator) ?[]const u8 {
+    const f = fetch(abs) orelse return null;
+    if (f.status >= 400) return null;
+    return web.encoding.decode(a, web.encoding.detect(f.body, f.content_type), f.body) catch null;
+}
+
+fn frameLog(_: *anyopaque, text: []const u8) void {
+    std.debug.print("webshot: {s}\n", .{text});
 }
 
 fn paintOpts() web.paint.Options {
@@ -769,6 +784,12 @@ pub fn main(init: std.process.Init) !u8 {
                 if (std.mem.indexOf(u8, l.fragments.get(fi).text, needle) != null) std.debug.print("  box {d} line reaches frag {d}\n", .{ bi, fi });
             }
         };
+    }
+    // The frames, laid out in their boxes (scripts on: the engine holds
+    // their documents).
+    if (scripts_on and page.live_frames > 0) {
+        const fs = frame_views.sync(&page, l, 0, .{ .ctx = @ptrCast(&dummy), .alloc = gpa, .fonts = faces.fonts(), .ua = ua, .env = env, .scale = zoom, .sheet = frameSheet, .log = frameLog });
+        std.debug.print("webshot: frames: {d} shown, {d} laid out, {d} out of memory\n", .{ frame_views.count(), fs.laid_out, fs.failed });
     }
     // WEBSHOT_GEOM=PATH: every element's box as JSON, the shape
     // `tools/webref` takes from headless Chrome, to compare the two.

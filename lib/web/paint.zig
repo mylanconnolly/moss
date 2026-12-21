@@ -172,6 +172,20 @@ pub const Options = struct {
     dx: f64 = 0,
     /// Where the paint's time goes, by kind (null: not timed).
     profile: ?*Profile = null,
+    /// What paints an `<iframe>`'s document in its content box (the
+    /// host's frames, `web.frameview`); null: a frame is its box alone.
+    frames: ?Frames = null,
+};
+
+/// The host's frames, for the painter: `paint` draws the document an
+/// `<iframe>` element `node` of layout `parent` holds, into `canvas`
+/// (already clipped to the element's content box, its corners left to
+/// the caller), its viewport's top left at canvas point (`x`, `y`) and
+/// `w` by `h` pixels; `opts` are the parent's, for what a paint shares
+/// (its scratch, notes and profile, this hook).
+pub const Frames = struct {
+    ctx: *anyopaque,
+    paint: *const fn (ctx: *anyopaque, parent: *const Layout, node: NodeId, canvas: *const Canvas, x: f64, y: f64, w: f64, h: f64, opts: Options) Error!void,
 };
 
 /// A paint's time by kind of work, in the embedder's clock ticks: what a
@@ -1287,6 +1301,9 @@ const Painter = struct {
         // A relatively positioned inline box, painted from its unit's
         // layer: its fragments in the lines of the block that holds it.
         if (b.kind == .inline_box) return p.paintInlineUnit(id);
+        // A frame: its background and borders, then its document in its
+        // content box (the host's), clipped to it and to its corners.
+        if (b.node) |n| if (p.opts.frames) |fr| if (p.l.doc.isHtml(n, "iframe")) return p.paintFrame(b, id, n, fr);
         // A picture (an `img`, an `object` whose data decoded, an inline
         // `svg`): its background and borders as any box's, then the
         // picture in its content box, and no children.
@@ -1330,6 +1347,41 @@ const Painter = struct {
         // The outline over the content, outside the box's own clip.
         p.canvas = saved;
         if (b.kind != .root and b.kind != .anon_block) p.boxOutline(b, id);
+    }
+
+    /// An `<iframe>` with the host's frames: its own background and
+    /// borders, then the frame's document painted by the host into the
+    /// content box (`Frames`), under the box's rounded corners as a
+    /// picture is; its outline over all. A sticky one is where it sticks.
+    fn paintFrame(p: *Painter, b: *const Box, id: BoxId, node: NodeId, fr: Frames) Error!void {
+        const saved_scroll = p.scroll;
+        defer p.scroll = saved_scroll;
+        if (b.style.position == .sticky) p.scroll -= layout.stickyOffset(p.l, id, p.scroll + p.opts.view_top);
+        if (p.layer_root == null or p.layer_root.? != id) p.backdrop(b);
+        p.paintSelf(b, id);
+        const cx = b.x + b.border[3] + b.padding[3] - p.dx;
+        const cy = b.y + b.border[0] + b.padding[0] - p.scroll;
+        const cw = b.w - b.border[1] - b.border[3] - b.padding[1] - b.padding[3];
+        const ch = b.h - b.border[0] - b.border[2] - b.padding[0] - b.padding[2];
+        if (cw > 0 and ch > 0) {
+            const saved = p.canvas;
+            defer p.canvas = saved;
+            // Whole pixels: the frame's document is painted unscaled.
+            const x0 = @round(cx);
+            const y0 = @round(cy);
+            const x1 = x0 + @round(cw);
+            const y1 = y0 + @round(ch);
+            p.canvas.clip_x0 = @max(p.canvas.clip_x0, px(x0));
+            p.canvas.clip_y0 = @max(p.canvas.clip_y0, px(y0));
+            p.canvas.clip_x1 = @min(p.canvas.clip_x1, px(@max(0, x1)));
+            p.canvas.clip_y1 = @min(p.canvas.clip_y1, px(@max(0, y1)));
+            if (p.canvas.clip_x1 > p.canvas.clip_x0 and p.canvas.clip_y1 > p.canvas.clip_y0) {
+                const save = p.roundClipReplaced(b);
+                defer if (save) |sv| p.roundClipEnd(sv);
+                try fr.paint(fr.ctx, p.l, node, &p.canvas, x0, y0, @round(cw), @round(ch), p.opts);
+            }
+        }
+        p.outline(b.x, b.y, b.w, b.h, p.radiiOf(b), b.style);
     }
 
     /// A relatively positioned (or sticky) inline box as a unit of its
@@ -1789,6 +1841,7 @@ const Painter = struct {
         if (p.l.doc.isHtml(n, "img") or p.l.doc.isHtml(n, "object") or (p.l.doc.get(n).namespace == .svg and std.mem.eql(u8, p.l.doc.get(n).name, "svg"))) {
             if (p.l.images) |imgs| if (imgs.get(n) != null) return true;
         }
+        if (p.opts.frames != null and p.l.doc.isHtml(n, "iframe")) return true;
         return false;
     }
 

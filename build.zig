@@ -1108,6 +1108,7 @@ pub fn build(b: *std.Build) void {
         "web/families.html",                "web/feedpart.html",
         "web/feedpad.html",
         "web/frames.html",                   "web/widget.html",
+        "web/frameclick.html",               "web/framebtn.html",
         "conf/units/svc-pub.msh",            "scripts/svc-pub.msh",
         "conf/units/doubler.msh",            "scripts/doubler.msh",
         "conf/units/gpusvc.msh",             "conf/units/gpucli.msh",

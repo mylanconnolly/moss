@@ -146,6 +146,18 @@ fn waitEvent(id: webhost.PageId, kind: wire.Event, steps: usize) void {
     fail("an event never came", 28);
 }
 
+/// Serve the page (its timers ticked) until its title starts with
+/// `prefix`, at most 60 s.
+fn waitTitle(id: webhost.PageId, comptime prefix: []const u8, code: u32) void {
+    const t0 = usys.nowMs();
+    while (usys.nowMs() - t0 < 60_000) {
+        if (std.mem.startsWith(u8, host.page(id).titleText(), prefix)) return;
+        stepTicking(id, code + 100);
+    }
+    webhost.warnf(glog, "webpagecli: the title is \"{s}\", waiting for \"{s}\"", .{ host.page(id).titleText(), prefix });
+    fail("the title never came", code);
+}
+
 /// Scroll a page that overflows its strip, and see the repaint land.
 fn scrollAndCommit(id: webhost.PageId, dy: i64) void {
     const before = host.page(id).commits;
@@ -839,6 +851,49 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
         webhost.logf(glog, "webpagecli: frames: \"{s}\"; the host's frame 1 is {s}", .{ pe.titleText(), if (pe.frames[1].live) pe.frames[1].urlText() else "(none)" });
         demand(std.mem.eql(u8, pe.titleText(), "moss fixture: frames ok"), "the frames page found something wrong", 213);
         demand(pe.frames[1].live and std.mem.startsWith(u8, pe.frames[1].urlText(), "http://[::1]:8080/widget.html?k=abc"), "the host did not record the widget's frame as its own document", 214);
+        host.destroy(e);
+    }
+
+    // 12. A frame shown (2026-12-20): a visible frame of another origin
+    // is laid out at its element's box and painted there; its timer
+    // changes it and the page's picture changes only there (the frame
+    // painted by damage is what a whole paint shows); a click on its
+    // button and keys in its field are the frame's alone — the frame's
+    // messages arrive at the page, and the page's own capturing
+    // listeners hear nothing.
+    {
+        const e = host.spawn(stage.handle, 800, 480) orelse fail("spawn refused for the shown frame", 230);
+        loadPage(e, "http://www.moss.test:8080/frameclick.html");
+        waitTitle(e, "moss fixture: frame ticked", 231);
+        const pe = host.page(e);
+        webhost.logf(glog, "webpagecli: frame shown: \"{s}\"", .{pe.titleText()});
+        demand(std.mem.eql(u8, pe.titleText(), "moss fixture: frame ticked 400x200"), "the shown frame's window is not its element's size, or the page heard its input", 232);
+        // Its background where its box is, the page's beside it.
+        const px = pe.pixels();
+        const at = struct {
+            fn f(p: []const u32, px_x: usize, px_y: usize) u32 {
+                return if (px_y * 800 + px_x < p.len) p[px_y * 800 + px_x] & 0xffffff else 0;
+            }
+        }.f;
+        webhost.logf(glog, "webpagecli: frame shown: pixels {x:0>6} in the frame, {x:0>6} beside it, {x:0>6} on its button", .{ at(px, 45, 250), at(px, 445, 250), at(px, 100, 90) });
+        demand(at(px, 45, 250) == 0x2060c0, "the frame's document is not painted in its box", 233);
+        demand(at(px, 445, 250) == 0xffffff, "the frame painted outside its box", 234);
+        demand(at(px, 100, 90) == 0xffcc00, "the frame's button is not painted", 235);
+        demand(sameAsWhole(e), "the frame's changes painted by damage differ from a whole paint", 236);
+        // Its button, clicked.
+        click(e, 40 + 20 + 60, 60 + 20 + 20);
+        waitTitle(e, "moss fixture: frame clicked", 237);
+        demand(std.mem.eql(u8, host.page(e).titleText(), "moss fixture: frame clicked"), "the page heard the frame's click, or the message was wrong", 238);
+        // Its field, focused by a click and typed into.
+        click(e, 40 + 20 + 50, 60 + 100 + 12);
+        pressKey(e, 'o');
+        pressKey(e, 'k');
+        waitTitle(e, "moss fixture: frame typed ok", 239);
+        webhost.logf(glog, "webpagecli: frame shown: \"{s}\"", .{host.page(e).titleText()});
+        demand(std.mem.eql(u8, host.page(e).titleText(), "moss fixture: frame typed ok"), "the page heard the keys typed into its frame", 240);
+        // The idle's line says what the frame's layouts cost.
+        demand(host.send(e, .idle), "send idle", 241);
+        serveUntilParked(e);
         host.destroy(e);
     }
 

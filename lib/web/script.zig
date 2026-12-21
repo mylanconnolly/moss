@@ -161,6 +161,15 @@ pub const Host = struct {
     /// running it took (by `clock`; nothing is timed without one), for
     /// the host's log — a load's "scripts N ms" says nothing of where.
     ran: ?*const fn (ctx: *anyopaque, name: []const u8, t: ScriptTimes) void = null,
+    /// The element of the current document at a viewport point (CSS
+    /// pixels): `elementFromPoint`.
+    hit: ?*const fn (ctx: *anyopaque, x: f64, y: f64) ?NodeId = null,
+    /// The host lays frames out (`web.frameview`): its geometry hooks
+    /// (`rect`, `computed`, `natural`, the scrolls) answer for the
+    /// current document (`Page.cur`), a frame's included, and its
+    /// `submit`, `activate` and `focused` act in it. Off, a frame's
+    /// geometry is a cascade run here and its activations go nowhere.
+    frames: bool = false,
 };
 
 /// One script element's cost, in milliseconds of the host's clock.
@@ -451,6 +460,7 @@ pub const interfaces = [_]Iface{
         .{ .name = "importNode", .len = 1, .f = importNode },
         .{ .name = "adoptNode", .len = 1, .f = adoptNode },
         .{ .name = "hasFocus", .f = hasFocus },
+        .{ .name = "elementFromPoint", .len = 2, .f = elementFromPoint },
         .{ .name = "write", .f = documentWrite },
         .{ .name = "writeln", .f = documentWriteln },
         .{ .name = "open", .f = documentOpen },
@@ -1123,6 +1133,21 @@ const DocEntry = struct {
     /// An XHTML frame that was not well-formed, or whose root is not in
     /// the XHTML namespace: its scripts do not run (Acid3's test 80).
     scripts_off: bool = false,
+    /// A frame's document changed since its host last laid it out
+    /// (`takeFrameChanged`): set by every change `touchAt` sees in it.
+    changed: bool = true,
+    /// Its viewport as its host laid it out was said (`setFrameViewport`;
+    /// the first saying is no resize), a `resize` and a `scroll` owed,
+    /// and its scroll position (CSS pixels).
+    viewport_said: bool = false,
+    view_w: u32 = 300,
+    view_h: u32 = 150,
+    resize_owed: bool = false,
+    scroll_owed: bool = false,
+    laid_owed: bool = false,
+    laid_said: bool = false,
+    scroll_x: f64 = 0,
+    scroll_y: f64 = 0,
     /// `document.open()`'s state: what `write` gathers until `close`.
     open: bool = false,
     write_buf: std.ArrayList(u8) = .empty,
@@ -1340,6 +1365,15 @@ pub const Page = struct {
     /// how many were torn down; the page's own document's referrer and
     /// origin (cached by its URL).
     frame_slots: u16 = 1,
+    /// Some frame's document changed since the host last asked
+    /// (`takeFramesDirty`; which ones: `DocEntry.changed`), and the
+    /// document the user's input goes to now (`inputTo`: a frame the
+    /// pointer or the focus is in; 0, the page's own).
+    frames_dirty: bool = false,
+    input_doc: u32 = 0,
+    /// A frame's window owes a `resize` or its document a `scroll`
+    /// (`setFrameViewport`, `setFrameScroll`): the next turn fires them.
+    frame_steps_owed: bool = false,
     xo: std.ArrayList(XoEntry) = .empty,
     messages: std.ArrayList(Message) = .empty,
     next_msg: u64 = 0,
@@ -1800,6 +1834,252 @@ pub const Page = struct {
         p.switchTo(0);
     }
 
+    /// To the document the user's input goes to (`inputTo`): a live
+    /// frame's, else the page's own. The user's events (a click, a key,
+    /// the focus) enter here; everything else enters at `resetDoc`.
+    fn toInput(p: *Page) void {
+        const d = p.input_doc;
+        if (d != 0 and d < p.docs.items.len and !p.docs.items[d].gone and p.docs.items[d].owner != null and p.docs.items[d].realm != null) return p.switchTo(d);
+        p.input_doc = 0;
+        p.switchTo(0);
+    }
+
+    /// The user's next events go to document `di` (a frame the host hit
+    /// or focused; 0, the page's own) until said otherwise: dispatched
+    /// there only, its listeners and its default actions, never the
+    /// page's (a frame of another origin is told nothing of the page's
+    /// input, nor the page of its).
+    pub fn inputTo(p: *Page, di: u32) void {
+        p.input_doc = di;
+    }
+
+    // ------------------------------------------------ for a host's frames
+
+    /// The live frame document element `id` of document `owner` holds
+    /// (an `<iframe>`'s), if any: what a host lays out in its box.
+    pub fn frameOf(p: *const Page, owner: u32, id: NodeId) ?u32 {
+        if (p.live_frames == 0) return null;
+        for (p.docs.items, 0..) |d, i| if (d.owner) |o| if (o.doc == owner and o.id == id and !d.gone and d.realm != null) return @intCast(i);
+        return null;
+    }
+
+    /// Document `di` (0: the page's own).
+    pub fn docAt(p: *const Page, di: u32) *dom.Document {
+        return p.docs.items[di].doc;
+    }
+
+    /// Document `di`'s URL, the base its sheets' URLs resolve against.
+    pub fn docUrl(p: *const Page, di: u32) []const u8 {
+        return p.docUrlOf(di);
+    }
+
+    /// Which document `di`'s requests are for, as the host numbers them
+    /// (`requestDoc` for a document that is not the running realm's): a
+    /// frame's sheet is asked for as the frame's.
+    pub fn slotOf(p: *const Page, di: u32) u4 {
+        if (di == 0 or di >= p.docs.items.len) return 0;
+        const e = &p.docs.items[di];
+        if (e.gone) return no_document_slot;
+        return e.slot;
+    }
+
+    /// Document `di`'s sandbox flags (HTML §7.6.5): what its host may
+    /// let its forms, links and popups do.
+    pub fn sandboxOf(p: *const Page, di: u32) Sandbox {
+        if (di >= p.docs.items.len) return .{};
+        return p.docs.items[di].sandbox;
+    }
+
+    /// Whether documents `a` and `b` are of one origin (HTML §7.1.1).
+    pub fn sameOrigin(p: *Page, a: u32, b: u32) bool {
+        return p.sameOriginDocs(a, b);
+    }
+
+    /// The document that holds frame `di`'s element (0 for the top's frames).
+    pub fn parentOf(p: *const Page, di: u32) u32 {
+        return p.parentDoc(di);
+    }
+
+    /// Whether document `di` is a frame's that is still there.
+    pub fn liveFrame(p: *const Page, di: u32) bool {
+        return di != 0 and di < p.docs.items.len and !p.docs.items[di].gone and p.docs.items[di].owner != null and p.docs.items[di].realm != null;
+    }
+
+    /// The host changed what frame `di` shows without its document
+    /// changing (the element under the pointer, a control's value): it is
+    /// laid out again.
+    pub fn markFrameChanged(p: *Page, di: u32) void {
+        if (!p.liveFrame(di)) return;
+        p.docs.items[di].changed = true;
+        p.frames_dirty = true;
+    }
+
+    /// Whether some frame's document changed since the last asking.
+    pub fn takeFramesDirty(p: *Page) bool {
+        const d = p.frames_dirty;
+        p.frames_dirty = false;
+        return d;
+    }
+
+    /// Whether frame `di`'s document changed since its host last laid it
+    /// out; asked once per layout.
+    pub fn takeFrameChanged(p: *Page, di: u32) bool {
+        if (di == 0 or di >= p.docs.items.len) return false;
+        const c = p.docs.items[di].changed;
+        p.docs.items[di].changed = false;
+        return c;
+    }
+
+    /// Frame `di`'s viewport as its host laid it out (CSS pixels): its
+    /// window's `innerWidth` and `innerHeight` (and outer sizes, a frame
+    /// having no chrome), and a `resize` at its window when they changed
+    /// after its first saying (HTML's resize steps, at the next turn).
+    pub fn setFrameViewport(p: *Page, di: u32, w: u32, h: u32) void {
+        if (di == 0 or di >= p.docs.items.len) return;
+        const e = &p.docs.items[di];
+        const r = e.realm orelse return;
+        if (e.gone) return;
+        const g = p.vm.globalOf(r);
+        const same = e.view_w == w and e.view_h == h;
+        if (same and e.viewport_said) return;
+        p.vm.defineValue(g, "innerWidth", Value.fromInt(@intCast(@min(w, 1 << 30))), .hidden) catch {};
+        p.vm.defineValue(g, "innerHeight", Value.fromInt(@intCast(@min(h, 1 << 30))), .hidden) catch {};
+        p.vm.defineValue(g, "outerWidth", Value.fromInt(@intCast(@min(w, 1 << 30))), .hidden) catch {};
+        p.vm.defineValue(g, "outerHeight", Value.fromInt(@intCast(@min(h, 1 << 30))), .hidden) catch {};
+        e.view_w = w;
+        e.view_h = h;
+        if (e.viewport_said and !same) {
+            e.resize_owed = true;
+            p.frame_steps_owed = true;
+        }
+        e.viewport_said = true;
+    }
+
+    /// Frame `di`'s scroll position as its host has it (CSS pixels): its
+    /// window's `scrollX`/`scrollY`, and a `scroll` at its document at
+    /// the next turn when it moved.
+    pub fn setFrameScroll(p: *Page, di: u32, x: f64, y: f64) void {
+        if (di == 0 or di >= p.docs.items.len) return;
+        const e = &p.docs.items[di];
+        const r = e.realm orelse return;
+        if (e.gone) return;
+        if (x == e.scroll_x and y == e.scroll_y) return;
+        e.scroll_x = x;
+        e.scroll_y = y;
+        e.scroll_owed = true;
+        p.frame_steps_owed = true;
+        const g = p.vm.globalOf(r);
+        p.vm.defineValue(g, "scrollX", Value.fromF64(x), .hidden) catch {};
+        p.vm.defineValue(g, "scrollY", Value.fromF64(y), .hidden) catch {};
+        p.vm.defineValue(g, "pageXOffset", Value.fromF64(x), .hidden) catch {};
+        p.vm.defineValue(g, "pageYOffset", Value.fromF64(y), .hidden) catch {};
+    }
+
+    /// The frames' owed `resize` and `scroll` events (their windows' and
+    /// documents'), fired with the page's at the head of a turn.
+    fn frameViewportSteps(p: *Page) void {
+        if (p.live_frames == 0) return;
+        var i: usize = 1;
+        while (i < p.docs.items.len) : (i += 1) {
+            const e = &p.docs.items[i];
+            if (e.gone or e.realm == null or e.owner == null) continue;
+            if (!e.resize_owed and !e.scroll_owed and !e.laid_owed) continue;
+            const resize = e.resize_owed;
+            const scrolled = e.scroll_owed;
+            const laid = e.laid_owed;
+            e.resize_owed = false;
+            e.scroll_owed = false;
+            e.laid_owed = false;
+            p.switchTo(@intCast(i));
+            const realm = e.realm.?;
+            const g = p.vm.globalOf(realm).asValue();
+            if (resize) _ = p.fireSimple(g, "resize", false, false);
+            if (scrolled) {
+                const dv = p.wrapValue(dom.document_id) catch {
+                    p.resetDoc();
+                    continue;
+                };
+                _ = p.fireSimple(dv, "scroll", true, false);
+            }
+            // Laid out again: its window's observers look (the prelude's
+            // stand-ins, `__obsCheck`), as the page's do after its layouts.
+            if (laid) p.frameObserversLook(realm);
+            p.resetDoc();
+        }
+    }
+
+    fn frameObserversLook(p: *Page, realm: *js.vm.Realm) void {
+        const vm = p.vm;
+        const saved = vm.realm;
+        defer vm.switchRealm(saved);
+        vm.switchRealm(realm);
+        const g = vm.globalOf(realm);
+        vm.defineValue(g, "__frameLaid", Value.true_, .hidden) catch {};
+        const k: Key = .{ .atom = vm.atom("__obsCheck") catch return };
+        const f = vm.get(g, k, g.asValue()) catch return;
+        if (!vm.isCallable(f)) return;
+        _ = vm.callRooted(f, g.asValue(), &.{}) catch |err| p.reportError(err, "a frame's observers");
+    }
+
+    /// The host laid frame `di` out (again): its observers look at the
+    /// next turn.
+    pub fn frameLaidOut(p: *Page, di: u32) void {
+        if (!p.liveFrame(di)) return;
+        p.docs.items[di].laid_owed = true;
+        p.docs.items[di].laid_said = true;
+        p.frame_steps_owed = true;
+    }
+
+    /// The host synced its frames: a live frame it has not laid out (no
+    /// box: `display: none`, or not shown) is told once all the same, so
+    /// its observers say what they see (nothing in view).
+    pub fn framesUnlaidLook(p: *Page) void {
+        if (p.live_frames == 0) return;
+        for (p.docs.items, 0..) |*e, i| {
+            if (i == 0 or e.laid_said or e.gone or e.owner == null or e.realm == null) continue;
+            e.laid_said = true;
+            e.laid_owed = true;
+            p.frame_steps_owed = true;
+        }
+    }
+
+    /// The host navigates frame `di` to `abs` (a link followed or a form
+    /// submitted in it, by the user): from the loop's next turn, as a
+    /// script's `location` would.
+    pub fn navigateFrame(p: *Page, di: u32, abs: []const u8) void {
+        p.queueFrameNav(di, abs) catch {};
+    }
+
+    /// The focused element of document `di` (its own focus: a frame's
+    /// is its document's, the page's `focused`).
+    /// Document `di`'s viewport (the page's, or a frame's as its host
+    /// laid it out, else its element's attributes) and scroll position.
+    fn viewportOf(p: *const Page, di: u32) [2]f64 {
+        if (di == 0 or di >= p.docs.items.len or p.docs.items[di].owner == null) return .{ @floatFromInt(p.viewport_w), @floatFromInt(p.viewport_h) };
+        return .{ @floatFromInt(p.docs.items[di].view_w), @floatFromInt(p.docs.items[di].view_h) };
+    }
+    fn scrollOf(p: *const Page, di: u32) [2]f64 {
+        if (di == 0 or di >= p.docs.items.len or p.docs.items[di].owner == null) return .{ p.scroll_x, p.scroll_y };
+        return .{ p.docs.items[di].scroll_x, p.docs.items[di].scroll_y };
+    }
+
+    /// For a window's own natives (`scrollTo`, `matchMedia`): the
+    /// document of the realm running, made current so the host's hooks
+    /// answer for it; false for a frame when the host does not lay
+    /// frames out (its scroll is not the page's to move).
+    fn toWindowDoc(p: *Page) bool {
+        const d = p.realmDocument();
+        if (d != 0 and !p.host.frames) return false;
+        p.switchTo(d);
+        return true;
+    }
+
+    pub fn focusedIn(p: *const Page, di: u32) ?NodeId {
+        if (di == 0) return p.focused;
+        if (di >= p.docs.items.len or p.docs.items[di].gone) return null;
+        return p.docs.items[di].doc.focused;
+    }
+
     fn isHtmlDoc(p: *Page) bool {
         return p.docs.items[p.cur].is_html;
     }
@@ -1926,7 +2206,12 @@ pub const Page = struct {
                 if (framing.referrer(policy, parent_url, abs, &rbuf)) |r| {
                     referrer = try sa.dupe(u8, r);
                 }
-                if (p.host.frame_load) |fl| {
+                if (p.ancestorHasUrl(owner_doc, abs)) {
+                    // HTML §7.4.2.1: a frame may not hold one of its own
+                    // ancestors (else it would hold itself for ever).
+                    p.logf(.warn, "frame: {s} not loaded: a frame above it shows it already", .{abs[0..@min(abs.len, 120)]});
+                    abs = "about:blank";
+                } else if (p.host.frame_load) |fl| {
                     own_slot = p.takeFrameSlot();
                     if (own_slot == 0) {
                         p.logf(.warn, "frame: {s} not loaded: the page has {d} frames already", .{ abs[0..@min(abs.len, 120)], max_frame_slots });
@@ -2013,7 +2298,11 @@ pub const Page = struct {
         // Its own realm, and its scripts run in it.
         p.realmFor(idx, .{ .doc = owner_doc, .id = id }) catch |e| p.reportError(e, "a frame's realm");
         p.defineFrameIndex(owner_doc) catch {};
-        if (scripts_ok) p.runScriptsIn(idx) else p.docs.items[idx].ready = .complete;
+        if (scripts_ok) p.runScriptsIn(idx) else {
+            p.loadParserFramesIn(idx);
+            p.docs.items[idx].ready = .complete;
+        }
+        p.switchTo(owner_doc);
         return idx;
     }
 
@@ -2795,6 +3084,12 @@ pub const Page = struct {
             const od = p.docs.items[fo.doc].doc;
             vw_ = if (od.getAttr(fo.id, "width")) |v| std.fmt.parseInt(u32, std.mem.trim(u8, v, " px"), 10) catch 300 else 300;
             vh_ = if (od.getAttr(fo.id, "height")) |v| std.fmt.parseInt(u32, std.mem.trim(u8, v, " px"), 10) catch 150 else 150;
+        }
+        if (frame_owner != null) {
+            p.docs.items[p.cur].view_w = vw_;
+            p.docs.items[p.cur].view_h = vh_;
+            // Its observers wait for the host's first layout of it.
+            if (p.host.frames) try vm.defineValue(g, "__frameLaid", Value.false_, .hidden);
         }
         try vm.defineValue(g, "innerWidth", Value.fromInt(@intCast(vw_)), .hidden);
         try vm.defineValue(g, "innerHeight", Value.fromInt(@intCast(vh_)), .hidden);
@@ -3637,23 +3932,61 @@ pub const Page = struct {
     /// The page's own document's frames the parser made (an `<iframe>`
     /// in the markup), loaded and told `load`, in document order.
     fn loadParserFrames(p: *Page) void {
-        p.switchTo(0);
+        p.loadParserFramesIn(0);
+    }
+
+    /// Document `di`'s frames the parser made, loaded and told `load` in
+    /// document order (a frame's before its own `load`, as the page's
+    /// are: HTML's iframe load event steps delay the parent's). Not past
+    /// `max_frame_depth`, nor a frame whose URL is an ancestor's (HTML
+    /// §7.4.2.1's recursion check, as browsers bound it).
+    fn loadParserFramesIn(p: *Page, di: u32) void {
+        if (di >= p.docs.items.len or p.docs.items[di].gone) return;
+        p.switchTo(di);
         var ids: std.ArrayList(NodeId) = .empty;
         defer ids.deinit(p.a);
         var w = p.doc.walk(dom.document_id);
         while (w.next()) |id| {
             if (!(p.doc.isHtml(id, "iframe") or p.doc.isHtml(id, "frame"))) continue;
             var loaded = false;
-            for (p.docs.items) |d| if (d.owner) |o| if (o.doc == 0 and o.id == id) {
+            for (p.docs.items) |d| if (d.owner) |o| if (o.doc == di and o.id == id) {
                 loaded = true;
             };
             var queued = false;
-            for (p.pending_loads.items) |pl| if (pl.doc == 0 and pl.id == id) {
+            for (p.pending_loads.items) |pl| if (pl.doc == di and pl.id == id) {
                 queued = true;
             };
             if (!loaded and !queued) ids.append(p.a, id) catch return;
         }
-        for (ids.items) |id| p.runPendingLoad(.{ .doc = 0, .id = id });
+        if (ids.items.len > 0 and p.frameDepth(di) + 1 > max_frame_depth) {
+            p.logf(.warn, "frame: {d} frames nested deeper than {d} not loaded", .{ ids.items.len, max_frame_depth });
+            return;
+        }
+        for (ids.items) |id| p.runPendingLoad(.{ .doc = di, .id = id });
+    }
+
+    /// Whether `abs` (without its fragment) is the URL of document `di`
+    /// or of a document above it.
+    fn ancestorHasUrl(p: *const Page, di: u32, abs: []const u8) bool {
+        const want = if (std.mem.indexOfScalar(u8, abs, '#')) |i| abs[0..i] else abs;
+        var cur = di;
+        var guard: u32 = 0;
+        while (guard <= max_frame_depth + 1) : (guard += 1) {
+            const u = p.docUrlOf(cur);
+            const have = if (std.mem.indexOfScalar(u8, u, '#')) |i| u[0..i] else u;
+            if (std.mem.eql(u8, have, want)) return true;
+            if (cur == 0) return false;
+            cur = p.parentDoc(cur);
+        }
+        return false;
+    }
+
+    /// How deep document `di` is: the page's 0, its frames 1, theirs 2.
+    fn frameDepth(p: *const Page, di: u32) u32 {
+        var d: u32 = 0;
+        var cur = di;
+        while (cur != 0 and d <= max_frame_depth + 1) : (d += 1) cur = p.parentDoc(cur);
+        return d;
     }
 
     /// Whether the document's load still has tasks (`runLoadTask`).
@@ -3740,6 +4073,10 @@ pub const Page = struct {
         _ = p.fireSimple(fdoc, "DOMContentLoaded", true, false);
         p.runJobs();
         if (p.docs.items[di].gone) return;
+        // Its own frames, before its `load`.
+        p.loadParserFramesIn(di);
+        if (p.docs.items[di].gone) return;
+        if (p.docs.items[di].realm) |r| vm.switchRealm(r);
         p.switchTo(di);
         p.docs.items[di].ready = .complete;
         _ = p.fireSimple(p.vm.global.asValue(), "load", false, false);
@@ -4598,7 +4935,7 @@ pub const Page = struct {
     /// (its `detail`, UI Events §3.5): a double click's second click is
     /// 2, and the host fires `dblclick` after it.
     pub fn clickCounted(p: *Page, id: NodeId, count: u32) bool {
-        p.resetDoc();
+        p.toInput();
         const ok = p.clickActivating(id, @intCast(@min(count, 1000)));
         p.runJobs();
         return ok;
@@ -4635,7 +4972,7 @@ pub const Page = struct {
     /// that bubbles, is cancelable and composed, `detail` 2). False
     /// when a listener prevented it.
     pub fn dblclick(p: *Page, id: NodeId) bool {
-        p.resetDoc();
+        p.toInput();
         const target = p.wrapValue(id) catch return true;
         const ev = p.newEvent(I.mouse_event, "dblclick", true, true, true) catch return true;
         ev.internal(Slot).flags |= ev_composed;
@@ -4657,8 +4994,8 @@ pub const Page = struct {
     /// for (an asynchronous scroll), and a listener hears it then as one
     /// it cannot stop.
     pub fn wheel(p: *Page, id: ?NodeId, x: u64, y: u64, dy: f64, cancelable: bool) bool {
-        p.resetDoc();
-        const target = if (id) |n| (p.wrapValue(n) catch return true) else p.document_obj.asValue();
+        p.toInput();
+        const target = if (id) |n| (p.wrapValue(n) catch return true) else if (p.cur == 0) p.document_obj.asValue() else (p.wrapValue(dom.document_id) catch return true);
         const ev = p.newEvent(I.mouse_event, "wheel", true, cancelable, true) catch return true;
         ev.internal(Slot).flags |= ev_composed;
         p.setEventProp(ev, "deltaX", Value.fromInt(0)) catch {};
@@ -4678,7 +5015,7 @@ pub const Page = struct {
     /// The host moved the focus (a click, Tab; null: to the viewport):
     /// the focus events, as HTML §6.6.4's focus update steps fire them.
     pub fn moveFocus(p: *Page, id: ?NodeId) void {
-        p.resetDoc();
+        p.toInput();
         p.focusUpdate(id);
         p.runJobs();
     }
@@ -4688,13 +5025,14 @@ pub const Page = struct {
     /// focus or last committed (HTML §4.10.5.5: "when the user commits
     /// the change"). The host calls it before the implicit submission.
     pub fn commitField(p: *Page, id: NodeId) void {
-        p.resetDoc();
+        p.toInput();
         p.commitHere(id);
         p.runJobs();
     }
 
     fn commitHere(p: *Page, id: NodeId) void {
-        if (p.focused != id or !isTextControl(p.doc, id)) return;
+        const focused = if (p.cur == 0) p.focused else p.doc.focused;
+        if (focused != id or !isTextControl(p.doc, id)) return;
         var now_value: std.ArrayList(u8) = .empty;
         defer now_value.deinit(p.a);
         p.fieldText(id, &now_value) catch return;
@@ -4723,7 +5061,10 @@ pub const Page = struct {
     /// one hears its blur. A listener may move the focus again; the
     /// steps it starts run inside these.
     fn focusUpdate(p: *Page, new: ?NodeId) void {
-        if (p.cur != 0) return;
+        // A frame's document keeps its own focus (its `doc.focused`):
+        // the host moves the page's to the frame's element, then the
+        // frame's within it (`inputTo`).
+        if (p.cur != 0) return p.frameFocusUpdate(new);
         var old = p.focused;
         if (old) |o| if (!p.inMainTree(o)) {
             old = null;
@@ -4744,6 +5085,37 @@ pub const Page = struct {
             if (p.focused != null) return;
         }
         p.focused = new;
+        p.doc.focused = new;
+        const n = new orelse return;
+        p.fieldText(n, &p.focus_value) catch {};
+        const t = p.wrapValue(n) catch return;
+        const rel = p.wrapValue(old) catch return;
+        p.fireFocusEvent(t, "focus", false, rel);
+        p.fireFocusEvent(t, "focusin", true, rel);
+    }
+
+    /// `focusUpdate` in a frame's document (the current one): the same
+    /// steps over its own focused element. `focus_value` is shared: one
+    /// element has the user's focus at a time.
+    fn frameFocusUpdate(p: *Page, new: ?NodeId) void {
+        const e = &p.docs.items[p.cur];
+        if (e.gone or e.owner == null) return;
+        var old = p.doc.focused;
+        if (old) |o| if (o >= p.doc.nodes.len or !p.doc.isConnected(o)) {
+            old = null;
+        };
+        if (old == new) return;
+        e.changed = true;
+        p.frames_dirty = true;
+        if (old) |o| {
+            p.commitHere(o);
+            p.doc.focused = null;
+            const t = p.wrapValue(o) catch return;
+            const rel = p.wrapValue(new) catch return;
+            p.fireFocusEvent(t, "blur", false, rel);
+            p.fireFocusEvent(t, "focusout", true, rel);
+            if (p.doc.focused != null) return;
+        }
         p.doc.focused = new;
         const n = new orelse return;
         p.fieldText(n, &p.focus_value) catch {};
@@ -4826,7 +5198,7 @@ pub const Page = struct {
     /// The user submitted a form (a button, Enter in a field): the
     /// `submit` event; false when a listener prevented it.
     pub fn fireSubmit(p: *Page, form: NodeId) bool {
-        p.resetDoc();
+        p.toInput();
         return p.submitHere(form);
     }
 
@@ -4837,14 +5209,14 @@ pub const Page = struct {
 
     /// The user typed into a control, or toggled one.
     pub fn fireInput(p: *Page, id: NodeId) void {
-        p.resetDoc();
+        p.toInput();
         const target = p.wrapValue(id) catch return;
         _ = p.fireSimple(target, "input", true, false);
         p.runJobs();
     }
 
     pub fn fireChange(p: *Page, id: NodeId) void {
-        p.resetDoc();
+        p.toInput();
         p.changeHere(id);
         p.runJobs();
     }
@@ -4864,7 +5236,7 @@ pub const Page = struct {
     /// prevented: the page then neither types, moves focus nor scrolls
     /// for it. Its `keyup` is `fireKeyUp`, when the key comes up.
     pub fn fireKeyDown(p: *Page, focus: ?NodeId, k: KeyInfo) bool {
-        p.resetDoc();
+        p.toInput();
         const target_id: NodeId = focus orelse bodyOrDocument(p);
         const target = p.wrapValue(target_id) catch return true;
         var ok = p.fireKeyEvent(target, "keydown", k, true);
@@ -4875,7 +5247,7 @@ pub const Page = struct {
 
     /// A key came up: `keyup`, which cancels nothing.
     pub fn fireKeyUp(p: *Page, focus: ?NodeId, k: KeyInfo) void {
-        p.resetDoc();
+        p.toInput();
         const target_id: NodeId = focus orelse bodyOrDocument(p);
         const target = p.wrapValue(target_id) catch return;
         _ = p.fireKeyEvent(target, "keyup", k, false);
@@ -4886,7 +5258,7 @@ pub const Page = struct {
     /// cancelable, with the text as `data` and its `inputType`). False
     /// when it was prevented: the text is not put in.
     pub fn fireBeforeInput(p: *Page, id: NodeId, data: ?[]const u8, input_type: []const u8) bool {
-        p.resetDoc();
+        p.toInput();
         const target = p.wrapValue(id) catch return true;
         const ok = p.fireInputEvent(target, "beforeinput", data, input_type, true);
         p.runJobs();
@@ -4897,7 +5269,7 @@ pub const Page = struct {
     /// (its `data`, the text put in or null, and its `inputType`), after
     /// the value changed.
     pub fn fireTextInput(p: *Page, id: NodeId, data: ?[]const u8, input_type: []const u8) void {
-        p.resetDoc();
+        p.toInput();
         const target = p.wrapValue(id) catch return;
         _ = p.fireInputEvent(target, "input", data, input_type, false);
         p.runJobs();
@@ -4922,7 +5294,7 @@ pub const Page = struct {
     /// type, move focus nor scroll for it. `keyFromByte` names a plain
     /// byte; the page names its own codes with `keyNamed`.
     pub fn fireKey(p: *Page, focus: ?NodeId, k: KeyInfo) bool {
-        p.resetDoc();
+        p.toInput();
         const target_id: NodeId = focus orelse bodyOrDocument(p);
         const target = p.wrapValue(target_id) catch return true;
         var ok = p.fireKeyEvent(target, "keydown", k, true);
@@ -5031,10 +5403,14 @@ pub const Page = struct {
                 cur = next orelse break;
                 if (cur == dom.document_id) reached_document = true;
             }
-            if (p.cur == 0 and reached_document) {
+            // The document's own window last: the page's, or a frame's
+            // (its realm's global — never the page's, whatever realm runs:
+            // a frame's events stay in the frame).
+            const window: ?Value = if (p.cur == 0) vm.globalOf(vm.realms.items[0]).asValue() else if (p.docs.items[p.cur].owner != null and !p.docs.items[p.cur].gone) (if (p.docs.items[p.cur].realm) |r| vm.globalOf(r).asValue() else null) else null;
+            if (reached_document) if (window) |wv| {
                 const seen = retargetNode(doc, tid, dom.document_id);
-                try path.append(p.a, .{ .v = vm.global.asValue(), .target = if (seen == tid) target else try p.wrapValue(seen), .at_target = false });
-            }
+                try path.append(p.a, .{ .v = wv, .target = if (seen == tid) target else try p.wrapValue(seen), .at_target = false });
+            };
             clear_target = doc.isShadowRoot(tree_root);
         } else try path.append(p.a, .{ .v = target, .target = target, .at_target = true });
         // composedPath() reads the path while the event is dispatched.
@@ -5358,7 +5734,7 @@ pub const Page = struct {
     /// not an animation frame), or null.
     pub fn nextTaskDue(p: *Page) ?f64 {
         if (p.pending_loads.items.len > 0 or p.pendingScriptReady() or p.importsDue() or p.posted.items.len > 0 or p.frame_navs.items.len > 0) return p.now();
-        if (p.scroll_owed or p.resize_owed or p.scrolled_elements.items.len > 0) return p.now();
+        if (p.scroll_owed or p.resize_owed or p.frame_steps_owed or p.scrolled_elements.items.len > 0) return p.now();
         var best: ?f64 = p.scrollend_at;
         for (p.timers.items) |t| if (!t.raf and (best == null or t.when < best.?)) {
             best = t.when;
@@ -5373,6 +5749,12 @@ pub const Page = struct {
         p.task = .script;
         var ran = p.runResizeSteps();
         ran = p.runScrollSteps(now_ms) or ran;
+        if (p.frame_steps_owed) {
+            p.frame_steps_owed = false;
+            p.frameViewportSteps();
+            p.runJobs();
+            ran = true;
+        }
         // Scripts a script inserted, in order, each once its bytes are in.
         while (p.pending_scripts.items.len > 0) {
             if (ran and p.pastDeadline(deadline)) return ran;
@@ -5590,7 +5972,7 @@ pub const Page = struct {
     /// When the next timer is due, or null with none pending.
     pub fn nextDue(p: *Page) ?f64 {
         if (p.pending_loads.items.len > 0 or p.pendingScriptReady() or p.importsDue() or p.posted.items.len > 0 or p.frame_navs.items.len > 0) return p.now();
-        if (p.scroll_owed or p.resize_owed or p.scrolled_elements.items.len > 0) return p.now();
+        if (p.scroll_owed or p.resize_owed or p.frame_steps_owed or p.scrolled_elements.items.len > 0) return p.now();
         var best: ?f64 = p.scrollend_at;
         for (p.timers.items) |t| if (best == null or t.when < best.?) {
             best = t.when;
@@ -5710,7 +6092,16 @@ pub const Page = struct {
         const pkeys = p.pend_keys;
         p.pend_child = 0;
         p.pend_keys = null;
-        if (p.cur != 0) return;
+        if (p.cur != 0) {
+            // A frame's document: its host lays it out again whole
+            // (`web.frameview`), so the change is only that it changed.
+            const e = &p.docs.items[p.cur];
+            if (e.owner != null and !e.gone and (node == dom.document_id or node >= p.doc.nodes.len or p.doc.isConnected(node))) {
+                e.changed = true;
+                p.frames_dirty = true;
+            }
+            return;
+        }
         if (node != dom.document_id and node < p.doc.nodes.len and !p.doc.isConnected(node)) return;
         // The record a host's restyle reads (`web.invalidate`).
         var rec: invalidate.Change = .{
@@ -8177,7 +8568,8 @@ fn getActiveElement(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Valu
     const p = pageOf(vm);
     const root = try thisNode(vm, this);
     const is_doc = p.doc.get(root).kind == .document;
-    if (p.cur == 0) if (p.focused) |f| if (p.inMainTree(f)) {
+    const focused: ?NodeId = if (p.cur == 0) p.focused else if (p.docs.items[p.cur].owner != null) p.doc.focused else null;
+    if (focused) |f| if (f < p.doc.nodes.len and p.doc.isConnected(f)) {
         var a = f;
         while (true) {
             const r = p.doc.treeRoot(a);
@@ -8258,7 +8650,16 @@ fn isTextControl(d: *const dom.Document, id: NodeId) bool {
 fn focusNative(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
-    if (p.cur != 0 or !p.inMainTree(id) or !isFocusable(p.doc, id)) return Value.undefined_;
+    if (p.cur != 0) {
+        // A frame's own focus (its document's); the host hears it and
+        // shows it when the user's focus is in that frame.
+        if (!p.host.frames or p.docs.items[p.cur].owner == null or id >= p.doc.nodes.len or !p.doc.isConnected(id) or !isFocusable(p.doc, id)) return Value.undefined_;
+        if (p.doc.focused == id) return Value.undefined_;
+        p.frameFocusUpdate(id);
+        if (p.host.focused) |f| f(p.host.ctx, p.doc.focused);
+        return Value.undefined_;
+    }
+    if (!p.inMainTree(id) or !isFocusable(p.doc, id)) return Value.undefined_;
     if (p.focused == id) return Value.undefined_;
     p.focusUpdate(id);
     if (p.host.focused) |f| f(p.host.ctx, p.focused);
@@ -8269,7 +8670,13 @@ fn focusNative(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
 fn blurNative(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
-    if (p.cur != 0 or p.focused != id) return Value.undefined_;
+    if (p.cur != 0) {
+        if (!p.host.frames or p.docs.items[p.cur].owner == null or p.doc.focused != id) return Value.undefined_;
+        p.frameFocusUpdate(null);
+        if (p.host.focused) |f| f(p.host.ctx, null);
+        return Value.undefined_;
+    }
+    if (p.focused != id) return Value.undefined_;
     p.focusUpdate(null);
     if (p.host.focused) |f| f(p.host.ctx, p.focused);
     return Value.undefined_;
@@ -8278,6 +8685,27 @@ fn blurNative(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
 fn hasFocus(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     _ = try thisNode(vm, this);
     return Value.true_;
+}
+
+/// `document.elementFromPoint(x, y)` (CSSOM View §5.1): the element whose
+/// box is topmost at the viewport point (CSS pixels), by the host's hit
+/// test of this document's own layout — in a frame, the frame's (an
+/// element of a frame inside it is not this document's: that frame's
+/// element answers). Null outside the viewport, for a document not laid
+/// out, or with no host to ask.
+fn elementFromPoint(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    _ = try thisNode(vm, this);
+    const x = vm.toNumber(arg(args, 0)) catch return Value.null_;
+    const y = vm.toNumber(arg(args, 1)) catch return Value.null_;
+    const vp = p.viewportOf(p.cur);
+    if (std.math.isNan(x) or std.math.isNan(y) or x < 0 or y < 0 or x >= vp[0] or y >= vp[1]) return Value.null_;
+    if (p.cur != 0 and (!p.host.frames or p.docs.items[p.cur].owner == null)) return Value.null_;
+    const f = p.host.hit orelse return Value.null_;
+    var id = f(p.host.ctx, x, y) orelse return Value.null_;
+    while (id < p.doc.nodes.len and p.doc.get(id).kind != .element) id = p.doc.get(id).parent orelse return Value.null_;
+    if (id >= p.doc.nodes.len) return Value.null_;
+    return p.wrapValue(id);
 }
 
 fn getElementById(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Value {
@@ -9613,13 +10041,13 @@ fn clickNative(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
         if (std.ascii.eqlIgnoreCase(t, "submit")) {
             var up = p.doc.get(id).parent;
             while (up) |u| : (up = p.doc.get(u).parent) if (p.doc.isHtml(u, "form")) {
-                if (p.submitHere(u)) if (p.cur == 0) if (p.host.submit) |f| f(p.host.ctx, u);
+                if (p.submitHere(u)) if (p.cur == 0 or p.host.frames) if (p.host.submit) |f| f(p.host.ctx, u);
                 return Value.undefined_;
             };
             return Value.undefined_;
         }
     }
-    if (p.cur == 0) if (p.host.activate) |f| f(p.host.ctx, id);
+    if (p.cur == 0 or p.host.frames) if (p.host.activate) |f| f(p.host.ctx, id);
     return Value.undefined_;
 }
 
@@ -10260,6 +10688,7 @@ fn scrollToNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value 
     }
     if (std.math.isNan(x)) x = 0;
     if (std.math.isNan(y)) y = 0;
+    if (!p.toWindowDoc()) return Value.undefined_;
     if (p.host.scroll) |f| f(p.host.ctx, x, y);
     return Value.undefined_;
 }
@@ -10281,7 +10710,9 @@ fn scrollByNative(vm: *Vm, this: Value, args: []const Value, nt: Value) Error!Va
     _ = nt;
     if (std.math.isNan(dx)) dx = 0;
     if (std.math.isNan(dy)) dy = 0;
-    if (p.host.scroll) |f| f(p.host.ctx, p.scroll_x + dx, p.scroll_y + dy);
+    if (!p.toWindowDoc()) return Value.undefined_;
+    const sc0 = p.scrollOf(p.cur);
+    if (p.host.scroll) |f| f(p.host.ctx, sc0[0] + dx, sc0[1] + dy);
     return Value.undefined_;
 }
 
@@ -10294,7 +10725,8 @@ fn mediaMatchesNative(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Va
     defer sc.deinit();
     const text = try strArg(vm, arg(args, 0), sc.a());
     const q = @import("media.zig").Query.parseText(sc.a(), text) catch return error.OutOfMemory;
-    return Value.fromBool(q.matches(.{ .width = @floatFromInt(p.viewport_w), .height = @floatFromInt(p.viewport_h) }));
+    const vp = p.viewportOf(p.realmDocument());
+    return Value.fromBool(q.matches(.{ .width = vp[0], .height = vp[1] }));
 }
 
 /// `crypto.subtle.digest`'s hash (WebCrypto §14.3.5): SHA-1 and SHA-256,
@@ -11565,7 +11997,7 @@ fn imageSize(vm: *Vm, this: Value, axis: u8) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
     const name: []const u8 = if (axis == 0) "width" else "height";
-    if (p.cur == 0) {
+    if (p.cur == 0 or p.host.frames) {
         if (p.host.rect) |f| if (f(p.host.ctx, id)) |r| return Value.fromF64(@round(r[2 + axis]));
     } else {
         var buf: [64]u8 = undefined;
@@ -11674,6 +12106,12 @@ fn getFormLength(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
 fn formSubmit(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
+    // A frame's form is its host's only when it lays frames out (it then
+    // reads `cur`); else no host can tell it from the page's own.
+    if (p.cur != 0 and !p.host.frames) {
+        p.log(.warn, "script: a frame's form.submit() is not submitted (its host does not show frames)");
+        return Value.undefined_;
+    }
     if (p.host.submit) |f| f(p.host.ctx, id) else p.log(.warn, "script: form.submit() has no host");
     return Value.undefined_;
 }
@@ -11682,7 +12120,7 @@ fn formRequestSubmit(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Val
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
     if (!p.submitHere(id)) return Value.undefined_;
-    if (p.cur == 0) if (p.host.submit) |f| f(p.host.ctx, id);
+    if (p.cur == 0 or p.host.frames) if (p.host.submit) |f| f(p.host.ctx, id);
     return Value.undefined_;
 }
 
@@ -11856,12 +12294,21 @@ fn stylePropertyGet(vm: *Vm, this: Value, name: []const u8) Error!Value {
     if (ref.computed and ref.flags & (style_before | style_after) != 0) {
         // A generated box has no `style` attribute to fall back on.
         const f = p.host.computed_pseudo orelse return jsStr(vm, "");
+        if (ref.doc != 0 and !p.host.frames) return jsStr(vm, "");
+        p.switchTo(ref.doc);
         var buf: [256]u8 = undefined;
         const pe: u8 = if (ref.flags & style_before != 0) 0 else 1;
         return jsStr(vm, f(p.host.ctx, ref.id, pe, name, &buf) orelse "");
     }
     if (ref.computed) {
-        if (ref.doc != 0) {
+        if (ref.doc != 0 and p.host.frames) {
+            // The host lays the frame out: its cascade, as for the page's.
+            p.switchTo(ref.doc);
+            if (p.host.computed) |f| {
+                var buf: [256]u8 = undefined;
+                if (f(p.host.ctx, ref.id, name, &buf)) |text| return jsStr(vm, text);
+            }
+        } else if (ref.doc != 0) {
             var buf: [256]u8 = undefined;
             if (try frameComputed(p, ref.id, name, &buf)) |text| return jsStr(vm, text);
         } else if (p.host.computed) |f| {
@@ -12022,6 +12469,9 @@ fn styleSetCssText(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Va
 
 fn rectOf(p: *Page, id: NodeId) ?[4]f64 {
     const f = p.host.rect orelse return null;
+    // A frame's node is not the page's: only a host that lays frames out
+    // can say where it is (else it read the page's node of that number).
+    if (p.cur != 0 and !p.host.frames) return null;
     return f(p.host.ctx, id);
 }
 
@@ -12039,7 +12489,7 @@ fn clientIsViewport(p: *const Page, id: NodeId) bool {
 fn getClientWidth(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
-    if (clientIsViewport(p, id)) return Value.fromInt(@intCast(p.viewport_w));
+    if (clientIsViewport(p, id)) return Value.fromF64(p.viewportOf(p.cur)[0]);
     const r = rectOf(p, id) orelse return Value.fromInt(0);
     return Value.fromF64(@round(r[2]));
 }
@@ -12143,7 +12593,7 @@ fn elementScrollBy(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Va
 fn getClientHeight(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
-    if (clientIsViewport(p, id)) return Value.fromInt(@intCast(p.viewport_h));
+    if (clientIsViewport(p, id)) return Value.fromF64(p.viewportOf(p.cur)[1]);
     const r = rectOf(p, id) orelse return Value.fromInt(0);
     return Value.fromF64(@round(r[3]));
 }
@@ -12152,14 +12602,14 @@ fn getOffsetTop(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
     const r = rectOf(p, id) orelse return Value.fromInt(0);
-    return Value.fromF64(@round(r[1] + p.scroll_y));
+    return Value.fromF64(@round(r[1] + p.scrollOf(p.cur)[1]));
 }
 
 fn getOffsetLeft(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
     const r = rectOf(p, id) orelse return Value.fromInt(0);
-    return Value.fromF64(@round(r[0] + p.scroll_x));
+    return Value.fromF64(@round(r[0] + p.scrollOf(p.cur)[0]));
 }
 
 fn rectObject(vm: *Vm, r: [4]f64) Error!Value {
@@ -12251,13 +12701,16 @@ fn scrollIntoView(vm: *Vm, this: Value, args: []const Value, _: Value) Error!Val
         }
     }
     const r = rectOf(p, id) orelse return Value.undefined_;
+    const vh_: f64 = p.viewportOf(p.cur)[1];
     const by: f64 = switch (al[1]) {
         .start => r[1],
-        .end => r[1] + r[3] - @as(f64, @floatFromInt(p.viewport_h)),
-        .center => r[1] + r[3] / 2 - @as(f64, @floatFromInt(p.viewport_h)) / 2,
-        .nearest => if (r[1] < 0) r[1] else if (r[1] + r[3] > @as(f64, @floatFromInt(p.viewport_h))) @min(r[1] + r[3] - @as(f64, @floatFromInt(p.viewport_h)), r[1]) else 0,
+        .end => r[1] + r[3] - vh_,
+        .center => r[1] + r[3] / 2 - vh_ / 2,
+        .nearest => if (r[1] < 0) r[1] else if (r[1] + r[3] > vh_) @min(r[1] + r[3] - vh_, r[1]) else 0,
     };
-    if (p.host.scroll) |f| f(p.host.ctx, p.scroll_x, p.scroll_y + by);
+    if (p.cur != 0 and !p.host.frames) return Value.undefined_;
+    const sc0 = p.scrollOf(p.cur);
+    if (p.host.scroll) |f| f(p.host.ctx, sc0[0], sc0[1] + by);
     return Value.undefined_;
 }
 
@@ -12341,11 +12794,13 @@ fn doRequest(p: *Page, req: Request, a: std.mem.Allocator, out: *Response) bool 
 /// recorded it; 15 a document with none (opaque: a sandbox, a data: URL,
 /// a refused navigation, a torn-down frame's left-over code).
 const max_frame_slots = 14;
+/// How deep frames nest and still load (the page's are 1).
+const max_frame_depth = 8;
 const no_document_slot: u4 = 15;
 
 /// HTML §7.6.5's sandboxing flags this engine keeps: each refused
 /// unless its `allow-` token is there.
-const Sandbox = struct {
+pub const Sandbox = struct {
     on: bool = false,
     scripts: bool = false,
     same_origin: bool = false,

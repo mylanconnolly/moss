@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html><head><title>framed</title>
+<style>
+body { margin: 0; background: #2060c0; }
+#b { position: absolute; left: 20px; top: 20px; width: 120px; height: 40px; background: #ffcc00; border: 0; }
+#t { position: absolute; left: 20px; top: 100px; width: 200px; height: 24px; }
+#tick { position: absolute; left: 300px; top: 20px; width: 40px; height: 40px; background: #00aa00; }
+</style></head>
+<body>
+<button id="b">Press</button>
+<input id="t">
+<div id="tick"></div>
+<script>
+// Framed by frameclick.html from another origin: a button and a field
+// that tell the parent what the user did, a box a timer recolours three
+// times (the parent's picture changes where the frame is, nowhere else).
+document.getElementById('b').addEventListener('click', function () { parent.postMessage('clicked', '*'); });
+document.getElementById('t').addEventListener('input', function (e) { parent.postMessage('typed ' + e.target.value, '*'); });
+var n = 0;
+var tick = setInterval(function () {
+  n++;
+  document.getElementById('tick').style.background = n % 2 ? '#aa0000' : '#00aa00';
+  if (n === 3) { clearInterval(tick); parent.postMessage('ticked ' + innerWidth + 'x' + innerHeight, '*'); }
+}, 150);
+</script>
+</body></html>

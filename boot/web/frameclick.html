@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html><head><title>moss fixture: frame waiting</title>
+<style>
+body { margin: 0; background: #ffffff; }
+#f { position: absolute; left: 40px; top: 60px; width: 400px; height: 200px; border: 0; }
+</style></head>
+<body>
+<p style="margin: 8px">A frame of another origin, shown: its button, its field, its timer.</p>
+<iframe id="f" src="http://[::1]:8080/framebtn.html"></iframe>
+<script>
+// moss's own fixture (2026-12-20): a visible frame of another origin
+// ([::1]) in a page of www.moss.test. The user's clicks and keys inside
+// it are the frame's alone: the page's capturing listeners must hear
+// none of them, and the frame tells the page by messages what it got.
+// The title says the last message and anything wrong.
+var f = document.getElementById('f'), heard = 0, notes = [];
+document.addEventListener('click', function () { heard++; }, true);
+document.addEventListener('keydown', function () { heard++; }, true);
+document.addEventListener('input', function () { heard++; }, true);
+window.addEventListener('message', function (e) {
+  if (e.source !== f.contentWindow) notes.push('a message from elsewhere');
+  if (e.origin !== 'http://[::1]:8080') notes.push('origin ' + e.origin);
+  try { f.contentWindow.document; notes.push('read the frame'); } catch (x) { if (x.name !== 'SecurityError') notes.push(x.name); }
+  document.title = 'moss fixture: frame ' + String(e.data) + (heard ? ' (the page heard ' + heard + ')' : '') + (notes.length ? ' fail: ' + notes.join(', ') : '');
+});
+</script>
+</body></html>
