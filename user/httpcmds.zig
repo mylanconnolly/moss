@@ -65,19 +65,26 @@ fn record(it: *mshl.Interp, keys: []const []const u8, vals: []const Value) mshl.
 const max_leftover = shared.net_max_recv;
 const Leftover = struct { key: u64 = 0, has: bool = false, len: usize = 0, buf: [max_leftover]u8 = undefined };
 const max_conns = 8;
-var leftovers: [max_conns]Leftover = @splat(.{});
+/// Reserved (`usys.reserved`): committed when a connection first keeps
+/// bytes (a server's kept connection), so a program that never serves
+/// is not charged for it. Refused, the bytes are not kept, as when
+/// every slot is taken.
+var leftovers: [max_conns]Leftover align(4096) linksection(usys.reserved) = @splat(.{});
+var leftovers_once: usys.Once = .{};
 
 fn leftoverOf(key: u64) ?*Leftover {
+    if (!leftovers_once.ready()) return null;
     for (&leftovers) |*l| if (l.has and l.key == key and l.len > 0) return l;
     return null;
 }
 
 fn keepLeftover(key: u64, bytes: []const u8) void {
-    for (&leftovers) |*l| if (l.has and l.key == key) {
+    if (leftovers_once.ready()) for (&leftovers) |*l| if (l.has and l.key == key) {
         l.has = false;
         l.len = 0;
     };
     if (bytes.len == 0 or bytes.len > max_leftover) return;
+    leftovers_once.ensure(std.mem.asBytes(&leftovers)) catch return;
     for (&leftovers) |*l| if (!l.has) {
         l.has = true;
         l.key = key;
@@ -1179,7 +1186,9 @@ fn streamExchange(n: *Net, it: *mshl.Interp, c: Conn, req: []const u8, opts: *co
 
 // The inflater's window, static: a host command's frame must stay small
 // (HACKING), and one body is decoded at a time.
-var flate_window: [flate.max_window_len]u8 = undefined;
+/// Reserved, committed for the first body decoded.
+var flate_window: [flate.max_window_len]u8 align(4096) linksection(usys.reserved) = undefined;
+var flate_once: usys.Once = .{};
 
 const Decoded = struct { data: []const u8, decoded: bool };
 
@@ -1204,6 +1213,7 @@ fn decodeBody(it: *mshl.Interp, headers: []const http.Header, body: []const u8, 
 }
 
 fn inflate(it: *mshl.Interp, body: []const u8, container: flate.Container, max: usize) mshl.Error![]const u8 {
+    flate_once.ensure(&flate_window) catch return mshl.Error.OutOfMemory;
     var in = std.Io.Reader.fixed(body);
     var dc = flate.Decompress.init(&in, container, &flate_window);
     const out = dc.reader.allocRemaining(it.arena, .limited(max + 1)) catch |e| switch (e) {

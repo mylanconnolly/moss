@@ -123,9 +123,13 @@ pub const Cache = struct {
                 mask.size = size;
             }
             for (0..size) |iy| for (0..size) |ix| canvas.blend(x + ix, y + iy, ink, mask.pixels[iy * size + ix]);
-        } else {
-            for (0..size) |iy| for (0..size) |ix| canvas.blend(x + ix, y + iy, ink, coverage(icon, size, ix, iy));
-        }
+        } else drawUncached(canvas, icon, size, x, y, ink);
+    }
+
+    /// An icon drawn from its strokes, every pixel computed: what a
+    /// size past the masks gets, and a program with no cache.
+    pub fn drawUncached(canvas: *const Canvas, icon: Icon, size: usize, x: usize, y: usize, ink: u32) void {
+        for (0..size) |iy| for (0..size) |ix| canvas.blend(x + ix, y + iy, ink, coverage(icon, size, ix, iy));
     }
 };
 const Canvas = @import("canvas.zig").Canvas;

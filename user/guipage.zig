@@ -216,7 +216,11 @@ pub const Event = struct {
     }
 };
 
-var events: [32]Event = undefined;
+/// Reserved (`usys.reserved`): committed by the first news queued, so
+/// a program that hosts no page and shows no picture holds none of it.
+/// Refused, the news is dropped, as when the queue is full.
+var events: [32]Event align(4096) linksection(usys.reserved) = undefined;
+var events_once: usys.Once = .{};
 var ev_head: usize = 0;
 var ev_tail: usize = 0;
 var ev_lock: webhost.Lock = .{};
@@ -251,7 +255,10 @@ var thread_up = false;
 /// painted at start so `stackHighWater` can report how much was used.
 const thread_stack_size = 512 << 10;
 const stack_paint: u8 = 0xa5;
-var thread_stack: [thread_stack_size]u8 align(16) = undefined;
+/// Reserved (`usys.reserved`), committed when the thread is made: only a
+/// program that hosts a page has it.
+var thread_stack: [thread_stack_size]u8 align(4096) linksection(usys.reserved) = undefined;
+var thread_stack_once: usys.Once = .{};
 
 /// How deep the serving thread's stack has ever been, in bytes.
 pub fn stackHighWater() usize {
@@ -385,6 +392,7 @@ fn ensureHost(it: *mshl.Interp) bool {
         staged = true;
     }
     if (!thread_up) {
+        thread_stack_once.ensure(&thread_stack) catch return refuse("no memory for the page thread's stack");
         @memset(&thread_stack, stack_paint);
         if (usys.threadCreate(serve, 0, &thread_stack) != .ok) return refuse("no thread for the pages");
         thread_up = true;
@@ -498,6 +506,7 @@ pub fn pushFor(id: []const u8, kind: Event.Kind, code: u64, text: []const u8) vo
     ev_lock.acquire();
     defer ev_lock.release();
     if (ev_tail -% ev_head == events.len) return; // full: the newest news is dropped
+    events_once.ensure(std.mem.asBytes(&events)) catch return;
     const e = &events[ev_tail % events.len];
     e.* = .{ .kind = kind, .code = code };
     e.id_len = @min(id.len, e.id.len);

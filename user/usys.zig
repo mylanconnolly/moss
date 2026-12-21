@@ -604,6 +604,29 @@ fn decommitOp(va: usize, len: usize) bool {
     return memDecommitAt(va, len).err == .ok;
 }
 
+/// A reserved static committed whole the first time it is needed: a
+/// table, a stack or a cache that only some of the programs built from
+/// an image ever use (the msh runtime's GUI fields, its page host's
+/// thread). The static is `align(4096) linksection(reserved)`; its
+/// length is rounded up to whole pages, which are its own (the next
+/// reserved static starts on a page). A refusal is the caller's to
+/// handle; nothing is committed by it. Idempotent and safe from two
+/// threads at once (a page committed twice is committed once).
+pub const Once = struct {
+    done: std.atomic.Value(bool) = .init(false),
+
+    pub fn ensure(o: *Once, mem: []align(4096) u8) commit.Refusal!void {
+        if (o.done.load(.acquire)) return;
+        const len = std.mem.alignForward(usize, mem.len, 4096);
+        try commitOp(@intFromPtr(mem.ptr), len);
+        o.done.store(true, .release);
+    }
+
+    pub fn ready(o: *const Once) bool {
+        return o.done.load(.acquire);
+    }
+};
+
 /// A region over a reserved static: `mem` is page-aligned and whole
 /// pages, `bits` its map (`commit.Region.bitsFor`).
 pub fn reservedRegion(mem: []align(4096) u8, bits: []u64) commit.Region {

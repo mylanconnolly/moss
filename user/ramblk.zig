@@ -26,14 +26,30 @@ fn uPanic(_: []const u8, _: ?usize) noreturn {
 /// 32 MB, the size of the drills' disk images, until the named font
 /// families joined the assets tier (9 MB, 2026-12-17): the store left
 /// 11.6 MB, the tier no longer fitted, and the serial drill's first
-/// write after it failed. In .bss, so a page costs memory when first
-/// written.
+/// write after it failed.
+///
+/// The disk is memory by declaration (the unit that names this image
+/// chose it), so all of it is committed before the first block is
+/// served: reserved (`usys.reserved`) and committed whole at start, the
+/// frames promised, so no write can find the machine out of memory
+/// later. A machine that cannot promise 48 MB refuses here, in a line
+/// that says which account or the machine's frames, and the program
+/// exits (176) with no disk served: nothing quietly stands in for it.
 const disk_bytes = 48 << 20;
 const sectors: u64 = disk_bytes / 512;
-var disk: [disk_bytes]u8 align(4096) = undefined;
+var disk: [disk_bytes]u8 align(4096) linksection(usys.reserved) = undefined;
 
 export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     _ = boot.take(chan_h);
+    const held = usys.memCommitAt(@intFromPtr(&disk), disk_bytes);
+    if (held.err != .ok) {
+        _ = usys.warn(log_h, switch (held.data[0]) {
+            1 => "ramblk: no disk: its account cannot hold 48 MB (the unit's budget is the bound)",
+            2 => "ramblk: no disk: the machine cannot promise 48 MB of frames",
+            else => "ramblk: no disk: no room for its page tables",
+        });
+        usys.exit(176);
+    }
     blkserve.init(sectors);
     _ = usys.log(log_h, "ramblk: a 48 MB disk in memory, serving both transports; nothing on it survives a reboot");
 

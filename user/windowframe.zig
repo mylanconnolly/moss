@@ -232,7 +232,20 @@ pub fn cv() ui.Canvas {
     return .{ .px = @volatileCast(px), .w = win_w, .h = win_h, .offset_y = draw_offset_y, .clip_x0 = clip_x0, .clip_y0 = clip_y0, .clip_x1 = clip_x1, .clip_y1 = clip_y1 };
 }
 var brush_canvas: ui.Canvas = .{};
-var icon_cache: ui.icons.Cache = .{};
+/// The icons' masks (152 KB): reserved (`usys.reserved`) and committed
+/// the first time a program draws an icon; refused, each icon is drawn
+/// from its strokes instead (the same pixels, more slowly).
+var icon_cache: ui.icons.Cache align(4096) linksection(usys.reserved) = .{};
+var icon_once: usys.Once = .{};
+var icon_refused = false;
+fn iconCache() ?*ui.icons.Cache {
+    if (icon_refused) return null;
+    icon_once.ensure(std.mem.asBytes(&icon_cache)) catch {
+        icon_refused = true;
+        return null;
+    };
+    return &icon_cache;
+}
 /// Paint into another surface for a while (a popup, an overlay): the
 /// pixel pointer, size AND clip move together, and come back together.
 pub const Target = struct { px: [*]volatile u32, w: usize, h: usize, clip: [4]usize, offset_y: isize };
@@ -261,7 +274,7 @@ pub fn restoreTarget(t: Target) void {
 /// later clip. Take one per paint, after the clip is set.
 pub fn brush() ui.Brush {
     brush_canvas = cv();
-    return .{ .canvas = &brush_canvas, .face = face(), .pal = &pal, .icons = &icon_cache, .icon_px = iconSize() };
+    return .{ .canvas = &brush_canvas, .face = face(), .pal = &pal, .icons = iconCache(), .icon_px = iconSize() };
 }
 /// A brush whose `.ui` role is `role` (the title role for a wrapped
 /// heading, the display role for a readout): the toolkit's text helpers
@@ -1689,7 +1702,7 @@ pub fn drawIcon(x: usize, y: usize, size: usize, name: []const u8, ink: u32) voi
     if (measuring) return;
     const icon = ui.icons.parse(name) orelse return;
     const c = cv();
-    icon_cache.draw(&c, icon, size, x, y, ink);
+    if (iconCache()) |ic| ic.draw(&c, icon, size, x, y, ink) else ui.icons.Cache.drawUncached(&c, icon, size, x, y, ink);
 }
 
 pub fn refreshOutput() bool {

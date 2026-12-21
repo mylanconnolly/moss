@@ -34,6 +34,7 @@
 const std = @import("std");
 const shared = @import("shared");
 const unit_table = shared.units;
+const mosslib = @import("mosslib");
 const ui = @import("mosslib").ui;
 const usys = @import("usys.zig");
 const loader = @import("loader.zig");
@@ -320,7 +321,13 @@ const Unit = struct {
     identity_restored: bool = false,
 };
 
-var units: [max_units]Unit = undefined;
+/// Reserved (`usys.reserved`; DESIGN, "Committed memory"): committed a
+/// step at a time as units are loaded (`roomForUnit`), so init holds
+/// the units it has, not room for 256 (876 KB at spawn until
+/// 2026-12-21). A refused commit leaves that unit out, said in the log.
+var units: [max_units]Unit align(4096) linksection(usys.reserved) = undefined;
+var units_bits: [mosslib.commit.Region.bitsFor(std.mem.alignForward(usize, @sizeOf([max_units]Unit), 4096))]u64 = undefined;
+var units_reg: ?mosslib.commit.Region = null;
 var nunits: usize = 0;
 var glog: u64 = 0;
 var stage: loader.Stage = undefined;
@@ -396,9 +403,12 @@ var session_text_len: usize = 0;
 /// The boot profile's bit: `after` steps start only under a profile they list.
 var profile_bit: u128 = 0;
 
-// The unit parser's memory: a small arena, reset per file.
-var heap: [256 << 10]u8 = undefined;
-var fba: std.heap.FixedBufferAllocator = undefined;
+// The unit parser's memory: a small arena, reset per file. Reserved,
+// committed as a file's parse grows into it.
+var heap: [256 << 10]u8 align(4096) linksection(usys.reserved) = undefined;
+var heap_bits: [mosslib.commit.Region.bitsFor(heap.len)]u64 = undefined;
+var heap_reg: mosslib.commit.Region = undefined;
+var fba: mosslib.commit.Bump = undefined;
 var interp: mshl.Interp = undefined;
 var host_ctx: u8 = 0;
 
@@ -445,9 +455,20 @@ fn liveUp(u: *const Unit) bool {
 /// A unit silently dropped past the cap is a service that never comes
 /// up with nothing to explain why.
 fn roomForUnit(path: []const u8) bool {
-    if (nunits < max_units) return true;
-    warnLine("init: TOO MANY UNITS; ignoring ", path);
-    return false;
+    if (nunits >= max_units) {
+        warnLine("init: TOO MANY UNITS; ignoring ", path);
+        return false;
+    }
+    if (units_reg == null) {
+        const bytes: [*]align(4096) u8 = @ptrCast(&units);
+        units_reg = usys.reservedRegion(bytes[0..std.mem.alignForward(usize, @sizeOf([max_units]Unit), 4096)], &units_bits);
+        units_reg.?.step = 64 << 10;
+    }
+    units_reg.?.ensureLow((nunits + 1) * @sizeOf(Unit)) catch {
+        warnLine("init: no memory for another unit; ignoring ", path);
+        return false;
+    };
+    return true;
 }
 
 fn loadUnits() void {
@@ -2326,7 +2347,9 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     boot_va = blob_va;
     boot_len = blob_len;
     stage = loader.Stage.init(loader.Stage.default_pages) orelse usys.exit(118);
-    fba = std.heap.FixedBufferAllocator.init(&heap);
+    heap_reg = usys.reservedRegion(&heap, &heap_bits);
+    heap_reg.step = 32 << 10;
+    fba = mosslib.commit.Bump.init(&heap_reg, heap.len);
     interp = mshl.Interp.init(fba.allocator(), fba.allocator(), .{ .ctx = @ptrCast(&host_ctx), .call = noHost });
 
     // Root hands over the devices on our boot channel; a session manager

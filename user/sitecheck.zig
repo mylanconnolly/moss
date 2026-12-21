@@ -79,9 +79,15 @@ fn warnf(comptime fmt: []const u8, args: anytype) void {
 // ------------------------------------------------------------- sizes
 
 /// The region every loaded list and the one being compiled share: three
-/// million hashes, 24 MiB, charged to this domain's budget at spawn.
-/// Lists of two million entries and a rebuild of a smaller one fit; the
-/// status says how full it is.
+/// million hashes, 24 MiB of address space, reserved (`usys.reserved`;
+/// DESIGN, "Committed memory"). The worker commits it as a list is read
+/// or compiled into it (`growBuild`) and gives back what lies past the
+/// packed lists after each (`giveBack`), so the service is charged for
+/// the lists it holds, not for the room (24 MiB at spawn until
+/// 2026-12-21). A refused commit fails that list's load or fetch, said
+/// in the log, and the lists already loaded keep answering. Lists of
+/// two million entries and a rebuild of a smaller one fit; the status
+/// says how full it is.
 const region_entries = 3 << 20;
 const max_lists = 24;
 const max_clients = 32;
@@ -95,7 +101,30 @@ const default_max_bytes: u64 = 64 << 20;
 const connect_ms: u64 = 15_000;
 const read_ms: u64 = 20_000;
 
-var region: [region_entries]u64 align(64) = undefined;
+var region: [region_entries]u64 align(4096) linksection(usys.reserved) = undefined;
+var region_bits: [mosslib.commit.Region.bitsFor(region_entries * 8)]u64 = undefined;
+var region_reg: ?mosslib.commit.Region = null;
+/// Where the list being built starts (the worker's, as is the region).
+var build_base: usize = 0;
+
+/// The worker's: make region[build_base..build_base+entries] usable.
+fn growBuild(entries: usize) bool {
+    if (region_reg == null) region_reg = usys.reservedRegion(std.mem.sliceAsBytes(&region), &region_bits);
+    region_reg.?.ensureLow((build_base + entries) * 8) catch |e| {
+        warnf("sitecheck: no memory for {d} more entries ({s})", .{ entries, mosslib.commit.Region.refusalText(e) });
+        return false;
+    };
+    return true;
+}
+
+/// The worker's, after a list is loaded or fetched: what lies past the
+/// packed lists goes back (a step kept).
+fn giveBack() void {
+    const r = if (region_reg) |*r| r else return;
+    lock();
+    defer unlock();
+    _ = r.trim(packed_end * 8, r.mem.len);
+}
 /// The loaded lists are packed in region[0..packed_end].
 var packed_end: usize = 0;
 
@@ -777,7 +806,8 @@ fn fetchInto(s: *const Src, build_at: usize) Fetched {
         };
 
         // The body, through the compiler, as it comes.
-        compiler = sl.Compiler.init(s.def.format, undefined, region[build_at..]);
+        build_base = build_at;
+        compiler = sl.Compiler.initGrown(s.def.format, undefined, region[build_at..], growBuild);
         _ = usys.getrandom(&compiler.key);
         var bytes: u64 = 0;
         const rest = head_buf[head.len..have];
@@ -789,6 +819,7 @@ fn fetchInto(s: *const Src, build_at: usize) Fetched {
                 bytes += k;
                 if (bytes > max_bytes) return failf("larger than {d} MB", .{max_bytes >> 20});
                 compiler.feed(body_buf[0..k]);
+                if (compiler.refused) return failf("no memory for more than {d} entries", .{compiler.n});
                 if (compiler.overflow) return failf("more than the {d} entries there is room for", .{region_entries - build_at});
                 pending = 0;
             }
@@ -850,6 +881,7 @@ fn update(id: u32) void {
 
     const t0 = usys.nowMs();
     const got = fetchInto(&snapshot, build_at);
+    defer giveBack();
     const t_fetch = usys.nowMs();
     const now_s = wallS();
 
@@ -944,7 +976,9 @@ fn loadAll() void {
         _ = fsc.fsDelete(state_view, state_buf, sl.fileName(&tb, name_copy.nameText(), true));
         if (!enabled) continue;
         const t0 = usys.nowMs();
-        const hdr = sl.readList(StateFs{}, name_copy.nameText(), region[build_at..]);
+        build_base = build_at;
+        const hdr = sl.readList(StateFs{}, name_copy.nameText(), region[build_at..], growBuild);
+        defer giveBack();
         const now_s = wallS();
         lock();
         defer unlock();

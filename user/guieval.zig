@@ -15,6 +15,8 @@
 //! that had been evaluated but not yet bound.)
 const std = @import("std");
 const mshl = @import("mosslib").mshl;
+const commit = @import("mosslib").commit;
+const usys = @import("usys.zig");
 const Value = mshl.Value;
 pub const Epoch = struct {
     it: *mshl.Interp = undefined,
@@ -34,8 +36,15 @@ pub const Epoch = struct {
     /// and contiguous here, never contending with the snapshots in the
     /// box pool (whose fragmentation once refused a 22 KB run with most
     /// of its chunks free, ending the browser on a download turn).
-    var scratch_storage: [512 << 10]u8 = undefined; // the Console app renders past 256 KB
-    var scratch_fba: std.heap.FixedBufferAllocator = undefined;
+    /// Reserved (`usys.reserved`; DESIGN, "Committed memory"): committed
+    /// as a render reaches into it and kept for the next, so a program
+    /// is charged its largest render, not the half megabyte the Console
+    /// app's needs (it renders past 256 KB). A refused commit is a
+    /// refused allocation, as a full scratch's is.
+    var scratch_storage: [512 << 10]u8 align(4096) linksection(usys.reserved) = undefined;
+    var scratch_bits: [commit.Region.bitsFor(scratch_storage.len)]u64 = undefined;
+    var scratch_reg: ?commit.Region = null;
+    var scratch_fba: commit.Bump = undefined;
     /// One epoch at a time per process: the backing is shared.
     var scratch_busy = false;
     /// The last request the scratch refused, and its high-water mark:
@@ -47,16 +56,16 @@ pub const Epoch = struct {
     }
     const Counted = struct {
         fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-            const r = std.heap.FixedBufferAllocator.alloc(ctx, len, alignment, ra);
-            if (r == null) scratch_refused = len else scratch_peak = @max(scratch_peak, scratch_fba.end_index);
+            const r = commit.Bump.vtable.alloc(ctx, len, alignment, ra);
+            if (r == null) scratch_refused = len else scratch_peak = @max(scratch_peak, scratch_fba.end);
             return r;
         }
         fn resize(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
-            const r = std.heap.FixedBufferAllocator.resize(ctx, buf, alignment, new_len, ra);
-            if (!r and new_len > buf.len) scratch_refused = new_len else scratch_peak = @max(scratch_peak, scratch_fba.end_index);
+            const r = commit.Bump.vtable.resize(ctx, buf, alignment, new_len, ra);
+            if (!r and new_len > buf.len) scratch_refused = new_len else scratch_peak = @max(scratch_peak, scratch_fba.end);
             return r;
         }
-        const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = std.heap.FixedBufferAllocator.remap, .free = std.heap.FixedBufferAllocator.free };
+        const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = commit.Bump.vtable.remap, .free = commit.Bump.vtable.free };
     };
 
     pub fn begin(self: *Epoch, it: *mshl.Interp, roots: Value) mshl.Error!void {
@@ -64,7 +73,11 @@ pub const Epoch = struct {
         const held = try it.holdHostValue(roots); // alive before they leave the pending list
         const pending = it.detachDead(roots);
         scratch_busy = true;
-        scratch_fba = std.heap.FixedBufferAllocator.init(&scratch_storage);
+        if (scratch_reg == null) {
+            scratch_reg = commit.Region.init(&scratch_storage, &scratch_bits, if (@import("builtin").is_test) &commit.host.ops else &usys.commit_ops);
+            scratch_reg.?.step = 64 << 10;
+        }
+        scratch_fba = commit.Bump.init(&scratch_reg.?, scratch_storage.len);
         self.* = .{ .it = it, .outer = it.arena, .out = it.out, .ret = it.ret, .err_msg = it.err_msg, .roots = held, .pending = pending, .active = true };
         // The fixed buffer itself, not an arena over it: an arena's nodes
         // grow by half again each time, and a render that needed 300 KB

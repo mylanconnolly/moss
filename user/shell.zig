@@ -151,11 +151,19 @@ const run_out_pages: u64 = 8;
 
 // The interpreter's memory: a per-line arena (reset before every line)
 // and a pool the interpreter's boxes — what `let` and `def` bind — are
-// allocated from and returned to. Static, like everything in moss
-// userspace; msh's manifest budget covers it.
-var heap_line: [2 << 20]u8 = undefined;
-var line_fba: std.heap.FixedBufferAllocator = undefined;
-var box_pool: @import("mosslib").pool.Pool(256, 4096) = .{};
+// allocated from and returned to. Both reserved (`usys.reserved`;
+// DESIGN, "Committed memory"): committed as they grow, a refused commit
+// the interpreter's out of memory, so the shell is charged for what
+// its lines have used, not 3 MB at spawn.
+var heap_line: [2 << 20]u8 align(4096) linksection(usys.reserved) = undefined;
+var line_bits: [mosslib.commit.Region.bitsFor(heap_line.len)]u64 = undefined;
+var line_reg: mosslib.commit.Region = undefined;
+var line_fba: mosslib.commit.Bump = undefined;
+const BoxPool = mosslib.pool.Grown(256, 4096);
+var box_mem: [BoxPool.bytes]u8 align(4096) linksection(usys.reserved) = undefined;
+var box_bits: [mosslib.commit.Region.bitsFor(BoxPool.bytes)]u64 = undefined;
+var box_reg: mosslib.commit.Region = undefined;
+var box_pool: BoxPool = .{};
 var interp: mshl.Interp = undefined;
 var host_ctx: u8 = 0;
 
@@ -263,7 +271,12 @@ export fn umain(log_h: u64, boot_chan: u64, arg: u64) callconv(.c) noreturn {
         acctcmds.setup(sess_chan, sessPage);
     }
 
-    line_fba = std.heap.FixedBufferAllocator.init(&heap_line);
+    line_reg = usys.reservedRegion(&heap_line, &line_bits);
+    line_reg.step = 64 << 10;
+    line_fba = mosslib.commit.Bump.init(&line_reg, heap_line.len);
+    box_reg = usys.reservedRegion(&box_mem, &box_bits);
+    box_reg.step = 64 << 10;
+    box_pool.region = &box_reg;
     interp = mshl.Interp.init(line_fba.allocator(), box_pool.allocator(), .{
         .ctx = @ptrCast(&host_ctx),
         .call = hostCall,
@@ -933,7 +946,11 @@ fn storePrograms(out: []mosslib.complete.Program, names: []u8) []mosslib.complet
     return out[0..n];
 }
 
-var complete_mem: [128 << 10]u8 = undefined;
+/// Completion's scratch, reserved and committed as a completion grows
+/// into it (most sessions never press Tab).
+var complete_mem: [128 << 10]u8 align(4096) linksection(usys.reserved) = undefined;
+var complete_bits: [mosslib.commit.Region.bitsFor(complete_mem.len)]u64 = undefined;
+var complete_reg: ?mosslib.commit.Region = null;
 var complete_src: [lineedit.max_line]u8 = undefined;
 var program_list: [256]mosslib.complete.Program = undefined;
 var program_names: [8 << 10]u8 = undefined;
@@ -953,7 +970,8 @@ fn edComplete(_: *anyopaque, before: []const u8, word: []const u8, first: bool, 
         @memcpy(complete_src[0..before.len], before);
         @memcpy(complete_src[before.len .. before.len + word.len], word);
         const src = complete_src[0 .. before.len + word.len];
-        var fba = std.heap.FixedBufferAllocator.init(&complete_mem);
+        if (complete_reg == null) complete_reg = usys.reservedRegion(&complete_mem, &complete_bits);
+        var fba = mosslib.commit.Bump.init(&complete_reg.?, complete_mem.len);
         const C = mosslib.complete.For(mshl);
         const programs: []const mosslib.complete.Program = switch (C.contextAt(src, src.len).context) {
             .program => storePrograms(&program_list, &program_names),

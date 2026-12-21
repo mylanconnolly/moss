@@ -30,7 +30,10 @@ var stores: []const ?fscmds.Store = &.{};
 var log_h: u64 = 0;
 var view_chan: u64 = 0;
 var view_buf: [*]u8 = undefined;
-var host: jshost.Host = undefined;
+/// The script host's records (109 KB): reserved (`usys.reserved`),
+/// committed the first time a script is run.
+var host: jshost.Host align(4096) linksection(usys.reserved) = undefined;
+var host_once: usys.Once = .{};
 var host_ready = false;
 var stage: ?loader.Stage = null;
 var staged = false;
@@ -81,6 +84,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         };
     }
     if (!host_ready) {
+        host_once.ensure(std.mem.asBytes(&host)) catch |e| return errResult(it, "js-run: no memory for the script host ({s})", .{@import("mosslib").commit.Region.refusalText(e)});
         host.reset(log_h, spawner);
         if (!host.init()) return errResult(it, "js-run: out of channels", .{});
         host_ready = true;

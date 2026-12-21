@@ -27,7 +27,25 @@ var log_h: u64 = 0;
 var authority: u64 = 0;
 var receiver: u64 = 0;
 var test_mode = false;
-var pool: ml.pool.Pool(64, 131072) = .{};
+/// The editor's heap: 8 MB of 64-byte chunks, reserved (`usys.reserved`;
+/// DESIGN, "Committed memory") and committed as the documents grow into
+/// it, so an editor with a short file open holds what that needs, not
+/// the 8 MB it was charged at spawn until 2026-12-21. A refused commit
+/// is an allocation's out of memory, which every edit already handles
+/// ("Not enough memory").
+const EditPool = ml.pool.Grown(64, 131072);
+var pool_mem: [EditPool.bytes]u8 align(4096) linksection(usys.reserved) = undefined;
+var pool_bits: [ml.commit.Region.bitsFor(EditPool.bytes)]u64 = undefined;
+var pool_reg: ml.commit.Region = undefined;
+var pool: EditPool = .{};
+fn palloc() std.mem.Allocator {
+    if (pool.region == null) {
+        pool_reg = ml.commit.Region.init(&pool_mem, &pool_bits, if (builtin.is_test) &ml.commit.host.ops else &usys.commit_ops);
+        pool_reg.step = 64 << 10;
+        pool.region = &pool_reg;
+    }
+    return pool.allocator();
+}
 /// One undo/redo budget for every tab: a dozen documents share the
 /// history a single one used to have, and the oldest step anywhere
 /// goes first, not the active tab's.
@@ -370,8 +388,8 @@ fn runCheck() void {
         return;
     }
     if (!checker.ready()) return; // one request at a time: asked again on a later turn
-    const text = tab.ed.contentAlloc(pool.allocator()) catch return;
-    defer pool.allocator().free(text);
+    const text = tab.ed.contentAlloc(palloc()) catch return;
+    defer palloc().free(text);
     tab.checked_edits = tab.lines.edits;
     const seq = checker.submit(.check, languageOf(tab), text, 0) orelse {
         tab.marks.clear();
@@ -575,8 +593,8 @@ fn sendCompletion() void {
     if (usys.nowMs() < due or !checker.ready()) return;
     complete_due = null;
     if (!completing()) return;
-    const text = active.ed.contentAlloc(pool.allocator()) catch return;
-    defer pool.allocator().free(text);
+    const text = active.ed.contentAlloc(palloc()) catch return;
+    defer palloc().free(text);
     const seq = checker.submit(.complete, languageOf(active), text, offsetOf(active, active.ed.cursor)) orelse return;
     comp_req = .{ .seq = seq, .tab = active, .explicit = complete_explicit };
     complete_explicit = false;
@@ -1039,11 +1057,11 @@ fn digest(bytes: []const u8) void {
     log("editor: digest {s}", .{hex});
 }
 fn save(as: bool) bool {
-    const text = active.ed.contentAlloc(pool.allocator()) catch |e| {
+    const text = active.ed.contentAlloc(palloc()) catch |e| {
         failed(e);
         return false;
     };
-    defer pool.allocator().free(text);
+    defer palloc().free(text);
     if (active.doc == null) active.doc = Document.init(authority) catch |e| {
         failed(e);
         return false;
@@ -1076,7 +1094,7 @@ fn activate(index: usize) void {
 
 /// Reserve a tab and its list capacity before requesting another document.
 fn prepareTab() !*Tab {
-    const gpa = pool.allocator();
+    const gpa = palloc();
     const tab = try gpa.create(Tab);
     errdefer gpa.destroy(tab);
     tab.* = .{ .ed = try core.Editor.init(gpa) };
@@ -1090,7 +1108,7 @@ fn prepareTab() !*Tab {
 }
 fn discardPrepared(tab: *Tab) void {
     tab.ed.deinit();
-    pool.allocator().destroy(tab);
+    palloc().destroy(tab);
 }
 fn publishTab(tab: *Tab, selected: ?Document) void {
     tab.doc = selected;
@@ -1184,7 +1202,7 @@ fn removeActive() void {
     _ = tab_items.orderedRemove(active_index);
     if (old.doc) |*d| d.deinit();
     old.ed.deinit();
-    pool.allocator().destroy(old);
+    palloc().destroy(old);
     if (tabs.items.len == 0) {
         running = false;
         return;
@@ -1442,11 +1460,11 @@ fn documentKey(ch: u8) void {
         k.select_all => active.ed.selectAll(),
         k.copy, k.cut, 3, 24 => {
             active.ed.breakGroup();
-            const text = active.ed.selectionAlloc(pool.allocator()) catch |e| {
+            const text = active.ed.selectionAlloc(palloc()) catch |e| {
                 failed(e);
                 return;
             };
-            defer pool.allocator().free(text);
+            defer palloc().free(text);
             if (text.len > 0) {
                 if (clip.set(text)) {
                     if (ch == k.cut or ch == 24) active.ed.backspace() catch |e| {
@@ -1496,11 +1514,11 @@ fn documentKey(ch: u8) void {
                 active.ed.move(.line_end, true);
                 if (active.ed.selection() == null) active.ed.move(.right, true);
             }
-            const text = active.ed.selectionAlloc(pool.allocator()) catch |e| {
+            const text = active.ed.selectionAlloc(palloc()) catch |e| {
                 failed(e);
                 return;
             };
-            defer pool.allocator().free(text);
+            defer palloc().free(text);
             if (clip.set(text)) active.ed.backspace() catch |e| {
                 failed(e);
                 return;
@@ -1779,10 +1797,10 @@ fn freeTabs() void {
     for (tabs.items) |tab| {
         if (tab.doc) |*d| d.deinit();
         tab.ed.deinit();
-        pool.allocator().destroy(tab);
+        palloc().destroy(tab);
     }
-    tabs.deinit(pool.allocator());
-    tab_items.deinit(pool.allocator());
+    tabs.deinit(palloc());
+    tab_items.deinit(palloc());
     tabs = .empty;
     tab_items = .empty;
     pending = .none;
@@ -1855,11 +1873,11 @@ test "tab allocation failure does not replace or mutate the current document" {
     try active.ed.insert("keep my edits");
     var reservations: std.ArrayList([]u8) = .empty;
     defer {
-        for (reservations.items) |bytes| pool.allocator().free(bytes);
+        for (reservations.items) |bytes| palloc().free(bytes);
         reservations.deinit(std.testing.allocator);
     }
     for ([_]usize{ 64 * 1024, 1024 }) |size| {
-        while (pool.allocator().alloc(u8, size)) |bytes| {
+        while (palloc().alloc(u8, size)) |bytes| {
             try reservations.append(std.testing.allocator, bytes);
         } else |_| {}
     }

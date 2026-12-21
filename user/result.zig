@@ -8,18 +8,29 @@ const shared = @import("shared");
 const usys = @import("usys.zig");
 const boot = @import("boot.zig");
 const mshl = @import("mosslib").mshl;
+const commit = @import("mosslib").commit;
 
-var heap: [128 << 10]u8 = undefined;
+/// The result's arena: reserved (`usys.reserved`; DESIGN, "Committed
+/// memory"), committed as a result is built into it, so a program that
+/// never hands a value back is not charged for it. A refused commit is
+/// the arena's out of memory (`deliver` says false).
+var heap: [128 << 10]u8 align(4096) linksection(usys.reserved) = undefined;
+var heap_bits: [commit.Region.bitsFor(heap.len)]u64 = undefined;
+var heap_reg: ?commit.Region = null;
 
 pub const Result = struct {
-    fba: std.heap.FixedBufferAllocator,
+    bump: commit.Bump,
 
     pub fn init() Result {
-        return .{ .fba = std.heap.FixedBufferAllocator.init(&heap) };
+        if (heap_reg == null) {
+            heap_reg = usys.reservedRegion(&heap, &heap_bits);
+            heap_reg.?.step = 16 << 10;
+        }
+        return .{ .bump = commit.Bump.init(&heap_reg.?, heap.len) };
     }
 
     pub fn allocator(r: *Result) std.mem.Allocator {
-        return r.fba.allocator();
+        return r.bump.allocator();
     }
 
     /// Write `v` into the `out` buffer (NUL-terminated data literal).

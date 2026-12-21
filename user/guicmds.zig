@@ -652,15 +652,25 @@ const FieldBuf = struct {
 // for every script, GUI or not. A spawn is charged its image, and the
 // `flogin` drill's svc-pub (20 MB, a 12 MB child) no longer fitted.
 // Zero-filled they are pages nobody is charged for until a field is
-// used.
-var field_bufs: [max_fields]FieldBuf = std.mem.zeroes([max_fields]FieldBuf);
+// used: reserved (`usys.reserved`; DESIGN, "Committed memory") and
+// committed whole when the first field is made (`fieldFor`), so a GUI
+// with no field, and every script that is not a GUI, holds none of it.
+// Until then `fieldBufs()` is empty. A refused commit gives the field
+// `field_spare`, said in the log: it shows and edits, and its text is
+// not in the events (there is no memory to keep it with the others).
+var field_mem: [max_fields]FieldBuf align(4096) linksection(usys.reserved) = std.mem.zeroes([max_fields]FieldBuf);
+var field_once: usys.Once = .{};
+var field_spare: FieldBuf = std.mem.zeroes(FieldBuf);
+fn fieldBufs() []FieldBuf {
+    return if (field_once.ready()) &field_mem else &.{};
+}
 fn clearField(f: *FieldBuf) void {
     @memset(std.mem.asBytes(f), 0);
 }
 
 fn resetFields() void {
-    for (&field_bufs) |*f| if (f.used and f.secret) wipeField(f);
-    for (&field_bufs) |*f| if (f.used) clearField(f);
+    for (fieldBufs()) |*f| if (f.used and f.secret) wipeField(f);
+    for (fieldBufs()) |*f| if (f.used) clearField(f);
     field_drag = null;
 }
 
@@ -674,35 +684,49 @@ fn wipeField(f: *FieldBuf) void {
     clearField(f);
 }
 fn sweepSecretFields() void {
-    for (&field_bufs) |*f| if (f.used and f.secret and f.last_seen != render_serial) wipeField(f);
+    for (fieldBufs()) |*f| if (f.used and f.secret and f.last_seen != render_serial) wipeField(f);
 }
 
 /// The edit buffer for a field id, created (seeded from `seed`) on first sight.
 var field_face: ui.Typeface = undefined;
 
 fn fieldFor(id: []const u8, seed: []const u8) *FieldBuf {
-    for (&field_bufs) |*f| {
+    field_once.ensure(std.mem.asBytes(&field_mem)) catch |e| {
+        if (!field_spare.used or !std.mem.eql(u8, field_spare.id[0..field_spare.id_len], id)) {
+            var lb: [160]u8 = undefined;
+            _ = usys.warn(log_h, std.fmt.bufPrint(&lb, "gui: no memory for the fields' buffers ({s}): field {s} edits a spare, and its text is not in the events", .{ mosslib.commit.Region.refusalText(e), id[0..@min(id.len, 32)] }) catch "gui: no memory for the fields' buffers");
+        }
+        return fieldSetup(&field_spare, id, seed);
+    };
+    for (fieldBufs()) |*f| {
         if (f.used and std.mem.eql(u8, f.id[0..f.id_len], id)) {
             f.last_seen = render_serial;
             return f;
         }
     }
     var slot: ?*FieldBuf = null;
-    for (&field_bufs) |*f| if (!f.used) {
+    for (fieldBufs()) |*f| if (!f.used) {
         slot = f;
         break;
     };
     // Full: a field that left the view gives its buffer up (its text was
     // ephemeral — the committed value is the app's); one still in the
     // view cannot, and the newcomer shares the first slot (said so).
-    if (slot == null) if (evictable(FieldBuf, &field_bufs)) |e| {
+    if (slot == null) if (evictable(FieldBuf, fieldBufs())) |e| {
         logEvict("field", e.id[0..e.id_len], id);
         slot = e;
     } else {
         warn("fields; the newcomer shares the first slot", id);
-        return &field_bufs[0];
+        return &field_mem[0];
     };
-    const f = slot.?;
+    return fieldSetup(slot.?, id, seed);
+}
+
+fn fieldSetup(f: *FieldBuf, id: []const u8, seed: []const u8) *FieldBuf {
+    if (f.used and std.mem.eql(u8, f.id[0..f.id_len], id)) {
+        f.last_seen = render_serial;
+        return f;
+    }
     clearField(f);
     f.used = true;
     f.last_seen = render_serial;
@@ -727,7 +751,7 @@ fn fieldFor(id: []const u8, seed: []const u8) *FieldBuf {
 /// news is not the app seeing the typing, and an address half typed
 /// stays while the page goes on reporting.
 fn commitFields() void {
-    for (&field_bufs) |*f| if (f.used) {
+    for (fieldBufs()) |*f| if (f.used) {
         f.seen = std.hash.Wyhash.hash(0, f.edit.buf[0..f.edit.len]);
     };
 }
@@ -2921,14 +2945,14 @@ fn listClick(id: []const u8, x: usize, screen_y: usize) ListClick {
 /// without the script counting bytes.
 fn mkEvent(it: *mshl.Interp, id: []const u8) mshl.Error!Value {
     var nf: usize = 0;
-    for (&field_bufs) |*f| {
+    for (fieldBufs()) |*f| {
         if (f.used) nf += 1;
     }
     const fkeys = try it.arena.alloc([]const u8, nf);
     const fvals = try it.arena.alloc(Value, nf);
     const cvals = try it.arena.alloc(Value, nf);
     var i: usize = 0;
-    for (&field_bufs) |*f| {
+    for (fieldBufs()) |*f| {
         if (!f.used) continue;
         const ed = &f.edit;
         const text = ed.buf[0..ed.len];

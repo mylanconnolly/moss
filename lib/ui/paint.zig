@@ -24,7 +24,9 @@ pub const Brush = struct {
     canvas: *const Canvas,
     face: Typeface,
     pal: *const Palette,
-    icons: *icons.Cache,
+    /// The icon masks, or null to draw each icon from its strokes (a
+    /// program that could not commit a cache).
+    icons: ?*icons.Cache,
     /// The icon size that matches the UI text size (a font-scaled 20 px).
     icon_px: usize,
 
@@ -35,7 +37,7 @@ pub const Brush = struct {
         return self.face.measure(.ui, s);
     }
     pub fn icon(self: Brush, which: icons.Icon, size: usize, x: usize, y: usize, ink: u32) void {
-        self.icons.draw(self.canvas, which, size, x, y, ink);
+        if (self.icons) |c| c.draw(self.canvas, which, size, x, y, ink) else icons.Cache.drawUncached(self.canvas, which, size, x, y, ink);
     }
 };
 

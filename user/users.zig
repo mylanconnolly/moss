@@ -73,11 +73,34 @@ export fn umain(log_h: u64, chan_h: u64, role: u64, bva: u64, blen: u64) callcon
 
 var glog: u64 = 0;
 
-// The KDF's work area: 128 * 2^ln * r bytes. Static, so it sizes every
-// role's domain (BSS is charged at spawn) — the drill's records use ln 11
-// (2 MiB); a deployment raises the cost and this area together.
+// The KDF's work area: 128 * 2^ln * r bytes — the drill's records use
+// ln 11 (2 MiB); a deployment raises the cost and this area together.
+// Reserved (`usys.reserved`; DESIGN, "Committed memory"): committed for
+// a derivation (`kdfTake`) and wiped and given back after it
+// (`kdfGive`), as `unlock`'s is, so the service holds 2 MB only while
+// it derives a key. A refused commit refuses that sign-in or change,
+// in words, and nothing else.
 const kdf_heap_len = (2 << 20) + (64 << 10);
-var kdf_heap: [kdf_heap_len]u8 = undefined;
+var kdf_heap: [kdf_heap_len]u8 align(4096) linksection(usys.reserved) = undefined;
+var kdf_held = false;
+
+fn kdfTake() bool {
+    if (kdf_held) return true;
+    const r = usys.memCommitAt(@intFromPtr(&kdf_heap), std.mem.alignForward(usize, kdf_heap.len, 4096));
+    if (r.err != .ok) {
+        _ = usys.warn(glog, "usersvc: no memory for a key derivation's work area (2 MB): refused");
+        return false;
+    }
+    kdf_held = true;
+    return true;
+}
+
+fn kdfGive() void {
+    if (!kdf_held) return;
+    @memset(&kdf_heap, 0);
+    _ = usys.memDecommitAt(@intFromPtr(&kdf_heap), std.mem.alignForward(usize, kdf_heap.len, 4096));
+    kdf_held = false;
+}
 var text_heap: [64 << 10]u8 = undefined; // the data parser's arena
 var host_ctx: u8 = 0;
 
@@ -198,6 +221,8 @@ fn makeUser(view: u64, vbuf: [*]u8, path: []const u8, pass: []const u8, kdf: use
     defer @memset(&seed, 0);
     var salt: [usercred.salt_len]u8 = undefined;
     if (usys.getrandom(&seed) != .ok or usys.getrandom(&salt) != .ok) return error.Random;
+    if (!kdfTake()) return error.Seal;
+    defer kdfGive();
     var kfba = std.heap.FixedBufferAllocator.init(&kdf_heap);
     const rec = usercred.create(kfba.allocator(), &seed, &salt, pass, kdf) catch return error.Seal;
     var rtext: [1024]u8 = undefined;
@@ -934,6 +959,8 @@ fn doPasswd(badge: u64, old_w: u64, new_w: u64) shared.SessResp {
     const name = me.name[0..me.name_len];
     var budget: Budget = .{};
     const rec = readRecord(name, &budget) orelse return .denied;
+    if (!kdfTake()) return .{ .sess_err = .{ .code = 4 } };
+    defer kdfGive();
     var fba = std.heap.FixedBufferAllocator.init(&kdf_heap);
     _ = usercred.unlock(fba.allocator(), &rec, old_src) catch return refuse("usersvc: passphrase change refused");
     var sk = me.kp.secret_key.toBytes();
@@ -1161,6 +1188,8 @@ fn check(name_w: u64, pass_w: u64) shared.SessResp {
     @memcpy(name_buf[0..name_src.len], name_src);
     var budget: Budget = .{};
     const rec = readRecord(name_buf[0..name_src.len], &budget) orelse return refuse("usersvc: an administrator's check refused (no record)");
+    if (!kdfTake()) return refuse("usersvc: an administrator's check refused (no memory for the key derivation)");
+    defer kdfGive();
     var fba = std.heap.FixedBufferAllocator.init(&kdf_heap);
     var kp = usercred.unlock(fba.allocator(), &rec, pass[0..pass_src.len]) catch return refuse("usersvc: an administrator's check refused (the passphrase does not unlock the record)");
     @memset(std.mem.asBytes(&kp), 0);
@@ -1206,8 +1235,12 @@ fn authenticate(name_src: []const u8, phrase: []const u8, console: u64) shared.S
     // log: no record for the name, or a record the passphrase does not
     // unlock (a wrong passphrase, or a record damaged on disk).
     const rec = local orelse (if (fab_chan != 0 and fetchRecord(name)) readRecord(name, &budget) else null) orelse return refuse("usersvc: login refused (no record)");
-    var fba = std.heap.FixedBufferAllocator.init(&kdf_heap);
-    const kp = usercred.unlock(fba.allocator(), &rec, phrase) catch return refuse("usersvc: login refused (the passphrase does not unlock the record)");
+    if (!kdfTake()) return refuse("usersvc: login refused (no memory for the key derivation)");
+    const kp = blk: {
+        defer kdfGive();
+        var fba = std.heap.FixedBufferAllocator.init(&kdf_heap);
+        break :blk usercred.unlock(fba.allocator(), &rec, phrase) catch return refuse("usersvc: login refused (the passphrase does not unlock the record)");
+    };
     // One server per home: a home leased to a session elsewhere, or
     // already open here, is not opened again.
     if (leaseHeld(name) or sessionOpen(name)) {

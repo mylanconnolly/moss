@@ -305,10 +305,25 @@ const prefs_bad = "prefs.bad";
 var prefs_failed = false;
 
 /// The history's text and the values it is made from (and read back
-/// into): a fixed arena, reset for each.
-var text_mem: [512 << 10]u8 = undefined;
-var arena_mem: [2 << 20]u8 = undefined;
-var arena: std.heap.FixedBufferAllocator = undefined;
+/// into): an arena, reset for each. Both reserved (`usys.reserved`;
+/// DESIGN, "Committed memory"): the text is committed while the files
+/// are read at start and given back after; the arena is committed as a
+/// request's values grow into it, and what one grew past a step goes
+/// back at the next reset, so the service holds what its lists need,
+/// not the 2.5 MB it was charged at spawn until 2026-12-21. A refused
+/// commit is the arena's out of memory (`too_big`), or a file not read.
+var text_mem: [512 << 10]u8 align(4096) linksection(usys.reserved) = undefined;
+var text_held = false;
+var arena_mem: [2 << 20]u8 align(4096) linksection(usys.reserved) = undefined;
+var arena_bits: [mosslib.commit.Region.bitsFor(arena_mem.len)]u64 = undefined;
+var arena_reg: mosslib.commit.Region = undefined;
+var arena: mosslib.commit.Bump = undefined;
+
+/// The arena empty again, what it grew past a step given back.
+fn arenaReset() void {
+    arena.reset();
+    _ = arena_reg.trim(0, arena_reg.mem.len);
+}
 
 fn noHost(_: *anyopaque, _: *mshl.Interp, _: []const u8, _: []const mshl.Value, _: ?mshl.Value) mshl.Error!?mshl.Value {
     return null;
@@ -328,6 +343,7 @@ fn settleTmp(tmp: []const u8, name: []const u8) void {
 /// one line; the file is put aside as `history.bad`, not lost.
 fn loadHistory() void {
     settleTmp(history_tmp, history_name);
+    if (!text_held) return;
     const text = fsc.readWhole(view, vbuf, history_name, &text_mem) orelse {
         if (fsc.fsStat(view, vbuf, history_name) != null) {
             warnf("noticesvc: the history in state/notices is larger than {d} KB; starting with an empty list (kept as {s})", .{ text_mem.len >> 10, history_bad });
@@ -335,7 +351,7 @@ fn loadHistory() void {
         }
         return;
     };
-    arena.reset();
+    arenaReset();
     var it = mshl.Interp.init(arena.allocator(), arena.allocator(), .{ .ctx = undefined, .call = noHost });
     const v = it.parseData(text) catch {
         warnf("noticesvc: the history in state/notices is not data this service wrote; starting with an empty list (kept as {s})", .{history_bad});
@@ -374,7 +390,7 @@ fn loadPrefs() void {
         }
         return;
     };
-    arena.reset();
+    arenaReset();
     var it = mshl.Interp.init(arena.allocator(), arena.allocator(), .{ .ctx = undefined, .call = noHost });
     const v = it.parseData(text) catch {
         warnf("noticesvc: the preferences in state/notices are not data this service wrote; the defaults hold (kept as {s})", .{prefs_bad});
@@ -395,7 +411,7 @@ fn loadPrefs() void {
 fn writeHistory() void {
     dirty = false;
     if (view == 0) return;
-    arena.reset();
+    arenaReset();
     const a = arena.allocator();
     const v = store.historyValue(a) catch return failWrite("out of memory");
     const why = writeValue(v, history_tmp, history_name) orelse {
@@ -415,7 +431,7 @@ fn failWrite(why: []const u8) void {
 fn writePrefs() void {
     prefs_dirty = false;
     if (view == 0) return;
-    arena.reset();
+    arenaReset();
     const v = prefs.fileValue(arena.allocator()) catch return;
     if (writeValue(v, prefs_tmp, prefs_name)) |why| {
         if (!prefs_failed) warnf("noticesvc: the preferences could not be written ({s}); they hold until sign-out, and are tried again at the next change", .{why});
@@ -531,7 +547,7 @@ fn serve(r: usys.IpcResult) void {
         return refuse(.malformed);
     };
     if (req != .attach_buf and r.cap != 0) _ = usys.capDrop(r.cap);
-    arena.reset();
+    arenaReset();
     const op = std.meta.stringToEnum(notice.Op, @tagName(req)) orelse return refuse(.malformed);
     if (!notice.endMay(c.kind, op)) {
         if (c.kind == .prefs) logf("noticesvc: {s}'s preferences end asked for {s}: refused", .{ c.name.get(), @tagName(req) });
@@ -841,6 +857,7 @@ fn ownedButton(n: *const notice.Notice, i: u8) void {
 
 fn loadPlan() void {
     settleTmp(plan_tmp, plan_name);
+    if (!text_held) return;
     const text = fsc.readWhole(view, vbuf, plan_name, &text_mem) orelse {
         if (fsc.fsStat(view, vbuf, plan_name) != null) {
             warnf("noticesvc: the notices set for later in state/notices are too large to be this service's; none are kept (kept as {s})", .{plan_bad});
@@ -848,7 +865,7 @@ fn loadPlan() void {
         }
         return;
     };
-    arena.reset();
+    arenaReset();
     var it = mshl.Interp.init(arena.allocator(), arena.allocator(), .{ .ctx = undefined, .call = noHost });
     const v = it.parseData(text) catch {
         warnf("noticesvc: the notices set for later in state/notices are not data this service wrote; none are kept (kept as {s})", .{plan_bad});
@@ -867,7 +884,7 @@ fn loadPlan() void {
 fn writePlan() void {
     plan_serial = plan.serial;
     if (view == 0) return;
-    arena.reset();
+    arenaReset();
     const v = plan.fileValue(arena.allocator(), nowPair()) catch return;
     if (writeValue(v, plan_tmp, plan_name)) |why| {
         if (!plan_failed) warnf("noticesvc: the notices set for later could not be written ({s}); they hold until sign-out, and are tried again at the next change", .{why});
@@ -953,7 +970,7 @@ fn hubSync() void {
         sub_retry_ms = now + 1000;
         return;
     };
-    arena.reset();
+    arenaReset();
     var it = mshl.Interp.init(arena.allocator(), arena.allocator(), .{ .ctx = undefined, .call = noHost });
     const v = it.parseData(text) catch return;
     const got = hub.readRows(v, &incoming, &live_seqs) orelse return;
@@ -1017,14 +1034,20 @@ const tick_ms = 250;
 export fn umain(lh: u64, chan_h: u64, _: u64, _: u64, _: u64) callconv(.c) noreturn {
     log_h = lh;
     chan = chan_h;
-    arena = std.heap.FixedBufferAllocator.init(&arena_mem);
+    arena_reg = usys.reservedRegion(&arena_mem, &arena_bits);
+    arena_reg.step = 64 << 10;
+    arena = mosslib.commit.Bump.init(&arena_reg, arena_mem.len);
     const setup = boot.take(chan_h);
     if (setup.has(.view)) {
         view = setup.cap(.view);
         vbuf = @ptrFromInt(fsc.attachBuf(view).va);
         loadPrefs();
+        text_held = usys.memCommitAt(@intFromPtr(&text_mem), text_mem.len).err == .ok;
+        if (!text_held) warnf("noticesvc: no memory to read the history and the notices set for later; starting with neither", .{});
         loadHistory();
         loadPlan();
+        if (text_held) _ = usys.memDecommitAt(@intFromPtr(&text_mem), text_mem.len);
+        text_held = false;
     } else warnf("noticesvc: no folder for the history; the list lasts until sign-out", .{});
     started_ms = usys.nowMs();
     localeSetup(setup.cap(.locale));

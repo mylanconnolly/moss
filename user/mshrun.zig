@@ -109,31 +109,59 @@ var has_console = false;
 // 1 MiB held a 10 KB settings script and not a 19 KB one (2026-09-17);
 // nor, on 2026-12-17, the 36 KB one with its Keyboard tab (out of
 // memory three events into a window that had opened). A script of the
-// archive larger than `big_script` gets an arena of `big_line` mapped
-// for it instead (`lineArena`): every mshrun's image (its budget's
-// charge) stays as it was. 2 MiB of static arena for all of them broke
-// the browser drill: its slow fixture's four mshrun workers no longer
-// fitted its budget (QuotaExceeded), and the session no longer had
-// room to open Settings beside the browser's pages.
-var heap_line: [1 << 20]u8 = undefined;
+// archive larger than `big_script` may grow its arena to `big_line`
+// and its boxes to `big_chunks`; every other script to `small_line`
+// and `small_chunks`.
+//
+// Both are reserved (`usys.reserved`; DESIGN, "Committed memory"):
+// committed as they grow, so a script is charged for what it has used
+// and the image for none of it. (Until 2026-12-21 they were 2 MB of
+// .bss every msh program was charged at spawn and touched 160 KB of,
+// and a large script's arena and boxes were shared buffers mapped for
+// it, charged to the machine's shared account.) A refused commit is the
+// interpreter's out of memory.
 const big_script = 32 << 10;
+const small_line = 1 << 20;
 const big_line = 2 << 20;
-var line_fba: std.heap.FixedBufferAllocator = undefined;
+var line_mem: [big_line]u8 align(4096) linksection(usys.reserved) = undefined;
+var line_bits: [mosslib.commit.Region.bitsFor(big_line)]u64 = undefined;
+var line_reg: ?mosslib.commit.Region = null;
+var line_fba: mosslib.commit.Bump = undefined;
+var line_limit: usize = small_line;
+/// A fresh line arena (what it held before is given up; its pages stay
+/// committed for the next).
+fn lineArena() mosslib.commit.Bump {
+    if (line_reg == null) {
+        line_reg = usys.reservedRegion(&line_mem, &line_bits);
+        line_reg.?.step = 64 << 10;
+    }
+    return mosslib.commit.Bump.init(&line_reg.?, line_limit);
+}
 // 4096 chunks (1 MB): the browser's retained set — its spec, its state,
 // two turn snapshots (the tree is copied at every checkpoint, the old
 // one released after) — sat at 1668 chunks before its first action and
-// filled 2048 on the second tab (2026-09-18).
-var box_pool: mosslib.pool.Pool(256, 4096) = .{};
-/// A large script's boxes (as its statements get `big_line`): 16384
-/// chunks (4 MB) mapped for it, charged to it alone, in place of the
-/// static 4096 every mshrun carries. The browser's own code outgrew the
-/// static pool on 2026-12-17 (its address bar, search and Settings: the
-/// pool was 3634 of 4096 chunks full before its window had drawn), as
-/// Settings' outgrew the static arena before it.
-const BigPool = mosslib.pool.Pool(256, 16384);
-var big_pool: ?*BigPool = null;
+// filled 2048 on the second tab (2026-09-18). A large script's boxes
+// (as its statements get `big_line`): 16384 chunks (4 MB). The browser's
+// own code outgrew 4096 on 2026-12-17 (its address bar, search and
+// Settings: 3634 of 4096 chunks full before its window had drawn).
+const small_chunks = 4096;
+const big_chunks = 16384;
+const BoxPool = mosslib.pool.Grown(256, big_chunks);
+var box_mem: [BoxPool.bytes]u8 align(4096) linksection(usys.reserved) = undefined;
+var box_bits: [mosslib.commit.Region.bitsFor(BoxPool.bytes)]u64 = undefined;
+var box_reg: mosslib.commit.Region = undefined;
+var box_pool: BoxPool = .{};
+fn boxes() std.mem.Allocator {
+    if (box_pool.cap == 0) box_pool.cap = small_chunks;
+    if (box_pool.region == null) {
+        box_reg = usys.reservedRegion(&box_mem, &box_bits);
+        box_reg.step = 64 << 10;
+        box_pool.region = &box_reg;
+    }
+    return box_pool.allocator();
+}
 fn poolUsed() []const bool {
-    return if (big_pool) |p| &p.used else &box_pool.used;
+    return box_pool.used[0..if (box_pool.cap == 0) small_chunks else box_pool.cap];
 }
 fn poolBusy() usize {
     var busy: usize = 0;
@@ -471,26 +499,14 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     const path = setup.arg();
     if (path.len == 0) fail("setup", "no script path given");
 
-    // The statements' arena: the static one, or for a large script of
-    // the archive (Settings) one mapped for it, charged to it alone.
-    var line_mem: []u8 = &heap_line;
+    // A large script of the archive (Settings) may grow its arena and
+    // its boxes further.
     if (!setup.arg_in_view and blob.len != 0) if (shared.marcFind(blob, path)) |t| if (t.len > big_script) {
-        const s = usys.shmCreate(big_line / 4096);
-        const m = if (s.err == .ok) usys.shmMap(s.data[0]) else s;
-        if (m.err == .ok) {
-            line_mem = @as([*]u8, @ptrFromInt(m.data[0]))[0..big_line];
-        } else _ = usys.warn(glog, "mshrun: no room for a large script's arena: it runs in the ordinary one, and may run out");
-        // And its boxes: a mapped pool of its own (fresh pages are
-        // zero, which is an empty pool).
-        const pages = (@sizeOf(BigPool) + 4095) / 4096;
-        const ps = usys.shmCreate(pages);
-        const pm = if (ps.err == .ok) usys.shmMap(ps.data[0]) else ps;
-        if (pm.err == .ok) {
-            big_pool = @ptrFromInt(pm.data[0]);
-        } else _ = usys.warn(glog, "mshrun: no room for a large script's boxes: it runs in the ordinary pool, and may run out");
+        line_limit = big_line;
+        box_pool.cap = big_chunks;
     };
-    line_fba = std.heap.FixedBufferAllocator.init(line_mem);
-    var interp = mshl.Interp.init(line_fba.allocator(), if (big_pool) |p| p.allocator() else box_pool.allocator(), .{ .ctx = @ptrCast(&host_ctx), .call = hostCall, .signature = hostSignature });
+    line_fba = lineArena();
+    var interp = mshl.Interp.init(line_fba.allocator(), boxes(), .{ .ctx = @ptrCast(&host_ctx), .call = hostCall, .signature = hostSignature });
     // A script run as a program can be stopped, and a real one will
     // pass any number: its loops have no bound.
     interp.limits.loop_turns = null;
@@ -539,10 +555,14 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
         if (e == error.OutOfMemory) {
             // Which heap, and how full: the line arena or the box pool.
             const busy = poolBusy();
-            const st: [4]usize = if (big_pool) |p| .{ p.last_refused, p.last_free_run, p.last_busy, p.peak } else .{ box_pool.last_refused, box_pool.last_free_run, box_pool.last_busy, box_pool.peak };
-            var msg: [240]u8 = undefined;
+            const st: [4]usize = .{ box_pool.last_refused, box_pool.last_free_run, box_pool.last_busy, box_pool.peak };
+            var msg: [320]u8 = undefined;
             const Epoch = @import("guieval.zig").Epoch;
-            fail(path, std.fmt.bufPrint(&msg, "out of memory (line heap {d}/{d} KB, box pool {d}/{d} chunks, last refused {d} chunks with a free run of {d} and {d} busy then, peak {d}; render scratch peak {d}/{d} KB, last refused {d} bytes)", .{ line_fba.end_index / 1024, line_fba.buffer.len / 1024, busy, poolUsed().len, st[0], st[1], st[2], st[3], Epoch.scratch_peak / 1024, Epoch.scratchSize() / 1024, Epoch.scratch_refused }) catch "out of memory");
+            const refusal: ?mosslib.commit.Refusal = blk: {
+                if (line_reg) |r| if (r.last_refusal) |x| break :blk x;
+                break :blk box_pool.refused_commit;
+            };
+            fail(path, std.fmt.bufPrint(&msg, "out of memory (line heap {d}/{d} KB, box pool {d}/{d} chunks, last refused {d} chunks with a free run of {d} and {d} busy then, peak {d}; render scratch peak {d}/{d} KB, last refused {d} bytes{s}{s})", .{ line_fba.end / 1024, line_fba.limit / 1024, busy, poolUsed().len, st[0], st[1], st[2], st[3], Epoch.scratch_peak / 1024, Epoch.scratchSize() / 1024, Epoch.scratch_refused, if (refusal != null) "; a commit refused: " else "", if (refusal) |why| mosslib.commit.Region.refusalText(why) else "" }) catch "out of memory");
         }
         fail(path, switch (e) {
             error.Exit => "exit",
@@ -564,8 +584,8 @@ fn serveRemote(chan_h: u64) noreturn {
     var buf: ?[*]u8 = null;
     var buf_len: usize = 0;
     _ = usys.log(glog, "mshrun: remote stage up");
-    line_fba = std.heap.FixedBufferAllocator.init(&heap_line);
-    var interp = mshl.Interp.init(line_fba.allocator(), box_pool.allocator(), .{ .ctx = @ptrCast(&host_ctx), .call = hostCall, .signature = hostSignature });
+    line_fba = lineArena();
+    var interp = mshl.Interp.init(line_fba.allocator(), boxes(), .{ .ctx = @ptrCast(&host_ctx), .call = hostCall, .signature = hostSignature });
     // A script run as a program can be stopped, and a real one will
     // pass any number: its loops have no bound.
     interp.limits.loop_turns = null;
@@ -767,8 +787,8 @@ fn serveWorker(chan_h: u64, pinned: ?[]const u8) noreturn {
                 // serve at once. The handler's value waits for `collect`,
                 // and the doorbell lets the caller reap whoever finishes.
                 _ = usys.replyTyped(shared.WorkResp, chan_h, .ok, 0);
-                line_fba = std.heap.FixedBufferAllocator.init(&heap_line);
-                var interp = mshl.Interp.init(line_fba.allocator(), box_pool.allocator(), .{ .ctx = @ptrCast(&host_ctx), .call = hostCall, .signature = hostSignature });
+                line_fba = lineArena();
+                var interp = mshl.Interp.init(line_fba.allocator(), boxes(), .{ .ctx = @ptrCast(&host_ctx), .call = hostCall, .signature = hostSignature });
                 // A script run as a program can be stopped, and a real
                 // one will pass any number: its loops have no bound.
                 interp.limits.loop_turns = null;
@@ -844,9 +864,9 @@ const StageOut = union(enum) { value: []const u8, failed: []const u8 };
 /// and whether it failed. A fresh interpreter per job keeps no state
 /// between calls. Shared by `call` (sync) and `start` (async).
 fn runJob(b: [*]u8, in_len: usize, buf_len: usize) struct { len: usize, failed: bool } {
-    line_fba = std.heap.FixedBufferAllocator.init(&heap_line);
+    line_fba = lineArena();
     const in_text = line_fba.allocator().dupe(u8, b[0..in_len]) catch usys.exit(3);
-    var interp = mshl.Interp.init(line_fba.allocator(), box_pool.allocator(), .{ .ctx = @ptrCast(&host_ctx), .call = hostCall, .signature = hostSignature });
+    var interp = mshl.Interp.init(line_fba.allocator(), boxes(), .{ .ctx = @ptrCast(&host_ctx), .call = hostCall, .signature = hostSignature });
     // A script run as a program can be stopped, and a real one will
     // pass any number: its loops have no bound.
     interp.limits.loop_turns = null;

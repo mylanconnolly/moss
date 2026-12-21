@@ -239,6 +239,13 @@ pub const Compiler = struct {
     key: Key,
     out: []u64,
     n: usize = 0,
+    /// Entries of `out` usable now: all of it, or what `grow` has made
+    /// room for (a reserved region committed as the list grows).
+    room: usize,
+    /// Make `out[0..entries]` usable; false when refused (the compile
+    /// then overflows, and `refused` says why).
+    grow: ?*const fn (entries: usize) bool = null,
+    refused: bool = false,
     lines: u64 = 0,
     skipped: u64 = 0,
     /// Lines longer than `max_line`, skipped (and in `skipped`).
@@ -251,13 +258,30 @@ pub const Compiler = struct {
     in_overlong: bool = false,
 
     pub fn init(fmt: Format, key: Key, out: []u64) Compiler {
-        return .{ .fmt = fmt, .key = key, .out = out };
+        return .{ .fmt = fmt, .key = key, .out = out, .room = out.len };
     }
 
+    /// A compiler whose `out` is made usable as it fills (`grow`), a
+    /// step of `grow_entries` at a time.
+    pub fn initGrown(fmt: Format, key: Key, out: []u64, grow: *const fn (entries: usize) bool) Compiler {
+        return .{ .fmt = fmt, .key = key, .out = out, .room = 0, .grow = grow };
+    }
+
+    pub const grow_entries = 32 << 10;
+
     fn put(c: *Compiler, h: u64) void {
-        if (c.n == c.out.len) {
-            c.overflow = true;
-            return;
+        if (c.n == c.room) {
+            const want = @min(c.out.len, c.room + grow_entries);
+            if (want == c.room) {
+                c.overflow = true;
+                return;
+            }
+            if (!c.grow.?(want)) {
+                c.overflow = true;
+                c.refused = true;
+                return;
+            }
+            c.room = want;
         }
         c.out[c.n] = h;
         c.n += 1;
@@ -642,7 +666,9 @@ pub fn writeList(fs: anytype, name: []const u8, h: *const Header, a: []const u64
 /// cut short, too large for `out`, or not what its header says; a list
 /// that does not verify is never answered from. `fs` gives `read(path,
 /// off, dst) ?usize` (0 at the end).
-pub fn readList(fs: anytype, name: []const u8, out: []u64) ?Header {
+/// `grow`, when given, makes `out[0..count]` usable once the header has
+/// said how many entries there are (false: the list is not read).
+pub fn readList(fs: anytype, name: []const u8, out: []u64, grow: ?*const fn (entries: usize) bool) ?Header {
     var fb: [max_name + 8]u8 = undefined;
     const final = fileName(&fb, name, false);
     var hb: [header_size]u8 = undefined;
@@ -650,6 +676,7 @@ pub fn readList(fs: anytype, name: []const u8, out: []u64) ?Header {
     if (got != header_size) return null;
     const h = Header.decode(&hb) orelse return null;
     if (h.count > out.len) return null;
+    if (grow) |g| if (!g(@intCast(h.count))) return null;
     const dst = std.mem.sliceAsBytes(out[0..@intCast(h.count)]);
     var off: usize = 0;
     while (off < dst.len) {
@@ -1260,7 +1287,7 @@ test "sitelist: an update cut off at any step leaves the old list or the new, ne
             const done = writeList(&fs, "phish", &new_h, new_out[0..new_c.n]);
             // The next boot: whatever is there must verify, and be one
             // of the two generations.
-            const h = readList(&fs, "phish", &room) orelse return error.TestUnexpectedResult;
+            const h = readList(&fs, "phish", &room, null) orelse return error.TestUnexpectedResult;
             if (h.fetched_s == 2) {
                 try testing.expectEqualSlices(u64, new_out[0..new_c.n], room[0..new_c.n]);
             } else {
@@ -1274,10 +1301,10 @@ test "sitelist: an update cut off at any step leaves the old list or the new, ne
     var fs: CrashFs = .{ .a = testing.allocator, .budget = 1000, .torn = false, .rng = prng.random() };
     defer fs.deinit();
     try testing.expect(writeList(&fs, "phish", &old_h, old_out[0..old_c.n]));
-    try testing.expect(readList(&fs, "phish", &room) != null);
+    try testing.expect(readList(&fs, "phish", &room, null) != null);
     fs.files.getPtr("phish.list").?.items[header_size + 77] ^= 0x10;
-    try testing.expect(readList(&fs, "phish", &room) == null);
+    try testing.expect(readList(&fs, "phish", &room, null) == null);
     fs.files.getPtr("phish.list").?.items[header_size + 77] ^= 0x10;
     fs.files.getPtr("phish.list").?.items.len -= 8;
-    try testing.expect(readList(&fs, "phish", &room) == null);
+    try testing.expect(readList(&fs, "phish", &room, null) == null);
 }

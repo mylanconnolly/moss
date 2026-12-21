@@ -10,6 +10,7 @@
 //! against the html5lib corpora; nothing here executes a page.
 const std = @import("std");
 const mosslib = @import("mosslib");
+const usys = @import("usys.zig");
 const mshl = mosslib.mshl;
 const web = mosslib.web;
 const Value = mshl.Value;
@@ -113,12 +114,20 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
 // own: its forty-odd rules cost a third of the line heap to parse, and
 // they never change. Media queries in it are evaluated for a desktop
 // viewport; it has none today.
-var ua_heap: [512 << 10]u8 = undefined;
+// Reserved (`usys.reserved`): committed as the parse fills it, so only a
+// program that styles a document pays for it.
+var ua_heap: [512 << 10]u8 align(4096) linksection(usys.reserved) = undefined;
+var ua_bits: [mosslib.commit.Region.bitsFor(ua_heap.len)]u64 = undefined;
+var ua_reg: ?mosslib.commit.Region = null;
 var ua_cache: ?web.style.Sheet = null;
 
 fn uaSheet(env: web.style.Env) ?web.style.Sheet {
     if (ua_cache) |c| return c;
-    var fba = std.heap.FixedBufferAllocator.init(&ua_heap);
+    if (ua_reg == null) {
+        ua_reg = usys.reservedRegion(&ua_heap, &ua_bits);
+        ua_reg.?.step = 64 << 10;
+    }
+    var fba = mosslib.commit.Bump.init(&ua_reg.?, ua_heap.len);
     ua_cache = web.style.parseSheet(fba.allocator(), web.style.ua_sheet, .user_agent, env) catch return null;
     return ua_cache;
 }

@@ -25,6 +25,7 @@ const shared = @import("shared");
 const usys = @import("usys.zig");
 const boot = @import("boot.zig");
 const wf = @import("windowframe.zig");
+const mosslib = @import("mosslib");
 const grapheme = @import("mosslib").grapheme;
 const script = @import("mosslib").script;
 const font = shared.font8x16;
@@ -121,7 +122,31 @@ const line_cap = 640; // cells per logical line (msh's 512 edit line + a prompt,
 /// average, where a fixed slot per line would want 2.5 MB.
 const pool_cells = 1 << 18;
 
-var pool: [pool_cells]Cell = undefined;
+/// Reserved (`usys.reserved`; DESIGN, "Committed memory"): committed as
+/// the head first reaches into it (`pool_room` cells so far), so a
+/// terminal holds what its scrollback has filled. A refused commit
+/// wraps the ring at what it has (a shorter scrollback, said once).
+var pool: [pool_cells]Cell align(4096) linksection(usys.reserved) = undefined;
+var pool_bits: [mosslib.commit.Region.bitsFor(pool_cells * @sizeOf(Cell))]u64 = undefined;
+var pool_reg: ?mosslib.commit.Region = null;
+var pool_room: usize = 0;
+var pool_short_said = false;
+
+/// Make the pool usable up to cell `end`, as far as it can be.
+fn poolGrow(end: usize) void {
+    if (end <= pool_room or pool_room == pool_cells) return;
+    if (pool_reg == null) {
+        pool_reg = mosslib.commit.Region.init(std.mem.sliceAsBytes(&pool), &pool_bits, if (builtin.is_test) &mosslib.commit.host.ops else &usys.commit_ops);
+        pool_reg.?.step = 64 << 10;
+    }
+    const r = &pool_reg.?;
+    r.ensureLow(@as(usize, @min(end, pool_cells)) * @sizeOf(Cell)) catch {
+        if (!pool_short_said and !builtin.is_test) _ = usys.warn(said_log, "term: no memory to keep more scrollback; the oldest lines give way sooner");
+        pool_short_said = true;
+        return;
+    };
+    pool_room = @min(pool_cells, r.lo / @sizeOf(Cell));
+}
 var line_start: [scrollback]u32 = @splat(0);
 var line_len: [scrollback]u16 = @splat(0);
 var pool_head: usize = 0; // where the next committed line goes
@@ -186,10 +211,12 @@ fn cellsAt(li: usize) []const Cell {
 /// pool's start, then those the new line's cells overlap.
 fn commitLine() void {
     noJoin();
-    const n = @min(act_len, line_cap);
+    poolGrow(pool_head + @min(act_len, line_cap));
+    // Nothing committed at all: the line's cells cannot be kept.
+    const n = @min(act_len, line_cap, pool_room);
     // The line whose slot this one takes is gone, whatever its cells.
     pool_first = @max(pool_first, (total + 1) -| scrollback);
-    if (pool_head + n > pool_cells) {
+    if (pool_head + n > pool_room) {
         const old_head = pool_head;
         while (pool_first < total and line_start[pool_first % scrollback] >= old_head) pool_first += 1;
         pool_head = 0;

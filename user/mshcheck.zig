@@ -58,7 +58,24 @@ var glog: u64 = 0;
 var fault_drill = false;
 
 /// What one request may use: the 236 KB host test file takes 7.6 MB.
-var arena_mem: [12 << 20]u8 align(16) = undefined;
+/// Reserved (`usys.reserved`; DESIGN, "Committed memory"): committed as
+/// a request's work grows into it and given back past a step after it
+/// (`arenaDone`), so the checker holds what its largest recent request
+/// needed rather than the 12 MB it was charged at spawn until
+/// 2026-12-21. A refused commit is the request's `out_of_memory`.
+var arena_mem: [12 << 20]u8 align(4096) linksection(usys.reserved) = undefined;
+var arena_bits: [ml.commit.Region.bitsFor(arena_mem.len)]u64 = undefined;
+var arena_reg: ?ml.commit.Region = null;
+
+fn arena() ml.commit.Bump {
+    if (arena_reg == null) arena_reg = usys.reservedRegion(&arena_mem, &arena_bits);
+    return ml.commit.Bump.init(&arena_reg.?, arena_mem.len);
+}
+
+/// After a request: what it grew past a step goes back.
+fn arenaDone() void {
+    if (arena_reg) |*r| _ = r.trim(0, r.mem.len);
+}
 
 const Client = struct { used: bool = false, badge: u64 = 0, va: u64 = 0, pages: u64 = 0 };
 var clients: [8]Client = @splat(.{});
@@ -88,7 +105,8 @@ fn checkText(c: *Client, len: usize, lang: proto.Language) union(enum) { done: s
     const buf: [*]u8 = @ptrFromInt(c.va);
     const text = buf[0..len];
     if (fault_drill and std.mem.indexOf(u8, text, "#!fault-drill") != null) faultOnPurpose("checking");
-    var fba = std.heap.FixedBufferAllocator.init(&arena_mem);
+    var fba = arena();
+    defer arenaDone();
     const out: [*]proto.Record = @ptrCast(@alignCast(buf + proto.records_at));
     var problems = mshl.check(fba.allocator(), text) catch |e| switch (e) {
         error.OutOfMemory => return .{ .refused = .out_of_memory },
@@ -225,7 +243,8 @@ fn completeText(c: *Client, len: usize, cursor: usize, lang: proto.Language) Com
     const buf: [*]u8 = @ptrFromInt(c.va);
     const text = buf[0..len];
     if (fault_drill and std.mem.indexOf(u8, text, "#!fault-complete") != null) faultOnPurpose("completing");
-    var fba = std.heap.FixedBufferAllocator.init(&arena_mem);
+    var fba = arena();
+    defer arenaDone();
     // A unit file completes from the unit table alone: its keys and the
     // words they take. Unit names (`unit:`, `after:`) are not offered:
     // nothing this domain holds lists them (DESIGN, "The Editor knows
