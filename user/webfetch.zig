@@ -49,6 +49,9 @@ const stack_bytes = 256 << 10;
 /// two, and none kept past `pool_idle_ms` unused — the network service's
 /// sixteen sockets are the whole system's (`netqueue`).
 const pool_len = 2;
+/// How long a request waits for a socket the network service had none
+/// of before it fails (`run`).
+const no_socket_wait_ms: u64 = 30_000;
 const pool_idle_ms: u64 = 3_000;
 /// The timer bit on a worker's notification: look at the pool.
 const pool_bit: u64 = 2;
@@ -427,6 +430,28 @@ fn run(w: *Worker, i: usize) void {
             s.client.jar = jar;
             if (freed > 0) out = h.openWith(&work, &s.client, s.url[0..s.url_len], s.post, s.body[0..s.body_len], s.origin[0..s.origin_len], extra[0..nh], tag);
         }
+        // Still no socket (every one open, or this program's share): the
+        // request waits its turn, trying again as sockets close, rather
+        // than failing the page's fetch (five tabs fetching at once on
+        // the drill's machine left some blank, 2026-12-20). Bounded: a
+        // machine that never frees one fails the request after it.
+        var waited: u64 = 0;
+        var step: u64 = 50;
+        while (!refused_early and out == .refused and out.refused == .connect and s.client.no_socket and waited < no_socket_wait_ms) {
+            if (waited == 0) webhost.logf(h.log, "webfetch: {s}: no socket free; it waits for one", .{tag});
+            usys.sleepMs(step);
+            waited += step;
+            step = @min(step * 2, 1000);
+            fx.lock.acquire();
+            const gone = s.cancelled or fx.stop;
+            if (!gone) _ = drainPool(fx, &w.net);
+            fx.lock.release();
+            if (gone) break;
+            s.client.jar = jar;
+            s.client.image = s.image;
+            out = h.openWith(&work, &s.client, s.url[0..s.url_len], s.post, s.body[0..s.body_len], s.origin[0..s.origin_len], extra[0..nh], tag);
+        }
+        if (waited > 0) webhost.logf(h.log, "webfetch: {s}: waited {d} ms for a socket: {s}", .{ tag, waited, if (out == .opened) "opened" else "still refused" });
         fx.lock.acquire();
         if (s.cancelled or fx.stop) {
             dropConnsOn(s, &w.net);

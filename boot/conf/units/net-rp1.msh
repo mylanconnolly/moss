@@ -15,7 +15,7 @@
   image:  net
   arg:    1
   grant:  [log, bootfs]
-  budget: { user: 24mb }
+  budget: { user: 80mb }
   give: [
     { tag: bus, unit: pcie-rp1 }
     { tag: device, device: gem }

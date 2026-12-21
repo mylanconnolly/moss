@@ -655,10 +655,15 @@ NIC through to a moss guest that runs its own `netsvc` as node 2.
 
 ## In detail
 
-- **Tables.** 16 sockets and 16 views per service. A listener's
-  backlog holds 8 connections. Each socket has a 64 KB receive buffer
-  (its free space, capped at the 16-bit field's 65535, is the
-  advertised window) and a 32 KB send ring (unacknowledged and unsent
+- **Tables.** Up to 64 sockets and 16 views per service: a socket's
+  buffers are committed from the service's own memory the first time
+  its slot is used, so the service's budget bounds how many are open at
+  once, and one program may hold at most 32 (a refusal is `no_space`,
+  and the service's log says which bound it met; the browser waits for
+  a socket rather than failing a page's request). A listener's
+  backlog holds 8 connections. Each socket has a 1 MB receive buffer
+  (its free space, said with window scaling, is the advertised window)
+  and a 32 KB send ring (unacknowledged and unsent
   bytes); a `tcp_send` queues at most 32 KB, all or `would_block`, and
   a `tcp_recv` returns at most 32 KB — a whole bulk-transport buffer,
   so a remote home's read-ahead window crosses in one exchange. A view

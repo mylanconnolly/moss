@@ -15,9 +15,18 @@ const F_RST: u8 = 4;
 const F_PSH: u8 = 8;
 pub const F_ACK: u8 = 16;
 
-/// 16 sockets of 1056 KB (receive 1024, send 32): a fabric node holds a handful of links and a
-/// few sessions; a script, a few sockets.
-pub const max_socks = 16;
+/// Up to 64 sockets of 1056 KB (receive 1024, send 32), each socket's
+/// buffers committed from this service's own reserve the first time its
+/// slot is used (`sockAlloc`) and kept for the next: the service's
+/// account (its unit's budget) is what bounds how many are open at
+/// once, and one client may hold at most `per_client` of them, so one
+/// program's downloads cannot take every socket from the rest. Until
+/// 2026-12-21 there were sixteen, their receive buffers a shared buffer
+/// made at start (charged to the machine's shared account, not this
+/// service's), and five browser tabs fetching at once ran out of them
+/// before memory.
+pub const max_socks = 64;
+pub const per_client = 32;
 const backlog_len = 8;
 /// Receive buffer: also the window we advertise (free space in it).
 /// A sender never has more than this in flight, so a connection's
@@ -179,41 +188,31 @@ pub var socks: [max_socks]Sock = @splat(.{});
 /// The buffers live beside the table, not in it: a Sock stays a few
 /// hundred bytes, so resetting one is not a megabyte's copy through the
 /// stack (which is exactly what a struct literal of a big record is).
-var snd_bufs: [max_socks][snd_cap]u8 = undefined;
-/// The receive buffers are the service's alone, made when it starts
-/// (`rxInit`): the image's other roles (the echo pair, the boxed
-/// client) have no sockets, and as statics these sixteen megabytes
-/// were charged to each of them at spawn.
-var rx_bufs: [max_socks]*[rx_cap]u8 = undefined;
-
-/// Memory for every socket's receive buffer, charged to this domain.
-/// False if the kernel refuses it (the unit's budget is too small).
-pub fn rxInit() bool {
-    // An object holds at most 2250 pages: eight buffers each.
-    const per = 8;
-    var i: usize = 0;
-    while (i < max_socks) : (i += per) {
-        const made = usys.shmCreate(per * rx_cap / 4096);
-        if (made.err != .ok) return false;
-        const at = usys.shmMap(made.data[0]);
-        if (at.err != .ok) return false;
-        for (0..per) |k| {
-            if (i + k < max_socks) rx_bufs[i + k] = @ptrFromInt(at.data[0] + k * rx_cap);
-        }
-    }
-    return true;
+/// Reserved (`usys.reserved`; DESIGN, "Committed memory"): the image's
+/// other roles (the echo pair, the boxed client) have no sockets and
+/// commit none of it; the service commits a slot's buffers when the
+/// slot is first used.
+const Bufs = struct { rx: [rx_cap]u8, snd: [snd_cap]u8 };
+var bufs: [max_socks]Bufs align(4096) linksection(usys.reserved) = undefined;
+comptime {
+    if (@sizeOf(Bufs) % 4096 != 0) @compileError("a socket's buffers are whole pages");
 }
+/// The slots whose buffers are committed.
+var bufs_ready: [max_socks]bool = @splat(false);
+/// Why the last `sockAlloc` was refused, for the log line.
+pub var last_refusal: enum { none, table, budget, client } = .none;
+var budget_said = false;
 
 pub fn sockIdx(s: *const Sock) usize {
     return (@intFromPtr(s) - @intFromPtr(&socks[0])) / @sizeOf(Sock);
 }
 
 pub fn sndBuf(s: *const Sock) *[snd_cap]u8 {
-    return &snd_bufs[sockIdx(s)];
+    return &bufs[sockIdx(s)].snd;
 }
 
 fn rxBuf(s: *const Sock) *[rx_cap]u8 {
-    return rx_bufs[sockIdx(s)];
+    return &bufs[sockIdx(s)].rx;
 }
 
 /// Put `data` in the receive buffer `off` bytes past its first unread
@@ -237,14 +236,53 @@ pub fn rxTake(s: *Sock, dst: []u8) void {
 }
 pub var next_eph: u16 = 40000;
 
-pub fn sockAlloc() ?usize {
-    for (&socks, 0..) |*s, i| {
-        if (!s.used) {
-            s.* = .{ .used = true, .snd_wnd = mss_default, .mss = mss_default };
-            return i;
-        }
+/// A free socket for `badge`'s client: a slot whose buffers are
+/// committed if one is free, else the first free one, committed now.
+/// Null when the client holds `per_client` already, every slot is
+/// taken, or this service's account cannot hold another socket's
+/// buffers (`last_refusal` says which).
+pub fn sockAlloc(badge: u64) ?usize {
+    var held: usize = 0;
+    for (&socks) |*s| {
+        if (s.used and s.badge == badge) held += 1;
     }
-    return null;
+    if (held >= per_client) {
+        last_refusal = .client;
+        return null;
+    }
+    var fresh: ?usize = null;
+    for (&socks, 0..) |*s, i| {
+        if (s.used) continue;
+        if (bufs_ready[i]) return take(i, badge);
+        if (fresh == null) fresh = i;
+    }
+    const i = fresh orelse {
+        last_refusal = .table;
+        return null;
+    };
+    const r = usys.memCommitAt(@intFromPtr(&bufs[i]), @sizeOf(Bufs));
+    if (r.err != .ok) {
+        last_refusal = .budget;
+        if (!budget_said) util.warnf("netsvc: no memory for another socket's buffers ({d} open; {s}): refused until one closes", .{ openCount(), if (r.data[0] == 2) "the machine's frames are all promised" else "this service's budget is full" });
+        budget_said = true;
+        return null;
+    }
+    bufs_ready[i] = true;
+    return take(i, badge);
+}
+
+fn take(i: usize, badge: u64) usize {
+    socks[i] = .{ .used = true, .badge = badge, .snd_wnd = mss_default, .mss = mss_default };
+    last_refusal = .none;
+    return i;
+}
+
+pub fn openCount() usize {
+    var n: usize = 0;
+    for (&socks) |*s| {
+        if (s.used) n += 1;
+    }
+    return n;
 }
 
 /// Sequence-number order, modulo 2^32.
@@ -540,9 +578,8 @@ pub fn tcpInput(src: addr.Addr, dst: addr.Addr, seg: []const u8) void {
             if (!l.used or l.state != .listen or l.lport != dport) continue;
             // Backlog full: drop the SYN; the client's SYN retransmit retries.
             if (l.backlog_n == backlog_len) return;
-            const ci = sockAlloc() orelse return;
+            const ci = sockAlloc(l.badge) orelse return;
             const c = &socks[ci];
-            c.badge = l.badge;
             c.state = .syn_rcvd;
             c.lport = dport;
             c.laddr = dst;

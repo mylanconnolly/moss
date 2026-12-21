@@ -98,10 +98,6 @@ fn tellPresence() void {
 pub fn netsvc(_: u64, chan_h: u64, node: u64) noreturn {
     iface.cluster_node = node;
     serve_a = chan_h;
-    if (!tcp.rxInit()) {
-        util.warnf("netsvc: no memory for the sockets' receive buffers ({d} MB); the unit's budget is too small", .{tcp.max_socks * tcp.rx_cap >> 20});
-        usys.exit(171);
-    }
     resolver.resolverInit();
     const n = usys.notifyCreate();
     if (n.err != .ok) usys.exit(170);
@@ -506,6 +502,20 @@ pub fn nerr(code: shared.NetErr) shared.NetResp {
     return .{ .net_err = .{ .code = @intFromEnum(code) } };
 }
 
+/// A socket refused (`no_space`), said in the log once a run of them:
+/// which bound it met.
+var refusals_said: u64 = 0;
+fn noSocket(badge: u64) shared.NetResp {
+    refusals_said +%= 1;
+    if (refusals_said & (refusals_said - 1) == 0) util.warnf("netsvc: a socket refused (the {d}th): {s} ({d} of {d} open, client {x})", .{ refusals_said, switch (tcp.last_refusal) {
+        .client => "the client holds its share",
+        .table => "every socket is open",
+        .budget => "no memory for its buffers",
+        .none => "?",
+    }, tcp.openCount(), tcp.max_socks, badge });
+    return nerr(.no_space);
+}
+
 fn sockOf(badge: u64, idx: u64) ?*tcp.Sock {
     if (idx >= tcp.max_socks) return null;
     const s = &tcp.socks[idx];
@@ -516,8 +526,7 @@ fn sockOf(badge: u64, idx: u64) ?*tcp.Sock {
 fn opListen(v: *NetView, badge: u64, port: u64) shared.NetResp {
     if (v.filtered) return nerr(.denied);
     if (port == 0 or port > 65535) return nerr(.bad);
-    const i = tcp.sockAlloc() orelse return nerr(.no_space);
-    tcp.socks[i].badge = badge;
+    const i = tcp.sockAlloc(badge) orelse return noSocket(badge);
     tcp.socks[i].state = .listen;
     tcp.socks[i].lport = @intCast(port);
     return .{ .num = .{ .n = i } };
@@ -534,9 +543,8 @@ fn opConnect(v: *NetView, badge: u64, hi: u64, lo: u64, port: u64) shared.NetRes
         const r = dhcp.route(dst) orelse return nerr(.refused);
         break :blk if (addr.isV4Mapped(dst)) addr.v4Addr(r.f.ip4) else r.f.ip6;
     };
-    const i = tcp.sockAlloc() orelse return nerr(.no_space);
+    const i = tcp.sockAlloc(badge) orelse return noSocket(badge);
     const s = &tcp.socks[i];
-    s.badge = badge;
     s.state = .syn_sent;
     s.lport = tcp.next_eph;
     tcp.next_eph +%= 1;
