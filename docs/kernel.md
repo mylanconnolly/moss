@@ -238,8 +238,16 @@ mapped buffer holds a reference on its object for as long as it is
 mapped — dropping the capability cannot free frames still mapped —
 and `shm_unmap` gives a mapping back.
 
-A program's statics (its .bss) are charged at spawn and backed by a
-frame only when touched. A domain may give part of them back with
+A program's statics (its .bss) are committed at spawn — charged, and a
+frame promised for each page — and backed by a frame only when touched,
+except what the image declares reserved: statics a program marks
+`linksection(usys.reserved)` are placed last by the linker, the image
+header's `commit_size` says where they start, and spawn leaves them not
+committed, for the program to commit as it uses them (a heap that grows
+by commit: `mosslib.commit.Region`). So a program is charged at spawn
+for what it declares it uses, and its account bounds the rest. A
+touch of a page not committed kills the domain with its own exit code
+(`shared.exit_uncommitted`), so its host can say why. A domain may give part of them back with
 `mem_decommit` and take it again with `mem_commit`, on its own range
 and against its own account: no capability, because nothing in it is
 anyone else's. A commit charges the account chain and sets a frame

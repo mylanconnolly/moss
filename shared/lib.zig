@@ -1162,6 +1162,10 @@ pub const PowerAction = enum(u64) { off = 1, restart = 2 };
 /// what was to be served from it is simply not there. A medium that is
 /// present and fails still exits with the driver's own failure code.
 pub const exit_no_medium: u64 = 240;
+/// The exit code of a domain the kernel killed for touching memory it
+/// had not committed (DESIGN, "Committed memory"): a fault like any
+/// other (0xdead) but said apart, so a host can tell its user why.
+pub const exit_uncommitted: u64 = 0xdeadc;
 /// Root exit codes the kernel reads as power requests (drills' own codes
 /// stay below; 0 is a clean shutdown too).
 pub const exit_power_off: u64 = 241;
@@ -1190,8 +1194,12 @@ pub const InitReply = union(enum(u64)) {
 
 /// The machine record `sysinfo` writes into a buffer, as u64 word
 /// indexes: the memory totals, the online core count, uptime, the cycle
-/// counter and its rate (so two readings give an interval), then one
-/// busy-cycle count per core. Coarse machine facts, no domain named.
+/// counter and its rate (so two readings give an interval), the frames
+/// promised, then one busy-cycle count per core. Coarse machine facts,
+/// no domain named. `free_bytes` is what can still be had: the free
+/// frames less those promised to memory programs have committed and
+/// not yet touched (DESIGN, "Committed memory"), which no other
+/// allocation may take; `promised_bytes` is those.
 pub const SysStats = struct {
     pub const free_bytes = 0;
     pub const total_bytes = 1;
@@ -1199,7 +1207,8 @@ pub const SysStats = struct {
     pub const uptime_ticks = 3;
     pub const now_cycles = 4;
     pub const cycle_hz = 5;
-    pub const head_words = 6;
+    pub const promised_bytes = 6;
+    pub const head_words = 7;
 };
 
 /// One unit as `svc` and the Activity app see it, packed into a buffer
@@ -4263,6 +4272,14 @@ pub const UserImageHeader = extern struct {
     stack_pages: u32,
     text_size: u64,
     load_size: u64,
+    /// Where the memory spawn commits ends: [load_size, commit_size) of
+    /// the .bss is charged and promised at spawn; [commit_size, mem_size)
+    /// is reserved, not committed, for the program to `mem_commit` as it
+    /// grows (DESIGN, "Committed memory"). The linker puts it after the
+    /// ordinary .bss and before what a program marks `usys.reserved`; a
+    /// program that marks nothing has commit_size = mem_size, its whole
+    /// .bss committed at spawn.
+    commit_size: u64,
     mem_size: u64,
     name: [16]u8, // NUL-padded
 
@@ -4276,7 +4293,7 @@ pub const UserImageHeader = extern struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(UserImageHeader) == 48);
+    std.debug.assert(@sizeOf(UserImageHeader) == 56);
 }
 
 /// Where the catalog entry lives in the boot archive.

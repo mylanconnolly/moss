@@ -89,6 +89,20 @@ pub fn lifeBlock(bytes: usize) ?[]u8 {
     return @as([*]u8, @ptrFromInt(mapped.data[0]))[0..bytes];
 }
 
+/// The section a program's reserved memory goes in: a static marked
+/// `linksection(usys.reserved)` is address space the program owns but is
+/// not charged for at spawn. The linker puts it after the rest of the
+/// .bss and the image header says where it starts (`commit_size`); the
+/// kernel leaves it not committed. The program commits it as it uses it
+/// (a `mosslib.commit.Region` over it, or `mem_commit`), and a touch of
+/// a page it never committed is a fault. Each reserved static is
+/// page-aligned and a whole number of pages (`Region.init` checks), so
+/// no page is shared between two regions or with the ordinary .bss.
+/// (The name begins `.bss.` so the compiler makes it NOBITS, no bytes
+/// in the image, and `~` so the linker script tells it from every other
+/// `.bss.*` section, whose names begin with a letter or `_`.)
+pub const reserved = ".bss.~reserved";
+
 pub fn imageHeaderStack(comptime name: []const u8, comptime stack_pages: u32) []const u8 {
     if (name.len > 15) @compileError("image name too long: " ++ name);
     return std.fmt.comptimePrint(
@@ -99,6 +113,7 @@ pub fn imageHeaderStack(comptime name: []const u8, comptime stack_pages: u32) []
         \\        .4byte  {d}
         \\        .quad   __utext_size
         \\        .quad   __uload_size
+        \\        .quad   __ucommit_size
         \\        .quad   __umem_size
         \\        .ascii  "{s}"
         \\        .space  {d}
@@ -564,6 +579,37 @@ pub fn memDecommitAt(va: u64, len: u64) IpcResult {
     return syscall6(.mem_decommit, va, len, 0, 0, 0, 0);
 }
 
+/// The kernel's calls as a `mosslib.commit.Region`'s ops: a region over
+/// a reserved static (`reserved`) commits and gives back through these.
+/// A range the kernel calls bad (not this program's .bss) is a program
+/// error, not a refusal: it panics.
+pub const commit_ops: commit.Ops = .{ .commit = commitOp, .decommit = decommitOp };
+
+const commit = @import("mosslib").commit;
+
+fn commitOp(va: usize, len: usize) commit.Refusal!void {
+    const r = memCommitAt(va, len);
+    switch (r.err) {
+        .ok => return,
+        .no_space => return switch (r.data[0]) {
+            1 => commit.Refusal.AccountFull,
+            2 => commit.Refusal.FramesPromised,
+            else => commit.Refusal.KobjFull,
+        },
+        else => @panic("mem_commit refused a region's range"),
+    }
+}
+
+fn decommitOp(va: usize, len: usize) bool {
+    return memDecommitAt(va, len).err == .ok;
+}
+
+/// A region over a reserved static: `mem` is page-aligned and whole
+/// pages, `bits` its map (`commit.Region.bitsFor`).
+pub fn reservedRegion(mem: []align(4096) u8, bits: []u64) commit.Region {
+    return commit.Region.init(mem, bits, &commit_ops);
+}
+
 /// domain_list: data[0] = DomainRec count written into buf.
 pub const LogRead = struct { n: usize, start: u64, head: u64 };
 
@@ -588,7 +634,8 @@ pub fn domainList(spawner_h: u64, buf: []u8) IpcResult {
     return syscall6(.domain_list, spawner_h, @intFromPtr(buf.ptr), buf.len, 0, 0, 0);
 }
 
-/// sysinfo: data[0] = pmem free bytes, data[1] = total bytes,
+/// sysinfo: data[0] = free bytes (less those promised to committed
+/// memory: what can still be had), data[1] = total bytes,
 /// data[2] = online cores, data[3] = uptime ticks.
 pub fn sysInfo(spawner_h: u64) IpcResult {
     return syscall6(.sysinfo, spawner_h, 0, 0, 0, 0, 0);

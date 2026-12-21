@@ -1098,6 +1098,7 @@ pub fn build(b: *std.Build) void {
         "web/visits.html",                   "web/long.html",
         "web/signin.html",                   "web/account.js",
         "web/busy.html",                     "web/wheel.html",
+        "web/hungry.html",
         "web/hop.html",                      "web/glass.html",
         "web/pinned.html",
         "web/entry.html",                    "web/landed.html",

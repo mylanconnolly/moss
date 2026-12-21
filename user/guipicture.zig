@@ -30,7 +30,17 @@ const Document = @import("document.zig").Client;
 const guipage = @import("guipage.zig");
 
 const region_bytes: usize = if (@hasDecl(root, "picture_region_bytes")) root.picture_region_bytes else 0;
-var region: [region_bytes]u8 align(16) = undefined;
+/// Reserved (`usys.reserved`): committed for the picture being shown,
+/// given back when the next is taken, so the viewer is charged for the
+/// picture it shows, not the largest it could (DESIGN, "Committed
+/// memory"). A commit refused is the picture refused, in words.
+var region: [region_bytes]u8 align(4096) linksection(usys.reserved) = undefined;
+var region_bits: [mosslib.commit.Region.bitsFor(region_bytes)]u64 = undefined;
+var reg: mosslib.commit.Region = undefined;
+var reg_up = false;
+/// The most of the region the drawing cache commits: a 4K window's
+/// pixels (3840 x 2400).
+const cache_max_px: usize = 3840 * 2400;
 
 /// The broker's receiver (this program's `documents`), or 0.
 pub var receiver: u64 = 0;
@@ -102,6 +112,12 @@ fn load(doc: *Document) void {
     cache = .{};
     rgba = &.{};
     info = .{ .present = true };
+    // The last picture's memory goes back before this one's is taken.
+    if (!reg_up) {
+        reg = usys.reservedRegion(&region, &region_bits);
+        reg_up = true;
+    }
+    _ = reg.reset(0);
     // The file's bytes go at the top of the region, read a piece at a
     // time; the decoder works from the bottom up. When it is done the
     // bytes are not needed, and the top is the drawing cache's.
@@ -115,6 +131,7 @@ fn load(doc: *Document) void {
     info.bytes = total;
     if (total == 0 or total > region_bytes / 2) return refuse("This picture is too large to open.");
     const file = region[region_bytes - @as(usize, @intCast(total)) ..];
+    reg.ensureHigh(region_bytes - file.len) catch return refuse("There is not enough memory to open this picture.");
     @memcpy(file[0..first.len], piece[0..first.len]);
     got = first.len;
     while (got < file.len) {
@@ -131,9 +148,9 @@ fn load(doc: *Document) void {
         .jpeg => "JPEG",
         .gif => "GIF",
     };
-    var fba = std.heap.FixedBufferAllocator.init(region[0 .. region_bytes - file.len]);
+    var fba = mosslib.commit.Bump.init(&reg, region_bytes - file.len);
     const img = image.decode(fba.allocator(), file) catch |e| return refuse(switch (e) {
-        error.OutOfMemory => "This picture is too large to show.",
+        error.OutOfMemory => if (reg.last_refusal != null) "There is not enough memory to show this picture." else "This picture is too large to show.",
         error.BadImage => "This picture is damaged and cannot be shown.",
         error.Unsupported => "This kind of picture is not supported.",
     });
@@ -141,9 +158,10 @@ fn load(doc: *Document) void {
     info.h = img.h;
     // The cache needs a window's worth of pixels above what the
     // decoder left in use.
-    const used = std.mem.alignForward(usize, fba.end_index, 16);
-    const room = (region_bytes - used) / 4;
+    const used = std.mem.alignForward(usize, fba.end, 16);
+    const room: usize = @min((region_bytes - used) / 4, cache_max_px);
     if (room < 64 * 64) return refuse("This picture is too large to show.");
+    reg.commitRange(used, room * 4) catch return refuse("There is not enough memory to show this picture.");
     cache.pixels = @as([*]u32, @ptrCast(@alignCast(region[used..].ptr)))[0..room];
     rgba = img.rgba;
     info.ok = true;

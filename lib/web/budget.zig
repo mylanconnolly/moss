@@ -4,9 +4,11 @@
 //! the domain and a page that runs out on the host would on the board.
 //! The arithmetic is DESIGN's "A page's memory, sized for the web".
 //!
-//! Each is a static of the page domain: charged whole at spawn against
-//! every enclosing account (`webhost.page_user_kb` and the units above
-//! it), backed by a frame only when touched.
+//! Each is a reserved static of the page domain (`usys.reserved`): not
+//! charged at spawn, committed as it grows against every enclosing
+//! account (`webhost.page_user_kb` and the units above it), and given
+//! back at a navigation (DESIGN, "Committed memory"). A ceiling here is
+//! address space; the page's account is the bound on what it holds.
 
 /// The document heap: the bytes fetched, the tree, its strings, the
 /// sheets parsed and kept for it.
@@ -20,8 +22,11 @@ pub const layout: usize = 128 << 20;
 /// The script engine's cells. 96 MB since 2026-12-19 (48 before): a
 /// heavy site's comment page filled 48 with live cells, and a non-moving
 /// heap past two thirds full spends more on collecting than on script
-/// (DESIGN, "Script memory a comment thread holds").
-pub const script_cells: usize = 96 << 20;
+/// (DESIGN, "Script memory a comment thread holds"). 256 MB since
+/// 2026-12-20: reserved, not charged, so the ceiling is address space
+/// and the page's account is what bounds a script (DESIGN, "Committed
+/// memory").
+pub const script_cells: usize = 256 << 20;
 /// The script engine's bookkeeping: shapes, atoms, code, the documents a
 /// script makes and a frame's, and every compile's scratch.
 pub const script_bookkeeping: usize = 96 << 20;

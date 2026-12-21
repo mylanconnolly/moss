@@ -373,7 +373,7 @@ fn job(s: *Slot) void {
 
     // The broker opens it as it opens a page's resource: the same
     // policy, redirects and trust roots.
-    const h = &guipage.host;
+    const h = guipage.host;
     const c = s.client();
     c.* = .{ .limit = dl.max_bytes };
     h.broker_lock.acquire();

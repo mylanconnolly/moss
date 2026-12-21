@@ -27,6 +27,7 @@
 //! moved between two paints is found where it went.
 const std = @import("std");
 const layout = @import("layout.zig");
+const commit = @import("../commit.zig");
 
 pub const Kind = enum { img, background, svg };
 
@@ -77,17 +78,29 @@ pub const Store = struct {
     log_ctx: ?*anyopaque = null,
     /// A name for a picture in those lines (null: its index).
     name: ?*const fn (ctx: ?*anyopaque, index: usize, buf: []u8) []const u8 = null,
+    /// The region's pages when it is a reserve (DESIGN, "Committed
+    /// memory"): committed as the top grows, given back at a reset and
+    /// when a compaction lowers the top by much. A refused commit is a
+    /// picture not kept (`commit_refused` says so), never one let go.
+    backing: ?*commit.Region = null,
+    commit_refused: bool = false,
 
     pub fn init(region: []u8, pics: []Pic) Store {
         return .{ .region = region, .pics = pics };
     }
 
-    /// Everything goes (a navigation).
+    /// A store over a reserved region.
+    pub fn initBacked(backing: *commit.Region, pics: []Pic) Store {
+        return .{ .region = backing.mem, .pics = pics, .backing = backing };
+    }
+
+    /// Everything goes (a navigation), and over a reserve its pages.
     pub fn reset(s: *Store) void {
         s.top = 0;
         s.live = 0;
         s.n = 0;
         s.pass = 1;
+        if (s.backing) |b| _ = b.reset(0);
     }
 
     /// The bytes the store holds now and can hold.
@@ -265,6 +278,18 @@ pub const Store = struct {
             if (s.region.len - s.live < r) return null;
             s.compact();
         }
+        if (s.backing) |b| b.ensureLow(s.top + r) catch {
+            // The store's own pages first: what the holes hold.
+            if (s.top == s.live) {
+                s.commit_refused = true;
+                return null;
+            }
+            s.compact();
+            b.ensureLow(s.top + r) catch {
+                s.commit_refused = true;
+                return null;
+            };
+        };
         const at = s.top;
         s.top += r;
         s.live += r;
@@ -312,6 +337,7 @@ pub const Store = struct {
         }
         s.top = cursor;
         std.debug.assert(s.top == s.live);
+        if (s.backing) |b| _ = b.trim(s.top, s.region.len);
     }
 
     const For = enum { pixels, file };
@@ -330,8 +356,12 @@ pub const Store = struct {
         if (s.region.len - s.live < blockLen(len) and s.roomFor(i, for_view) < blockLen(len)) return null;
         var small: struct { n: usize = 0, bytes: usize = 0 } = .{};
         defer if (small.n > 0) s.sayGone(i, len, small.n, small.bytes);
+        s.commit_refused = false;
         while (true) {
             if (s.carve(len)) |m| return m;
+            // Over budget, not out of room: letting pictures go would
+            // not make the commit, so nothing is.
+            if (s.commit_refused) return null;
             const short = blockLen(len) - (s.region.len - s.live);
             const v = s.nextVictim(i, for_view, short) orelse return null;
             const bytes = bytesOf(&s.pics[v.index], if (v.what == .pixels) 0 else 1);

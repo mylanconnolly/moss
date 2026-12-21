@@ -13,6 +13,13 @@
 //!   3 the same, supervised: the fault reaches the supervisor.
 //!   4 a second thread storing into a page while the first gives it
 //!     back: the store lands in the old page or faults, cleanly.
+//!   5 touch the reserve (memory the image declares it does not commit
+//!     at spawn) without committing it: the domain dies.
+//!
+//! The image declares a reserve (`reserve`, `usys.reserved`), so spawn
+//! commits and promises the rest of its .bss and leaves the reserve not
+//! committed: role 1 checks the charge at spawn is exactly that, and
+//! commits part of the reserve (charged exactly) before it ends.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -33,6 +40,10 @@ const arena_pages = 256;
 /// In .bss past what the image loads: the lazy range the calls act on.
 var arena: [arena_pages * page]u8 align(page) = @splat(0);
 var t_stack: [16 * 1024]u8 align(16) = @splat(0);
+/// Reserved: not committed at spawn (the image header's commit_size ends
+/// before it).
+const reserve_pages = 64;
+var reserve: [reserve_pages * page]u8 align(page) linksection(usys.reserved) = undefined;
 
 var chan: u64 = 0;
 var log_h: u64 = 0;
@@ -55,6 +66,7 @@ export fn umain(log_handle: u64, chan_h: u64, role: u64) callconv(.c) noreturn {
         1 => roundTrips(),
         2, 3 => touchGivenBack(),
         4 => racingStore(),
+        5 => touchReserve(),
         else => usys.exit(250),
     }
 }
@@ -64,7 +76,7 @@ fn errs(a: shared.Errno, b: shared.Errno, c: shared.Errno) u64 {
 }
 
 fn roundTrips() noreturn {
-    const reply = step(1, @intFromPtr(&arena), arena.len, 0);
+    const reply = step(1, @intFromPtr(&arena), arena.len, @intFromPtr(&reserve));
     const introspect_h = reply[0];
     for (0..16) |p| @memset(pages(p, 1), @truncate(0x5a + p));
     _ = step(2, 0, 0, 0);
@@ -138,6 +150,12 @@ fn roundTrips() noreturn {
     for (0..4) |p| @memset(pages(p, 1), 0x33);
     const d4 = usys.memDecommit(pages(200, 10));
     _ = step(12, if (d4.err == .ok) d4.data[0] else 1000, 0, 0);
+
+    // The reserve: 8 pages committed (charged exactly), written; 2 of
+    // them touched, the rest left committed and untouched for teardown.
+    const rc = usys.memCommit(@alignCast(reserve[0 .. 8 * page]));
+    @memset(reserve[0 .. 2 * page], 0x44);
+    _ = step(13, if (rc.err == .ok) rc.data[0] else 1000, reserve[page], 0);
     usys.exit(0);
 }
 
@@ -183,6 +201,14 @@ fn storer(_: u64) callconv(.c) void {
         p.* = i;
         @atomicStore(u64, &stores, i, .release);
     }
+}
+
+/// Role 5: the reserve's third page read, never committed.
+fn touchReserve() noreturn {
+    _ = step(1, @intFromPtr(&reserve[2 * page]), 0, 0);
+    const p: *volatile u8 = @ptrCast(&reserve[2 * page]);
+    _ = p.*;
+    usys.exit(242); // reached only if the read did not fault
 }
 
 /// Role 4: page 7 given back under a second thread's stores.

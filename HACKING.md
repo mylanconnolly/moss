@@ -148,7 +148,17 @@ the entry, generated per port; the name is the child's domain name and
 must match the catalog) and the `uPanic` handler copied from any
 existing one; `umain(log handle, channel handle, arg, boot archive va,
 boot archive len)` is a C function — the kernel places the arguments
-per the port's ABI (x0..x4 / rdi..r8). Nothing else in a program is
+per the port's ABI (x0..x4 / rdi..r8). A large static the program
+grows into (a heap, an arena, a decoder's work area) is marked
+`linksection(usys.reserved)`, page-aligned and whole pages: the image
+then declares it reserved (the header's `commit_size`), spawn charges
+none of it, and the program commits it as it uses it — a
+`mosslib.commit.Region` over it (`usys.reservedRegion`) and an
+allocator that grows through it (`heapalloc.initBacked`,
+`js.vm.Limits.backing`, `commit.Bump`), or `usys.memCommit` for a
+buffer used whole. A touch of a reserved page never committed kills
+the program (`shared.exit_uncommitted`, "touched uncommitted memory"
+in the log). Nothing else in a program is
 port-specific: `usys.cycles()`/`cycleHz()` for the clock,
 `usys.barrier()` between a virtio ring write and the doorbell →
 add to `user_progs` in `build.zig` and to the `shared.ImageId` catalog,
@@ -949,7 +959,12 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   maps, backs or walks a domain's .bss goes through `domain.faultIn`
   (which refuses such a page) under `lazy_lock`, and anything that lets
   a device translate through a domain's tables calls `domain.bindDma`
-  first (it backs what is committed and stops decommits for good). A
+  first (it backs what is committed and stops decommits for good). The
+  rule for a driver that reserves memory: commit a buffer before its
+  address reaches a device. A device's access to a reserved page never
+  committed is refused by the IOMMU as a wild one is (the kernel self
+  test's `testDeclaredCommit` binds a device to a domain with a reserve
+  and checks the committed pages are backed and the rest are not). A
   TLB retirement (`arch.mmu.retireUserPages`, `unmapUserPages`) runs
   with interrupts enabled and no spin lock held: x86_64's waits for
   the other cores' acks.
@@ -1120,8 +1135,9 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   the edge — so read the BSS (`objdump -h`, `nm -S | sort`) after adding
   one: a 720 KB host struct twice over was what the browser's serving
   stack and render scratch had to be paid for by. The arithmetic is
-  the image header's: `load_size` (eager pages) + (`mem_size` −
-  `load_size`, the lazily populated .bss, charged whole at spawn) +
+  the image header's: `load_size` (eager pages) + (`commit_size` −
+  `load_size`, the lazily populated .bss committed at spawn; what is
+  reserved past it is charged only as it is committed) +
   `stack_pages` × 4 KB, against the spawn's `user` limit — 8252 KB for
   mshrun on 2026-10-09, when a 64 KB growth (page-event records that
   hold a whole URL) met a worker budget of 8 MB with 4 KB to spare and

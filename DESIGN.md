@@ -515,12 +515,13 @@ and less (it can give back). Nothing another domain holds is reachable,
 nothing is named globally, and interposition is untouched (no channel
 is involved). The authority is the domain's existence, as for `yield`.
 
-*Granularity: the page.* One bit per page in two maps (not committed;
-promised), a 4 KB page of bits per 128 MB of range, made from the
-domain's kernel-object account the first time a page in that stretch is
-decommitted, freed at teardown. A domain that never decommits has none
-(so nothing changed for any existing program's kobj), the page domain
-at most 2 × 3 pages, the largest image 2 × 8. A 64 KB chunk would save
+*Granularity: the page.* One bit per page (not committed), a 4 KB page
+of bits per 128 MB of range, made from the domain's kernel-object
+account the first time a page in that stretch is decommitted (or at
+spawn, for an image's reserve), freed at teardown. A domain that never
+decommits and reserves nothing has none, the page domain 5 pages
+(604 MB of range), the largest image 8. (Until stage 4 a second map
+kept a bit per promise; it went with the stage, below.) A 64 KB chunk would save
 nothing worth having (the maps are 1/32768 of what they cover) and
 would make every allocator round its spans up to 64 KB and keep the
 slack; the MMU, `faultIn` and the frame accounting are all per page
@@ -584,7 +585,8 @@ only if `free − promised ≥ n`; every other allocation (`alloc`,
 shared buffer, thread stack) refuses rather than take a promised frame;
 `allocPromisedZeroed` takes one and cannot fail. A commit promises a
 frame per page and makes the page tables ahead, so the first touch of a
-committed page cannot fail, for a frame or for a table. A promise is
+committed page cannot fail, for a frame or for a table. (As first
+built:) a promise is
 per page (the second map), not per domain: a count per domain let
 commit and decommit cycles move promises onto the .bss charged at spawn
 (a decommit of an untouched promised page could not tell its promise
@@ -594,7 +596,8 @@ returns the rest. `sysinfo`'s free bytes still count promised frames
 (the leak checks compare `free_bytes`; `pmem.stats().promised_bytes` is
 the new count).
 
-*Spawn's charge is not yet a promise.* Making spawn's whole-.bss charge
+*Spawn's charge is not yet a promise* (as first measured; stage 4,
+below, is what came of it). Making spawn's whole-.bss charge
 a promise too (`spawn_promises` in `kernel/domain.zig`) would make
 "committed" mean the same thing for every page, and was measured on the
 aarch64 drill machines (512 MB, 270-280 MB free when the drills' first
@@ -649,6 +652,261 @@ clean fault on that page).
 - The order of the shootdown's record and the CR3 load is the whole of
   its correctness, and nothing tested it; read the ordering of every
   "who might have this cached" record against the load it describes.
+
+### Committed memory: declared at spawn, grown by commit (as built, 2026-12-20; stages 4 and 5)
+
+Stage 4 of the memory decision (ROADMAP, locked "Memory"): an image
+declares what it commits at spawn, and spawn charges only that. Stage 5,
+first part: the large heaps commit as they grow, beginning with the
+page domain.
+
+*The declaration is where the program puts a static.* A static a
+program grows into is marked `linksection(usys.reserved)` (the section
+`.bss.~reserved`), page-aligned and a whole number of pages. The linker
+script (`user/user.ld`) places every other `.bss` section first, then
+the reserved ones in an output section of their own, and writes the
+boundary as `__ucommit_size`; the image header (`shared.UserImageHeader`,
+48 bytes to 56) carries it as `commit_size`, between `load_size` and
+`mem_size`. A program that marks nothing has `commit_size = mem_size`,
+its whole `.bss` committed at spawn as before, so no unconverted
+program changed. A number typed into the program's root was the other
+way, and was rejected: the boundary between what is committed and what
+is reserved is a fact of the layout, and only the linker knows it. (The
+name starts `.bss.` so the compiler emits NOBITS, no bytes in the
+image; the `~` is what the linker script's `.bss.[!~]*` tells apart
+from every other `.bss.*` section, whose names start with a letter, `_`
+or `.`.) The kernel checks `load_size ≤ commit_size ≤ mem_size`, page
+alignment, and refuses a reserve on a port without demand-zero.
+
+*Spawn* (`domain.spawnLazy`) charges `[load_size, commit_size)` up the
+chain and sets the reserve's bits not committed (the bit map's pages,
+one per 128 MB, from the domain's kernel-object account: the page
+domain's 604 MB range is 5 pages, 20 KB). A touch of the reserve is the
+uncommitted-memory fault, and the domain dies with its own exit code
+(`shared.exit_uncommitted`, `0xdeadc`, claimed at the fault before the
+trap's `0xdead`), which a host can read from its control cap: `webhost`
+says a page killed that way "touched memory it had not committed (a
+fault in the page, not its budget: a page over its budget is refused
+memory, not killed)". Everything a page does with memory it committed
+is an error it can handle.
+
+*What spawn charges does not promise frames (`spawn_promises` stays
+off).* Promising them was measured with the page domain converted: the
+browser drill's desktop on its 512 MB machine had 112 MB free and 106
+MB of it promised when the first page tried to commit, and the page was
+refused its first 256 KB. The promises were statics never touched: the
+msh runtime's (`mshrun`, every msh application and service, carries
+6.3 MB of `.bss` and touches about 0.4 MB of it; a desktop runs fifteen
+of them), `fontsvc`'s, `sitecheck`'s. Until the msh runtime's statics
+are reserved too, what spawn charges is charged and not promised, and a
+touch of it can still find no frame ("no frame for a .bss page … not
+promised"): exactly as before stage 3. What a program commits by call
+is promised, always. With the flag off the per-page promise map went:
+a promise is any free frame, and the domain keeps one count,
+`unpromised` (of its `lazy_left` committed untouched pages, how many
+hold none). A touch and a decommit of an untouched page each take a
+promise while the domain holds one (`lazy_left > unpromised`), so the
+count only ever falls from what spawn set and a cycle of decommits and
+commits cannot move promises onto spawn's pages: the drift the per-page
+map was built against (stage 3's lesson) cannot happen, because spawn's
+pages never had promises to drift.
+
+*The kernel's floor.* `pmem.promise` now leaves `promiseFloor()` free
+frames unpromised (4 MB, or a sixty-fourth of memory: 8 MB of 512):
+kernel objects, page tables, DMA and shared buffers and the faults of
+spawn's unpromised `.bss` come only from frames no promise holds, so a
+program that commits all it can still leaves the machine able to make
+a channel. The browser drill's hungry page was refused with 22 MB free
+and 13.8 MB promised: the floor held.
+
+*`sysinfo`* reports free bytes less those promised (what can still be
+had) and, in its buffer form, `promised_bytes` (word 6; `head_words` is
+7). Its readers (Activity and Settings through init's `stats`, the
+shell's `mem`, `bench machine`, the fabric's free-memory figure, the
+users service) read the same words; the drills' leak checks compare at
+rest, where the two agree.
+
+*The library: `mosslib.commit`* (`lib/commit.zig`). A `Region` is a
+reservation (a `[]align(4096) u8`) with a bit per page (`bitsFor`), so
+it asks only for pages that change and counts exactly what it holds
+(`committed`, `peak`). `ensureLow(end)` and `ensureHigh(start)` commit
+for a space growing up from the start and one growing down from the end
+(one compare on the fast path); `commitRange` and `decommitRange` for a
+run inside; `trim(low_top, high_bottom)` / `trimKeep` give back what
+lies between the frontiers past a slack; `reset(keep)` gives back all
+but the first `keep` bytes (a navigation). A refusal is an error carrying
+why: `AccountFull`, `FramesPromised`, `KobjFull` (the kernel's x1), or
+`Ceiling` (the reservation's end). The board's calls are
+`usys.commit_ops` (`usys.reservedRegion`); the host's are
+`commit.host`, which only counts, with a settable `limit` and the
+refusal it gives, and poisons what is given back in a safe build, so a
+host test reaches every refusal path. `commit.Bump` is a bump allocator
+over a region for a scratch reset whole.
+
+*The step and the giving back, with numbers.* A commit is a syscall
+that charges the chain, promises and makes page tables; nothing on
+another core is touched. A decommit unmaps and must make every core
+forget the pages (a broadcast `tlbi` on aarch64, an IPI shootdown on
+x86_64), and a page given back costs a fault and a zeroing when used
+again. So growth commits a step ahead (`default_step`, 256 KB: a heap
+that grows to 96 MB does it in 384 calls), and nothing is given back on
+an allocator's hot path: only at `trim`, called where a program has
+just freed a lot, and only when at least `trim_min` (1 MB, 256 pages)
+would go. jsbench's page cases (host stand-in, counting calls):
+`feed-mem` 1,809 commits and 123 decommits in
+2.5 s (724 and 49 a second; the bookkeeping heap peaked at 66 MB and
+held 28), `comments-mem` 136 and 1 in 0.3 s, `dom-build` 68 and none.
+The page drill's streamed reply (600 KB read as a stream into a
+feed, then scrolled): 336 commits and 16 decommits over its 32 s. A
+decommit a collection at most, and at 49 a second the one case that
+frees in bulk.
+
+*The allocators.* `heapalloc` (`initBacked`) commits as its top grows
+(`grow`, in `takeSlow` and a resize at the top) and turns a refusal into
+its ordinary null; `trim(keep)` gives back above the top and hollows the
+inside of every free block of 1 MB or more (`hollow_bit` in the free
+record; the record's page and the footer's stay), which is committed
+again before the block is taken (`reclaim`, in `takeSlow` and a resize
+into a free neighbour); a block merged with a hollow neighbour is
+hollow, and a top that falls through one asks the region where the
+committed stretch above it now ends (`fell`). The JS heap
+(`js.heap.Heap.backing`, set through `vm.Limits.backing` before the
+first cell) commits as the small space's top grows up and the large
+space's bottom grows down, and after each collection (`giveBack`) gives
+back the room between them past a slack of 4 MB or half what is live,
+and the inside of free runs of 1 MB or more, when it holds more than
+live plus that slack; a run taken again is committed first (the part a
+lab is cut from, at most 1 MB of it, or the cell and the rest's
+header). A refused commit is the allocation's out of memory: a rescue
+collection, then the script's error, whose line now says which: "out of
+memory: the cell heap could not grow by 617 KB (the machine's frames
+are all promised); it holds 48128 KB, 47622 KB live". A refusal leaves a
+collection owed (`collect_owed`), which `recover` runs between tasks
+whatever the last collections were worth: the failed task's cells are
+garbage, and until a collection they hold committed memory the rest of
+the page (its layout) is refused. The picture store commits as its top
+grows and gives back at a compaction and a reset; a refused commit is a
+picture not kept, never another let go for it. The paint's kept
+surfaces commit a surface's pixels before it is made.
+
+*The page domain* (`user/webpage.zig`): the document heap, the layout
+region (heap up, stack down: one region, both frontiers), the cells, the
+bookkeeping heap, the picture store and the picture scratch are
+reserved, 572 MB of the 604 MB range. Each starts with nothing committed
+and goes back to nothing at a navigation (`resetBacked(0)`, `reset(0)`);
+the bookkeeping heap trims after each collection (keeping an eighth of
+what it holds, at least 4 MB). When a heap's commit is refused
+(`relieve`) or the layout stack's (`stackCommit`), the page first
+collects its script heap and gives back every region's slack
+(`giveBackSlack`) and asks again. Regions keep their own ceilings (a
+runaway region cannot take the page's whole account) but a ceiling is
+now address space, not charge: the cells' went from 96 MB to 256 MB
+(`web.budget.script_cells`), and the page's account (452 MB,
+`webhost.page_user_kb`) is the bound. A page is charged at spawn its
+image (5 MB), its stack (1 MB) and 4.1 MB of committed statics (the
+glyph cache, the user-agent sheet, the hosts' records): 10.1 MB where it
+was 450 MB.
+
+*The rest.* `jsrun`'s heaps are reserved (8 MB of cells and 12 of
+bookkeeping charged at spawn before; ceilings 64 MB each now, under the
+script's 32 MB account); `unlock`'s 32 MB scrypt area is committed for a
+key derivation and wiped and given back after it on every way out; the
+Pictures viewer's 72 MB region commits what the picture it shows needs
+(its file, its decode, at most a 4K window of drawing cache) and gives
+it back for the next; the msh runtime's two page hosts (`guipage.host`,
+`webrender.host`, 1.2 MB each with eight pages' records) are committed
+when a program first hosts a page, so of the msh programs only those
+that do are charged for them. `webhost.max_pages` went from 4 to 8 with
+that: a window can hold more pages than the two its account once did.
+Spawn charges, before and after (aarch64, ReleaseSafe images): page
+domain 450 → 10 MB; Pictures 83 → 10.5; `jsrun` 22 → 2.3; `unlock` 32.4
+→ 0.4; every msh program 11.1 → 10.4 (mshrun's image grew 0.5 MB with
+the eight pages' code; its two hosts left).
+
+*The ten largest statics*, after: `ramblk` 48 MB (a RAM disk: its
+blocks are its data, committed while it lives), `sitecheck` 24.6
+(parse areas), `mshcheck` 12 (one FBA arena), `fontsvc` 10.7 (decompress
+and hinter heaps), `bench` 10.3 (its own measuring buffers), `medit`
+8.7, `mshrun` 7.4 (5.1 committed), `shell` 4.1, `webpagecli` 3.4,
+`users` 2.6. Converting `sitecheck`, `mshcheck` and `fontsvc` is the
+same few lines each (a reserved static and `commit.Bump` or a commit
+around the use); the msh runtime's statics are many small ones, each
+touched only by the program that uses its feature, and are what keeps
+`spawn_promises` off (above).
+
+*Devices.* `bindDma` backs what is committed and only that; a reserve
+never committed stays unmapped and a device's access there is refused
+by the IOMMU as a wild one is. The rule for a driver that reserves
+memory: commit a buffer before its address reaches a device (HACKING).
+The kernel self-test's `testDeclaredCommit` binds a device to a domain
+with a reserve and checks both halves.
+
+*Tests.* The kernel self-test (`testDeclaredCommit`): a spawn-shaped
+lazy range of 2 committed and 254 reserved pages charges exactly 2,
+refuses a touch and a kernel copy in the reserve, commits 2 more
+charged exactly and promised, is refused past the account, binds a
+device, and tears down with pmem identical; the image-bound test also
+refuses a `commit_size` inside the loaded part or past the image. The
+domain drill's `memprobe` declares a 64-page reserve: its spawn charge
+is exactly its image, stack and committed `.bss`, the reserve's 64
+pages are the range's last and not committed, 8 of them committed later
+are charged exactly, and a touch of the reserve kills the probe with
+`exit_uncommitted` (as does a touch of decommitted memory). Host tests:
+`commit` (steps, refusals and their reasons, trims, hollow runs, the
+bump allocator), `heapalloc` over a reserve (growth, refusal as out of
+memory, trim and hollow blocks taken again, merged and fallen through,
+every block's pages checked committed), the JS heap over a reserve
+(both spaces, a refusal, a collection giving back, every cell's pages
+committed, a hollow run taken again). The browser drill opens five more
+tabs on small pages beside the first (six pages live at once, where the
+Web app's account held two), closes them (each reaped), then a page
+whose script grows an array until it is refused: the task ends with the
+out of memory above, the page's later timer retitles it ("hungry alive
+after"), and the tab is not killed.
+
+*Numbers on the browser drill (aarch64, 512 MB).* The machine has 400 MB free at boot. With the
+desktop and the browser's first page up: 108 MB free past 3.5 MB
+promised. Each page, after loading one of the drill's documents, holds
+3.8 MB committed for a small static page (256 KB of document, 3.5 MB of
+layout) and up to 33 MB for the feed with its scripts (15.6 MB of
+cells, 7.9 of bookkeeping, 8.7 of layout); the first tab's regions
+peaked at 51 MB over its 25 documents, so a page's account held 14 to
+43 MB, 61 at its peak, where it was charged 450 MB from spawn. Six
+pages live at once (three loaded, two blank, the first): 50 MB free
+past 20.7 MB promised. The hungry page grew its cells to 81 MB and was
+refused by the machine (22 MB free, 13.8 MB of it promised: the floor),
+and a moment after its task failed the machine had 83 MB free past 6.8
+MB promised: the collection `recover` owed gave it back. The teardown
+census of a closed blank tab: 692 KB of `.bss` touched, 7.8 MB
+committed at the end.
+
+*Lessons.*
+- `@min(x, comptime_bound)` has the bound's type: `@min(room, 3840 *
+  2400) * 4` was a u24 multiplication, and the Pictures viewer panicked
+  on its first picture. Name the type of anything computed from a
+  comptime bound.
+- Reserving a static moves its first touch to after a commit: every
+  path that reads it must be one that committed it. `guipage.host` was
+  read by the GUI loop's tick in programs that had never hosted a page,
+  and the session's GUI died at its first tick ("touched uncommitted
+  memory"); the guard was the one `host_ready` already said.
+- A fixed number of slots in a shared runtime is charged to every
+  program built on it: `max_pages` 4 to 8 put 1.2 MB of records into
+  every msh program, over the 12 MB worker budgets, and the slow
+  fixture server's workers were refused. Reserved and committed where
+  used, it costs the programs that host pages.
+- A promise is worth making only for memory the program means to use.
+  Promising statics a program merely might touch spent the 512 MB
+  machine's headroom on fifteen copies of a runtime's untouched arrays.
+- A run that failed for memory left its frames on the interpreter's
+  frame list, their registers rooting every cell the failed task made:
+  harmless while out of memory meant the page's death, a page held
+  hostage once it meant a script's error. The frames now go as an
+  exception's do (`interp.run`), and the test that found it runs on
+  the host (`interp: a script refused memory …`).
+- Six pages in one window and the drill's downloads met the network
+  service's sixteen sockets before they met any memory limit: what
+  limits tabs now is sockets, not accounts.
 
 ## IPC
 
@@ -26199,7 +26457,10 @@ holds two pages that touch tens of MB each beside the session; the Pi
 has 8 GB. What the large charge does cost is account room: two pages
 are 552 MB of the session's 676, so a third tab is refused for want of
 headroom with the chain logged — the case ROADMAP's "Statics charged as
-they are touched" is about.
+they are touched" is about. (Since 2026-12-20 a page's arenas are
+reserved and committed as they grow — "Committed memory: declared at
+spawn, grown by commit" — a page is charged 10 MB at spawn and what it
+holds after, and the browser drill holds six pages at once.)
 
 *Lessons.*
 - A bound on an image is a statement about where the next region

@@ -12,10 +12,11 @@ const runner = @import("mshrun.zig");
 pub const runner_image_name = "pictures";
 /// The file as it arrived (at most half of this), the decoder's work
 /// and the picture, and a window's worth of pixels to draw from: room
-/// for a photograph of twelve megapixels or so. It is reserved against
-/// the session's budget when the viewer starts (a session has 360 MB
-/// for everything it runs), so it is not made larger than that needs;
-/// a picture that does not fit is refused in words.
+/// for a photograph of twelve megapixels or so. Reserved address space
+/// (`guipicture.zig`): the viewer commits what the picture it shows
+/// needs, against the session's budget, and gives it back for the next
+/// (charged whole at spawn until 2026-12-20). A picture that does not
+/// fit, or whose memory is refused, is refused in words.
 pub const picture_region_bytes: usize = 72 << 20;
 
 pub const panic = runner.panic;

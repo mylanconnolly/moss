@@ -31,7 +31,7 @@ const nq = mosslib.web.netqueue;
 const wire = shared.web;
 const Net = netcmds.Net;
 
-pub const max_pages = 4;
+pub const max_pages = 8;
 pub const PageId = u8;
 
 /// A host may serve its pages from one thread while another thread
@@ -48,31 +48,21 @@ pub const Lock = struct {
     }
 };
 
-/// A page's memory, 452 MB since 2026-12-19 (404 from 2026-12-18, the
-/// script cells 48 MB then): `web.budget.arenas` (442.5 MB: 64 document,
-/// 128 layout, 96 script cells, 96 script bookkeeping, 40 picture store,
-/// 16 picture scratch, 2 glyphs, 0.5 sheet), the 1 MB stack, ~5 MB of
-/// image and 3.5 MB of headroom (DESIGN, "A page's memory map", and
-/// "Script memory a comment thread holds" for the cells). A
-/// domain's statics are charged whole at spawn and backed as they are
-/// touched, so a small page costs its budget in the accounts and what it
-/// touches in frames. Before: its arenas — the document-and-layout region (40 MB),
-/// the glyph cache (2), the picture store (6) and the picture scratch
-/// (6), the user-agent sheet (0.5), the script engine's heap (8) and its
-/// bookkeeping (16) — plus the image and its 1 MB stack (the parser's
-/// recursive descent: Google's results page nests calls 60 deep, and
-/// each level costs ~3.3 KB; 512K overflowed, 2026-10-09): 78.5 MB of
-/// statics under an 84 MB budget, 5 MB of headroom. Wikipedia's front page,
-/// the first real site opened, died twice of a 28 MB page: of the
-/// pictures it decoded into the document arena, then of an 8 MB layout
-/// arena a 3900-node page asks 10 MB of (2026-09-18); a 1.2 MB article
-/// died of a 24 MB region a 17,800-node page asks 29 MB of, once its
-/// lists stopped leaving their old buffers behind (2026-09-24).
+/// A page's memory account, 452 MB since 2026-12-19: the bound on what
+/// a page holds. Since 2026-12-20 a page's arenas (`web.budget`) are
+/// reserved, not charged at spawn: a page is charged its image, its
+/// stack and the few MB of statics it commits at spawn (8 MB), and then
+/// what its regions commit as they grow, which this account (and every
+/// account above it) bounds: a commit past it is refused, an error the
+/// page handles (a script's out of memory, a picture not decoded),
+/// never its death (DESIGN, "Committed memory"). The number is the one
+/// that held the arenas whole (442.5 MB with the image, the stack and
+/// headroom: DESIGN, "A page's memory map"), kept as the ceiling while
+/// the budgets above are reconsidered (ROADMAP). Before 2026-12-18 it
+/// was 84 MB of arenas sized for the sites that had died of them:
+/// Wikipedia's front page of its pictures and a 3900-node layout
+/// (2026-09-18), a 1.2 MB article of a 24 MB region (2026-09-24).
 pub const page_user_kb: u64 = 452 << 10;
-comptime {
-    // The arenas, the stack, the image's code and data: the budget holds them.
-    std.debug.assert(page_user_kb << 10 >= mosslib.web.budget.arenas + (1 << 20) + (6 << 20));
-}
 /// A connection key: scheme|host|port, a host name's worst case.
 pub const conn_key_max = 320;
 pub const page_kobj_kb: u64 = 2 << 10;
@@ -1733,6 +1723,7 @@ pub const Host = struct {
             const id = h.byBadge(r.badge) orelse return .stale;
             warnf(h.log, "webhost: page {d} died (badge {d})", .{ id, r.badge });
             h.pages[id].dead = true;
+            h.sayUncommitted(id);
             h.broker_lock.acquire();
             h.brokerCancel(&h.pages[id].client);
             h.dropParked(&h.pages[id].client); // a dead page keeps no socket open
@@ -2181,7 +2172,22 @@ pub const Host = struct {
     pub fn endText(h: *Host, id: PageId) []const u8 {
         const p = &h.pages[id];
         if (p.end_len > 0) return p.end_reason[0..p.end_len];
-        return "it stopped without a word (a fault or its memory budget; the log has the kernel's line)";
+        return "it stopped without a word (a fault; the log has the kernel's line)";
+    }
+
+    /// A page the kernel killed for touching memory it never committed
+    /// (its exit code says so, claimed at the fault): its end says that
+    /// plainly. A page over its budget is never killed for it: it is
+    /// refused the memory it asks for, an error it handles.
+    fn sayUncommitted(h: *Host, id: PageId) void {
+        const p = &h.pages[id];
+        if (p.end_len > 0 or p.ctl == 0) return;
+        const st = usys.domainStat(p.ctl);
+        if (st.err != .ok or st.data[1] != shared.exit_uncommitted) return;
+        const why = "it touched memory it had not committed (a fault in the page, not its budget: a page over its budget is refused memory, not killed)";
+        @memcpy(p.end_reason[0..why.len], why);
+        p.end_len = why.len;
+        warnf(h.log, "webhost: page {d}: {s}", .{ id, why });
     }
 
     /// Stop every page that has held a command for `limit_ms` without a

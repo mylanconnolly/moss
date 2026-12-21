@@ -322,10 +322,10 @@ const specs = [_]Spec{
     .{ .name = "jsrun", .kind = .web, .pass = "jsrun-test: PASS", .extra = "mshrun: script: jsrun ok", .always_extra = "mshrun: script: js-run value ok", .append = "profile=jsrun" },
     .{ .name = "acid3", .kind = .web, .pass = "acid3-test: PASS", .extra = "mshrun: script: acid3 done", .append = "profile=acid3", .timeout_s = 150 },
     .{ .name = "web", .kind = .web, .pass = "web-test: PASS", .extra = "mshrun: script: web fixtures ok", .append = "profile=web" },
-    .{ .name = "browser", .kind = .browser, .pass = "browser-test: PASS", .extra = "browser: closed tabs=1", .always_extra = "page t1: load done", .extra2 = "topbar: exit note=logging out", .append = "profile=browser", .timeout_s = 270 },
+    .{ .name = "browser", .kind = .browser, .pass = "browser-test: PASS", .extra = "browser: closed tabs=1", .always_extra = "page t1: load done", .extra2 = "topbar: exit note=logging out", .append = "profile=browser", .timeout_s = 450 },
     // The address bar, its suggestions, Settings and the known-bad
     // warning: the browser's kernel and profile, a drive of its own.
-    .{ .name = "webbar", .kind = .webbar, .pass = "browser-test: PASS", .extra = "browser: closed tabs=1", .always_extra = "browser: search Fixture for moss rocks", .extra2 = "topbar: exit note=logging out", .append = "profile=browser", .timeout_s = 270 },
+    .{ .name = "webbar", .kind = .webbar, .pass = "browser-test: PASS", .extra = "browser: closed tabs=1", .always_extra = "browser: search Fixture for moss rocks", .extra2 = "topbar: exit note=logging out", .append = "profile=browser", .timeout_s = 450 },
     .{ .name = "webfab", .kind = .webfab, .pass = "webfab-test: PASS", .extra = "browser: closed tabs=1", .always_extra = "page t1: hosted on node 2", .extra2 = "topbar: exit note=logging out", .append = "profile=webfab", .timeout_s = 240 },
     .{ .name = "webexit", .kind = .webexit, .pass = "webexit-test: PASS", .extra = "browser: closed tabs=1", .always_extra = "page t1: fetching through node 2", .extra2 = "topbar: exit note=logging out", .append = "profile=webfab", .timeout_s = 240 },
     .{ .name = "webpage", .kind = .web, .pass = "webpage-test: PASS", .extra = "webpagecli: page domains ok", .extra2 = "webpagecli: the page that read past its arena died, as it should", .extra3 = "webpage: reclaimed ", .extra4 = "webpage: click on <button #langs>", .extra5 = "webpage: animation ran ", .extra6 = "webhost: face IBMPlexSansHebrew-Regular.ttf read for the pages", .extra7 = "webhost: face IBMPlexSansKR-Regular.ttf read for the pages", .extra8 = "webhost: face NotoSansMyanmar-Regular.ttf read for the pages", .extra9 = "webhost: face IBMPlexSansArabic-Regular.ttf read for the pages", .absent = "characters had no glyph", .append = "profile=webpage", .timeout_s = 200 },
@@ -3148,6 +3148,7 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     sleepMs(300);
     if (!try browserTabsMaximized(spec, log_path, polls, &q)) return false;
     if (!try browserMaximizedBusy(spec, log_path, polls, &q)) return false;
+    if (!try browserManyTabs(spec, log_path, polls, &q)) return false;
     // The session's two network checkers (scripts/netcheck.msh), asking
     // the fixture beside each other and the Browser: each request read
     // as written and each answer its own. Until 2026-12-11 a session's
@@ -3782,6 +3783,106 @@ fn browserTabsMaximized(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) 
         return false;
     }
     std.debug.print("[note] {s}: maximized, one tab {d}x{d}, two tabs {d}x{d} for either\n", .{ spec.name, one[2], one[3], two[2], two[3] });
+    sleepMs(300);
+    return true;
+}
+
+/// Pages charged by what they commit (DESIGN, "Committed memory"): five
+/// more tabs beside the first, all live at once where the Web app's
+/// account once held two, then closed, each page reaped. Three load a
+/// small page and two stay blank (each a page domain all the same): the
+/// system has sixteen sockets (`net/tcp.zig`), and beside the drill's
+/// downloads and the pages' kept connections a fourth page's fetch was
+/// refused `no_space`, whatever the wait. Then the first tab opens a
+/// page whose script asks for memory until it is refused: the script's
+/// task ends in an out of memory and the page goes on (its later task
+/// retitles it), its tab not killed. (In the first tab, which the
+/// window's close reaps: a tab whose title changed under the strip
+/// took the close glyph's click as a choice of tab.)
+fn browserManyTabs(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bool {
+    const urls = [_][]const u8{
+        "http://www.moss.test:8080/about.html",
+        "http://www.moss.test:8080/scroll.html",
+        "http://www.moss.test:8080/form.html",
+        "",
+        "",
+    };
+    var ids: [urls.len][8]u8 = undefined;
+    var id_len: [urls.len]usize = undefined;
+    for (urls, 0..) |u, i| {
+        const id = std.fmt.bufPrint(&ids[i], "t{d}", .{i + 4}) catch unreachable;
+        id_len[i] = id.len;
+        var nb: [64]u8 = undefined;
+        const newtab = widgetCenter(readLog(log_path), "newtab") orelse return sfail(spec, log_path, "find New Tab for the many tabs");
+        if (!clickScanout(q, newtab[0], newtab[1])) return sfail(spec, log_path, "click New Tab for the many tabs");
+        if (!try waitLogN(log_path, std.fmt.bufPrint(&nb, "gui: widget url-{s} at", .{id}) catch unreachable, 1, "a new tab's address field never appeared", spec, polls)) return false;
+        sleepMs(300);
+        if (u.len == 0) {
+            // A blank tab: a page domain with no document, answering.
+            if (!try waitLogN(log_path, std.fmt.bufPrint(&nb, "page {s}: found 0", .{id}) catch unreachable, 1, "a blank tab's page never answered", spec, polls)) return false;
+            continue;
+        }
+        if (!q.typeText(u) or !q.sendKey("ret")) return sfail(spec, log_path, "type a URL into a new tab");
+        if (!try waitLogN(log_path, std.fmt.bufPrint(&nb, "page {s}: load done", .{id}) catch unreachable, 1, "a small page in one of the five tabs did not load", spec, polls)) return false;
+        sleepMs(500);
+    }
+    {
+        // All five live beside the first: none died.
+        const log = readLog(log_path);
+        var nb: [64]u8 = undefined;
+        for (&ids, id_len) |*pid, n| {
+            if (std.mem.indexOf(u8, log, std.fmt.bufPrint(&nb, "page {s}: crashed", .{pid[0..n]}) catch unreachable) != null) return sfail(spec, log_path, "a page of the five tabs died");
+        }
+    }
+    std.debug.print("[note] {s}: six tabs live at once (the first and five more)\n", .{spec.name});
+    if (!try browserCloseTabs(spec, log_path, polls, q, &ids, &id_len)) return false;
+    // The hungry page, in the first tab.
+    const ooms = countOccurrences(readLog(log_path), "script: out of memory in ");
+    const field = widgetCenter(readLog(log_path), "url-t1") orelse return sfail(spec, log_path, "find the first tab's address field");
+    if (!clickScanout(q, field[0], field[1])) return sfail(spec, log_path, "click the first tab's address field");
+    sleepMs(300);
+    if (!q.chord("meta_l", "a") or !q.typeText("http://www.moss.test:8080/hungry.html") or !q.sendKey("ret")) return sfail(spec, log_path, "type the hungry page's URL");
+    if (!try waitLogN(log_path, "script: out of memory in ", ooms + 1, "the hungry page's script was never refused memory", spec, polls)) return false;
+    if (!try waitLogN(log_path, "page t1: title \"moss fixture: hungry alive after\"", 1, "the hungry page did not go on after its script was refused memory", spec, polls)) return false;
+    {
+        const log = readLog(log_path);
+        const hungry_at = std.mem.indexOf(u8, log, "moss fixture: hungry").?;
+        if (std.mem.indexOfPos(u8, log, hungry_at, "page t1: crashed") != null) return sfail(spec, log_path, "the hungry page was killed for asking for memory");
+        const at = std.mem.lastIndexOf(u8, log, "script: out of memory in ").?;
+        const end = std.mem.indexOfScalarPos(u8, log, at, '\n') orelse log.len;
+        std.debug.print("[note] {s}: the hungry page: {s}\n", .{ spec.name, log[at..end] });
+    }
+    sleepMs(300);
+    return true;
+}
+
+/// Close the tabs after the first, `ids` in the strip's order, from the
+/// last: each page reaped. From the last, because the strip is not
+/// logged again after a close, and a tab's place moves when one before
+/// it goes (a close glyph read before was then a click on a tab).
+fn browserCloseTabs(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, ids: []const [8]u8, id_len: []const usize) !bool {
+    var k = ids.len;
+    while (k > 0) {
+        k -= 1;
+        const id = &ids[k];
+        const n = id_len[k];
+        sleepMs(300);
+        var nb: [64]u8 = undefined;
+        const reaped = std.fmt.bufPrint(&nb, "page {s}: reaped", .{id[0..n]}) catch unreachable;
+        // A strip laid out again between the read and the click (a new
+        // tab's title arriving) takes the click as a choice of tab: the
+        // glyph is read and clicked again until the page is reaped.
+        var tries: usize = 0;
+        while (tries < 6 and countOccurrences(readLog(log_path), reaped) == 0) : (tries += 1) {
+            const close = tabClose(readLog(log_path), "tabs", k + 1) orelse return sfail(spec, log_path, "find a many-tab close glyph");
+            if (!clickScanout(q, close[0], close[1])) return sfail(spec, log_path, "click a many-tab close glyph");
+            for (0..16) |_| {
+                if (countOccurrences(readLog(log_path), reaped) != 0) break;
+                sleepMs(250);
+            }
+        }
+        if (!try waitLogN(log_path, reaped, 1, "closing one of the many tabs did not reap its page", spec, polls)) return false;
+    }
     sleepMs(300);
     return true;
 }

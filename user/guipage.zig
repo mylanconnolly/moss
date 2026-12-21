@@ -232,7 +232,12 @@ var view_buf: [*]u8 = undefined;
 var view_is_assets = false;
 var stores: []const ?fscmds.Store = &.{};
 var log_h: u64 = 0;
-pub var host: webhost.Host = undefined;
+/// The page host: reserved (`usys.reserved`), committed when the first
+/// page is hosted (`ensureHost`), so of the msh programs only those that
+/// host a page are charged for it (1.2 MB: eight pages' records). Every
+/// use of it is behind `host_ready`.
+var host_mem: [std.mem.alignForward(usize, @sizeOf(webhost.Host), 4096)]u8 align(4096) linksection(usys.reserved) = undefined;
+pub const host: *webhost.Host = @ptrCast(&host_mem);
 var host_ready = false;
 var stage: ?loader.Stage = null;
 var staged = false;
@@ -308,6 +313,17 @@ pub fn cookieCount(s: *Slot) usize {
     return host.cookieCountFor(buf[0..n]);
 }
 
+/// The machine's memory when a page has loaded: free (less what is
+/// promised) and promised, for the drills' accounts (DESIGN,
+/// "Committed memory").
+fn sayMachine() void {
+    const S = shared.SysStats;
+    var words: [S.head_words + 16]u64 = undefined;
+    const r = usys.sysStats(spawner, &words);
+    if (r.err != .ok or r.data[0] < S.head_words) return;
+    webhost.logf(log_h, "pages: the machine has {d} KB free past {d} KB promised", .{ words[S.free_bytes] / 1024, words[S.promised_bytes] / 1024 });
+}
+
 pub fn hostReady() bool {
     return host_ready;
 }
@@ -350,6 +366,7 @@ fn refuse(why: []const u8) bool {
 fn ensureHost(it: *mshl.Interp) bool {
     if (!available()) return false;
     if (!host_ready) {
+        if (usys.memCommit(&host_mem).err != .ok) return refuse("no memory for the page host (its commit was refused)");
         host.reset(log_h, spawner, net.?);
         host.tiles = true; // the window scrolls without its pages
         if (!host.init()) return refuse("no channel for the pages");
@@ -415,6 +432,7 @@ fn serve(_: u64) callconv(.c) void {
                     .load => {
                         push(e.page, .load, e.b | (e.a << 32), "");
                         if (slotOfPage(e.page)) |i| webhost.logf(log_h, "page {s}: load {s} {d}", .{ slots[i].idText(), @tagName(std.enums.fromInt(wire.LoadState, e.a) orelse .failed), e.b });
+                        if (e.a == @intFromEnum(wire.LoadState.done)) sayMachine();
                     },
                     .hover => push(e.page, .hover, 0, p.hoverText()),
                     .download => {
@@ -1107,6 +1125,7 @@ const idle_after_ms: u64 = 250;
 const page_silence_limit_ms: u64 = 30_000;
 
 pub fn tick() void {
+    if (!host_ready) return; // no page yet (and the host not committed)
     host.tickWakes(); // the pages' timers: the host keeps the clock
     host.watchdog(page_silence_limit_ms);
     const now = usys.nowMs();

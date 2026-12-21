@@ -30,7 +30,9 @@ var view: u64 = 0;
 var view_buf: [*]u8 = undefined;
 var stores: []const ?fscmds.Store = &.{};
 var log_h: u64 = 0;
-var host: webhost.Host = undefined;
+/// Reserved, committed on first use (as `guipage`'s host).
+var host_mem: [std.mem.alignForward(usize, @sizeOf(webhost.Host), 4096)]u8 align(4096) linksection(usys.reserved) = undefined;
+const host: *webhost.Host = @ptrCast(&host_mem);
 var host_ready = false;
 var stage: ?loader.Stage = null;
 var staged = false;
@@ -42,12 +44,13 @@ pub fn ensureHost() ?*webhost.Host {
     const n = net orelse return null;
     if (n.chan == 0) return null;
     if (!host_ready) {
+        if (usys.memCommit(&host_mem).err != .ok) return null;
         host.reset(log_h, spawner, n);
         if (!host.init()) return null;
         if (view != 0) _ = host.loadFonts(view, view_buf);
         host_ready = true;
     }
-    return &host;
+    return host;
 }
 
 pub fn setup(spawner_cap: u64, n: *netcmds.Net, view_chan: u64, buf: [*]u8, s: []const ?fscmds.Store, log: u64) void {

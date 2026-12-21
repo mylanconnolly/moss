@@ -19,7 +19,15 @@ SECTIONS
     . = ALIGN(4096);
     __uload_end = .;
 
-    .bss : { *(.bss*) *(COMMON) }
+    /* The .bss spawn commits: every .bss section but the reserved ones
+     * (`usys.reserved`, `.bss.~reserved`). */
+    .bss : { *(.bss .bss.[!~]* COMMON) }
+    . = ALIGN(4096);
+    __ucommit_end = .;
+
+    /* Reserved: address space the program commits as it grows
+     * (DESIGN, "Committed memory"). Not charged at spawn. */
+    .ureserve (NOLOAD) : { *(.bss.~*) }
     . = ALIGN(4096);
     __umem_end = .;
 
@@ -29,5 +37,6 @@ SECTIONS
 
     __utext_size = __utext_end - 0x400000;
     __uload_size = __uload_end - 0x400000;
+    __ucommit_size = __ucommit_end - 0x400000;
     __umem_size = __umem_end - 0x400000;
 }

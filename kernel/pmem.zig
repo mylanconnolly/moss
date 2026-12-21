@@ -133,9 +133,18 @@ pub fn alloc() ?u64 {
 pub fn promise(n: usize) bool {
     const irqs = lk.lockIrqSave();
     defer lk.unlockRestore(irqs);
-    if (free_frames < promised + n) return false;
+    if (free_frames < promised + n + promiseFloor()) return false;
     promised += n;
     return true;
+}
+
+/// Free frames no promise may take: the kernel's own room (kernel
+/// objects, page tables, DMA and shared buffers come only from frames
+/// not promised), so a program that commits all it can still leaves
+/// the machine able to make a channel or a thread: 4 MB, or a
+/// sixty-fourth of memory when that is more (8 MB of 512 MB).
+pub fn promiseFloor() usize {
+    return @max(1024, total_frames / 64);
 }
 
 /// Give back `n` promised frames that will not be taken (a decommit, a

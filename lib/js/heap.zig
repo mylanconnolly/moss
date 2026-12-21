@@ -15,6 +15,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const value = @import("value.zig");
 const profile = @import("profile.zig");
+const commit = @import("../commit.zig");
 const Value = value.Value;
 
 /// `free` marks a swept cell on a free list: the sweep skips it (a
@@ -271,6 +272,7 @@ const run_class: u8 = 0xfe;
 const n_bins = 32;
 
 pub const Heap = struct {
+    pub const Backing = commit.Region;
     /// The region: bump-allocated from `top`, the rest held by free lists.
     region: []u8,
     top: usize = 0,
@@ -395,6 +397,22 @@ pub const Heap = struct {
     /// and at teardown (`all`; its slots hold references to sources).
     block_cache: ?*anyopaque = null,
     drop_block_cache: ?*const fn (h: *Heap, all: bool) void = null,
+    /// The region's pages when it is a reserve (DESIGN, "Committed
+    /// memory"): committed as the top grows up and the large space's
+    /// bottom grows down, a refused commit an allocation's out of
+    /// memory (a collection, then a script's error); after a
+    /// collection, what lies between the spaces and the inside of each
+    /// large free run is given back past a slack (`giveBack`). Null:
+    /// the region is all there (the host's buffer).
+    backing: ?*commit.Region = null,
+    /// Called at the end of each collection (the embedder gives back
+    /// what its bookkeeping heap freed in the sweep's finalizers).
+    after_collect: ?*const fn (h: *Heap) void = null,
+    /// The last allocation that failed was refused memory (a commit),
+    /// not room: the page's budget, not the region, is what is spent.
+    commit_refused: bool = false,
+    /// An allocation was refused memory: the next `recover` collects.
+    collect_owed: bool = false,
 
     pub fn init(region: []u8, meta: std.mem.Allocator, tracer: *const fn (heap: *Heap, cell: *Cell, m: *Marker) void) Heap {
         var h: Heap = .{ .region = region, .meta = meta, .tracer = tracer, .free_after = region.len, .ltop = region.len };
@@ -558,8 +576,26 @@ pub const Heap = struct {
             // run of the large space's.
             const run = h.takeRun(0, want) orelse (if (h.bump(want)) |fresh| return fresh else h.takeRun(1, want)) orelse return null;
             h.dropLab();
-            h.lab = @intFromPtr(run) - @intFromPtr(h.region.ptr);
-            h.lab_end = h.lab + run.size;
+            const at = @intFromPtr(run) - @intFromPtr(h.region.ptr);
+            // Over a reserve a run may have been given back inside: the
+            // part becoming the lab is committed again (at most
+            // `hollow_min` of it; the rest a run again).
+            var size: usize = run.size;
+            if (h.backing) |b| if (b.hollowed) {
+                const use = @min(size, hollow_min);
+                // The rest's header too, before it is written.
+                const need = use + @min(size - use, @sizeOf(FreeCell));
+                b.commitRange(at, need) catch {
+                    h.pushRun(at, size);
+                    return null;
+                };
+                if (size > use) {
+                    h.pushRun(at + use, size - use);
+                    size = use;
+                }
+            };
+            h.lab = at;
+            h.lab_end = h.lab + size;
             return h.cutLab(want);
         }
         // A large cell: its space's runs, the room between, then a run of
@@ -567,6 +603,14 @@ pub const Heap = struct {
         const run = h.takeRun(1, want) orelse (if (h.bumpLarge(want)) |fresh| return fresh else h.takeRun(0, want)) orelse return null;
         const at = @intFromPtr(run) - @intFromPtr(h.region.ptr);
         const rest = run.size - want;
+        // The cell, and the rest's header, committed again if the run
+        // was given back inside.
+        if (h.backing) |b| if (b.hollowed) {
+            b.commitRange(at, want + @min(rest, @sizeOf(FreeCell))) catch {
+                h.pushRun(at, run.size);
+                return null;
+            };
+        };
         if (rest > 0) h.pushRun(at + want, rest);
         return run;
     }
@@ -692,6 +736,7 @@ pub const Heap = struct {
         if (h.stack_hi == 0 or h.cell_map.len == 0 or h.hold != 0) return null;
         if (!h.worthCollecting()) return null;
         h.collect();
+        h.commit_refused = false; // what the retry meets is what is said
         return h.take(ci, want);
     }
 
@@ -757,7 +802,13 @@ pub const Heap = struct {
     /// tasks): a collection now, so what the failed task made is gone
     /// before the next one runs, and the rescue allowed again.
     pub fn recover(h: *Heap) void {
-        if (h.hold == 0 and h.worthCollecting()) h.collect();
+        // Refused memory (a commit): what the failed task made is held
+        // committed until a collection gives it back, and the rest of
+        // the page (its layout, its pictures) is refused meanwhile — so
+        // collect whatever the last collections were worth.
+        const owed = h.collect_owed;
+        h.collect_owed = false;
+        if (h.hold == 0 and (owed or h.worthCollecting())) h.collect();
     }
 
     /// Before a stretch that cannot collect (`hold`: a compile): a
@@ -777,6 +828,11 @@ pub const Heap = struct {
         defer {
             h.exhausted = false;
             h.meta_refused = 0;
+            h.commit_refused = false;
+        }
+        if (h.exhausted and h.commit_refused) {
+            const why = if (h.backing.?.last_refusal) |e| commit.Region.refusalText(e) else "refused";
+            return std.fmt.bufPrint(buf, "out of memory: the cell heap could not grow by {d} KB ({s}); it holds {d} KB, {d} KB live", .{ (h.refused + 1023) / 1024, why, h.backing.?.committed / 1024, h.live_bytes / 1024 }) catch "out of memory: the cell heap could not grow";
         }
         if (h.exhausted) {
             const fs = h.freeStats();
@@ -878,6 +934,11 @@ pub const Heap = struct {
     fn bump(h: *Heap, size: u32) ?*Cell {
         const start = h.top;
         if (start + size > h.ltop) return null;
+        if (h.backing) |b| b.ensureLow(start + size) catch {
+            h.commit_refused = true;
+            h.collect_owed = true;
+            return null;
+        };
         h.top = start + size;
         h.setBit(start);
         return @ptrCast(@alignCast(h.region.ptr + start));
@@ -886,6 +947,11 @@ pub const Heap = struct {
     /// Fresh bytes from the large space's bottom, downwards.
     fn bumpLarge(h: *Heap, size: u32) ?*Cell {
         if (h.ltop - h.top < size) return null;
+        if (h.backing) |b| b.ensureHigh(h.ltop - size) catch {
+            h.commit_refused = true;
+            h.collect_owed = true;
+            return null;
+        };
         h.ltop -= size;
         h.setBit(h.ltop);
         return @ptrCast(@alignCast(h.region.ptr + h.ltop));
@@ -1079,8 +1145,39 @@ pub const Heap = struct {
         // class and left a small heap out of memory with little live).
         h.threshold = @min(@max(@min(1 << 20, h.region.len / 4), live), @max(h.region.len / 4, 1 << 16));
         if (h.drop_block_cache) |drop| drop(h, false);
+        if (h.backing != null) h.giveBack();
+        if (h.after_collect) |f| f(h);
+    }
+
+    /// After a sweep, over a reserve: the room between the spaces given
+    /// back but a slack either side, and the inside of each free run of
+    /// `hollow_min` or more, when the free space is more than the slack.
+    /// The slack is what a page reuses before its next collection
+    /// without a commit and decommit each time: 4 MB, or half what is
+    /// live when that is more (a collection comes after about as much
+    /// again as is live is allocated, `threshold`).
+    fn giveBack(h: *Heap) void {
+        const b = h.backing.?;
+        b.fell(h.top);
+        b.rose(h.ltop);
+        if (h.stress) return; // its poisoning writes inside free runs
+        const slack = @max(4 << 20, h.live_bytes / 2);
+        if (b.committed <= h.live_bytes + slack) return;
+        _ = b.trimKeep(h.top, h.ltop, slack / 2);
+        if (b.committed <= h.live_bytes + slack) return;
+        for (h.bins) |space| for (space) |head| {
+            var it = head;
+            while (it) |fc| : (it = fc.next) {
+                if (fc.header.size < hollow_min) continue;
+                const at = @intFromPtr(fc) - @intFromPtr(h.region.ptr);
+                b.decommitRange(at + @sizeOf(FreeCell), fc.header.size - @sizeOf(FreeCell));
+            }
+        };
     }
 };
+
+/// The least free run a collection gives back the inside of.
+pub const hollow_min: usize = 1 << 20;
 
 /// The callee-saved registers into `out`, so a cell held only in one
 /// is found on the stack by the scan.
@@ -1222,5 +1319,104 @@ test "heap: free runs: dead cells of any size serve any request, across collecti
         const fs = h.freeStats();
         try std.testing.expectEqual(region.len - h.live_bytes, fs.free);
         try std.testing.expect(fs.largest >= 96 << 10);
+    }
+}
+
+test "heap: over a reserve the spaces commit as they grow, a refusal is out of memory, and a collection gives back" {
+    const ta = std.testing.allocator;
+    const host = commit.host;
+    host.clear();
+    defer host.clear();
+    const bytes = 64 << 20;
+    const mem = try ta.alignedAlloc(u8, .fromByteUnits(commit.page), bytes);
+    defer ta.free(mem);
+    var bits: [commit.Region.bitsFor(bytes)]u64 = undefined;
+    var region = commit.Region.init(mem, &bits, &host.ops);
+    var h = Heap.init(mem, ta, testTrace);
+    defer h.deinit();
+    h.backing = &region;
+    var roots: TestRoots = .{};
+    defer roots.keep.deinit(ta);
+    try h.addRoot(.{ .ctx = &roots, .trace = TestRoots.trace });
+    // Small cells up from the start, large ones down from the end; every
+    // third kept.
+    var i: usize = 0;
+    while (i < 6000) : (i += 1) {
+        const c = try h.alloc(if (i % 10 == 0) .bytes else .object, if (i % 10 == 0) 64 << 10 else @sizeOf(TestCell));
+        if (i % 3 == 0) try roots.keep.append(ta, c);
+    }
+    try std.testing.expect(region.isCommitted(0) and region.isCommitted(bytes - 1));
+    try std.testing.expect(!region.isCommitted(bytes / 4));
+    try std.testing.expectEqual(host.committed, region.committed);
+    const grown = region.committed;
+    // A refused commit is the allocation's out of memory.
+    host.limit = host.committed;
+    var refused = false;
+    var n: usize = 0;
+    while (n < 100000) : (n += 1) {
+        _ = h.alloc(.bytes, 64 << 10) catch {
+            refused = true;
+            break;
+        };
+    }
+    try std.testing.expect(refused and h.exhausted);
+    host.limit = std.math.maxInt(usize);
+    // Drop most of what is kept: the collection gives back the room
+    // between the spaces past a slack, and the inside of large runs.
+    roots.keep.shrinkRetainingCapacity(roots.keep.items.len / 20);
+    h.collect();
+    try std.testing.expect(region.committed < grown);
+    try std.testing.expect(region.committed <= h.live_bytes + @max(4 << 20, h.live_bytes / 2) + 2 * commit.default_step + (1 << 20));
+    try std.testing.expectEqual(host.committed, region.committed);
+    // Every cell, and every free run's header, lies in committed pages;
+    // allocating again through the hollow runs works.
+    i = 0;
+    while (i < 3000) : (i += 1) {
+        const c = try h.alloc(if (i % 14 == 0) .bytes else .object, if (i % 14 == 0) 100 << 10 else @sizeOf(TestCell));
+        if (i % 2 == 0) try roots.keep.append(ta, c);
+    }
+    var w = h.walk();
+    while (w.next()) |c| {
+        const at = @intFromPtr(c) - @intFromPtr(mem.ptr);
+        try std.testing.expect(region.isCommitted(at));
+        if (c.kind != .free) {
+            var p = at & ~(commit.page - 1);
+            while (p < at + c.size) : (p += commit.page) try std.testing.expect(region.isCommitted(p));
+        }
+    }
+    h.collect();
+    try std.testing.expectEqual(host.committed, region.committed);
+}
+
+test "heap: over a reserve a large free run between live cells is given back inside, and taken again" {
+    const ta = std.testing.allocator;
+    const host = commit.host;
+    host.clear();
+    defer host.clear();
+    const bytes = 32 << 20;
+    const mem = try ta.alignedAlloc(u8, .fromByteUnits(commit.page), bytes);
+    defer ta.free(mem);
+    var bits: [commit.Region.bitsFor(bytes)]u64 = undefined;
+    var region = commit.Region.init(mem, &bits, &host.ops);
+    var h = Heap.init(mem, ta, testTrace);
+    defer h.deinit();
+    h.backing = &region;
+    var roots: TestRoots = .{};
+    defer roots.keep.deinit(ta);
+    try h.addRoot(.{ .ctx = &roots, .trace = TestRoots.trace });
+    try roots.keep.append(ta, try h.alloc(.bytes, 64 << 10));
+    for (0..120) |_| _ = try h.alloc(.bytes, 64 << 10);
+    try roots.keep.append(ta, try h.alloc(.bytes, 64 << 10));
+    const before = region.committed;
+    h.collect();
+    try std.testing.expect(region.hollowed and region.committed < before - (6 << 20));
+    try std.testing.expectEqual(host.committed, region.committed);
+    // The run serves large cells again, each committed before use.
+    for (0..100) |_| {
+        const c = try h.alloc(.bytes, 64 << 10);
+        const at = @intFromPtr(c) - @intFromPtr(mem.ptr);
+        var p = at & ~(commit.page - 1);
+        while (p < at + c.size) : (p += commit.page) try std.testing.expect(region.isCommitted(p));
+        @memset(@as([*]u8, @ptrCast(c))[@sizeOf(Cell) .. 64 << 10], 0x33);
     }
 }

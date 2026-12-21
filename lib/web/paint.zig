@@ -15,6 +15,7 @@ const style = @import("style.zig");
 const color = @import("color.zig");
 const cull = @import("cull.zig");
 const filter = @import("filter.zig");
+const commit = @import("../commit.zig");
 const textrun = @import("../textrun.zig");
 const bidi = @import("../bidi.zig");
 
@@ -267,6 +268,12 @@ pub const Span = struct {
 pub const Surfaces = struct {
     region: []u32 = &.{},
     top: usize = 0,
+    /// When the region is part of a reserve (DESIGN, "Committed
+    /// memory"): the reserve, and where the region starts in it. A
+    /// surface's pixels are committed before it is made; refused, it is
+    /// not made (its part painted, as for one that does not fit).
+    backing: ?*commit.Region = null,
+    backing_off: usize = 0,
     entries: [max_entries]Entry = undefined,
     n: usize = 0,
     /// Composites from a kept surface, and surfaces made, since start.
@@ -371,6 +378,12 @@ pub const Surfaces = struct {
     /// blurred pictures — the band and the tile's two sides wanting three
     /// or four surfaces where two fit — made each whole again every step.
     fn room(s: *Surfaces, len: usize) bool {
+        if (!s.roomPlaced(len)) return false;
+        if (s.backing) |b| b.commitRange(s.backing_off + s.top * 4, len * 4) catch return false;
+        return true;
+    }
+
+    fn roomPlaced(s: *Surfaces, len: usize) bool {
         if (len > s.region.len) return false;
         if (s.n < max_entries and s.top + len <= s.region.len) return true;
         // Those kept, in the order they lie, moved down (sixteen at most:

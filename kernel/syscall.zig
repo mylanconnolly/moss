@@ -790,7 +790,8 @@ fn sysRngSeed(d: *domain.Domain, handle_bits: u64, ptr: u64, len: u64) u64 {
     return errno(.ok);
 }
 
-/// sysinfo(cap): pmem free/total bytes, online cores, uptime ticks.
+/// sysinfo(cap): pmem free bytes (less those promised: what can still be
+/// had), total bytes, online cores, uptime ticks.
 /// With a buffer (x1 = ptr, x2 = len), the fuller record shared.SysStats
 /// describes — those four, the cycle counter and its rate, then each
 /// core's busy cycles — written as u64 words; x1 = the word count.
@@ -798,8 +799,9 @@ fn sysSysinfo(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     if (!introspectOk(d, frame.arg(0))) return errno(.bad_handle);
     const st = pmem.stats();
     const cores = sched.onlineCount();
+    const free = st.free_bytes - st.promised_bytes;
     if (frame.arg(1) == 0) {
-        frame.set(1, st.free_bytes);
+        frame.set(1, free);
         frame.set(2, st.total_bytes);
         frame.set(3, cores);
         frame.set(4, sched.uptimeTicks());
@@ -812,8 +814,8 @@ fn sysSysinfo(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     domain.uaccessEnter(d);
     defer domain.uaccessLeave(d);
     if (!userRangeWritable(d, ptr, len)) return errno(.fault);
-    const Ctx = struct { free: u64, total: u64, cores: u64 };
-    frame.set(1, arch.uaccess.withUserBuffer(ptr, len, Ctx{ .free = st.free_bytes, .total = st.total_bytes, .cores = cores }, struct {
+    const Ctx = struct { free: u64, total: u64, promised: u64, cores: u64 };
+    frame.set(1, arch.uaccess.withUserBuffer(ptr, len, Ctx{ .free = free, .total = st.total_bytes, .promised = st.promised_bytes, .cores = cores }, struct {
         fn f(c: Ctx, buf: []u8) u64 {
             const put = struct {
                 fn w(b: []u8, i: usize, v: u64) void {
@@ -826,6 +828,7 @@ fn sysSysinfo(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
             put(buf, shared.SysStats.uptime_ticks, sched.uptimeTicks());
             put(buf, shared.SysStats.now_cycles, arch.cpu.cycles());
             put(buf, shared.SysStats.cycle_hz, arch.cpu.cycleHz());
+            put(buf, shared.SysStats.promised_bytes, c.promised);
             var i: usize = 0;
             while (i < c.cores) : (i += 1) put(buf, shared.SysStats.head_words + i, sched.busyCycles(i));
             return shared.SysStats.head_words + c.cores;

@@ -503,7 +503,18 @@ pub fn run(vm: *Vm) Error!Value {
                 }
                 continue;
             },
-            error.OutOfMemory => return error.OutOfMemory,
+            error.OutOfMemory => {
+                // This run's frames go, as an exception's would with no
+                // handler: until 2026-12-20 they stayed on the frame list
+                // and their registers kept every cell the failed task
+                // made alive (a script refused memory held all it had
+                // grown, and the page's next commit was refused too).
+                frame.pc = pc;
+                while (vm.frames.items.len >= entry_depth) {
+                    if (popFrame(vm).entry) break;
+                }
+                return error.OutOfMemory;
+            },
         };
         if (result) |v| return v;
     }
@@ -3444,4 +3455,39 @@ test "interp: functions compiled on their first call behave as if compiled with 
             return error.TestUnexpectedResult;
         } else |e| try std.testing.expectEqual(error.SyntaxError, e);
     }
+}
+
+test "interp: a script refused memory leaves its cells to the next collection, over a reserve" {
+    const ta = std.testing.allocator;
+    const commit = @import("../commit.zig");
+    const heapalloc = @import("../heapalloc.zig");
+    commit.host.clear();
+    defer commit.host.clear();
+    const cells = 64 << 20;
+    const mem = try ta.alignedAlloc(u8, .fromByteUnits(commit.page), cells);
+    defer ta.free(mem);
+    var bits: [commit.Region.bitsFor(cells)]u64 = undefined;
+    var reg = commit.Region.init(mem, &bits, &commit.host.ops);
+    const meta_buf = try ta.alignedAlloc(u8, .fromByteUnits(commit.page), 32 << 20);
+    defer ta.free(meta_buf);
+    var meta = heapalloc.Allocator.init(meta_buf);
+    const vm = try ta.create(Vm);
+    defer ta.destroy(vm);
+    try vm.initWith(mem, meta.allocator(), .{ .stack_values = 1 << 16, .max_frames = 4000, .backing = &reg });
+    defer vm.deinit();
+    vm.heap.stack_hi = @frameAddress();
+    // The page's account, as the host stand-in's limit: 24 MB.
+    commit.host.limit = 24 << 20;
+    const src = "function f(){ var keep = []; for (;;) keep.push(new Array(65536).fill(1.5)); } f();";
+    const code = try compiler.compile(vm.meta, &vm.heap, &vm.strings, src, .{ .name = "hungry" });
+    try std.testing.expectError(error.OutOfMemory, runScript(vm, code, vm.global.asValue(), null, null, Value.undefined_));
+    // Refused by the account (a commit), not by the region's end.
+    try std.testing.expect(reg.last_refusal != null and vm.heap.collect_owed);
+    try std.testing.expectEqual(@as(usize, 0), vm.frames.items.len);
+    vm.heap.recover();
+    try std.testing.expect(vm.heap.live_bytes < 1 << 20 and reg.committed < 4 << 20);
+    try std.testing.expectEqual(commit.host.committed, reg.committed);
+    // And the engine goes on.
+    const ok = try compiler.compile(vm.meta, &vm.heap, &vm.strings, "var x = [1, 2, 3].length;", .{ .name = "after" });
+    _ = try runScript(vm, ok, vm.global.asValue(), null, null, Value.undefined_);
 }

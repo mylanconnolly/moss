@@ -51,7 +51,7 @@ list, followed by the story of what has **Landed** since.
 | The web (decided 2026-09-18) | **A browser is a page's sandbox with a window around it.** The engine is pure Zig libraries with the standing of `lib/font` — `lib/web/` (URL, encoding, HTML, DOM, CSS, layout, paint), `lib/js/` (our own JavaScript engine), the image decoders — freestanding-safe, host-tested against the public conformance corpora (html5lib-tests, the URL and CSS parsing tests, test262, WPT reftests), so compliance is a number the tests print, never a claim. Untrusted content **runs** only in a **page domain** (`webpage`): a child of whoever opened it, holding exactly one capability — a channel to a **fetch broker** (`webfetch` for the session, the calling script for a headless render) that owns the network view, the trust roots, the cookies, the cache and the policy. A page has no filesystem, no network, no font service; it paints into a badged, viewport-sized pixel buffer its host clips under its own chrome, so the URL bar cannot be spoofed by construction; a page over its budget is refused the memory it asks for, an error it can handle (a refused commit: reworded 2026-12-20 with the memory decision), and is killed only for touching memory it never committed, which its tab says. Parsers run in the caller's process (bounded, fuzzed); execution — layout of a page, scripts — never does. The browser (`Web`) is an mshl application over the toolkit — tabs, history and bookmarks are data in its state, a tab is a `page` leaf whose lifetime is the tree's — and the shell's `fetch` / `html-parse` / `web-render` are the same libraries and the same domain shape. No C runtime, no vendored engine; JavaScript is off until ours lands, and a site's script never gains authority the page domain lacks. | A page holding only a channel to a broker is the sandbox the OS already gives every driver, and the interposition invariant makes filtering, auditing and a kiosk one unit-file line; the libraries-plus-domains split is what let TLS, fonts and the language be built here without importing a runtime that fights the OS. |
 | Pi display (decided 2026-12-12) | **The Raspberry Pi 5's display is its userspace flip driver, confined; the firmware's picture is an explicit choice.** Every Pi boot runs `hvsflip` (the HVS driven by `hvsdrv`: its reads confined by `iommu@5200` with read-only grants, the vertical blank by the pixel valve's interrupt, 32 bits, the pointer as a plane) unless its arguments say `display=firmware` (a settable flag: `boot-flags-set` standing, `boot-flags-next` for one boot) or name a trial (`try=NAME`, which wins for its boot). No keep question: every doubt the driver has reverts to the firmware's picture for the boot, said in the log and posted to the administrators. A start the driver never confirmed (its `state/display/unconfirmed.msh`, written before its first write and removed by the driver itself after its flips run clean for 3 s) keeps it down at every later boot (init's `guard:`) until a person removes the file; that is recorded and said, never silent. | The board kept a confined trial and the refusal probe proved `iommu@5200` is in the HVS's path (2026-12-12): the driver is better than the firmware's buffer (flips, no tearing, a hardware pointer) and holds no more authority than a trial did. A keep question at every boot asks the person for what the driver can check itself; the guard covers what it cannot (a picture it cannot see) by making an unconfirmed boot the next boot's business. |
 | JavaScript (decided 2026-09-24) | **An engine that is a library, hosts that are domains, and no machine code.** `lib/js/` is our own engine — ES2023, the specification's abstract operations under the specification's names, one implementation of each with fast paths only as cached results of them (shapes and inline caches) — freestanding-safe and allocation-explicit like `lib/web`, with no authority of its own: it knows no file, channel or DOM. Its embedding API (a realm, handles, host functions and classes declared once from a Zig table, a job queue, a budget hook) is what a host uses: `webpage` with the DOM and the HTML event loop, `jsrun` with the domain's capabilities offered as modules — a script gets exactly what its domain holds, never anything ambient. **No machine-code generation in a page domain, ever**: a page executes what the kernel mapped at spawn, so W^X is not a dance but the truth; the interpreter is where the speed goes (NaN-boxed values, hidden classes, inline caches, quickened bytecode, a generational precise collector over the page's own region). A JIT tier, if a benchmark on real hardware ever earns one, is a kernel `jit` capability off by default and never granted to a page. Compliance is test262's numbers per directory, fetched at a pinned commit and run by `zig build test262`, never a claim. | Edge measured nearly half of V8's CVEs in the JIT and shipped without one; a page that runs only what it was born with is the sandbox this OS already promises, and an interpreter with V8's runtime discipline is what the web actually needs. One engine for pages and for scripts is the V8-and-Node shape, done the capability way. |
-| Memory (decided 2026-12-20) | **Programs grow and shrink their memory explicitly.** A domain commits a range of its own reserved address space before it uses it and decommits it when it is done: two kernel operations (`mem_commit`, `mem_decommit`) on the caller's own lazy range, its .bss as the image declares it. A commit charges the whole account chain and sets real frames aside, so a later touch of that memory cannot fail; a refusal (an account in the chain full, or the machine's frames already promised) is an ordinary errno at that call, for the program to handle. A decommit gives the frames and the charge back, and the memory reads as zero when it is committed again, never as what it held. No new capability: a domain spends only its own account, in its own address space. A touch of memory that is not committed is a fault like any wild access: the supervisor's message, or the domain's death, with a log line that says so. At spawn a program is charged only what its image declares it commits (stage 4; until then the whole range). Charging statics as they are touched is rejected. What stays invariant: no ambient authority, teardown total and transitive, every account back to zero and pmem byte-identical after it. | Charge-on-touch puts the refusal at an arbitrary store (in the middle of a layout, a collector's copy, a kernel copy on the program's behalf) where nothing can handle it, so its only answer is death; an explicit commit puts it at a call the program made on purpose, where a page can drop a cache and a script can raise its out-of-memory error. Setting frames aside at commit is what makes committed mean the memory is there: a charge without it is a promise the machine may not keep. It serves script execution (a heap that grows by commit), the browser (a page told it is over budget instead of killed for it), general computing (an account that means what its domains hold, so limits can come back down to the machine) and the fabric (a remote spawn's budget is a commitment the node can keep). |
+| Memory (decided 2026-12-20) | **Programs grow and shrink their memory explicitly.** A domain commits a range of its own reserved address space before it uses it and decommits it when it is done: two kernel operations (`mem_commit`, `mem_decommit`) on the caller's own lazy range, its .bss as the image declares it. A commit charges the whole account chain and sets real frames aside, so a later touch of that memory cannot fail; a refusal (an account in the chain full, or the machine's frames already promised) is an ordinary errno at that call, for the program to handle. A decommit gives the frames and the charge back, and the memory reads as zero when it is committed again, never as what it held. No new capability: a domain spends only its own account, in its own address space. A touch of memory that is not committed is a fault like any wild access: the supervisor's message, or the domain's death, with a log line that says so. At spawn a program is charged only what its image declares it commits (stage 4, built 2026-12-20: statics it marks reserved are not committed). Charging statics as they are touched is rejected. What stays invariant: no ambient authority, teardown total and transitive, every account back to zero and pmem byte-identical after it. | Charge-on-touch puts the refusal at an arbitrary store (in the middle of a layout, a collector's copy, a kernel copy on the program's behalf) where nothing can handle it, so its only answer is death; an explicit commit puts it at a call the program made on purpose, where a page can drop a cache and a script can raise its out-of-memory error. Setting frames aside at commit is what makes committed mean the memory is there: a charge without it is a promise the machine may not keep. It serves script execution (a heap that grows by commit), the browser (a page told it is over budget instead of killed for it), general computing (an account that means what its domains hold, so limits can come back down to the machine) and the fabric (a remote spawn's budget is a commitment the node can keep). |
 
 ### Non-goals (permanently, unless revisited here)
 
@@ -3397,36 +3397,62 @@ not fix, each verified by reading:
   `web/memory_test.zig` does); the board's census by owner is to be
   read on the next run of the heavy site.
 - **A program's memory, committed explicitly (2026-12-20; the Memory
-  decision above; DESIGN, "Committed memory").** Replaces "Statics
-  charged as they are touched" (2026-12-17), which the user rejected: a
-  refused touch has nowhere to land but the domain's death. The case it
-  answered stands: a domain's .bss is charged whole at spawn and backed
-  as it is touched, so every page costs its whole .bss (444 MB, measured
-  2026-12-20) in the Web app's, the session's, init's and root's
-  accounts though it touches tens of MB. The stages: ~~(1) the decision
-  recorded~~ (2026-12-20); ~~(2) `mem_commit` / `mem_decommit` on a
-  domain's own lazy range~~, with spawn still charging the whole range
-  so every page starts committed and nothing changes for a program that
-  never calls them (2026-12-20; refused while a device translates
-  through the domain's tables); ~~(3) a machine-wide count in `pmem` of
-  the frames promised to committed, untouched pages~~, so a commit the
-  machine cannot back is refused and a page committed by call cannot
-  fail its first touch, for a frame or a table (2026-12-20). Open in
-  (3): spawn's lazy charge promises no frames, so a page charged at
-  spawn can still find none when touched and the domain dies, as
-  before. Making it promise was measured and broke every drill that
-  opens a page (a page's 444 MB .bss against 148-253 MB free on the
-  512 MB rows; the rest of a desktop promises 24-91 MB): it comes with
-  (4) the image header declares its initial commit, and spawn charges
-  and promises only that (with the tables made ahead, as a commit
-  makes them); (5) the heaps (the page's arenas, `jsrun`, `mshrun`,
-  the shell's) grow by commit, and the budgets above them come down to
-  what pages hold; (6) shared memory charged to its creator, not the
-  machine-wide `shm_account` ("Shared memory is charged to one account
-  for the whole machine", below). Also open: `sysinfo`'s free bytes
-  still count promised frames. ~~The kernel's 128 MB bound on an
-  image~~ is 1 GB since 2026-12-18 (DESIGN, "A page's memory, sized for
-  the web").
+  decision above; DESIGN, "Committed memory" and "Committed memory:
+  declared at spawn, grown by commit").** Replaces "Statics charged as
+  they are touched" (2026-12-17), which the user rejected: a refused
+  touch has nowhere to land but the domain's death. The stages:
+  ~~(1) the decision recorded~~, ~~(2) `mem_commit` / `mem_decommit`~~,
+  ~~(3) frames promised to what is committed by call~~ (all 2026-12-20);
+  ~~(4) the image declares what spawn commits~~ (2026-12-20: statics
+  marked `usys.reserved` are left not committed, the header's
+  `commit_size`; a page domain is charged 10 MB at spawn, not 450);
+  (5) the heaps grow by commit: ~~the page domain's six regions~~,
+  ~~`jsrun`'s two~~, ~~`unlock`'s KDF area~~, ~~the Pictures viewer's
+  region~~, ~~the msh runtime's two page hosts~~ (2026-12-20). What is
+  left of (5):
+  1. *The msh runtime's statics* (`mshrun`: 7.4 MB of `.bss`, 5.1
+     committed at spawn, about 0.4 touched by a typical program; fifteen
+     copies on a desktop): many small ones, each used by the program
+     whose feature it serves (`mshrun.box_pool`, `heap_line`,
+     `webcmds.ua_heap`, `guieval`'s scratch, `httpcmds.leftovers`, the
+     GUI's field buffers). They are what keeps `spawn_promises` off:
+     promising them spent 106 MB of the 512 MB drill machine's free
+     frames on arrays never touched, and the first page could not
+     commit. Until they are reserved, what spawn charges is charged and
+     not promised, and its touch can still find no frame, as before
+     stage 3; what is committed by call cannot.
+  2. *`sitecheck` (24.6 MB), `mshcheck` (12), `fontsvc` (10.7), `medit`
+     (8.7)*: a reserved static and a commit around its use each.
+     `ramblk`'s 48 MB is its disk, committed while it lives; `bench`'s
+     10 MB are what it measures.
+  3. *The budgets above the pages* (not changed this round, by
+     instruction): with pages charged by what they hold the Web app's
+     948 MB, the person's 996, the users service's 1,052, init's 1,140
+     and root's 1,148 are ceilings far above any machine the drills run
+     (512 MB, 768 MB on the x86_64 browser rows). Proposed, to be set
+     against the board's census of a heavy site (`webpage: committed
+     loaded: …` is now in every load's log): the page account
+     452 -> 256 MB (the regions the board has filled: 48 MB of live
+     cells on a comment thread, a 20,000-node layout's two arenas and
+     stack, pictures at 40; 256 is the cells' new ceiling),
+     the Web app's 948 -> 512 MB (two heavy pages or many light ones;
+     the account, not a count of tabs, is the bound), the person
+     996 -> 600, the users service 1,052 -> 680, init 1,140 -> 780,
+     root 1,148 -> 790, each level its children's plus what it held
+     before the page budgets were raised (DESIGN, "Accounts are charges,
+     not RAM"). With those, a page that grows is refused by its own
+     account before the machine's frames are all promised.
+  4. *The heaps' giving back at a navigation is whole; within a
+     document only the cells and the bookkeeping heap trim (after each
+     collection)*: the document and layout heaps keep their peak until
+     the next document, as touched pages did before (a page that
+     shrinks a large document keeps its pages).
+  5. *Sockets, not memory, now bound the tabs*: sixteen for the system
+     (`net/tcp.zig`); the browser drill's sixth page with a fetch was
+     refused `no_space` beside its downloads.
+  6. (6) shared memory charged to its creator, not the machine-wide
+     `shm_account` ("Shared memory is charged to one account for the
+     whole machine", below).
 - **Reddit's logged-out page against Chrome, what is left (2026-12-17;
   DESIGN, "Reddit's logged-out page against Chrome").** Measured with
   `tools/webref --same-fonts --dark` on the owner's saved page (scripts
@@ -8001,6 +8027,41 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **Committed memory, stages 4 and 5's first part (2026-12-20;
+  DESIGN, "Committed memory: declared at spawn, grown by commit").** A
+  program declares what spawn commits by where it puts a static: one
+  marked `linksection(usys.reserved)` is placed by the linker after the
+  rest of the `.bss`, the image header's new `commit_size` says where,
+  and spawn charges up to it and leaves the rest not committed. A
+  touch there kills with its own exit code, and the browser says so of
+  its tab. `mosslib.commit.Region` is the library over it (steps of
+  256 KB ahead of a top, giving back only at `trim`, at least 1 MB at
+  a time, refusals as errors with their reason, a host stand-in with a
+  limit); `heapalloc`, the JS heap, the picture store, the paint's kept
+  surfaces and a bump allocator grow through it, and give back above a
+  fallen top and inside large free runs. The page domain's six large
+  regions, `jsrun`'s heaps, `unlock`'s KDF area, the Pictures viewer's
+  region and the msh runtime's page hosts are reserved: a page is
+  charged 10 MB at spawn instead of 450, the viewer 10.5 instead of
+  83, `jsrun` 2.3 instead of 22. `sysinfo`'s free is free less
+  promised, with the promised count beside it; `pmem` keeps a floor of
+  frames no promise takes (8 MB of 512) for the kernel's own objects.
+  The browser drill opens five more tabs beside the first (six pages
+  live where two fitted), closes them, then loads a page whose script
+  grows until it is refused: "out of memory: the cell heap could not
+  grow by 617 KB (the machine's frames are all promised)", and the page
+  goes on. Found on the way: the interpreter left a run's frames on
+  the frame list when a run failed for memory, so their registers kept
+  every cell the failed task made alive and the page's next commit
+  was refused too (the frames now go as an exception's would); a
+  `@min` against a comptime bound made a u24 and the viewer panicked
+  on its first picture; the GUI loop's tick read the reserved page host
+  in programs that had never hosted a page; raising `max_pages` to 8
+  put 1.2 MB of records into every msh program and over the 12 MB
+  worker budgets (they are reserved now); and spawn-side promises,
+  measured with the page converted, spent 106 MB on the msh runtime's
+  untouched statics, so they stay off (Open).
 
 - ✅ **Committed memory, stages 1-3 (2026-12-20; DESIGN, "Committed
   memory").** The user's memory decision recorded, and `mem_commit` /

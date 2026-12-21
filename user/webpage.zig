@@ -80,12 +80,25 @@ var host: u64 = 0;
 /// the holes they left between the document's own blocks were the
 /// fragmentation that ran it out (the board: 16.5 MB free in 21 blocks,
 /// the largest 5.9 MB).
-var region: [web.budget.document]u8 align(16) = undefined;
-var doc_heap: mosslib.heapalloc.Allocator = .{ .region = &region };
-var layout_region: [web.budget.layout]u8 align(16) = undefined;
+///
+/// Every large region of the page is reserved (`usys.reserved`): the
+/// image declares it, spawn charges none of it, and each commits as it
+/// grows and gives back at a navigation (DESIGN, "Committed memory"). A
+/// refused commit is the region's out of memory: the document heap's
+/// and the layout's as they always were (`relieve`, a layout made whole,
+/// `outOfMemory`), the script heaps' a script's error, the pictures' a
+/// picture not decoded. Each region's map of what is committed beside it.
+const Region = mosslib.commit.Region;
+var region: [web.budget.document]u8 align(4096) linksection(usys.reserved) = undefined;
+var region_bits: [Region.bitsFor(web.budget.document)]u64 = undefined;
+var doc_reg: Region = undefined;
+var doc_heap: mosslib.heapalloc.Allocator = undefined;
+var layout_region: [web.budget.layout]u8 align(4096) linksection(usys.reserved) = undefined;
+var layout_bits: [Region.bitsFor(web.budget.layout)]u64 = undefined;
+var lay_reg: Region = undefined;
 /// The layout heap is [0, hi) of the layout region and grows up from 0;
 /// the layout stack [hi, len) grows down.
-var lay_heap: mosslib.heapalloc.Allocator = .{ .region = &layout_region };
+var lay_heap: mosslib.heapalloc.Allocator = undefined;
 var reg_hi: usize = layout_region.len;
 
 /// The layout stack's new bottom; the layout heap ends where it starts.
@@ -296,8 +309,65 @@ fn relieve(h: *HeapOwner, len: usize) bool {
         any = true;
         _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: memory low ({s} heap, {d} KB wanted): dropped the frames' layouts ({d} KB); frames are painted empty until the next document", .{ h.census.label, len / 1024, bytes / 1024 }) catch "webpage: memory low: dropped the frames' layouts");
     }
+    // A commit refused (the page's budget, not the heap's room): the
+    // slack the other regions hold past what they use goes back, so the
+    // budget is spent on what is used.
+    if (h.heap.backing) |b| if (b.last_refusal != null) {
+        const given = giveBackSlack();
+        b.last_refusal = null;
+        if (given > 0) {
+            any = true;
+            _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: memory low ({s} heap, {d} KB wanted, a commit refused): the regions gave back {d} KB they held unused", .{ h.census.label, len / 1024, given / 1024 }) catch "webpage: memory low: slack given back");
+        }
+    };
     if (!any) _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: memory low ({s} heap, {d} KB wanted): nothing kept could go", .{ h.census.label, len / 1024 }) catch "webpage: memory low");
     return any;
+}
+
+/// What the page's regions hold committed now, and the most each held
+/// (DESIGN, "Committed memory"): with the image, the stack and the few
+/// MB of statics spawn charged, what its account is charged.
+fn sayCommitted(when: []const u8) void {
+    var line: [300]u8 = undefined;
+    const regs = [_]*const Region{ &doc_reg, &lay_reg, &js_reg, &js_meta_reg, &picture_reg, &scratch_reg };
+    var now: usize = 0;
+    var peak: usize = 0;
+    var calls: [3]u64 = @splat(0);
+    for (regs) |r| {
+        now += r.committed;
+        peak += r.peak;
+        calls[0] += r.commits;
+        calls[1] += r.decommits;
+        calls[2] += r.refusals;
+    }
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: committed {s}: {d} KB (document {d}, layout {d}, cells {d}, bookkeeping {d}, pictures {d}, scratch {d}); the regions' peaks {d} KB; {d} commits, {d} decommits, {d} refused since the page started", .{ when, now / 1024, doc_reg.committed / 1024, lay_reg.committed / 1024, js_reg.committed / 1024, js_meta_reg.committed / 1024, picture_reg.committed / 1024, scratch_reg.committed / 1024, peak / 1024, calls[0], calls[1], calls[2] }) catch "webpage: committed");
+}
+
+/// What every region holds committed past what it uses (its step ahead,
+/// a collection's slack, the free blocks' insides) given back: when the
+/// page's budget refused a commit somewhere. Returns the bytes.
+fn giveBackSlack() usize {
+    var n: usize = 0;
+    // The script heap's dead cells first: a task that failed for memory
+    // leaves what it made committed until a collection (which gives it
+    // back, `Heap.giveBack`). Safe here as in the cell heap's own rescue:
+    // the collector reads the native stack, so whatever a native holds
+    // is kept; not while a compile holds collections off.
+    if (scripts_up and vm.heap.hold == 0 and vm.heap.stack_hi != 0) {
+        const before = js_reg.committed;
+        vm.heap.collect();
+        n += before -| js_reg.committed;
+    }
+    n += doc_heap.trim(0);
+    n += lay_reg.trimKeep(lay_heap.top, reg_hi, 0);
+    n += lay_heap.trim(0);
+    if (scripts_up) {
+        n += js_meta.trim(0);
+        n += js_reg.trimKeep(vm.heap.top, vm.heap.ltop, 0);
+    }
+    if (kept_surfaces.n == 0) n += scratch_reg.trimKeep(picture_scratch_fba.end, picture_scratch.len, 0);
+    n += picture_reg.trimKeep(pstore.top, picture_heap.len, 0);
+    return n;
 }
 
 const layout_vtable: std.mem.Allocator.VTable = .{ .alloc = layoutAlloc, .resize = layoutResize, .remap = layoutRemap, .free = layoutFree };
@@ -307,8 +377,20 @@ fn layoutAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize
     if (len > reg_hi) return null;
     const start = alignment.backward(base + reg_hi - len) - base;
     if (start < lay_heap.top) return null;
+    if (!stackCommit(start)) return null;
     setHi(start);
     return layout_region[start..].ptr;
+}
+
+/// The layout stack's pages down to `start`, committed: refused, the
+/// slack the page's regions hold goes back first and it is asked again
+/// (as `relieve` does for the heaps).
+fn stackCommit(start: usize) bool {
+    lay_reg.ensureHigh(start) catch {
+        if (giveBackSlack() == 0) return false;
+        lay_reg.ensureHigh(start) catch return false;
+    };
+    return true;
 }
 
 fn layoutResize(_: *anyopaque, mem: []u8, _: std.mem.Alignment, new_len: usize, _: usize) bool {
@@ -327,6 +409,7 @@ fn layoutRemap(_: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: 
     if (start != reg_hi or new_len > reg_hi + mem.len) return null;
     const new_start = alignment.backward(base + reg_hi + mem.len - new_len) - base;
     if (new_start < lay_heap.top) return null;
+    if (!stackCommit(new_start)) return null;
     std.mem.copyForwards(u8, layout_region[new_start .. new_start + mem.len], layout_region[start .. start + mem.len]);
     setHi(new_start);
     return layout_region[new_start..].ptr;
@@ -427,7 +510,7 @@ fn resetLayout() void {
 }
 
 fn resetDocument() void {
-    doc_heap = mosslib.heapalloc.Allocator.init(&region);
+    doc_heap.resetBacked(0);
     doc_census.reset();
 }
 
@@ -439,20 +522,33 @@ fn resetLayoutHeap() void {
         var line: [160]u8 = undefined;
         _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: the layout region reached: the heap {d} KB, the stack {d} KB, of {d} KB", .{ heap_high / 1024, (layout_region.len -| @min(stack_low, layout_region.len)) / 1024, layout_region.len / 1024 }) catch "webpage: the layout region reached");
     }
-    lay_heap = mosslib.heapalloc.Allocator.init(layout_region[0..reg_hi]);
+    // Nothing in the region is alive: every page of it goes back.
+    std.debug.assert(reg_hi == layout_region.len);
+    lay_heap.resetBacked(0);
     lay_census.reset();
 }
 /// The script engine: the cells' heap and its bookkeeping (shapes,
 /// atoms, compiled code, the wrapper table), both reset per navigation
 /// — a document's scripts die with the document.
-var js_region: [web.budget.script_cells]u8 align(16) = undefined;
+var js_region: [web.budget.script_cells]u8 align(4096) linksection(usys.reserved) = undefined;
+var js_bits: [Region.bitsFor(web.budget.script_cells)]u64 = undefined;
+var js_reg: Region = undefined;
 /// `web.budget.script_bookkeeping` (DESIGN, "A page's memory, sized for
 /// the web"): a compile's scratch comes from here too (3 to 21 bytes a
 /// source byte at its peak), beside what the page's scripts keep (shapes,
 /// atoms, code, the documents they make: 20 MB on a site's front page).
 /// 32 MB ran out compiling on the board.
-var js_meta_buf: [web.budget.script_bookkeeping]u8 align(16) = undefined;
+var js_meta_buf: [web.budget.script_bookkeeping]u8 align(4096) linksection(usys.reserved) = undefined;
+var js_meta_bits: [Region.bitsFor(web.budget.script_bookkeeping)]u64 = undefined;
+var js_meta_reg: Region = undefined;
 var js_meta: mosslib.heapalloc.Allocator = undefined;
+
+/// After each collection: the bookkeeping heap gives back what the
+/// sweep's finalizers freed, past a slack of an eighth of what it holds
+/// (the cell heap gives back its own, `Heap.giveBack`).
+fn metaAfterCollect(_: *js.heap.Heap) void {
+    _ = js_meta.trim(@max(4 << 20, js_meta.live / 8));
+}
 var vm: js.vm.Vm = undefined;
 var scripts: script.Page = undefined;
 var scripts_up = false;
@@ -1226,11 +1322,14 @@ fn runScripts(doc: *dom.Document) void {
         _ = usys.log(glog, "webpage: no scripts in the document; the engine stays down");
         return;
     }
-    js_meta = mosslib.heapalloc.Allocator.init(&js_meta_buf);
+    // Both heaps start over with nothing committed: the last
+    // document's scripts gave back all they had.
+    js_meta.resetBacked(0);
+    _ = js_reg.reset(0);
     long_value = .empty; // its memory was the old heap's
     // A page's scripts get a shallower stack than the runner's: 64K
     // values and 4,000 frames (the defaults cost 4 MB of the 8 here).
-    vm.initWith(&js_region, js_meta.allocator(), .{ .stack_values = 1 << 16, .max_frames = 4000, .meta_stride = js_meta_buf.len / 8 }) catch {
+    vm.initWith(&js_region, js_meta.allocator(), .{ .stack_values = 1 << 16, .max_frames = 4000, .meta_stride = js_meta_buf.len / 8, .backing = &js_reg }) catch {
         _ = usys.warn(glog, "webpage: the script engine did not fit its heap");
         return;
     };
@@ -1248,6 +1347,7 @@ fn runScripts(doc: *dom.Document) void {
     vm.heap.stack_lo = scriptStackFloor();
     // The collections' time, for the load's account (`sayWallTime`).
     vm.heap.gc_clock = profClock;
+    vm.heap.after_collect = metaAfterCollect;
     // A new engine counts from nought (it is made after `load_t0`).
     load_gcs = 0;
     load_gc_ns = 0;
@@ -1291,6 +1391,9 @@ fn stopScripts() void {
     scripts.deinit();
     vm.deinit();
     scripts_up = false;
+    // The engine's memory goes back with it.
+    js_meta.resetBacked(0);
+    _ = js_reg.reset(0);
 }
 
 /// After a script ran: if it changed the document, lay out and paint
@@ -1529,14 +1632,19 @@ var ua_sheet: ?web.style.Sheet = null;
 /// memory pass through the scratch, reset per picture, so a site's
 /// images cannot outgrow the document's arena (Wikipedia's front page
 /// did, 2026-09-18).
-var picture_heap: [max_picture_bytes]u8 align(16) = undefined;
+var picture_heap: [max_picture_bytes]u8 align(4096) linksection(usys.reserved) = undefined;
+var picture_bits: [Region.bitsFor(max_picture_bytes)]u64 = undefined;
+var picture_reg: Region = undefined;
 var picture_pics: [max_pictures + max_backgrounds]web.picstore.Pic = undefined;
 var pstore: web.picstore.Store = undefined;
 /// The background pictures' URLs, for the page.
 var bg_href_heap: [64 << 10]u8 = undefined;
 var bg_href_fba: std.heap.FixedBufferAllocator = undefined;
-var picture_scratch: [web.budget.picture_scratch]u8 align(16) = undefined;
-var picture_scratch_fba: std.heap.FixedBufferAllocator = undefined;
+var picture_scratch: [web.budget.picture_scratch]u8 align(4096) linksection(usys.reserved) = undefined;
+var scratch_bits: [Region.bitsFor(web.budget.picture_scratch)]u64 = undefined;
+var scratch_reg: Region = undefined;
+/// A bump allocator over the scratch, committing as it goes.
+var picture_scratch_fba: mosslib.commit.Bump = undefined;
 /// Between pictures the scratch is a paint's: its layers in the bottom,
 /// and in the top `web.budget.kept_surfaces` the filtered surfaces kept
 /// from one paint to the next (`web.paint.Surfaces`), good while only
@@ -1549,7 +1657,7 @@ var paint_notes_said: u32 = 0;
 /// kept surfaces let go.
 fn pictureScratch() std.mem.Allocator {
     kept_surfaces.dropAll();
-    picture_scratch_fba = std.heap.FixedBufferAllocator.init(&picture_scratch);
+    picture_scratch_fba = mosslib.commit.Bump.init(&scratch_reg, picture_scratch.len);
     return picture_scratch_fba.allocator();
 }
 
@@ -2529,6 +2637,9 @@ fn fresh() void {
     resetLayout();
     resetLayoutHeap();
     pstore.reset();
+    // The scratch's pages go too (a paint or a decode commits them again).
+    kept_surfaces.dropAll();
+    _ = scratch_reg.reset(0);
     bg_href_fba.reset();
     store_full_at = null;
     n_sheet_cache = 0;
@@ -2857,6 +2968,7 @@ fn finishLoadIfDone() void {
         sayWallTime();
         sayMissingGlyphs();
     }
+    sayCommitted("loaded");
     sayLoadTimes();
     event(.load, @intFromEnum(if (ld.failure == 0) wire.LoadState.done else wire.LoadState.failed), ld.failure);
 }
@@ -3162,7 +3274,7 @@ fn decodePicture(scratch: std.mem.Allocator, bytes: []const u8, href: []const u8
     if (mosslib.svg.sniff(bytes)) {
         var size: [2]usize = .{ 0, 0 };
         const img = mosslib.svg.renderSized(scratch, bytes, zoomScale(), &size) catch |e| {
-            _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: svg not drawn ({s}): {s} at {d}x{d} px (zoom {d}%; {d} KB of the {d} KB picture scratch used, {d} KB of file)", .{ @errorName(e), href[0..@min(href.len, 120)], size[0], size[1], zoom_pct, picture_scratch_fba.end_index / 1024, picture_scratch.len / 1024, bytes.len / 1024 }) catch "webpage: svg not drawn");
+            _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: svg not drawn ({s}): {s} at {d}x{d} px (zoom {d}%; {d} KB of the {d} KB picture scratch used, {d} KB of file)", .{ @errorName(e), href[0..@min(href.len, 120)], size[0], size[1], zoom_pct, picture_scratch_fba.end / 1024, picture_scratch.len / 1024, bytes.len / 1024 }) catch "webpage: svg not drawn");
             return null;
         };
         const z = zoomScale();
@@ -3175,7 +3287,7 @@ fn decodePicture(scratch: std.mem.Allocator, bytes: []const u8, href: []const u8
     // and drawn at its own size (its density). A 683 KB PNG did not
     // decode in the 6 MB scratch on the board: the decoder held the
     // whole inflated image beside the whole frame (2026-12-17).
-    const room = picture_scratch.len - picture_scratch_fba.end_index;
+    const room = picture_scratch.len - picture_scratch_fba.end;
     const budget = @min(room -| picture_working, pstore.capacity());
     // Drawn at a size not known yet (no `width` and `height`, no CSS
     // size): at most what covers the view, never the file's size beyond
@@ -3183,7 +3295,7 @@ fn decodePicture(scratch: std.mem.Allocator, bytes: []const u8, href: []const u8
     // until its box says how small it is drawn).
     const cover = web.picstore.decodeWant(want, .{ @intCast(vw), @intCast(vh) });
     const fit = mosslib.image.decodeCover(scratch, bytes, budget, cover[0], cover[1]) catch |e| {
-        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: image not decoded ({s}): {s} ({d} KB of the {d} KB picture scratch used, {d} KB of file)", .{ @errorName(e), href[0..@min(href.len, 120)], picture_scratch_fba.end_index / 1024, picture_scratch.len / 1024, bytes.len / 1024 }) catch "webpage: image not decoded");
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: image not decoded ({s}): {s} ({d} KB of the {d} KB picture scratch used, {d} KB of file)", .{ @errorName(e), href[0..@min(href.len, 120)], picture_scratch_fba.end / 1024, picture_scratch.len / 1024, bytes.len / 1024 }) catch "webpage: image not decoded");
         return null;
     };
     const img = fit.img;
@@ -4801,9 +4913,13 @@ fn paintOpts() web.paint.Options {
 /// they show, and lets them go.
 fn paintOptsWith(keep: bool) web.paint.Options {
     const split = picture_scratch.len - web.budget.kept_surfaces;
-    if (kept_surfaces.region.len == 0) kept_surfaces.region = @alignCast(std.mem.bytesAsSlice(u32, picture_scratch[split..]));
+    if (kept_surfaces.region.len == 0) {
+        kept_surfaces.region = @alignCast(std.mem.bytesAsSlice(u32, picture_scratch[split..]));
+        kept_surfaces.backing = &scratch_reg;
+        kept_surfaces.backing_off = split;
+    }
     if (!keep) kept_surfaces.drop();
-    picture_scratch_fba = std.heap.FixedBufferAllocator.init(picture_scratch[0..split]);
+    picture_scratch_fba = mosslib.commit.Bump.init(&scratch_reg, split);
     noteFilters();
     frames.caret = if (focus_di != 0) caretOpts() else null;
     return .{ .highlights = highlightsNow(), .focus = if (focus_di == 0) page.focus else null, .caret = if (focus_di == 0) caretOpts() else null, .scratch = picture_scratch_fba.allocator(), .ink = if (page.pins.ink.len > 0) page.pins.ink else null, .surfaces = &kept_surfaces, .notes = &paint_notes, .frames = if (frames.count() > 0) frames.painter() else null };
@@ -7309,11 +7425,20 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
         _ = usys.warn(glog, "webpage: spawned without a host to serve");
         usys.exit(2);
     }
-    pstore = web.picstore.Store.init(&picture_heap, &picture_pics);
+    doc_reg = usys.reservedRegion(&region, &region_bits);
+    doc_heap = mosslib.heapalloc.Allocator.initBacked(&doc_reg);
+    lay_reg = usys.reservedRegion(&layout_region, &layout_bits);
+    lay_heap = mosslib.heapalloc.Allocator.initBacked(&lay_reg);
+    js_reg = usys.reservedRegion(&js_region, &js_bits);
+    js_meta_reg = usys.reservedRegion(&js_meta_buf, &js_meta_bits);
+    js_meta = mosslib.heapalloc.Allocator.initBacked(&js_meta_reg);
+    picture_reg = usys.reservedRegion(&picture_heap, &picture_bits);
+    scratch_reg = usys.reservedRegion(&picture_scratch, &scratch_bits);
+    pstore = web.picstore.Store.initBacked(&picture_reg, &picture_pics);
     pstore.log = storeLog;
     pstore.name = storeName;
     bg_href_fba = std.heap.FixedBufferAllocator.init(&bg_href_heap);
-    picture_scratch_fba = std.heap.FixedBufferAllocator.init(&picture_scratch);
+    picture_scratch_fba = mosslib.commit.Bump.init(&scratch_reg, picture_scratch.len);
     kept_surfaces = .{};
     page_fonts.initIn(&glyph_heap);
     page_fonts.on_web_face_used = webFaceUsed;

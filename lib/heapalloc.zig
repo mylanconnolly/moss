@@ -46,6 +46,13 @@
 //! ran 1.7 times the old allocator's time; with it, within a quarter
 //! (and level under ReleaseSafe, the page's build).
 //!
+//! Committed memory (DESIGN, "Committed memory"): over a reserved region
+//! (`backing`, a `commit.Region`) the heap commits as its top grows, a
+//! refused commit being its out of memory like any other, and `trim`
+//! gives back what lies above the top and the inside of each large free
+//! block (a "hollow" block, `hollow_bit`), which is committed again
+//! before it is used. Without `backing` the region is all there.
+//!
 //! Textbook techniques, written here from their published descriptions:
 //! boundary tags with the "previous block is free" bit (Knuth, TAOCP
 //! vol. 1, §2.5), two-level segregated lists with bitmaps (Masmano et
@@ -54,6 +61,7 @@
 //! his allocator ("A Memory Allocator", 1996 article; no code read).
 const std = @import("std");
 const Alignment = std.mem.Alignment;
+const commit = @import("commit.zig");
 
 const header_len: usize = 16;
 const granule: usize = 16;
@@ -75,6 +83,11 @@ const victim_max: usize = 4096;
 /// The record's `bits`.
 const free_bit: u32 = 1;
 const prev_free_bit: u32 = 2;
+/// On a free block: its inside was given back (`trim`), all but the
+/// page its record is in and the page its footer is in.
+const hollow_bit: u32 = 4;
+/// The least free block `trim` hollows: smaller ones are kept whole.
+pub const hollow_min: usize = 1 << 20;
 
 const Header = extern struct {
     /// How far before this header the block's first byte is (the
@@ -141,10 +154,68 @@ pub const Allocator = struct {
     /// Bytes handed out and not yet freed (block sizes, headers
     /// included), for a program's own accounting.
     live: usize = 0,
+    /// The region's pages when it is a reserve committed as the top
+    /// grows (null: all there).
+    backing: ?*commit.Region = null,
 
     pub fn init(region: []u8) Allocator {
         std.debug.assert(region.len < nil);
         return .{ .region = region };
+    }
+
+    /// A heap over a reserved region, committed as its top grows.
+    pub fn initBacked(backing: *commit.Region) Allocator {
+        std.debug.assert(backing.mem.len < nil);
+        return .{ .region = backing.mem, .backing = backing };
+    }
+
+    /// The top may reach `end`: committed (true), or refused (false,
+    /// the heap's out of memory).
+    inline fn grow(a: *Allocator, end: usize) bool {
+        const b = a.backing orelse return true;
+        b.ensureLow(end) catch return false;
+        return true;
+    }
+
+    /// A free block about to be used: its inside committed again if it
+    /// was given back (false: refused, the block left as it was).
+    inline fn reclaim(a: *Allocator, at: usize) bool {
+        const r = a.rec(at);
+        if (r.bits & hollow_bit == 0) return true;
+        a.backing.?.commitRange(at, r.size) catch return false;
+        r.bits &= ~hollow_bit;
+        return true;
+    }
+
+    /// Give memory back (over a reserve): what lies above the top past
+    /// `keep` bytes, and the inside of every free block of `hollow_min`
+    /// or more. Called where a program has just freed a lot (a
+    /// collection, a document let go); the region gives back only what
+    /// is worth a call (`commit.trim_min`). Returns the bytes given back.
+    pub fn trim(a: *Allocator, keep: usize) usize {
+        const b = a.backing orelse return 0;
+        const before = b.committed;
+        _ = b.trimKeep(a.top, a.region.len, keep);
+        const first = listOf(hollow_min);
+        for (first..n_lists) |l| {
+            var at = a.heads[l];
+            while (at != nil) : (at = a.rec(at).back) {
+                const r = a.rec(at);
+                if (r.bits & hollow_bit != 0 or r.size < hollow_min) continue;
+                // The record's page and the footer's stay.
+                b.decommitRange(at + header_len + 16, r.size - header_len - 16 - 4);
+                r.bits |= hollow_bit;
+            }
+        }
+        return before - b.committed;
+    }
+
+    /// A heap over a reserve starts over: nothing allocated, every page
+    /// past `keep` bytes given back.
+    pub fn resetBacked(a: *Allocator, keep: usize) void {
+        const b = a.backing.?;
+        _ = b.reset(keep);
+        a.* = initBacked(b);
     }
 
     pub fn allocator(a: *Allocator) std.mem.Allocator {
@@ -217,9 +288,13 @@ pub const Allocator = struct {
     }
 
     fn link(a: *Allocator, at: usize, size: usize) void {
+        a.linkAs(at, size, false);
+    }
+
+    fn linkAs(a: *Allocator, at: usize, size: usize, hollow: bool) void {
         const l = listOf(size);
         const r = a.rec(at);
-        r.* = .{ .back = a.heads[l], .tag = nil, .bits = free_bit, .size = @intCast(size) };
+        r.* = .{ .back = a.heads[l], .tag = nil, .bits = free_bit | if (hollow) hollow_bit else 0, .size = @intCast(size) };
         if (a.heads[l] != nil) a.rec(a.heads[l]).tag = @intCast(at);
         a.heads[l] = @intCast(at);
         a.nonempty[l / 64] |= @as(u64, 1) << @intCast(l % 64);
@@ -274,6 +349,7 @@ pub const Allocator = struct {
                 return at;
             }
         }
+        // The victim is never hollow: it is in no list `trim` walks.
         if (size <= victim_max and a.victim != nil) {
             const at: usize = a.victim;
             const have: usize = a.rec(at).size;
@@ -289,11 +365,13 @@ pub const Allocator = struct {
     fn takeSlow(a: *Allocator, size: usize) ?usize {
         if (listFitting(size)) |l0| if (a.firstFrom(l0)) |l| {
             const at = a.heads[l];
-            a.unlink(at);
-            a.carve(at, a.rec(at).size, size, size <= victim_max);
-            return at;
+            if (a.reclaim(at)) {
+                a.unlink(at);
+                a.carve(at, a.rec(at).size, size, size <= victim_max);
+                return at;
+            }
         };
-        if (size <= a.region.len - a.top) {
+        if (size <= a.region.len - a.top and a.grow(a.top + size)) {
             const at = a.top;
             a.top += size;
             a.rec(at).size = @intCast(size);
@@ -302,7 +380,7 @@ pub const Allocator = struct {
         const l = listOf(size);
         if (l < n_lists) {
             var at = a.heads[l];
-            while (at != nil) : (at = a.rec(at).back) if (a.rec(at).size >= size) {
+            while (at != nil) : (at = a.rec(at).back) if (a.rec(at).size >= size and a.reclaim(at)) {
                 a.unlink(at);
                 a.carve(at, a.rec(at).size, size, false);
                 return at;
@@ -350,9 +428,12 @@ pub const Allocator = struct {
         var at = at_in;
         var size = size_in;
         const end = at + size;
+        // A neighbour given back inside makes the merged block so.
+        var hollow = false;
         if (end != a.top) {
             const nr = a.rec(end);
             if (nr.bits & free_bit != 0) {
+                hollow = nr.bits & hollow_bit != 0;
                 a.unlink(end);
                 size += nr.size;
             }
@@ -360,14 +441,16 @@ pub const Allocator = struct {
         if (prev_free) {
             const psize = a.footer(at).*;
             at -= psize;
+            if (a.rec(at).bits & hollow_bit != 0) hollow = true;
             a.unlink(at);
             size += psize;
         }
         if (at + size == a.top) {
             a.top = at;
+            if (hollow) a.backing.?.fell(at);
             return;
         }
-        a.link(at, size);
+        a.linkAs(at, size, hollow);
         a.rec(at + size).bits |= prev_free_bit;
     }
 
@@ -422,11 +505,13 @@ pub const Allocator = struct {
             // The newest block grows by taking the bytes after it — what
             // a list being built gets from a bump allocator, without the copy.
             if (size - old > a.region.len - a.top) return false;
+            if (!a.grow(at + size)) return false;
             a.top = at + size;
             got = size;
         } else {
             const nr = a.rec(at + old);
             if (nr.bits & free_bit == 0 or old + nr.size < size) return false;
+            if (!a.reclaim(at + old)) return false;
             const have = old + nr.size;
             a.unlink(at + old);
             if (have - size >= min_block) {
@@ -468,6 +553,16 @@ pub const Allocator = struct {
             try std.testing.expect(r.size >= min_block and r.size % granule == 0);
             try std.testing.expectEqual(prev_free, r.bits & prev_free_bit != 0);
             const is_free = r.bits & free_bit != 0;
+            if (a.backing) |bk| {
+                // Over a reserve: every byte of a block is committed but
+                // the inside of a hollow one.
+                if (is_free and r.bits & hollow_bit != 0) {
+                    try std.testing.expect(bk.isCommitted(at) and bk.isCommitted(at + r.size - 4));
+                } else {
+                    var p = at & ~(commit.page - 1);
+                    while (p < at + r.size) : (p += commit.page) try std.testing.expect(bk.isCommitted(p));
+                }
+            }
             if (is_free) {
                 try std.testing.expect(!prev_free);
                 try std.testing.expectEqual(r.size, a.footer(at + r.size).*);
@@ -741,4 +836,63 @@ test "heapalloc: random allocations, resizes and frees never overlap" {
     try a.verify();
     try std.testing.expectEqual(@as(usize, 0), a.live);
     try std.testing.expectEqual(@as(usize, 0), a.top);
+}
+
+test "heapalloc: over a reserve it commits as the top grows, is refused like a full region, and gives back" {
+    const host = commit.host;
+    host.clear();
+    defer host.clear();
+    const bytes = 32 << 20;
+    const mem = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(commit.page), bytes);
+    defer std.testing.allocator.free(mem);
+    var bits: [commit.Region.bitsFor(bytes)]u64 = undefined;
+    var region = commit.Region.init(mem, &bits, &host.ops);
+    var a = Allocator.initBacked(&region);
+    const al = a.allocator();
+    // Small and large blocks: committed as the top passes.
+    var blocks: [64][]u8 = undefined;
+    for (&blocks, 0..) |*b, i| {
+        b.* = try al.alloc(u8, if (i % 4 == 0) (1536 << 10) else 3000);
+        @memset(b.*, @truncate(i));
+    }
+    try a.verify();
+    try std.testing.expect(region.committed >= a.top and region.committed < a.top + 2 * commit.default_step);
+    // Refused: the heap's ordinary out of memory, nothing changed.
+    host.limit = host.committed;
+    const top = a.top;
+    try std.testing.expectError(error.OutOfMemory, al.alloc(u8, 4 << 20));
+    try std.testing.expectEqual(top, a.top);
+    try std.testing.expectEqual(@as(?commit.Refusal, commit.Refusal.AccountFull), region.last_refusal);
+    host.limit = std.math.maxInt(usize);
+    // Free the large blocks: each a large free block among small ones.
+    for (blocks, 0..) |b, i| if (i % 4 == 0 and i != 60) al.free(b);
+    const before = region.committed;
+    const gone = a.trim(commit.default_step);
+    try std.testing.expect(gone > 10 << 20);
+    try std.testing.expectEqual(before - gone, region.committed);
+    try std.testing.expectEqual(host.committed, region.committed);
+    try a.verify();
+    // A hollow block taken again: committed first, and every byte usable.
+    const again = try al.alloc(u8, 1 << 20);
+    @memset(again, 0x5a);
+    try a.verify();
+    // Neighbours freed beside a hollow block merge into a hollow block.
+    for (blocks, 0..) |b, i| if (i % 4 != 0 and i < 32) al.free(b);
+    try a.verify();
+    const big = try al.alloc(u8, 6 << 20);
+    @memset(big, 1);
+    try a.verify();
+    // Everything freed: the top falls through hollow blocks to zero, and
+    // growth from there commits them again.
+    al.free(big);
+    al.free(again);
+    for (blocks, 0..) |b, i| if (i % 4 != 0 and i >= 32 or i == 60) al.free(b);
+    try std.testing.expectEqual(@as(usize, 0), a.top);
+    const whole = try al.alloc(u8, 20 << 20);
+    @memset(whole, 2);
+    try a.verify();
+    al.free(whole);
+    a.resetBacked(0);
+    try std.testing.expectEqual(@as(usize, 0), region.committed);
+    try std.testing.expectEqual(@as(usize, 0), host.committed);
 }

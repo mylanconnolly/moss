@@ -51,13 +51,30 @@ var data: [*]u8 = undefined;
 var data_len: usize = 0;
 var flags: u64 = 0;
 
-/// The engine's heap: every JavaScript value lives here.
-var region: [8 << 20]u8 align(16) = undefined;
+/// The engine's heap: every JavaScript value lives here. Reserved
+/// (`usys.reserved`): committed as it grows and given back after a
+/// collection, so a script is charged what it holds, and its account
+/// (`jshost.script_user_kb`) is the bound — a commit past it is the
+/// script's out of memory (DESIGN, "Committed memory"). 8 MB of cells
+/// and 12 MB of bookkeeping were charged whole at spawn until
+/// 2026-12-20; the ceilings are address space now.
+const Region = mosslib.commit.Region;
+var region: [64 << 20]u8 align(4096) linksection(usys.reserved) = undefined;
+var region_bits: [Region.bitsFor(64 << 20)]u64 = undefined;
+var cells_reg: Region = undefined;
 /// The engine's bookkeeping (shapes, atoms, the register stack, the
 /// compiler's scratch): a size-class allocator over its own region
 /// (`lib/heapalloc`), so what a long run frees is what it reuses.
-var meta_buf: [12 << 20]u8 align(16) = undefined;
+var meta_buf: [64 << 20]u8 align(4096) linksection(usys.reserved) = undefined;
+var meta_bits: [Region.bitsFor(64 << 20)]u64 = undefined;
+var meta_reg: Region = undefined;
 var meta_heap: mosslib.heapalloc.Allocator = undefined;
+
+/// After each collection the bookkeeping heap gives back what the
+/// sweep's finalizers freed, past a slack.
+fn metaAfterCollect(_: *mosslib.js.heap.Heap) void {
+    _ = meta_heap.trim(@max(2 << 20, meta_heap.live / 8));
+}
 var vm: Vm = undefined;
 
 fn call(req: wire.RunReq) wire.HostResp {
@@ -439,14 +456,16 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
         _ = usys.warn(glog, "jsrun: spawned without a host to serve");
         usys.exit(2);
     }
-    meta_heap = mosslib.heapalloc.Allocator.init(&meta_buf);
+    cells_reg = usys.reservedRegion(&region, &region_bits);
+    meta_reg = usys.reservedRegion(&meta_buf, &meta_bits);
+    meta_heap = mosslib.heapalloc.Allocator.initBacked(&meta_reg);
     const meta = meta_heap.allocator();
     // The source is copied out of the shared buffer: the engine keeps
     // slices of it (a function's text) and the buffer is about to carry
     // the output.
     const in_buf = attach();
     const src = meta.dupe(u8, in_buf) catch usys.exit(5);
-    vm.init(&region, meta) catch {
+    vm.initWith(&region, meta, .{ .backing = &cells_reg }) catch {
         _ = usys.warn(glog, "jsrun: the engine did not fit its heap");
         usys.exit(5);
     };
@@ -455,6 +474,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
     // floor is the stack's end (the page above the entry frame, less
     // `stack_pages`) and 64 KB for what runs between two checks.
     vm.heap.stack_lo = std.mem.alignForward(usize, top, 4096) - stack_pages * 4096 + (64 << 10);
+    vm.heap.after_collect = metaAfterCollect;
     vm.host_now = hostNow;
     vm.host_wall = hostWall;
     _ = usys.log(glog, "jsrun: up");

@@ -730,6 +730,11 @@ fn memCommitDrill() void {
     const p0 = parent.user_mem.balance();
     const r0 = pmem.stats().promised_bytes;
     S.expect(w[1] >= probe.lazy_base and w[1] + w[2] <= probe.lazy_end, 1, "the arena is not in the lazy range");
+    // The image declares its reserve: spawn charged the image, the stack
+    // and the .bss up to the reserve, promised that .bss, and left the
+    // reserve's 64 pages not committed.
+    S.expect(w[3] == probe.lazy_end - 64 * P and probe.released.load(.acquire) == 64, 1, "the reserve is the range's last 64 pages, not committed");
+    S.expect(b0 == (probe.lazy_base - shared.user_image_base) + (probe.stack_top - probe.stack_base) + (w[3] - probe.lazy_base), 1, "spawn charged the reserve");
     var introspect_h: u64 = 0;
     for (probe.captable.?.entries, 0..) |e, i| {
         if (e.cap_type == .introspect) introspect_h = @bitCast(shared.Handle{ .slot = @intCast(i), .generation = e.generation });
@@ -743,7 +748,12 @@ fn memCommitDrill() void {
     S.expect(w[1] == 64 and w[2] == 0, 3, "decommit of 64 committed pages, then again");
     S.expect(probe.user_mem.balance() == b0 - 64 * P and parent.user_mem.balance() == p0 - 64 * P, 3, "64 pages credited up the chain");
     // 16 frames back, two pages of bits (released, promised) out.
-    S.expect(pmem.stats().free_bytes == f2 + 14 * P, 3, "the 16 touched frames freed");
+    // 16 frames back (the map's page was made at spawn, for the
+    // reserve); the .bss spawn charged holds no promises
+    // (`spawn_promises`), so none move.
+    S.expect(pmem.stats().free_bytes == f2 + 16 * P, 3, "the 16 touched frames freed");
+    const r3 = r0;
+    S.expect(pmem.stats().promised_bytes == r3, 3, "a decommit of spawn's .bss moved a promise");
     S.reply(ch, @splat(0));
     w = S.recv(ch, 4);
     S.expect(w[1] == S.errs(.bad_arg, .bad_arg, .bad_arg), 4, "unaligned, empty, text: bad_arg");
@@ -752,15 +762,15 @@ fn memCommitDrill() void {
     w = S.recv(ch, 5);
     S.expect(w[1] == 32 and w[2] == 1 and w[3] == 0, 5, "32 committed again, reading zero, a kernel copy through");
     S.expect(probe.user_mem.balance() == b0 - 32 * P and parent.user_mem.balance() == p0 - 32 * P, 5, "32 pages charged up the chain");
-    S.expect(pmem.stats().promised_bytes == r0, 5, "32 promised, all taken by the reads that found them zero");
+    S.expect(pmem.stats().promised_bytes == r3, 5, "32 promised, all taken by the reads that found them zero");
     S.reply(ch, @splat(0));
     w = S.recv(ch, 6);
     S.expect(w[1] == 32 and probe.user_mem.balance() == b0, 6, "only the 32 not committed counted");
-    S.expect(pmem.stats().promised_bytes == r0 + 32 * P, 6, "32 promised");
+    S.expect(pmem.stats().promised_bytes == r3 + 32 * P, 6, "32 promised");
     S.reply(ch, @splat(0));
     w = S.recv(ch, 7);
     S.expect(w[1] == 64 and probe.user_mem.balance() == b0 - 64 * P, 7, "64 given back");
-    S.expect(pmem.stats().promised_bytes == r0, 7, "the promises of untouched pages returned");
+    S.expect(pmem.stats().promised_bytes == r3, 7, "the promises of untouched pages returned");
     // The parent's account: 24 pages of room.
     const parent_limit = parent.user_mem.limit;
     parent.user_mem.limit = parent.user_mem.balance() + 24 * P;
@@ -772,7 +782,7 @@ fn memCommitDrill() void {
     parent.user_mem.limit = parent_limit;
     // The machine's frames: all but 8 promised away.
     const st = pmem.stats();
-    const hog = (st.free_bytes - st.promised_bytes) / P - 8;
+    const hog = (st.free_bytes - st.promised_bytes) / P - pmem.promiseFloor() - 8;
     if (!pmem.promise(hog)) @panic("domain-test: could not promise the free frames");
     S.reply(ch, @splat(0));
     w = S.recv(ch, 9);
@@ -782,7 +792,7 @@ fn memCommitDrill() void {
     S.reply(ch, @splat(0));
     w = S.recv(ch, 10);
     S.expect(w[1] == 40 and probe.user_mem.balance() == b0, 10, "40 taken once frames were free");
-    S.expect(pmem.stats().promised_bytes == r0 + 64 * P, 10, "64 promised");
+    S.expect(pmem.stats().promised_bytes == r3 + 64 * P, 10, "64 promised");
     S.reply(ch, @splat(0));
     w = S.recv(ch, 11);
     S.expect(w[3] == 0, 11, "a racing copy saw neither ok nor fault, or a neighbour's store was lost, or a call failed");
@@ -791,6 +801,10 @@ fn memCommitDrill() void {
     S.reply(ch, @splat(0));
     w = S.recv(ch, 12);
     S.expect(w[1] == 10 and probe.user_mem.balance() == b0 - 10 * P, 12, "10 more given back");
+    S.reply(ch, @splat(0));
+    w = S.recv(ch, 13);
+    S.expect(w[1] == 8 and w[2] == 0x44 and probe.user_mem.balance() == b0 - 2 * P, 13, "8 pages of the reserve committed, charged exactly");
+    S.expect(probe.released.load(.acquire) == 56 + 10, 13, "56 of the reserve still not committed");
     S.reply(ch, @splat(0));
     S.reap(probe);
     S.expect(probe.exit_code == 0, 12, "the probe's exit");
@@ -808,8 +822,16 @@ fn memCommitDrill() void {
         _ = S.recv(ch2, 1);
         S.reply(ch2, @splat(0));
         S.reap(p2);
-        S.expect(p2.exit_code == 0xdead, 2, "a touch of decommitted memory killed the unsupervised domain");
+        S.expect(p2.exit_code == shared.exit_uncommitted, 2, "a touch of decommitted memory killed the unsupervised domain, said apart");
         ipc.unrefSide(ch2, .a, 0);
+        // The reserve, never committed: the same death.
+        const ch5 = ipc.createChannel(1, 1) catch @panic("channel pool empty");
+        const p5 = domain.spawn("memprobe", .{ .blob = img(.memprobe) }, .{ .grant_debug_log = true, .grant_channel_b = ch5, .arg = 5, .user_limit = 4 << 20 }) catch |e| std.debug.panic("spawn memprobe: {t}", .{e});
+        _ = S.recv(ch5, 1);
+        S.reply(ch5, @splat(0));
+        S.reap(p5);
+        S.expect(p5.exit_code == shared.exit_uncommitted, 5, "a touch of the reserve, never committed, killed the domain, said apart");
+        ipc.unrefSide(ch5, .a, 0);
     }
     var round: u64 = 0;
     while (round < 9) : (round += 1) {
@@ -1765,8 +1787,10 @@ fn browserTestWorker(_: u64) void {
     // its time, not as a hang. 240 since 2026-12-15: with the HTTPS
     // steps a run alone takes about 130 s, and one in a gate beside
     // another agent's drills was cut at 150 on its last download step
-    // ("slow-a was not cancelled").
-    systemDrillWithin("browser", 240);
+    // ("slow-a was not cancelled"). 420 since 2026-12-20: the drill opens
+    // six more tabs (five small pages and one whose script is refused
+    // memory) and closes them, about a minute more.
+    systemDrillWithin("browser", 420);
 }
 
 /// The two-node browser drill: node 1 (profile webfab) is the desktop

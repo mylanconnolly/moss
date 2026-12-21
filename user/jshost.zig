@@ -14,8 +14,11 @@ const webhost = @import("webhost.zig");
 const wire = shared.js;
 const web = shared.web;
 
-/// The script's memory: its image's static heaps (8 MB of JavaScript
-/// values, 12 MB of bookkeeping) plus stack and the data buffer.
+/// The script's memory account: what its heaps commit as they grow
+/// (reserved, not charged at spawn: DESIGN, "Committed memory"), its
+/// image, stack and data buffer. Until 2026-12-20 the heaps were 8 MB
+/// of values and 12 MB of bookkeeping charged whole at spawn; now this
+/// is what bounds them.
 pub const script_user_kb: u64 = 32 << 10;
 pub const script_kobj_kb: u64 = 2 << 10;
 

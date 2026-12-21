@@ -472,6 +472,10 @@ pub const Vm = struct {
         /// asked for at the next safe point (an eighth of the bookkeeping
         /// heap is a fair stride).
         meta_stride: usize = 4 << 20,
+        /// The region's pages when it is a reserve (`Heap.backing`):
+        /// set before the first cell is made, so the intrinsics' cells
+        /// are committed like every other.
+        backing: ?*Heap.Backing = null,
     };
 
     /// Create a VM over `region` (the heap the cells live in), with
@@ -491,6 +495,7 @@ pub const Vm = struct {
         // What the runtime takes from the bookkeeping allocator is
         // counted, so its pressure reaches a safe point too.
         vm.heap.foreign_stride = limits.meta_stride;
+        vm.heap.backing = limits.backing;
         vm.meta = vm.heap.counted();
         // The collector scans the native stack up to here: the frame of
         // whoever set the engine up sits above every frame it runs in.

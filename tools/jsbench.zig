@@ -90,12 +90,21 @@ fn exceptionText(vm: *Vm, buf: []u8) []const u8 {
     return js.builtins.utf8Clip(vm, s, buf);
 }
 
+const commit = mosslib.commit;
+
 const Heaps = struct {
-    region: []align(16) u8,
-    meta_buf: []align(16) u8,
+    region: []align(4096) u8,
+    meta_buf: []align(4096) u8,
     meta: heapalloc.Allocator,
-    doc_buf: []align(16) u8,
+    doc_buf: []align(4096) u8,
     doc: heapalloc.Allocator,
+    /// A page's heaps are reserves committed as they grow, as in the page
+    /// domain (DESIGN, "Committed memory"), through the host's stand-in
+    /// (`commit.host`): what a run commits and gives back is counted.
+    cells_reg: commit.Region = undefined,
+    meta_reg: commit.Region = undefined,
+    doc_reg: commit.Region = undefined,
+    bits: [3][]u64 = .{ &.{}, &.{}, &.{} },
     /// A page's heaps for a page benchmark; the script runner domain's
     /// (`user/jsrun.zig`: 8 MB of cells, 12 of bookkeeping) for the rest,
     /// as the machine's `bench script` runs them.
@@ -105,17 +114,29 @@ const Heaps = struct {
         // heaps (a memory case under a quarter of the page's).
         const cells: usize = if (page) envKb("JSBENCH_CELLS_KB") orelse web.budget.script_cells else 8 << 20;
         const meta: usize = if (page) envKb("JSBENCH_META_KB") orelse web.budget.script_bookkeeping else 12 << 20;
-        h.region = try gpa.alignedAlloc(u8, .@"16", cells);
-        h.meta_buf = try gpa.alignedAlloc(u8, .@"16", meta);
+        h.region = try gpa.alignedAlloc(u8, .fromByteUnits(commit.page), cells);
+        h.meta_buf = try gpa.alignedAlloc(u8, .fromByteUnits(commit.page), meta);
         h.meta = heapalloc.Allocator.init(h.meta_buf);
-        h.doc_buf = try gpa.alignedAlloc(u8, .@"16", web.budget.document);
+        h.doc_buf = try gpa.alignedAlloc(u8, .fromByteUnits(commit.page), web.budget.document);
         h.doc = heapalloc.Allocator.init(h.doc_buf);
+        h.bits = .{ &.{}, &.{}, &.{} };
         return h;
+    }
+    /// The page's heaps over reserves (after `init`, in place: the
+    /// allocators point at the regions).
+    fn back(h: *Heaps) !void {
+        for (&h.bits, [_]usize{ h.region.len, h.meta_buf.len, h.doc_buf.len }) |*b, n| b.* = try gpa.alloc(u64, (n / commit.page + 63) / 64);
+        h.cells_reg = commit.Region.init(h.region, h.bits[0], &commit.host.ops);
+        h.meta_reg = commit.Region.init(h.meta_buf, h.bits[1], &commit.host.ops);
+        h.doc_reg = commit.Region.init(h.doc_buf, h.bits[2], &commit.host.ops);
+        h.meta = heapalloc.Allocator.initBacked(&h.meta_reg);
+        h.doc = heapalloc.Allocator.initBacked(&h.doc_reg);
     }
     fn deinit(h: *Heaps) void {
         gpa.free(h.region);
         gpa.free(h.meta_buf);
         gpa.free(h.doc_buf);
+        for (h.bits) |b| gpa.free(b);
     }
 };
 
@@ -123,6 +144,13 @@ fn envKb(name: [*:0]const u8) ?usize {
     const v = std.c.getenv(name) orelse return null;
     const kb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return null;
     return kb << 10;
+}
+
+/// The page's bookkeeping heap gives back after each collection, as in
+/// the page domain (`user/webpage.zig`'s `metaAfterCollect`).
+var bench_meta: ?*heapalloc.Allocator = null;
+fn metaAfterCollect(_: *js.heap.Heap) void {
+    if (bench_meta) |m| _ = m.trim(@max(4 << 20, m.live / 8));
 }
 
 /// The page being run, for the host's hooks.
@@ -242,9 +270,23 @@ fn runOnce(b: Bench, src: []const u8, prof: ?*Prof) !void {
     failure_len = 0;
     var heaps = try Heaps.init(b.page);
     defer heaps.deinit();
+    if (b.page) try heaps.back();
     const vm = try gpa.create(Vm);
     defer gpa.destroy(vm);
-    try vm.initWith(heaps.region, heaps.meta.allocator(), .{ .stack_values = 1 << 16, .max_frames = 4000, .meta_stride = heaps.meta_buf.len / 8 });
+    try vm.initWith(heaps.region, heaps.meta.allocator(), .{ .stack_values = 1 << 16, .max_frames = 4000, .meta_stride = heaps.meta_buf.len / 8, .backing = if (b.page) &heaps.cells_reg else null });
+    if (b.page) {
+        bench_meta = &heaps.meta;
+        vm.heap.after_collect = metaAfterCollect;
+    }
+    const c0 = commit.host.commit_calls;
+    const d0 = commit.host.decommit_calls;
+    const t0 = hostNow();
+    defer if (b.page and std.c.getenv("JSBENCH_COMMITS") != null) {
+        const secs = @max((hostNow() - t0) / 1000.0, 1e-6);
+        const nc = commit.host.commit_calls - c0;
+        const nd = commit.host.decommit_calls - d0;
+        std.debug.print("  {s}: {d} commits, {d} decommits in {d:.2} s ({d:.0} and {d:.0} a second); cells hold {d} KB (peak {d}), bookkeeping {d} KB (peak {d}), document {d} KB\n", .{ b.name, nc, nd, secs, @as(f64, @floatFromInt(nc)) / secs, @as(f64, @floatFromInt(nd)) / secs, heaps.cells_reg.committed / 1024, heaps.cells_reg.peak / 1024, heaps.meta_reg.committed / 1024, heaps.meta_reg.peak / 1024, heaps.doc_reg.peak / 1024 });
+    };
     defer vm.deinit();
     vm.heap.stack_hi = @frameAddress();
     vm.heap.gc_clock = monoNs;

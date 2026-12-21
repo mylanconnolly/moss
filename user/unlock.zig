@@ -50,9 +50,11 @@ fn uPanic(_: []const u8, _: ?usize) noreturn {
 
 const max_ln = 15;
 /// scrypt's work area at the highest cost taken (128 * 2^ln * r, r = 8),
-/// and a little for its bookkeeping. In .bss: a page costs memory when
-/// first written, so a cheaper record uses less.
-var kdf_heap: [(128 << max_ln) * 8 + (256 << 10)]u8 = undefined;
+/// and a little for its bookkeeping. Reserved (`usys.reserved`): not
+/// charged at spawn; committed for the derivation and given back after
+/// it, so the unlocker holds 32 MB only while it derives a key (DESIGN,
+/// "Committed memory"). Until 2026-12-20 it was charged for its life.
+var kdf_heap: [(128 << max_ln) * 8 + (256 << 10)]u8 align(4096) linksection(usys.reserved) = undefined;
 
 var log_h: u64 = 0;
 var part: u64 = 0;
@@ -200,6 +202,16 @@ fn open(given: []const u8, new_ln: u6) bool {
         warn("sysvol: the system's partition could not be read", .{});
         return false;
     }
+    const got = usys.memCommit(&kdf_heap);
+    if (got.err != .ok) {
+        warn("sysvol: the key derivation's {d} KB of memory was refused ({s})", .{ kdf_heap.len / 1024, if (got.err == .no_space and got.data[0] == 2) "the machine's frames are promised" else "this program's account is full" });
+        return false;
+    }
+    // Wiped and given back on every way out.
+    defer {
+        @memset(&kdf_heap, 0);
+        _ = usys.memDecommit(&kdf_heap);
+    }
     var fba = std.heap.FixedBufferAllocator.init(&kdf_heap);
     var phrase: [128]u8 = undefined;
     defer @memset(&phrase, 0);
@@ -273,7 +285,6 @@ fn open(given: []const u8, new_ln: u6) bool {
             say("sysvol: the key record opened", .{});
         },
     }
-    @memset(&kdf_heap, 0);
     data_first = volkey.reserved_sectors;
     data_count = sectors - volkey.reserved_sectors;
     have_key = true;

@@ -49,6 +49,7 @@ let pages = [
   { path: "/scroll.html", file: "scroll.html" }
   { path: "/long.html", file: "long.html" }
   { path: "/busy.html", file: "busy.html" }
+  { path: "/hungry.html", file: "hungry.html" }
   { path: "/wheel.html", file: "wheel.html" }
   { path: "/hop.html", file: "hop.html" }
   { path: "/glass.html", file: "glass.html" }
