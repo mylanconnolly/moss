@@ -692,7 +692,24 @@ fn memCommitDrill() void {
             const e = ipc.recv(ch, &msg, &badge, &token);
             if (e != .ok) std.debug.panic("domain-test: memprobe step {d}: recv {t}", .{ want, e });
             if (msg.data[0] != want) std.debug.panic("domain-test: memprobe sent step {d}, not {d}", .{ msg.data[0], want });
+            // The machine-wide rule, at every step.
+            expect(domain.checkPromises(outside), want, "promised frames are not the sum of the domains' untouched committed pages");
             return msg.data;
+        }
+        /// Frames this driver promised itself (the hog), outside any domain.
+        var outside: usize = 0;
+        /// The watcher's run: the rule checked over and over while the
+        /// probe's two threads race (not only at the steps).
+        var watching = std.atomic.Value(bool).init(false);
+        var watched = std.atomic.Value(u64).init(0);
+        var watch_done = std.atomic.Value(bool).init(false);
+        fn watch(_: u64) void {
+            while (watching.load(.acquire)) {
+                if (!domain.checkPromises(outside)) @panic("domain-test: FAIL — the promise rule broke during the race");
+                _ = watched.fetchAdd(1, .monotonic);
+                sched.yield();
+            }
+            watch_done.store(true, .release);
         }
         fn reply(ch: *ipc.Channel, w: [4]u64) void {
             _ = ipc.replyTo(ch, .{ .data = w }, token);
@@ -743,17 +760,17 @@ fn memCommitDrill() void {
     _ = S.recv(ch, 2);
     S.expect(probe.user_mem.balance() == b0, 2, "a touch changed the charge");
     const f2 = pmem.stats().free_bytes;
+    S.expect(pmem.stats().promised_bytes == r0 - 16 * P, 2, "the 16 pages touched each took the promise spawn made for it");
     S.reply(ch, @splat(0));
     w = S.recv(ch, 3);
     S.expect(w[1] == 64 and w[2] == 0, 3, "decommit of 64 committed pages, then again");
     S.expect(probe.user_mem.balance() == b0 - 64 * P and parent.user_mem.balance() == p0 - 64 * P, 3, "64 pages credited up the chain");
-    // 16 frames back, two pages of bits (released, promised) out.
     // 16 frames back (the map's page was made at spawn, for the
-    // reserve); the .bss spawn charged holds no promises
-    // (`spawn_promises`), so none move.
+    // reserve); the 48 untouched pages spawn committed and promised
+    // give their promises back.
     S.expect(pmem.stats().free_bytes == f2 + 16 * P, 3, "the 16 touched frames freed");
-    const r3 = r0;
-    S.expect(pmem.stats().promised_bytes == r3, 3, "a decommit of spawn's .bss moved a promise");
+    const r3 = r0 - 64 * P;
+    S.expect(pmem.stats().promised_bytes == r3, 3, "the 48 untouched pages' promises returned");
     S.reply(ch, @splat(0));
     w = S.recv(ch, 4);
     S.expect(w[1] == S.errs(.bad_arg, .bad_arg, .bad_arg), 4, "unaligned, empty, text: bad_arg");
@@ -784,17 +801,25 @@ fn memCommitDrill() void {
     const st = pmem.stats();
     const hog = (st.free_bytes - st.promised_bytes) / P - pmem.promiseFloor() - 8;
     if (!pmem.promise(hog)) @panic("domain-test: could not promise the free frames");
+    S.outside = hog;
     S.reply(ch, @splat(0));
     w = S.recv(ch, 9);
     pmem.unpromise(hog);
+    S.outside = 0;
     S.expect(w[1] == @intFromEnum(shared.Errno.no_space) and w[2] == 2, 9, "40 pages refused for want of frames (2)");
     S.expect(probe.user_mem.balance() == b0 - 40 * P, 9, "the refused commit's charge returned");
     S.reply(ch, @splat(0));
     w = S.recv(ch, 10);
     S.expect(w[1] == 40 and probe.user_mem.balance() == b0, 10, "40 taken once frames were free");
     S.expect(pmem.stats().promised_bytes == r3 + 64 * P, 10, "64 promised");
+    S.watching.store(true, .release);
+    _ = sched.spawn("promise-watch", S.watch, 0, .{}) catch @panic("domain-test: no watcher thread");
     S.reply(ch, @splat(0));
     w = S.recv(ch, 11);
+    S.watching.store(false, .release);
+    while (!S.watch_done.load(.acquire)) sched.sleep(1);
+    S.expect(S.watched.load(.monotonic) > 0, 11, "the rule was never checked during the race");
+    log.info("domain-test: the promise rule held at {d} checks during the race", .{S.watched.load(.monotonic)});
     S.expect(w[3] == 0, 11, "a racing copy saw neither ok nor fault, or a neighbour's store was lost, or a call failed");
     S.expect(probe.user_mem.balance() == b0, 11, "the race left the charge as it was");
     log.info("domain-test: 1000 decommits under a racing thread: its kernel copies {d} through, {d} refused (fault), none astray", .{ w[1], w[2] });
@@ -808,6 +833,7 @@ fn memCommitDrill() void {
     S.reply(ch, @splat(0));
     S.reap(probe);
     S.expect(probe.exit_code == 0, 12, "the probe's exit");
+    S.expect(domain.checkPromises(0), 13, "the rule after the probe's teardown");
     ipc.unrefSide(ch, .a, 0);
     domain.destroy(parent);
     S.reap(parent);
@@ -854,6 +880,7 @@ fn memCommitDrill() void {
     }
     log.info("domain-test: touching decommitted memory faults (killed alone, a message when supervised); 8 stores racing a decommit faulted cleanly", .{});
     S.expect(pmem.stats().free_bytes == frames_before and pmem.stats().promised_bytes == promised_before, 13, "pmem identical, nothing promised");
+    S.expect(domain.checkPromises(0), 13, "the rule at the end");
 }
 
 /// Phase 4 exit-criterion driver: two user processes RPC through typed

@@ -155,10 +155,19 @@ then declares it reserved (the header's `commit_size`), spawn charges
 none of it, and the program commits it as it uses it — a
 `mosslib.commit.Region` over it (`usys.reservedRegion`) and an
 allocator that grows through it (`heapalloc.initBacked`,
-`js.vm.Limits.backing`, `commit.Bump`), or `usys.memCommit` for a
-buffer used whole. A touch of a reserved page never committed kills
-the program (`shared.exit_uncommitted`, "touched uncommitted memory"
-in the log). Nothing else in a program is
+`js.vm.Limits.backing`, `commit.Bump`, `pool.Grown`), or
+`usys.Once` / `usys.memCommit` for a table, stack or cache used whole
+the first time a program needs it. A touch of a reserved page never
+committed kills the program (`shared.exit_uncommitted`, "touched
+uncommitted memory" in the log). Every page spawn does commit is
+promised a frame (DESIGN, "Committed memory: every committed page
+promised"), so a static of the ordinary .bss costs the machine a frame
+from spawn whether it is touched or not: anything over a few tens of
+KB that only some runs of the program use belongs in the reserve. A
+static's literal must be all zero (`.{}` with a non-zero default puts
+it in the image's bytes), and so must a big record's reset: assign it
+field by field (`webhost.resetDefaults`), never `x.* = .{…}`, which is
+a copy of a constant of its whole size in the image. Nothing else in a program is
 port-specific: `usys.cycles()`/`cycleHz()` for the clock,
 `usys.barrier()` between a virtio ring write and the doorbell →
 add to `user_progs` in `build.zig` and to the `shared.ImageId` catalog,
@@ -967,7 +976,13 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   and checks the committed pages are backed and the rest are not). A
   TLB retirement (`arch.mmu.retireUserPages`, `unmapUserPages`) runs
   with interrupts enabled and no spin lock held: x86_64's waits for
-  the other cores' acks.
+  the other cores' acks. A domain's promise count (`lazy_left`, one
+  promise per committed page not yet backed) changes only through
+  `pmem.promiseTo` / `unpromiseFrom` / `allocPromisedFrom` /
+  `freePromisedTo`, in the same step as `pmem.promised`: never write it
+  by hand, or `domain.checkPromises` (the rule the self-test and the
+  domain drill check: promised frames = the sum of the domains' counts)
+  breaks.
 - **Never wait without bound on another core while holding a lock
   with interrupts masked** — that core may be waiting on you, the same
   way (the scheduler's `switching` wait, 2026-11-30). Spin briefly,

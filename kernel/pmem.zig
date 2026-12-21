@@ -24,9 +24,10 @@ var alloc_limit: usize = 0;
 var free_frames: usize = 0;
 var total_frames: usize = 0;
 /// Free frames set aside for committed memory no page holds yet
-/// (`promise`): a domain's `mem_commit` takes its promise here, and its
-/// later touch takes the frame with `allocPromisedZeroed`, which cannot
-/// fail. Every other allocation leaves this many free frames alone.
+/// (`promiseTo`): a domain's spawn and `mem_commit` take their promises
+/// here, and a later touch takes the frame with `allocPromisedFrom`,
+/// which cannot fail. Every other allocation leaves this many free
+/// frames alone.
 var promised: usize = 0;
 var cursor: usize = 0;
 /// The lowest frame that is memory at all.
@@ -156,27 +157,66 @@ pub fn unpromise(n: usize) void {
     promised -= n;
 }
 
-/// Take one promised frame, zeroed. Cannot fail: a promise is a free
-/// frame no other allocation may take.
-pub fn allocPromisedZeroed() u64 {
+// A domain's promises (DESIGN, "Committed memory"): every promise a
+// domain holds is one committed page it has not touched, and the count
+// of them (`Domain.lazy_left`) moves only here, under this lock, in the
+// same step as `promised`. So at any moment the lock is free,
+// `promised` is exactly the sum of every domain's count plus what a
+// test holds outside them (`promisedBalanced`): the machine-wide rule
+// the self-test and the domain drill check at every step.
+
+/// `promise`, the `n` frames held in `held` (a domain's count).
+pub fn promiseTo(held: *u64, n: usize) bool {
+    const irqs = lk.lockIrqSave();
+    defer lk.unlockRestore(irqs);
+    if (free_frames < promised + n + promiseFloor()) return false;
+    promised += n;
+    held.* += n;
+    return true;
+}
+
+/// `unpromise`, the `n` frames taken from `held`.
+pub fn unpromiseFrom(held: *u64, n: usize) void {
+    const irqs = lk.lockIrqSave();
+    defer lk.unlockRestore(irqs);
+    std.debug.assert(promised >= n and held.* >= n);
+    promised -= n;
+    held.* -= n;
+}
+
+/// One promised frame, zeroed, the promise taken from `held`. Cannot fail: a
+/// promise is a free frame no other allocation may take, and one left
+/// unkept is a kernel bug (a panic), never a program's fault.
+pub fn allocPromisedFrom(held: *u64) u64 {
     const pa = blk: {
         const irqs = lk.lockIrqSave();
         defer lk.unlockRestore(irqs);
-        std.debug.assert(promised > 0 and free_frames >= promised);
+        if (held.* == 0 or promised == 0 or free_frames < promised) std.debug.panic("pmem: a promised frame taken with none held ({d} held, {d} promised, {d} free)", .{ held.*, promised, free_frames });
         promised -= 1;
+        held.* -= 1;
         break :blk takeLocked() orelse @panic("pmem: a promised frame was not there");
     };
     zeroPage(mem.physToPtr([*]u8, pa));
     return pa;
 }
 
-/// Free a frame taken with `allocPromisedZeroed` and promise it again
-/// (the page it was for could not be mapped after all).
-pub fn freePromised(pa: u64) void {
+/// Free a frame taken with `allocPromisedFrom` and promise it again to
+/// `held` (the page it was for could not be mapped after all).
+pub fn freePromisedTo(held: *u64, pa: u64) void {
     const irqs = lk.lockIrqSave();
     defer lk.unlockRestore(irqs);
     freeLocked(pa);
     promised += 1;
+    held.* += 1;
+}
+
+/// The rule, read in one step: `promised` against `sum()` (the domains'
+/// counts, read under this lock, where alone they change) plus `outside`
+/// frames a test promised itself. Both numbers, for the caller's log.
+pub fn promisedBalanced(outside: usize, sum: *const fn () usize) struct { promised: usize, held: usize } {
+    const irqs = lk.lockIrqSave();
+    defer lk.unlockRestore(irqs);
+    return .{ .promised = promised, .held = sum() + outside };
 }
 
 fn takeLocked() ?u64 {
