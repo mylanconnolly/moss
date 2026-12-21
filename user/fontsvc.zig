@@ -74,18 +74,46 @@ var nfamilies: usize = 0;
 
 // A WOFF/WOFF2 font is decompressed here into a full SFNT (a Font borrows
 // the result, so it must persist); TTF/OTF pass through untouched.
-var decomp_heap: [4 << 20]u8 = undefined;
+// The three heaps are reserved (`usys.reserved`; DESIGN, "Committed
+// memory"): what a font needs is committed before it is read or
+// decompressed and the rest given back after, so the service is charged
+// for the fonts it keeps (9 MB of statics were charged at spawn before
+// 2026-12-20, for every desktop, used or not).
+const Region = mosslib.commit.Region;
+var decomp_heap: [4 << 20]u8 align(4096) linksection(usys.reserved) = undefined;
+var decomp_bits: [Region.bitsFor(4 << 20)]u64 = undefined;
+var decomp_reg: ?Region = null;
 var decomp_used: usize = 0;
 // Transient scratch for the WOFF2 path (Brotli arena + glyf reconstruction);
 // reset per font, since only the produced SFNT is kept.
-var woff2_scratch: [2 << 20]u8 = undefined;
+var woff2_scratch: [2 << 20]u8 align(4096) linksection(usys.reserved) = undefined;
+var woff2_bits: [Region.bitsFor(2 << 20)]u64 = undefined;
+var woff2_reg: ?Region = null;
+
+/// A reserved heap's region, made on first use.
+fn regionOf(r: *?Region, mem: []align(4096) u8, bits: []u64) *Region {
+    if (r.* == null) r.* = usys.reservedRegion(mem, bits);
+    return &r.*.?;
+}
 
 fn registerFont(bytes: []const u8, from_fs: bool) void {
     if (nfamilies >= max_families) return;
     // Normalise any container (WOFF/WOFF2) to SFNT; SFNT input is returned
     // as-is, so only a compressed font consumes the decompress heap. WOFF2
     // also needs a working allocator (reset each call).
-    var fba = std.heap.FixedBufferAllocator.init(&woff2_scratch);
+    const dreg = regionOf(&decomp_reg, &decomp_heap, &decomp_bits);
+    const wreg = regionOf(&woff2_reg, &woff2_scratch, &woff2_bits);
+    // The decompress heap's rest and the scratch committed for this font;
+    // what it did not keep goes back after.
+    defer {
+        _ = dreg.reset(decomp_used);
+        _ = wreg.reset(0);
+    }
+    dreg.commitRange(decomp_used, decomp_heap.len - decomp_used) catch |e| {
+        refusedFont(e);
+        return;
+    };
+    var fba = mosslib.commit.Bump.init(wreg, woff2_scratch.len);
     const sfnt = font.toSfnt(fba.allocator(), bytes, decomp_heap[decomp_used..]) catch return;
     const parsed = font.Font.parse(sfnt) catch return;
     var fam = &families[nfamilies];
@@ -102,10 +130,20 @@ fn registerFont(bytes: []const u8, from_fs: bool) void {
     _ = usys.log(glog, std.fmt.bufPrint(&b, "fontsvc: family '{s}'{s}", .{ nm, if (from_fs) " (fs)" else "" }) catch "fontsvc: family");
 }
 
+/// A font's memory refused (its account, or the machine's frames): the
+/// font is not registered, and the log says why.
+fn refusedFont(e: mosslib.commit.Refusal) void {
+    var b: [128]u8 = undefined;
+    _ = usys.warn(glog, std.fmt.bufPrint(&b, "fontsvc: a font's memory was refused ({s}); it is not registered", .{Region.refusalText(e)}) catch "fontsvc: a font's memory was refused");
+}
+
 // Fonts read from a filesystem view are copied here (a Font borrows its
 // bytes, and fs files are not in the mapped archive), so a user can
-// install a font by dropping the .ttf in the fonts directory.
-var fs_heap: [3 << 20]u8 = undefined;
+// install a font by dropping the .ttf in the fonts directory. Reserved,
+// as the decompress heap.
+var fs_heap: [3 << 20]u8 align(4096) linksection(usys.reserved) = undefined;
+var fs_bits: [Region.bitsFor(3 << 20)]u64 = undefined;
+var fs_reg: ?Region = null;
 var fs_used: usize = 0;
 var g_view: u64 = 0; // the fonts-directory view, kept for `rescan`
 
@@ -152,8 +190,17 @@ fn scanView(view: u64) void {
             n_seen += 1;
         }
         if (fs_used >= fs_heap.len) break;
-        const bytes = fsc.readWhole(view, buf, name, fs_heap[fs_used..]) orelse continue;
+        const freg = regionOf(&fs_reg, &fs_heap, &fs_bits);
+        freg.commitRange(fs_used, fs_heap.len - fs_used) catch |e| {
+            refusedFont(e);
+            break;
+        };
+        const bytes = fsc.readWhole(view, buf, name, fs_heap[fs_used..]) orelse {
+            _ = freg.reset(fs_used);
+            continue;
+        };
         fs_used += bytes.len;
+        _ = freg.reset(fs_used);
         registerFont(bytes, true);
     }
 }

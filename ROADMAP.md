@@ -3421,8 +3421,9 @@ not fix, each verified by reading:
      commit. Until they are reserved, what spawn charges is charged and
      not promised, and its touch can still find no frame, as before
      stage 3; what is committed by call cannot.
-  2. *`sitecheck` (24.6 MB), `mshcheck` (12), `fontsvc` (10.7), `medit`
-     (8.7)*: a reserved static and a commit around its use each.
+  2. *`sitecheck` (24.6 MB), `mshcheck` (12), `medit` (8.7)*: a
+     reserved static and a commit around its use each (`fontsvc`'s
+     three heaps were, 2026-12-20: 10.7 -> 1.7 MB at spawn).
      `ramblk`'s 48 MB is its disk, committed while it lives; `bench`'s
      10 MB are what it measures.
   3. *The budgets above the pages* (not changed this round, by

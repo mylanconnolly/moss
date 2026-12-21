@@ -828,9 +828,15 @@ blocks are its data, committed while it lives), `sitecheck` 24.6
 (parse areas), `mshcheck` 12 (one FBA arena), `fontsvc` 10.7 (decompress
 and hinter heaps), `bench` 10.3 (its own measuring buffers), `medit`
 8.7, `mshrun` 7.4 (5.1 committed), `shell` 4.1, `webpagecli` 3.4,
-`users` 2.6. Converting `sitecheck`, `mshcheck` and `fontsvc` is the
-same few lines each (a reserved static and `commit.Bump` or a commit
-around the use); the msh runtime's statics are many small ones, each
+`users` 2.6. `fontsvc`'s three heaps (decompressed fonts 4 MB, the
+WOFF2 scratch 2, fonts read from the disk 3) are reserved too: what a
+font needs is committed before it is read or decompressed and the rest
+given back after, so the service is charged 1.7 MB of statics at spawn
+instead of 10.7 (it touched 152 KB in the graphical shell's drill).
+Converting `sitecheck` (one 24 MB region of hashes that a list is
+compiled into past the packed ones, by a worker, while checks read the
+packed part) and `mshcheck` is the same few lines each; the msh
+runtime's statics are many small ones, each
 touched only by the program that uses its feature, and are what keeps
 `spawn_promises` off (above).
 
