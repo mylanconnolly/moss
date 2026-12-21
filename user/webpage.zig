@@ -4914,6 +4914,15 @@ fn flay() ?*const web.layout.Layout {
     return v.l;
 }
 fn ffocus() ?dom.NodeId {
+    // The frame the focus was in went (navigated, removed): the focus is
+    // its element's, in the page.
+    if (focus_di != 0 and !(scripts_up and scripts.liveFrame(focus_di))) {
+        focus_di = 0;
+        frames.focus_di = 0;
+        frames.focus = null;
+        field_node = null;
+        if (scripts_up) scripts.inputTo(0);
+    }
     return if (focus_di == 0) page.focus else frames.focus;
 }
 /// Where the focus document's viewport is in the page's (device pixels):
@@ -4976,13 +4985,22 @@ fn frameLink(di: u32, start: dom.NodeId) ?FrameLink {
     var id = start;
     while (true) {
         if (doc.isHtml(id, "a") or doc.isHtml(id, "area")) if (doc.getAttr(id, "href")) |href| {
-            const base = web.url.parse(arena(), scripts.docUrl(di), null) catch return null;
-            const u = web.url.resolve(arena(), href, &base) catch return null;
-            return .{ .href = u.href(arena()) catch outOfMemory(), .target = doc.getAttr(id, "target") orelse "" };
+            // Worked out on the stack, kept in one buffer: a hover asks on
+            // every move, and the document heap would keep each answer.
+            var ubuf: [16 << 10]u8 = undefined;
+            var fba = std.heap.FixedBufferAllocator.init(&ubuf);
+            const ua = fba.allocator();
+            const base = web.url.parse(ua, scripts.docUrl(di), null) catch return null;
+            const u = web.url.resolve(ua, href, &base) catch return null;
+            const abs = u.href(ua) catch return null;
+            if (abs.len > frame_link_buf.len) return null;
+            @memcpy(frame_link_buf[0..abs.len], abs);
+            return .{ .href = frame_link_buf[0..abs.len], .target = doc.getAttr(id, "target") orelse "" };
         };
         id = doc.flatParent(id) orelse return null;
     }
 }
+var frame_link_buf: [8 << 10]u8 = undefined;
 fn frameLinkOf(di: u32, start: dom.NodeId) ?[]const u8 {
     const l = frameLink(di, start) orelse return null;
     return l.href;

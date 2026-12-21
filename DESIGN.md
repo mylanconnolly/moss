@@ -19368,6 +19368,237 @@ x86_64 5,748,280 → 5,779,400 (+31,120): the frames' bindings, the
 cross-origin window natives and the prelude's proxy and message
 helpers.
 
+**Frames laid out, painted and handed input (as built, 2026-12-20).**
+*What was true before.* A frame's document had its own document,
+origin, realm, `location` and messages (above), but nothing laid it out:
+an `<iframe>` was a replaced box of its size (its attributes, its CSS,
+300×150) with its border and nothing inside, it took no click, key,
+focus or wheel, and the geometry its scripts read was wrong in ways the
+invisible widget never showed: `getBoundingClientRect` and
+`getComputedStyle` in a frame asked the host's hooks with the frame's
+node number and got the *page's* node of that number; `innerWidth` was
+the element's attributes; `matchMedia` measured the page's viewport;
+`scrollTo` in a frame scrolled the page; an event in a frame's document
+never reached the frame's window (the dispatch path appended the page's
+window only, and only for the page's document); a frame's own frames
+(an `<iframe>` in a frame's markup) never loaded; and a frame's
+`form.submit()` handed the host its form's node number as if it were the
+page's. The ROADMAP's "frames, what is left (a)" said as much.
+
+*As built.* `lib/web/frameview.zig` is the frame side of a host, used by
+the page domain, `webshot` and its own host tests. One `View` per frame
+element that has a box: the frame's document (`script.Page.frameOf`),
+its element, its viewport (the element's content box, whole device
+pixels), where that box is in its parent's document as the hit test
+takes coordinates, its own scroll, and its styles and layout in an
+arena of its own. `Views.sync(page, layout, scroll, host)` after each
+layout of the page (and after a frame's document changed alone): each
+frame element with a box gets a view; a view whose document changed
+(`touchAt` in a frame's document now marks it, `DocEntry.changed`) or
+whose element's size changed is laid out again **whole** — its sheets
+(the user agent's, then its own `<style>`s and links, a link fetched *as
+the frame*: `wire.Req.doc` is the frame's slot, so the host answers it
+by the frame's record, cookies and Fetch Metadata), the cascade for its
+own viewport (media queries and viewport units see the frame's size),
+the layout — then its own frames, to `max_depth` (4) views deep (a
+frame deeper runs and is not shown, said once). A view whose element
+has no box (`display: none`, an element not rendered) is let go: the
+document lives, its scripts run, nothing is laid out. The frame's
+window hears its size (`setFrameViewport`: `innerWidth`/`innerHeight`,
+`resize` at the next turn when it changes after the first saying) and
+its scroll (`setFrameScroll`: `scrollX`/`scrollY`, `scroll` at its
+document, bubbling to its window). Frames load as the page's do, before
+their parent's `load`, now also a frame's own frames (`loadParserFramesIn`,
+to `max_frame_depth` 8 documents deep, and not a URL one of its
+ancestors shows: HTML §7.4.2.1's recursion check).
+
+*Paint.* `paint.Options.frames` is the host's hook: an `<iframe>` paints
+its background and borders, then the host paints the frame's layout
+into the content box (the canvas clipped to it, under the element's
+rounded corners as a picture is), then the outline; it is an atomic
+replaced box in the paint order (`isAtomicBlock`). The frame's layout
+is painted with its viewport's top left as the canvas origin
+(`Options.dx`, `view_top`): its fixed boxes and fixed backgrounds sit in
+the frame's viewport, its scroll is its own. A frame whose document sets
+no background is transparent (what is behind the element shows); its
+root's or body's background fills its viewport. Opacity, transforms,
+filters and clip paths on the element apply as for any box — the frame
+is painted into the element's layer like its content. The page's kept
+filtered surfaces, cull ink and pinned-layer skip list are keyed by the
+page's own nodes and are not passed into a frame (a frame's boxes are
+all entered; frames are small).
+
+*Invalidation.* A frame laid out again or scrolled is damage: its
+viewport as a rectangle of the page's document (`Views.takeDamage`,
+through the frames around it and clipped to them). Alone (the page's
+document unchanged) it is painted by `web.scroll.paintRects` over the
+page's layout at that rectangle (`refreshFrames`): the frame's pixels
+change, nothing else does, and the page is not laid out. With a page
+relayout in the same turn the rectangles join the page's damage
+(`showDamage`). A frame's relayout never lays its parent out: the
+element's size is the parent's to decide (its CSS, its attributes), not
+the frame's content's. With the scroll tile and pinned layers: a frame
+is part of the page's content — painted into the tile's sides like any
+box, cut out of them by its damage (`overdraw.cut`) — and a frame's
+damage also counts as the pinned layers' (`layerDamage`, and the paint
+epoch bumped so a pinned box holding a frame is painted again). A frame
+that scrolls is sent to the window as a scroll container (as an
+`overflow: auto` box is), so a wheel over it is the page's to give it.
+
+*Input.* `Views.hit` descends: the page's layout is hit, and when the
+element hit is a shown frame's and the point is in its content box, the
+frame's layout is hit at the point in its viewport, and so on down. A
+press over a frame is the frame's to the release (`framePress`,
+`frameRelease`): the focus moves into the frame — in each document from
+the page's down, the element of the frame below takes the focus (its
+`focus` event, the only thing the parent hears), then the frame's own
+focus moves (`frameFocusUpdate`: a frame's document keeps its own
+focused element) — and a click on the element pressed is dispatched in
+the frame's document only (`script.Page.inputTo`: the user's entries —
+`clickCounted`, `dblclick`, `wheel`, the key events, `beforeinput`,
+`input`, `change`, `submit`, focus — enter the document the host names,
+not the page's). The keys go to the focused document (`ffocus`); the
+field editor edits a frame's field as it does the page's (its caret
+painted in the frame, its hit by the frame's viewport). Tab walks every
+document's focusables in tree order, a frame's where its element is.
+The wheel over a frame: the frame's `wheel` listeners first, then the
+frame scrolls, what it cannot take goes to the frame around it and at
+last to the page (scroll chaining); the scrolling keys likewise when the
+focus is in a frame. `:hover` in a frame is its document's
+(`doc.hovered`), restyled when its sheets have state rules.
+
+*What a frame's activation does.* A link navigates the frame
+(`navigateFrame`: the frame's navigation through the host, as its
+`location` would), `target=_parent` the parent frame, `target=_top` the
+page — the user's own click, which HTML allows unless the frame is
+sandboxed without `allow-top-navigation` (refused and said); `_blank`
+or a name: no page opens windows here (said, with the sandbox's
+`allow-popups` named when it is the reason). A form (a submit button,
+Enter in a field, `form.submit()`, `requestSubmit()`) submits in the
+frame: `submit` heard in the frame's document, then a GET navigates the
+frame (or the page for `target=_top`, as a link); a frame sandboxed
+without `allow-forms` submits nothing (said); a POST from a frame is not
+sent (said: a frame's navigation carries no body yet).
+
+*APIs over the frame's geometry.* `script.Host.frames` says the host
+lays frames out: its hooks (`rect`, `computed`, `computed_pseudo`,
+`scroll`, `hit`) answer for the current document, a frame's included —
+the page domain reads `Page.cur` and answers from the frame's view
+(laying a changed frame out first, as a read of the page lays the page
+out). So in a frame: `getBoundingClientRect` and `offsetTop` are the
+frame's, relative to its viewport; `getComputedStyle` is its cascade;
+`clientWidth` of its root, `innerWidth`/`innerHeight` and `matchMedia`
+its viewport; `scrollTo`/`scrollBy`/`scrollIntoView` its own scroll;
+`document.elementFromPoint` (new, both documents) its own layout's hit
+(the page's answers the frame's element, never a node inside it). A
+host that does not lay frames out (`webshot`, the WPT runner, the
+tests' own) answers a frame's geometry with nothing rather than with
+the page's node of the same number (`rectOf`), and a frame's
+`form.submit()` there is refused. A frame's window's observers are the
+prelude's stand-ins, now measured: an `IntersectionObserver` (threshold
+0) against the frame's own viewport, a `ResizeObserver` by the target's
+box — each looks at the first turn after the host's first layout of the
+frame (`__frameLaid`), after each later layout (`frameLaidOut`), scroll
+and resize; a frame with no box is looked at once and sees nothing in
+view. The implicit root does not cross frames (a frame's target is
+measured against its own viewport, not clipped by the page's), the
+page's observers do not see into frames, and a cross-origin frame's
+observations are its own (nothing of the parent's geometry reaches it
+beyond its own size). `requestAnimationFrame` in a frame is a timer of
+the page's one loop, run with the page's (one turn, one frame);
+`visibilityState` is "visible" for every document, as before (a
+`display: none` frame is not hidden to the platform either: browsers
+keep it visible); the element's `load` comes after its document's (and
+now its own frames'). `loading="lazy"` frames still load at once.
+
+*Memory.* A frame's document, its tree and its realm are where they
+were: the document in an arena over the script bookkeeping heap, its
+realm's cells in the page's cell heap. Its styles and layout are new:
+in the page domain's layout heap (DESIGN "A page's memory map"), under
+their own owner ("the frames' styles and layouts" in the heap's
+census), one arena per frame, each frame at most 16 MB
+(`frameview.frame_budget`) and all frames 48 MB (`total_budget`). Measured on the drill's frame (a button, a field,
+a box; aarch64): 3,532 KB held, 2 MB of it the layout's scratch stack
+(`layout.scratch_size`, kept with the layout it served), its seven
+layouts 16.5 ms under TCG (worst sync 5.7 ms). By the per-box and
+per-style costs measured there, an embedded post of 3,000 nodes with
+its sheets is about 6 MB; so at most a dozen large frames fit. A frame that does not fit is painted empty and said
+(`frames: URL is painted empty: its layout ran out of memory at N KB`),
+and is not tried again until its document or size changes; the page is
+not touched. When the layout heap itself runs short for the page's own
+layout, the frames' layouts are the first thing given back (`relieve`:
+`memory low …: dropped the frames' layouts (N KB)`), and frames are
+painted empty until the next document. An idle frame costs its arena
+and nothing per turn: a turn with no frame document changed does not
+walk the views. No budget grew: the layout region's 128 MB is shared
+with the page's layout, which comes first.
+
+*Security.* (1) A frame's pixels exist only in the page domain's
+buffers, which the window shows and no script reads: the page's canvas
+draws nothing and reads nothing back (`getContext` is null, `toDataURL`
+"data:,"), there is no screenshot API, `elementFromPoint` answers the
+frame's element and never a node inside it, and every geometry hook
+answers for the document of the node asked about — a script gets a
+node of another document only through a same-origin `contentDocument`
+(`script.zig`'s WindowProxy checks, unchanged). (2) X-Frame-Options and
+`frame-ancestors` are decided by the host (`web.framing`, unchanged): a
+refused frame's document is an empty one of an opaque origin, laid out
+and painted as such (nothing, the parent showing through), and the log
+says why (`frame: URL not shown: framing`). (3) The sandbox: `allow-
+scripts` (scripts off without it) and `allow-same-origin` (an opaque
+origin, requests as no document) as before; `allow-forms` now enforced
+(the user's submission and a script's `form.submit()`/`requestSubmit()`
+refused without it); `allow-top-navigation` enforced for the user's
+`target=_top` link as for a script's navigation; `allow-popups` has
+nothing to allow (no page opens windows), and a popup refused is said
+with the sandbox named when it is the reason. (4) Input is dispatched in
+the document hit or focused only; the parent hears `focus`/`blur` on the
+frame element and nothing else. (5) The host decides as before: a frame's
+sheet is fetched as the frame (its slot), never as the page.
+Clickjacking beyond those headers is out of scope.
+
+*Found on the way.* (1) The dispatch path gave a frame's events no
+window at all (the frame's `scroll`, bubbling, never reached its
+`addEventListener('scroll')`), and gave the page's events `vm.global` —
+the running realm's — rather than the page's window: a frame's script
+dispatching at the page's node would have had the frame's window on the
+path. (2) A frame's frames never loaded, and nothing bounded a frame
+that frames itself. (3) `rectOf` answered a frame's node from the page's
+layout.
+
+*Tests.* Host (`frameview: …`): a frame laid out at its box and painted
+in it, clipped, its fixed box in its own viewport; the default size,
+attributes, percentages and a transparent frame; a `display: none` frame
+runs and has no layout, and gets one when shown; a change inside a frame
+lays out the frame alone and damages exactly its box (the page not
+dirty); a frame resized by the parent is laid out at its new size and
+hears `resize`; nested frames painted to the depth bound, said past it;
+hit testing lands in the frame's document and a click there is the
+frame's alone (the page's capturing listener hears nothing, the frame's
+message arrives); `getBoundingClientRect`, `innerWidth`, `matchMedia`
+and `elementFromPoint` in a frame are the frame's; a frame out of its
+budget is painted empty and said; the wheel scrolls a frame and chains
+what it cannot take, its `scroll` at its window; its observers measure
+against its own viewport. On the target, the webpage drill's step 12
+(`boot/web/frameclick.html` framing `framebtn.html` across `www.moss.test`
+and `[::1]`): the frame's background, button and nothing beside it in
+the picture, its window 400×200, its timer's three changes painted by
+damage the same as a whole paint, a click on its button and keys in its
+field reaching the frame alone and its messages the page.
+
+*Lessons.*
+- A hook that answers about a node by its number alone answers for
+  whichever document owns that number in the host's head: every
+  geometry hook must know whose node it was asked about. A frame's
+  scripts had read the page's layout since frames first ran; an
+  invisible frame never looked.
+- The document an input event is for is decided where it enters (the
+  host's hit or focus, `inputTo`), never inferred from the realm that
+  happens to run: the same rule as the origin a request is for.
+- An event's path ends at its document's window, not the running
+  realm's global; with one realm the two were the same and nothing
+  showed it.
+
 **Stage 12, a page on another node (as built, 2026-10-06).** The
 fabric decided the shape before a line was written: a remote channel
 carries four words and one attached buffer of at most eight pages,
@@ -26219,7 +26450,7 @@ mutation observer, a document made and dropped), went from 665 KB to
 | region | from the bottom | from the top | MB |
 |---|---|---|---|
 | document | the document heap: fetched bytes, the tree, its strings, the sheet cache's parses | — | 64 |
-| layout | the layout heap: incremental layouts A and B, the restyles' overlay, damage snapshots | the layout stack: the whole cascade's styles and box tree, sheets being parsed | 128 |
+| layout | the layout heap: incremental layouts A and B, the restyles' overlay, damage snapshots, the frames' styles and layouts (2026-12-20, "Frames laid out, painted and handed input") | the layout stack: the whole cascade's styles and box tree, sheets being parsed | 128 |
 
 Each heap keeps a census (`Census`) whose holders are either a caller's
 return address or a named owner: the large, rebuilt owners take their

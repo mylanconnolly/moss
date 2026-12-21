@@ -2050,8 +2050,6 @@ pub const Page = struct {
         p.queueFrameNav(di, abs) catch {};
     }
 
-    /// The focused element of document `di` (its own focus: a frame's
-    /// is its document's, the page's `focused`).
     /// Document `di`'s viewport (the page's, or a frame's as its host
     /// laid it out, else its element's attributes) and scroll position.
     fn viewportOf(p: *const Page, di: u32) [2]f64 {
@@ -2074,6 +2072,8 @@ pub const Page = struct {
         return true;
     }
 
+    /// The focused element of document `di` (its own focus: a frame's
+    /// is its document's, the page's `focused`).
     pub fn focusedIn(p: *const Page, di: u32) ?NodeId {
         if (di == 0) return p.focused;
         if (di >= p.docs.items.len or p.docs.items[di].gone) return null;

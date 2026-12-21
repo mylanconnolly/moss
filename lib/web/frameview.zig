@@ -46,9 +46,9 @@ pub const max_depth = 4;
 pub const max_views = 24;
 /// What one frame's styles, sheets and layout may hold: a frame whose
 /// layout needs more is painted empty, said with what it reached. A
-/// widget's frame of 500 elements takes about 1 MB, an embedded post of
-/// 3,000 nodes with its sheets about 6 (DESIGN's per-box and per-style
-/// costs).
+/// small frame holds about 3.5 MB (2 MB of it the layout's scratch,
+/// `layout.scratch_size`), an embedded post of 3,000 nodes with its
+/// sheets about 6 (DESIGN's per-box and per-style costs).
 pub const frame_budget: usize = 16 << 20;
 /// What all of them may hold together.
 pub const total_budget: usize = 48 << 20;
@@ -366,6 +366,9 @@ pub const Views = struct {
         const saved_scale = style.px_scale;
         style.px_scale = s;
         defer style.px_scale = saved_scale;
+        // A layout that fails leaves itself as the one in progress (for a
+        // page's out-of-memory line): never a frame's, whose arena goes.
+        defer layout.in_progress = null;
         const made = blk: {
             const sheets = style.collectDocumentSheetsLoading(a, doc, env, host.ua, loader) catch break :blk false;
             const st = a.create(style.Styles) catch break :blk false;
@@ -610,7 +613,7 @@ const TestFrames = struct {
         try t.vm.init(t.region, ta);
         t.doc = try html.parse(a, markup, .{ .scripting = true });
         t.ua = try style.parseSheet(a, style.ua_sheet, .user_agent, .{ .width = @floatFromInt(w), .height = @floatFromInt(h) });
-        try t.page.init(t.vm, t.doc, ta, .{ .ctx = t, .log = log, .fetch = fetch, .rect = rect, .hit = hitHook, .ua_sheet = &t.ua, .frames = true, .scroll = scrollHook });
+        try t.page.init(t.vm, t.doc, ta, .{ .ctx = t, .log = log, .fetch = fetch, .frame_load = frameLoad, .rect = rect, .hit = hitHook, .ua_sheet = &t.ua, .frames = true, .scroll = scrollHook });
         try t.page.setUrl("http://top.test/page.html");
         t.page.log_caught = false;
         t.page.setViewport(@intCast(w), @intCast(h));
@@ -651,6 +654,21 @@ const TestFrames = struct {
         const t: *TestFrames = @ptrCast(@alignCast(ctx));
         for (t.docs) |d| if (std.mem.eql(u8, d[0], abs)) return d[1];
         return null;
+    }
+    /// The host's frame navigation: a document from `docs`, refused (as
+    /// framing would) when its markup is "REFUSE".
+    fn frameLoad(ctx: *anyopaque, a: std.mem.Allocator, abs: []const u8, _: u4, _: u4, _: u3, out: *script.Response) bool {
+        const t: *TestFrames = @ptrCast(@alignCast(ctx));
+        for (t.docs) |d| if (std.mem.eql(u8, d[0], abs)) {
+            if (std.mem.eql(u8, d[1], "REFUSE")) {
+                out.refused = "framing";
+                return false;
+            }
+            out.* = .{ .status = 200, .url = a.dupe(u8, abs) catch return false, .content_type = "text/html", .body = d[1] };
+            return true;
+        };
+        out.refused = "not found";
+        return false;
     }
     fn hitHook(ctx: *anyopaque, x: f64, y: f64) ?NodeId {
         const t: *TestFrames = @ptrCast(@alignCast(ctx));
@@ -934,4 +952,25 @@ test "frameview: a frame's intersection and resize observers measure against its
     const o2 = try t.eval("window.seen");
     defer std.testing.allocator.free(o2);
     try std.testing.expectEqualStrings("a:true b:false a:false b:true", o2);
+}
+
+test "frameview: a refused frame is painted empty and said; a sandboxed one is painted and runs nothing" {
+    const t = try TestFrames.open(
+        \\<body style="margin:0;background:#ffff00"><iframe id=r style="border:0;display:block;width:100px;height:50px" src="http://deny.test/x.html"></iframe><iframe id=s sandbox style="border:0;display:block;width:100px;height:50px" src="http://other.test/s.html"></iframe></body>
+    , &.{
+        .{ "http://deny.test/x.html", "REFUSE" },
+        .{ "http://other.test/s.html", "<body style='margin:0;background:#00ff00'><script>parent.leaked = 1; document.body.style.background = '#ff0000';</script>" },
+    }, 320, 200);
+    defer t.close();
+    _ = try t.render();
+    // The refused frame: its parent's background through an empty
+    // document of an opaque origin, and the log says why.
+    try std.testing.expectEqual(@as(u32, 0xffff00), t.at(10, 10));
+    try std.testing.expect(std.mem.indexOf(u8, t.lines.items, "frame: http://deny.test/x.html not shown: framing") != null);
+    // The sandboxed frame (no allow-scripts): laid out and painted as its
+    // markup says, its script not run.
+    try std.testing.expectEqual(@as(u32, 0x00ff00), t.at(10, 60));
+    const out = try t.eval("String(window.leaked) + ' ' + document.getElementById('s').contentDocument");
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("undefined null", out);
 }

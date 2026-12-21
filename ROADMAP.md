@@ -3563,8 +3563,11 @@ not fix, each verified by reading:
   own layout").** Intersection and resize observers read the real
   layout now; not taken into account: transforms beyond a box's
   translation, `clip-path` (~~a container's horizontal scroll~~: the
-  layout keeps `scroll_left` since 2026-12-18). A frame's document is not laid out, so
-  its observers answer "not in view" and "no size". An observer holds
+  layout keeps `scroll_left` since 2026-12-18). A frame's window has the
+  prelude's stand-ins, measured since 2026-12-20 against the frame's own
+  viewport (threshold 0 only, no `rootMargin`, no implicit root across
+  frames: a frame's target is not clipped by the page's viewport; the
+  page's observers do not see into frames). An observer holds
   its targets strongly until `unobserve`/`disconnect` (a browser keeps
   the registration on the target): a page that drops observed nodes
   without either keeps them. Intersection Observer v2 (`trackVisibility`,
@@ -3574,7 +3577,7 @@ not fix, each verified by reading:
   `loading="lazy"` needs nothing: the page host fetches pictures only
   near the viewport whatever the attribute says. Scroll events (since
   2026-12-17, DESIGN "A feed that loads page after page"): a frame's
-  document never hears one (frames are not laid out), there is no
+  document hears its own (since 2026-12-20), there is no
   horizontal scroll to report, and `scrollend` is a 150 ms pause, not
   the end of a gesture the window knows about.
 - **Frames, what is left (2026-12-19; DESIGN, "Frames of their
@@ -3584,19 +3587,36 @@ not fix, each verified by reading:
   `Referer` sent), records it, and answers the page's requests for it by
   that record; cross-origin windows are the HTML WindowProxy's safe
   set; `postMessage` clones into the target's realm and moves ports; a
-  removed frame's realm and heap go back. Left: (a) **frames are not
-  laid out or painted** — an `<iframe>` is an empty box, its document
-  has no layout (its observers say "not in view"), takes no clicks,
-  wheel or focus; the widget's invisible frame needs none of it, a
-  visible one shows nothing: the next frames round is a replaced box
-  with its own viewport, painted clipped, scrolled and hit-tested on
-  its own; (b) a relayed page's (stage 12) frames are its top document's
+  removed frame's realm and heap go back. Left: (a) ~~frames are not
+  laid out or painted~~ (2026-12-20: laid out at the element's box with
+  their own viewport, painted clipped into the page's picture, damage
+  their box, hit-tested and handed clicks, keys, focus, Tab and the
+  wheel; DESIGN "Frames laid out, painted and handed input"). Left of
+  that round: (a1) a frame's pictures — its `img`, `object` and
+  background pictures are not fetched (the picture store is the page
+  document's, keyed by its nodes; a frame's picture must be fetched as
+  the frame), so they are boxes of their attribute size, empty; (a2) a
+  scroll container inside a frame does not scroll (its `scrollTop` is
+  0), a frame scrolls vertically only, and a fixed iframe is sent to
+  the window as a scroller at its document place; (a3) the hit test
+  ignores the element's transform (a rotated frame is hit as its box),
+  and a frame is painted at whole device pixels; (a4) no text
+  selection, find, `:active` or drag in a frame, and no cursor shapes
+  anywhere (the page sends none); (a5) a frame is laid out whole at
+  each change of its document (not the page's incremental restyle and
+  layout), and its change repaints the pinned layers (the paint epoch);
+  (a6) a frame's POST form is not sent (its navigation carries no
+  body); a popup is never opened; (a7) `webshot` lays frames out at its
+  end only (its geometry hooks do not answer for a frame); (a8) frames
+  nest four views deep on the screen and load eight documents deep;
+  (b) a relayed page's (stage 12) frames are its top document's
   at the window's broker, as before: no frame records there; (c) a
   frame's `storage` events, `BroadcastChannel` (a stub), an
   `ArrayBuffer` transferred by copy, `messageerror` never fired; (d)
-  `allow-forms`/`allow-popups` kept but nothing in a frame submits or
-  opens; Permissions Policy (`allow`) ignored; `loading="lazy"` frames
-  load at once; (e) the page's own `document.referrer` is empty (the
+  ~~`allow-forms`/`allow-popups` kept but nothing in a frame submits or
+  opens~~ (`allow-forms` enforced since 2026-12-20, frames submit;
+  `allow-popups` has nothing to allow); Permissions Policy (`allow`)
+  ignored; `loading="lazy"` frames load at once; (e) the page's own `document.referrer` is empty (the
   window does not tell the page what referred it); (f) `document.domain`
   setting is accepted and changes nothing (origin-keyed); (g) a canvas
   draws nothing (`getContext` is null, `toDataURL` "data:,"); (h) a
