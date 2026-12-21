@@ -597,7 +597,8 @@ returns the rest. `sysinfo`'s free bytes still count promised frames
 the new count).
 
 *Spawn's charge is not yet a promise* (as first measured; stage 4,
-below, is what came of it). Making spawn's whole-.bss charge
+below, is what came of it, and since 2026-12-21 it is: "Committed
+memory: every committed page promised"). Making spawn's whole-.bss charge
 a promise too (`spawn_promises` in `kernel/domain.zig`) would make
 "committed" mean the same thing for every page, and was measured on the
 aarch64 drill machines (512 MB, 270-280 MB free when the drills' first
@@ -690,6 +691,7 @@ fault in the page, not its budget: a page over its budget is refused
 memory, not killed)". Everything a page does with memory it committed
 is an error it can handle.
 
+*(Superseded 2026-12-21: every committed page is promised now, below.)*
 *What spawn charges does not promise frames (`spawn_promises` stays
 off).* Promising them was measured with the page domain converted: the
 browser drill's desktop on its 512 MB machine had 112 MB free and 106
@@ -916,6 +918,144 @@ committed at the end.
 - Six pages in one window and the drill's downloads met the network
   service's sixteen sockets before they met any memory limit: what
   limits tabs now is sockets, not accounts.
+
+### Committed memory: every committed page promised (as built, 2026-12-21)
+
+The last overcommit hole is closed: a page committed at spawn is
+promised a frame as a page committed by call is, so a touch of committed
+memory never fails for want of a frame, anywhere, and `faultIn`'s "no
+frame for a .bss page" path is gone (a promise not kept is a kernel
+panic in `pmem.allocPromisedFrom`, never a program's death). The flag
+`spawn_promises` and the per-domain `unpromised` count are deleted.
+
+*What it took: the statics nobody touched, reserved.* Promising spawn's
+pages was cheap only once the images stopped committing memory they do
+not use. Each static over a few tens of KB that only some runs use is
+reserved and committed where it is used, by one of three means: a
+region an allocator grows through (`commit.Bump` for an arena,
+`pool.Grown` for the interpreter's chunk pool, a `Compiler` that asks
+before each step for sitecheck's hashes, a ring that commits as its
+head first reaches a page for the terminal), a static committed whole
+the first time it is needed (`usys.Once`: the page thread's stack, the
+fields' buffers, the icon cache, the script host, the inflate window),
+or a work area committed for one operation and given back after it
+(the users service's KDF area, as `unlock`'s). Each refusal is handled
+where it lands, and none kills: an arena's or a pool's is the
+interpreter's out of memory, a field's gives it a spare (said in the
+log), the icon cache's draws icons from their strokes, a socket's
+buffers' is `no_space`. The disk of `ramblk` is memory by declaration:
+committed whole at start, and refused in words (exit 176) on a machine
+that cannot promise it.
+
+| image | .bss committed at spawn, before | after | reserved after | touched (pages, drills' teardown census) |
+|---|---|---|---|---|
+| `mshrun` (every msh program) | 5,182 KB | 529 KB | 11,169 KB | 36 (a plain script) to 95 (the top bar), 1,160 (the browser) |
+| `pictures` | 5,185 | 531 | 84,897 | 509 |
+| `shell` | 4,173 | 141 | 4,036 | 26 |
+| `sitecheck` | 25,223 | 648 | 24,576 | 52 |
+| `mshcheck` | 12,316 | 29 | 12,288 | 4 |
+| `medit` | 8,895 | 551 | 8,348 | 59 |
+| `ramblk` | 49,153 | 1 | 49,152 (committed whole at start) | all |
+| `noticesvc` | 2,580 | 20 | 2,560 | 4 |
+| `users` | 2,691 | 451 | 2,240 | 29 |
+| `init` | 1,235 | 104 | 1,132 | 129 |
+| `term` | 1,242 | 218 | 1,024 | 13 |
+| `net` | 666 | 168 | 67,584 (sockets) | 1,096 (4 sockets' buffers) |
+| `bench` | 10,556 | 10,428 | 128 | its measuring buffers, all |
+
+(aarch64, ReleaseSafe images; `fontsvc` 1,723, `fs` 2,018 and the page
+domain's 4,145 KB were already as they are: `fs` touches nearly all of
+its, the page domain its glyph cache and UA sheet.) A desktop's fifteen
+msh programs are promised about 7.5 MB where spawn would have promised
+76.
+
+*The rule, and why a count is enough now.* Machine-wide: the frames
+promised are exactly the committed pages no frame backs yet, summed
+over every domain — `pmem.promised == Σ lazy_left` (plus what a test
+promised itself). Stage 3 kept a promise bit per page because a count
+drifted: spawn's pages held none, a decommit of an untouched page could
+not tell which kind it gave back, and commit/decommit cycles moved
+promises onto spawn's pages. Stage 4 replaced the bits with a count of
+the unpromised (`unpromised`). With every committed page promised the
+distinction is gone: each committed untouched page holds exactly one
+promise, so the domain's count of them (`lazy_left`) *is* its promises,
+and a touch, a decommit of an untouched page, a commit and a teardown
+each move it and `pmem.promised` by the same amount. To make the rule
+checkable exactly, at any moment and not only at rest, the count moves
+only inside pmem's lock, in the same step as `promised`
+(`pmem.promiseTo`, `unpromiseFrom`, `allocPromisedFrom`,
+`freePromisedTo`), and `domain.checkPromises` sums every domain's
+count under that lock. The kernel self-test checks it at each step of
+`testLazyPages` and `testDeclaredCommit`; the domain drill at every step
+the probe waits in, after the probe's teardown and at the end, and a
+kernel thread checks it over and over while the probe's two threads
+race 1000 decommit/commit pairs against kernel copies (6,583 checks in
+the first run, every one exact). The bits were not needed: the count
+cannot drift, because nothing it counts is ever without a promise.
+
+*The machine, with numbers* (the browser drill, aarch64, 512 MB): 412
+MB free at boot; with the desktop and the first page up 157 MB free past
+17.5 MB promised (before: 108 MB past 3.5 — the large scripts' arenas
+and the network service's sixteen receive buffers were shared buffers
+made at start, and are not now); six pages live 72 MB past 45.6 MB
+promised (before: 50 past 20.7; each page's 4.1 MB of committed statics
+is now promised). The hungry page's cells grew to 110-114 MB before the
+machine refused them (81 before). That headroom broke the drill under a
+loaded host (four copies at once): growing a third more in one task
+took over 30 s there, and the host stopped the page as unresponsive
+before the refusal came (at b85455a the same run took 12-20 s). The
+fixture now grows in tasks of 8 MB, each scheduling the next before it
+grows; the task the refusal ends leaves the next to let go of what was
+grown and retitle the tab: the same refusal, no task near the
+watchdog.
+
+*Sockets: the bound is the service's account, and a share per client.*
+The network service (one per machine; it owns the NIC) had sixteen
+sockets, their receive buffers a shared buffer made at start and charged
+to nobody's account. It has up to 64 now, each socket's 1,056 KB of
+buffers committed from the service's own reserve the first time its
+slot is used and kept for the next (`tcp.sockAlloc`), so the service's
+account (its unit's budget, 80 MB) bounds how many are open at once; one
+client (a badge) may hold at most 32, so one program's downloads cannot
+take every socket from the rest. A refusal is `no_space` as before, and
+the service says which bound it met ("the client holds its share",
+"every socket is open", "no memory for its buffers"). The browser's
+fetch workers (`webfetch`) no longer fail a request that met
+`no_space`: they give back their pooled connections and wait for a
+socket, trying again with a backoff up to 30 s, and say so in the log.
+What this does not do is charge a socket's buffers to the program that
+asked: the client cannot pay for memory in another domain with the
+accounts as they are (that needs a buffer the client makes and hands
+over, ROADMAP Open).
+
+*The published image, and why it had grown.* The Raspberry Pi image
+went from 103.6 to 109.4 MB with stage 4 (measured here: 102.95 to
+108.73 MB for the QEMU kernel). Not a reserved section emitted as bytes
+(`.ureserve` is NOBITS) nor the header: `max_pages` 4 to 8 doubled
+`webhost.Host`, and `Host.reset` and `deinit` assign it a struct literal
+(`h.* = .{ … }`), which the compiler makes a copy of a constant the
+size of the whole record: 1.1 MB of `.rodata` in each of the five
+images that host pages (mshrun, pictures, webexit, webpagecli, webnode;
+0.55 MB each before), and the archive is in the kernel twice (the guest
+kernel carries one). Resetting field by field (`webhost.resetDefaults`,
+an array of records element by element) removes the template and the
+Page's 137 KB one beside it: the kernel image is 96.4 MB, 12.3 MB
+smaller than at b85455a and 6.5 MB smaller than at 7abaa73. The ten
+largest images now: `webpage` 5,143 KB, `pictures` 3,763, `mshrun`
+3,717, `shell` 2,657, `jsrun` 1,764, `noticesvc` 994, `webexit` 932,
+`webpagecli` 913, `sitecheck` 889, `localeupd` 783.
+
+*Lessons.*
+- A struct literal is a constant of its size: `x.* = .{ … }` of a
+  megabyte record is a megabyte of image, whatever the record's fields
+  say. Reset large records field by field; a static's default must be
+  all zero to stay out of `.data`.
+- Once every committed page holds a promise, the count of promises and
+  the count of committed untouched pages are the same number, and a
+  number moved under the lock that moves the total is checkable
+  exactly, mid-race: make the invariant a thing the kernel can sum.
+- A sed over call sites rewrites the callee's body too (`arenaReset`
+  calling itself): read the function after a blanket replacement.
 
 ## IPC
 

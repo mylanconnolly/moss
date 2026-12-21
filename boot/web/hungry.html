@@ -3,20 +3,34 @@
 <body>
 <p>A page whose script asks for memory until it is refused.</p>
 <script>
-  // The task that grows holds what it makes only in its own locals: when
-  // the page's memory is refused (its account, the machine's frames, or
-  // the cell heap's end), the task ends with the engine's out of memory,
-  // its arrays die with it, and the page goes on. A later task says so
-  // in the title: the tab was not killed.
+  // The page grows in tasks of 8 MB each, so no one task runs long
+  // enough for the host to stop the page as unresponsive (30 s): with
+  // every committed page promised the drill's machine has a third more
+  // to give before it refuses, and one task that grew it all outlasted
+  // the watchdog under a loaded host (2026-12-21). Each task schedules
+  // the next before it grows; when the page's memory is refused (its
+  // account, the machine's frames, or the cell heap's end), that task
+  // ends with the engine's out of memory, and the next finds it did not
+  // finish: it lets go of everything grown and says so in the title.
+  // The tab was not killed.
+  var keep = [];
+  var finished = true;
+  function grow() {
+    if (!finished) {
+      keep = null;
+      document.title = 'moss fixture: hungry alive after';
+      return;
+    }
+    finished = false;
+    setTimeout(grow, 0);
+    for (var i = 0; i < 16; i++) keep.push(new Array(65536).fill(1.5));
+    finished = true;
+  }
   addEventListener('load', function () {
     setTimeout(function () {
       document.title = 'moss fixture: hungry growing';
-      var keep = [];
-      for (;;) keep.push(new Array(65536).fill(1.5));
+      grow();
     }, 0);
-    setTimeout(function () {
-      document.title = 'moss fixture: hungry alive after';
-    }, 1500);
   });
 </script>
 </body></html>

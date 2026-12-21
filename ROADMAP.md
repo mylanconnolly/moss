@@ -2965,6 +2965,49 @@ not fix, each verified by reading:
   the Pi: a black page). Owed: a shared buffer charged to its creator's
   account like any other memory, the machine-wide bound kept only as a
   backstop.
+- **Shared memory charged to its creator: who pays after the creator
+  dies (2026-12-21; for the user to decide).** Stage 6 of the memory
+  plan. Today `ipc.createShmBy` charges `ipc.shm_account` (a quarter of
+  the machine) and nobody's own account; `unrefShm` credits it at the
+  last reference. Charging the creator's account chain at create and
+  crediting it at the last unref is a few lines; the open question is
+  the creator's teardown while another domain still holds the buffer
+  (a window's surface the compositor maps, a page buffer the Web app
+  maps, a font a page maps). A domain's accounts live in its slot and
+  must read zero after teardown (the leak bar), and the slot is reused,
+  so the charge cannot simply stay where it was made. Options, as read
+  from the code (`kalloc.Account` charges every level of the chain at
+  once; a cap can be in a message, in no domain's table):
+  1. *The charge climbs to the nearest live ancestor.* A charge on a
+     child is already a charge on each ancestor, so at the child's
+     teardown only the child's own level is credited and the buffer's
+     payer becomes its parent (the shm records its payer; teardown
+     re-points every buffer it pays for, under `shm_lock`). The parent
+     already counted it; nothing moves above. A spawner pays for what
+     its children leave mapped by others, which is what its budget
+     already covers. Cost: a walk of the shm table per teardown, and
+     teardown ordering (a parent torn down with its children must hand
+     on in order, or to the first live ancestor; the root's buffers fall
+     to the backstop). Exact at every teardown; no new authority.
+  2. *The charge moves to the remaining holders.* Each mapping domain
+     takes a share at the creator's death. Not exact (who holds a cap in
+     flight?), and a holder that only mapped a page buffer to show it is
+     made to pay for it without asking: rejected here as an ambient
+     charge.
+  3. *Creation names a holder-independent account.* `shm_create` takes
+     an account cap (a new cap type) that the buffer is charged to for
+     its life; a program with none charges its own chain and its buffers
+     die with it (every mapping revoked at its teardown). Cleanest in
+     accounting, but revoking another domain's mappings at the creator's
+     death changes what a shared buffer means (a compositor's surface
+     vanishing under it) and needs a capability that does not exist.
+  4. *The creator's slot waits.* Teardown completes but the slot (and its
+     accounts) is held until its buffers' last references go. Exact, but
+     a zombie per long-lived surface, and the slot table is finite.
+  Recommended: (1), with the machine-wide account kept as the backstop
+  for the root's buffers and as a bound on the total. Not built: it
+  changes who pays for every surface, stage and page buffer, which the
+  budgets above the pages (item 3 of the list above) were sized without.
 - ~~**A program's stage is a constant, and costs its whole size in frames.**~~
   Done 2026-12-19: `loader.Stage` starts at 1 MB and grows to fit the
   image loaded into it, up to one shared buffer's bound (2,250 pages);
@@ -3408,24 +3451,26 @@ not fix, each verified by reading:
   `commit_size`; a page domain is charged 10 MB at spawn, not 450);
   (5) the heaps grow by commit: ~~the page domain's six regions~~,
   ~~`jsrun`'s two~~, ~~`unlock`'s KDF area~~, ~~the Pictures viewer's
-  region~~, ~~the msh runtime's two page hosts~~ (2026-12-20). What is
-  left of (5):
-  1. *The msh runtime's statics* (`mshrun`: 7.4 MB of `.bss`, 5.1
-     committed at spawn, about 0.4 touched by a typical program; fifteen
-     copies on a desktop): many small ones, each used by the program
-     whose feature it serves (`mshrun.box_pool`, `heap_line`,
-     `webcmds.ua_heap`, `guieval`'s scratch, `httpcmds.leftovers`, the
-     GUI's field buffers). They are what keeps `spawn_promises` off:
-     promising them spent 106 MB of the 512 MB drill machine's free
-     frames on arrays never touched, and the first page could not
-     commit. Until they are reserved, what spawn charges is charged and
-     not promised, and its touch can still find no frame, as before
-     stage 3; what is committed by call cannot.
-  2. *`sitecheck` (24.6 MB), `mshcheck` (12), `medit` (8.7)*: a
-     reserved static and a commit around its use each (`fontsvc`'s
-     three heaps were, 2026-12-20: 10.7 -> 1.7 MB at spawn).
-     `ramblk`'s 48 MB is its disk, committed while it lives; `bench`'s
-     10 MB are what it measures.
+  region~~, ~~the msh runtime's two page hosts~~ (2026-12-20),
+  ~~the msh runtime's statics, `sitecheck`, `mshcheck`, `medit`, the
+  shell's, noticesvc's, the users service's, init's, the terminal's;
+  `ramblk` committed whole at start~~, and ~~every committed page
+  promised, spawn's too (`spawn_promises` and its flag gone)~~
+  (2026-12-21; DESIGN, "Committed memory: every committed page
+  promised"). A touch of committed memory cannot fail for want of a
+  frame anywhere now. What is left of (5):
+  1. *Smaller statics that only some runs use* are still committed at
+     spawn and so promised: the msh runtime's 529 KB (the logs reader's
+     113 KB, the workers' tables, the launcher's and the bar's
+     catalogs), `webpagecli`'s 3.5 MB and `webexit`'s 2.2 MB (drill and
+     relay programs), `fontsvc`'s 1.7 MB, `localeupd`'s 1 MB. A desktop's
+     msh programs are promised about 7.5 MB for them; worth converting
+     as each is next touched. `bench`'s 10 MB are what it measures and
+     stay committed.
+  2. *Large records reset by literal elsewhere*: `guibar.pops` and
+     `guipage.slots` (40 KB each) and `webexit.clients` (201 KB) are in
+     their images' `.data` for a non-zero default; `webhost` resets
+     field by field now (`resetDefaults`), the rest do not.
   3. *The budgets above the pages* (not changed this round, by
      instruction): with pages charged by what they hold the Web app's
      948 MB, the person's 996, the users service's 1,052, init's 1,140
@@ -3448,12 +3493,24 @@ not fix, each verified by reading:
      collection)*: the document and layout heaps keep their peak until
      the next document, as touched pages did before (a page that
      shrinks a large document keeps its pages).
-  5. *Sockets, not memory, now bound the tabs*: sixteen for the system
-     (`net/tcp.zig`); the browser drill's sixth page with a fetch was
-     refused `no_space` beside its downloads.
+  5. ~~*Sockets, not memory, now bound the tabs*~~ (2026-12-21): the
+     network service's sockets are bounded by its own account (up to 64,
+     each one's buffers committed when its slot is first used) and a
+     share per client (32), and the browser's fetch workers wait for a
+     socket instead of failing. Owed: *a socket's buffers charged to the
+     program that asked.* The service cannot charge another domain's
+     account, and must not be given a way to (ambient authority). The
+     microkernel answer is that the client brings the memory: `tcp_connect`
+     / `tcp_listen` carry a buffer the client made (from its own account,
+     once a shared buffer is charged to its creator: stage 6), mapped by
+     the service for that socket's rings and dropped at its close; a
+     client with no room for one is refused at its own commit. That
+     changes the network protocol and every client (netcmds, tlscmds,
+     the fabric, sitefix, the drill's clients), and waits on stage 6.
   6. (6) shared memory charged to its creator, not the machine-wide
      `shm_account` ("Shared memory is charged to one account for the
-     whole machine", below).
+     whole machine", below, where the options for who pays after the
+     creator dies are written out for a decision).
 - **Reddit's logged-out page against Chrome, what is left (2026-12-17;
   DESIGN, "Reddit's logged-out page against Chrome").** Measured with
   `tools/webref --same-fonts --dark` on the owner's saved page (scripts
@@ -8028,6 +8085,38 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **Committed memory: every committed page promised (2026-12-21;
+  DESIGN, "Committed memory: every committed page promised").** The
+  last overcommit hole closed: spawn promises a frame for every page it
+  commits, as `mem_commit` does, so a touch of committed memory never
+  fails for want of a frame and `faultIn`'s "no frame" path is gone (a
+  promise not kept is a kernel panic). What made it affordable: the
+  statics nobody touched reserved and committed where used — the msh
+  runtime's (5.1 MB a copy to 0.5; its arena and box pool grow by
+  commit, `pool.Grown`, and a large script's no longer come from shared
+  buffers), the shell's, `sitecheck`'s 24 MB, `mshcheck`'s 12,
+  `medit`'s 8.7, noticesvc's, the users service's KDF area, init's
+  unit table, the terminal's scrollback; `ramblk`'s disk committed whole
+  at start with a refusal in words. The machine-wide rule (promised
+  frames = Σ over domains of committed untouched pages) is checked
+  exactly by the self-test and the domain drill at every step, and by a
+  kernel thread throughout the 1000-pair race: a domain's count moves
+  only under pmem's lock with the total, and with every committed page
+  promised the count cannot drift, so stage 3's per-page bits were not
+  brought back. On the 512 MB browser drill a desktop with its first page
+  has 157 MB free past 17.5 promised (108 past 3.5 before), six pages
+  72 past 45.6. Also: the image grew 5.8 MB at stage 4 because a struct
+  literal of `webhost.Host` (eight pages' records) is a 1.1 MB constant
+  in five images, twice in the kernel; reset field by field, the kernel
+  image is 96.4 MB (108.7 before). The network service's sockets are
+  bounded by its own account and a share per client, and the browser
+  waits for a socket rather than failing a fetch. Bugs: a blanket
+  replacement made `arenaReset` call itself (noticesvc's stack, every
+  notice drill); a u19 product in the terminal's pool growth; a pool's
+  non-zero default would have put it in `.data`; `resetDefaults` first
+  read an undefined default at comptime (a compile error, not a bug
+  shipped).
 
 - ✅ **Committed memory, stages 4 and 5's first part (2026-12-20;
   DESIGN, "Committed memory: declared at spawn, grown by commit").** A

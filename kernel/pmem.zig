@@ -126,9 +126,10 @@ pub fn alloc() ?u64 {
     return takeLocked();
 }
 
-/// Set `n` free frames aside for memory a domain has committed and not
-/// yet touched: false (nothing set aside) when fewer than `n` free
-/// frames are unpromised. The counterpart of an account's charge: the
+/// Set `n` free frames aside, held by no domain (a test's: the domain
+/// drill promises the machine's frames away to see a commit refused;
+/// a domain's own go through `promiseTo`): false (nothing set aside)
+/// when fewer than `n` free frames are unpromised. The counterpart of an account's charge: the
 /// charge says the domain may hold the memory, the promise that the
 /// machine has it.
 pub fn promise(n: usize) bool {
