@@ -799,3 +799,36 @@ test "picstore: a picture refused is not decoded again until the store could hol
     try std.testing.expect(s.keepPixels(1, .{ .w = 400, .h = 400, .rgba = px }, .{ 400, 400 }) != null);
     try std.testing.expect(!s.wanted(1));
 }
+
+test "picstore: over a reserve a refused commit is a picture not kept, and nothing let go for it" {
+    const host = commit.host;
+    host.clear();
+    defer host.clear();
+    const bytes = 2 << 20;
+    const mem = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(commit.page), bytes);
+    defer std.testing.allocator.free(mem);
+    var bits: [commit.Region.bitsFor(bytes)]u64 = undefined;
+    var region = commit.Region.init(mem, &bits, &host.ops);
+    var pics: [3]Pic = undefined;
+    var s = Store.initBacked(&region, &pics);
+    for (0..3) |_| _ = s.add(.img).?;
+    const px = try std.testing.allocator.alloc(u8, 300 * 300 * 4);
+    defer std.testing.allocator.free(px);
+    @memset(px, 7);
+    const bm: layout.Bitmap = .{ .w = 300, .h = 300, .rgba = px };
+    s.begin();
+    s.see(0, .{ 300, 300 }, false);
+    s.see(1, .{ 300, 300 }, true);
+    try std.testing.expect(s.keepPixels(0, bm, .{ 300, 300 }) != null);
+    try std.testing.expect(region.committed >= 300 * 300 * 4);
+    // The account full: the picture in view is refused, though the store
+    // has room and a picture out of view could be let go for it.
+    host.limit = host.committed;
+    try std.testing.expect(s.keepPixels(1, bm, .{ 300, 300 }) == null);
+    try std.testing.expect(s.commit_refused and s.pics[0].pixels != null);
+    // Given memory again, it is kept; a reset gives every page back.
+    host.limit = std.math.maxInt(usize);
+    try std.testing.expect(s.keepPixels(1, bm, .{ 300, 300 }) != null);
+    s.reset();
+    try std.testing.expectEqual(@as(usize, 0), region.committed);
+}

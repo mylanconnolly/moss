@@ -863,7 +863,10 @@ bump allocator), `heapalloc` over a reserve (growth, refusal as out of
 memory, trim and hollow blocks taken again, merged and fallen through,
 every block's pages checked committed), the JS heap over a reserve
 (both spaces, a refusal, a collection giving back, every cell's pages
-committed, a hollow run taken again). The browser drill opens five more
+committed, a hollow run taken again), the interpreter (a script refused
+memory by the account leaves no frames, and one collection gives back
+all it grew), the picture store over a reserve (a refused commit keeps
+nothing and lets nothing go). The browser drill opens five more
 tabs on small pages beside the first (six pages live at once, where the
 Web app's account held two), closes them (each reaped), then a page
 whose script grows an array until it is refused: the task ends with the
