@@ -281,6 +281,29 @@ pub const LayersNext = struct {
 pub const PendingScroll = struct { serial: u32, dy: i64, shown: bool, at: u64 };
 const text_slots = 4; // 0: the queued load's URL, 1: the queued find's text, 2: a dump's selector, 3: a paste's text
 
+/// `x.* = .{}` for a large record, field by field, without the literal.
+/// A literal of a large struct with any non-zero default is a copy of a
+/// constant of its whole size in the image: a Host (`reset`, `deinit`)
+/// was a 1.1 MB template in the constants of every image that hosts
+/// pages (mshrun, pictures, webexit, webpagecli, webnode) and a Page
+/// 137 KB more, 5.8 MB of the published image by 2026-12-20 (the eight
+/// pages' records doubled it). Each field takes its default; a large
+/// array of records, or a large record, is reset element by element;
+/// a field with no default is left for the caller.
+pub fn resetDefaults(comptime T: type, x: *T) void {
+    inline for (@typeInfo(T).@"struct".fields) |f| {
+        const info = @typeInfo(f.type);
+        if (comptime @sizeOf(f.type) > 4096 and info == .array and @typeInfo(info.array.child) == .@"struct") {
+            for (&@field(x, f.name)) |*e| resetDefaults(info.array.child, e);
+        } else if (comptime @sizeOf(f.type) > 4096 and info == .@"struct" and info.@"struct".layout == .auto) {
+            resetDefaults(f.type, &@field(x, f.name));
+        } else if (f.default_value_ptr) |dp| {
+            const d: *const f.type = @ptrCast(@alignCast(dp));
+            @field(x, f.name) = d.*;
+        }
+    }
+}
+
 pub const Page = struct {
     used: bool = false,
     dead: bool = false,
@@ -628,6 +651,11 @@ pub var local: ?*const fn (url: []const u8) ?Local = null;
 
 pub const Client = struct {
     open: ?Resource = null,
+    /// The last open was refused because the network service had no
+    /// socket for this program (`no_space`: every socket open, or this
+    /// program's share of them): a request may wait for one to close
+    /// and try again (`webfetch`), where any other refusal is the page's.
+    no_socket: bool = false,
     /// What is left of a local resource being read.
     local_left: ?[]const u8 = null,
     /// The fetches leave through a peer's `webexit` (stage 12's other
@@ -914,7 +942,10 @@ pub const Host = struct {
     /// receive stash), so it lives in a program's static memory, never
     /// on a stack.
     pub fn reset(h: *Host, log: u64, spawner: u64, net: *Net) void {
-        h.* = .{ .log = log, .spawner = spawner, .net = net };
+        resetDefaults(Host, h);
+        h.log = log;
+        h.spawner = spawner;
+        h.net = net;
     }
 
     pub fn init(h: *Host) bool {
@@ -1182,7 +1213,12 @@ pub const Host = struct {
             warnf(h.log, "webhost: spawn refused: {s}", .{@tagName(sp.err)});
             return null;
         }
-        p.* = .{ .used = true, .badge = badge, .ctl = sp.data[0], .w = w, .h = height };
+        resetDefaults(Page, p);
+        p.used = true;
+        p.badge = badge;
+        p.ctl = sp.data[0];
+        p.w = w;
+        p.h = height;
         if (!h.pageBuffers(p)) {
             h.destroyLocked(@intCast(idx));
             return null;
@@ -1449,7 +1485,7 @@ pub const Host = struct {
         if (p.twin_va != 0) _ = usys.shmUnmap(p.twin_va);
         if (p.out_va != 0) _ = usys.shmUnmap(p.out_va);
         if (p.ctl != 0) _ = usys.capDrop(p.ctl);
-        p.* = .{};
+        resetDefaults(Page, p);
     }
 
     pub fn deinit(h: *Host) void {
@@ -1477,7 +1513,11 @@ pub const Host = struct {
         if (h.chan_b != 0) _ = usys.capDrop(h.chan_b);
         if (h.chan != 0) _ = usys.capDrop(h.chan);
         if (h.notif != 0) _ = usys.capDrop(h.notif);
-        h.* = .{ .log = h.log, .spawner = h.spawner, .net = h.net, .fx = null };
+        const log, const spawner, const net = .{ h.log, h.spawner, h.net };
+        resetDefaults(Host, h);
+        h.log = log;
+        h.spawner = spawner;
+        h.net = net;
     }
 
     pub fn page(h: *Host, id: PageId) *Page {
@@ -2667,14 +2707,19 @@ pub const Host = struct {
         const p = &h.pages[idx];
         const badge = h.next_badge;
         h.next_badge += 1;
-        p.* = .{ .used = true, .badge = badge, .w = w, .h = height, .remote = .{
+        resetDefaults(Page, p);
+        p.used = true;
+        p.badge = badge;
+        p.w = w;
+        p.h = height;
+        p.remote = .{
             .chan = chan,
             .node = node,
             .buf_va = m.data[0],
             .buf_len = @intCast(m.data[1] * 4096),
             .page_id = page_rep.id,
             .key = page_rep.key,
-        } };
+        };
         if (!h.pageBuffers(p)) {
             h.destroyLocked(@intCast(idx));
             return null;
@@ -2727,7 +2772,7 @@ pub const Host = struct {
         if (p.data_shm != 0) _ = usys.capDrop(p.data_shm);
         if (p.px_va != 0) _ = usys.shmUnmap(p.px_va);
         if (p.px_shm != 0) _ = usys.capDrop(p.px_shm);
-        p.* = .{};
+        resetDefaults(Page, p);
     }
 
     fn pumpMain(arg: u64) callconv(.c) void {
@@ -3144,6 +3189,7 @@ pub const Host = struct {
     /// of the broker's.
     pub fn openWith(h: *Host, w: *Work, c: *Client, url_in: []const u8, post_in: bool, body_in: []const u8, origin: []const u8, extra: []const http.Header, tag: []const u8) OpenOut {
         c.local_left = null;
+        c.no_socket = false;
         // A look is for this open only: whoever wants one sets it each time.
         const look = c.look;
         c.look = false;
@@ -3273,6 +3319,7 @@ pub const Host = struct {
                 .conn => |tc| .{ .tls = tc },
                 .failed => |why| {
                     logf(h.log, "webhost: {s}: {s}: {s}", .{ tag, url, why });
+                    c.no_socket = std.mem.eql(u8, why, "no_space");
                     // A name that does not resolve is the same name over
                     // http: no fallback, no second wait.
                     if (trying and !isResolveFailure(why)) {
@@ -3285,6 +3332,7 @@ pub const Host = struct {
                 .sock => |s| .{ .plain = s },
                 .failed => |why| {
                     logf(h.log, "webhost: {s}: {s}: {s}", .{ tag, url, why });
+                    c.no_socket = std.mem.eql(u8, why, "no_space");
                     return .{ .refused = if (isResolveFailure(why)) .resolve else .connect };
                 },
             };
