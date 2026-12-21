@@ -38,7 +38,11 @@ pub const thread = impl.thread;
 /// `mapFramebuffer` (write-combining where the port has it),
 /// `UserPerms`, `mapUserPage(Tagged)`, `unmapUserPages`,
 /// `destroyUserSpace`, `switchUser`, `publishTables`, `demand_zero`,
-/// `userPagePresent`, `settleMappings`.
+/// `userPagePresent`, `settleMappings`; for committed memory
+/// (domain.commit / decommit) `prepareUserTables` (the tables under an
+/// address, made ahead), `takeUserPage` (clear an owned page, return its
+/// frame) and `retireUserPages` (every core forgets the addresses before
+/// the frames go; interrupts enabled).
 pub const mmu = impl.mmu;
 /// The one door to user memory (PAN here, SMAP on x86_64).
 pub const uaccess = impl.uaccess;

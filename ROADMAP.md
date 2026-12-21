@@ -3397,29 +3397,36 @@ not fix, each verified by reading:
   `web/memory_test.zig` does); the board's census by owner is to be
   read on the next run of the heavy site.
 - **A program's memory, committed explicitly (2026-12-20; the Memory
-  decision above).** Replaces "Statics charged as they are touched"
-  (2026-12-17), which the user rejected: a refused touch has nowhere to
-  land but the domain's death. The case it answered stands: a domain's
-  .bss is charged whole at spawn and backed as it is touched, so every
-  page costs its 276 MB in the Web app's, the session's, init's and
-  root's accounts though it touches tens of MB (two tabs are 552 MB of
-  account; root's limit is 772 MB on a 512 MB QEMU row). The stages:
-  (1) the decision recorded (this round); (2) `mem_commit` /
-  `mem_decommit` on a domain's own lazy range, with spawn still
-  charging the whole range so every page starts committed and nothing
-  changes for a program that never calls them (this round); (3) a
-  machine-wide count in `pmem` of the frames promised to committed,
-  untouched pages, so a commit the machine cannot back is refused and a
-  committed touch cannot fail for a frame (this round, for commits;
-  whether spawn's lazy charge can promise frames too is measured and
-  said here when the round lands); (4) the image header declares its
-  initial commit, and spawn charges and promises only that; (5) the
-  heaps (the page's arenas, `jsrun`, `mshrun`, the shell's) grow by
-  commit, and the budgets above them come down to what pages hold; (6)
-  shared memory charged to its creator, not the machine-wide
-  `shm_account` ("Shared memory is charged to one account for the
-  whole machine", below). ~~The kernel's 128 MB bound on an image~~ is 1 GB since
-  2026-12-18 (DESIGN, "A page's memory, sized for the web").
+  decision above; DESIGN, "Committed memory").** Replaces "Statics
+  charged as they are touched" (2026-12-17), which the user rejected: a
+  refused touch has nowhere to land but the domain's death. The case it
+  answered stands: a domain's .bss is charged whole at spawn and backed
+  as it is touched, so every page costs its whole .bss (444 MB, measured
+  2026-12-20) in the Web app's, the session's, init's and root's
+  accounts though it touches tens of MB. The stages: ~~(1) the decision
+  recorded~~ (2026-12-20); ~~(2) `mem_commit` / `mem_decommit` on a
+  domain's own lazy range~~, with spawn still charging the whole range
+  so every page starts committed and nothing changes for a program that
+  never calls them (2026-12-20; refused while a device translates
+  through the domain's tables); ~~(3) a machine-wide count in `pmem` of
+  the frames promised to committed, untouched pages~~, so a commit the
+  machine cannot back is refused and a page committed by call cannot
+  fail its first touch, for a frame or a table (2026-12-20). Open in
+  (3): spawn's lazy charge promises no frames, so a page charged at
+  spawn can still find none when touched and the domain dies, as
+  before. Making it promise was measured and broke every drill that
+  opens a page (a page's 444 MB .bss against 148-253 MB free on the
+  512 MB rows; the rest of a desktop promises 24-91 MB): it comes with
+  (4) the image header declares its initial commit, and spawn charges
+  and promises only that (with the tables made ahead, as a commit
+  makes them); (5) the heaps (the page's arenas, `jsrun`, `mshrun`,
+  the shell's) grow by commit, and the budgets above them come down to
+  what pages hold; (6) shared memory charged to its creator, not the
+  machine-wide `shm_account` ("Shared memory is charged to one account
+  for the whole machine", below). Also open: `sysinfo`'s free bytes
+  still count promised frames. ~~The kernel's 128 MB bound on an
+  image~~ is 1 GB since 2026-12-18 (DESIGN, "A page's memory, sized for
+  the web").
 - **Reddit's logged-out page against Chrome, what is left (2026-12-17;
   DESIGN, "Reddit's logged-out page against Chrome").** Measured with
   `tools/webref --same-fonts --dark` on the owner's saved page (scripts
@@ -7994,6 +8001,25 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **Committed memory, stages 1-3 (2026-12-20; DESIGN, "Committed
+  memory").** The user's memory decision recorded, and `mem_commit` /
+  `mem_decommit` built on both ports: a domain gives back and takes
+  again pages of its own .bss, a commit charges the account chain,
+  makes the page tables and promises a frame per page (`pmem`'s new
+  `promised` count, which every other allocation leaves alone), a
+  refusal is `no_space` with the reason in x1, and a touch of memory
+  given back is a fault that names itself. A decommit marks, waits for
+  the kernel's copies, clears and retires every core's TLB entries
+  before a frame goes; a domain holding a device that translates
+  through its tables has its committed pages backed and cannot
+  decommit. Found on the way: a promise kept as a count per domain
+  drifted onto the pages spawn charged (so promises are per page), and
+  x86_64's shootdown recorded the tree a core runs after loading it,
+  leaving a window in which a core could cache an entry the shootdown
+  skipped (it was there for `shm_unmap` too). Spawn's charge does not
+  promise frames: measured, it refuses every page domain on the 512 MB
+  rows (Open, under "A program's memory, committed explicitly").
 
 - ✅ **The Pi measured, and its sessions given the machine (2026-12-18).**
   `bench` (msh, the `benchboot` unit at every serial-profile boot,

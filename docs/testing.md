@@ -83,7 +83,7 @@ root and init from unit files — also require root's exit code to be 0.
 | `pan` | A syscall touching user memory outside a copy window is refused by PAN | plain |
 | `sched` | SMP scheduling: pinned and migrating threads under load | plain |
 | `cpu` | CPU budgets and partitions: a quarter-core domain throttled, an unlimited sibling, a core reserved for one domain, a second reservation refused | plain |
-| `domain` | Spawn, revoke, leak check; a blank domain has no authority | plain |
+| `domain` | Spawn, revoke, leak check; a blank domain has no authority; committed memory (`memprobe`): commit and decommit round trips balanced up the account chain, refusals by account and by frames, a touch of memory given back killed or reported to a supervisor, threads racing a decommit | plain |
 | `ipc` | Typed RPC, cap grants, fault-as-message, peer death, in-transit caps released, client identities reported dead, a call/reply benchmark | plain |
 | `init` | Userspace root and init: lazy activation, supervised restart, re-wiring | plain |
 | `sandbox` | An interposition proxy, nested domains, one-call subtree revocation | plain |

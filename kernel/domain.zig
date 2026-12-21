@@ -187,6 +187,33 @@ pub const Domain = struct {
     lazy_end: u64 = 0,
     lazy_left: u64 = 0,
     lazy_lock: lock.SpinLock = .{},
+    /// Committed memory (DESIGN, "Committed memory"). A page of the lazy
+    /// range is committed (charged, and backed when touched) or not
+    /// (`mem_decommit`: no frame, no charge; a touch is a fault). One
+    /// bit per page, set = not committed, a page of bits per 128 MB of
+    /// the range, made from the kernel-object account the first time a
+    /// page there is decommitted; a stretch with no page of bits is all
+    /// committed, which is how every domain starts.
+    released_map: [map_pages]?[*]u64 = @splat(null),
+    /// Beside it, one bit per page set while a committed page not yet
+    /// touched has a frame promised for it (`pmem.promise`, at commit):
+    /// its touch takes that frame, its decommit gives the promise back.
+    promise_map: [map_pages]?[*]u64 = @splat(null),
+    /// How many pages of the lazy range are not committed (bits set).
+    /// Read without the lock by `touchRange`, after `uaccessEnter`.
+    released: std.atomic.Value(u64) = .init(0),
+    /// How many promise bits are set.
+    promised: u64 = 0,
+    /// Frames promised at spawn for the .bss charged there
+    /// (`spawn_promises`), one per page still untouched.
+    spawn_promised: u64 = 0,
+    /// One commit or decommit at a time (they yield while they wait for
+    /// the kernel's copies, so a spin lock cannot hold them).
+    mem_op: std.atomic.Value(bool) = .init(false),
+    /// A device that translates through these tables (the IOMMU shares
+    /// them) has been handed to the domain: its memory stays where the
+    /// device may have it, so a decommit is refused from then on.
+    dma_bound: bool = false,
     init_handle: u64 = 0,
     init_handle2: u64 = 0,
     init_arg: u64 = 0,
@@ -231,6 +258,20 @@ pub const Domain = struct {
 };
 
 pub const max_domain_threads = 8;
+
+/// One page of the committed map covers this many pages of the lazy
+/// range (128 MB); the largest image needs eight.
+const pages_per_map_page = mem.page_size * 8;
+const map_pages = max_image_bytes / mem.page_size / pages_per_map_page;
+
+/// Whether spawn's whole-range charge of a .bss also promises frames
+/// (stage 3 of the memory decision). Off: measured 2026-12-20 (DESIGN,
+/// "Committed memory"), it refuses every page domain on the 512 MB
+/// drill machines — a page's .bss is 444 MB, the machine has ~270 MB
+/// free after boot — and so fails every drill that opens a page; it
+/// comes with stage 4, when an image declares what it commits. A
+/// commit always promises.
+const spawn_promises = false;
 
 const ThreadStart = struct {
     used: bool = false,
@@ -650,6 +691,14 @@ pub fn spawn(name: ?[]const u8, image: ImageSource, manifest: Manifest) Error!*D
         d.lazy_base = base + eager_end;
         d.lazy_end = base + header.mem_size;
         d.lazy_left = lazy_bytes / mem.page_size;
+        if (spawn_promises) {
+            if (!pmem.promise(d.lazy_left)) {
+                const st = pmem.stats();
+                log.warn("domain {s}: no frames to promise its {f} of .bss ({f} free, {f} promised)", .{ d.name, shared.sizes.fmt(lazy_bytes), shared.sizes.fmt(st.free_bytes), shared.sizes.fmt(st.promised_bytes) });
+                return Error.OutOfFrames;
+            }
+            d.spawn_promised = d.lazy_left;
+        }
     }
     d.entry_va = base + @sizeOf(shared.UserImageHeader);
     d.text_end_va = base + header.text_size;
@@ -995,8 +1044,47 @@ pub fn testLazyPages() void {
     std.debug.assert(pmem.stats().free_bytes == touched and d.lazy_left == 2);
     std.debug.assert(populateLazy(d) and d.lazy_left == 0);
     std.debug.assert(d.user_mem.balance() == reserved);
+
+    // Committed memory. Two backed pages given back: their frames and
+    // their charge go, the map's two pages come from the kernel-object
+    // account; a kernel copy and a fault there are refused, never backed.
+    const promised_before = pmem.stats().promised_bytes;
+    const page = mem.page_size;
+    const kobj_before = d.kobj.balance();
+    const backed = pmem.stats().free_bytes;
+    std.debug.assert((decommit(d, d.lazy_base, 2 * page) catch unreachable) == 2);
+    std.debug.assert((decommit(d, d.lazy_base, 2 * page) catch unreachable) == 0);
+    std.debug.assert(d.user_mem.balance() == reserved - 2 * page and d.released.load(.acquire) == 2);
+    std.debug.assert(d.kobj.balance() == kobj_before + 2 * page);
+    // Two frames back, two pages of bits out.
+    std.debug.assert(pmem.stats().free_bytes == backed);
+    std.debug.assert(!touchRange(d, d.lazy_base + 16, 8) and !faultIn(d, d.lazy_base));
+    std.debug.assert(!arch.mmu.userPagePresent(d.user_root_pa, d.lazy_base));
+    if (decommit(d, d.lazy_base + 1, page)) |_| @panic("decommit took an unaligned address") else |e| std.debug.assert(e == MemError.BadRange);
+    if (commit(d, d.lazy_base, 0)) |_| @panic("commit took an empty range") else |e| std.debug.assert(e == MemError.BadRange);
+    if (commit(d, d.lazy_end - page, 2 * page)) |_| @panic("commit ran past the range") else |e| std.debug.assert(e == MemError.BadRange);
+    // One taken again: charged, a frame promised; its touch takes that
+    // frame (the memprobe drill checks it reads zero).
+    std.debug.assert((commit(d, d.lazy_base, page) catch unreachable) == 1);
+    std.debug.assert(d.user_mem.balance() == reserved - page and d.promised == 1 and d.lazy_left == 1);
+    std.debug.assert(pmem.stats().promised_bytes == promised_before + page);
+    std.debug.assert(touchRange(d, d.lazy_base, 8) and d.promised == 0 and d.lazy_left == 0);
+    std.debug.assert(pmem.stats().promised_bytes == promised_before);
+    // A refusal by the account changes nothing.
+    const full = d.user_mem.limit;
+    d.user_mem.limit = d.user_mem.balance();
+    if (commit(d, d.lazy_base + page, page)) |_| @panic("commit past the account's limit") else |e| std.debug.assert(e == MemError.QuotaExceeded);
+    std.debug.assert(d.released.load(.acquire) == 1 and pmem.stats().promised_bytes == promised_before);
+    d.user_mem.limit = full;
+    // A device bound to the tables: the committed pages were backed, a
+    // decommit is refused, a commit is backed at once.
+    std.debug.assert(bindDma(d) and d.dma_bound);
+    if (decommit(d, d.lazy_base, page)) |_| @panic("decommit under a device") else |e| std.debug.assert(e == MemError.DeviceBound);
+    std.debug.assert((commit(d, d.lazy_base + page, page) catch unreachable) == 1);
+    std.debug.assert(arch.mmu.userPagePresent(d.user_root_pa, d.lazy_base + page) and d.promised == 0);
+    std.debug.assert(d.user_mem.balance() == reserved);
     abortSpawn(d);
-    std.debug.assert(pmem.stats().free_bytes == before);
+    std.debug.assert(pmem.stats().free_bytes == before and pmem.stats().promised_bytes == promised_before);
 }
 
 /// Kernel-thread entry for a domain's initial thread: drop to EL0 at the
@@ -1135,53 +1223,129 @@ pub fn claimExit(d: *Domain, code: u64) void {
 }
 
 /// The .bss pages never touched go back to the budget (teardown freed
-/// and credited the touched ones frame by frame).
+/// and credited the touched ones frame by frame), their promised
+/// frames to pmem, and the committed map's pages to the kernel-object
+/// account. A page not committed holds neither charge nor frame.
 fn creditUntouched(d: *Domain) void {
     const total = (d.lazy_end -| d.lazy_base) / mem.page_size;
+    const released = d.released.load(.acquire);
     // A census for the big images (the page domain's 114 MB of arenas):
     // how much of what spawn no longer zeroes was faulted in after all.
-    if (total >= 256) log.info("domain {s}: touched {d} of {d} lazy pages ({f})", .{ d.name, total - d.lazy_left, total, shared.sizes.fmt((total - d.lazy_left) * mem.page_size) });
+    const touched = total -| (d.lazy_left + released);
+    if (total >= 256) log.info("domain {s}: touched {d} of {d} lazy pages ({f}){s}", .{ d.name, touched, total, shared.sizes.fmt(touched * mem.page_size), if (released != 0) " (some decommitted)" else "" });
     if (d.lazy_left != 0) d.user_mem.credit(d.lazy_left * mem.page_size);
+    if (d.promised + d.spawn_promised != 0) pmem.unpromise(d.promised + d.spawn_promised);
+    for ([_]*[map_pages]?[*]u64{ &d.released_map, &d.promise_map }) |maps| {
+        for (maps) |*m| {
+            if (m.*) |page| kalloc.freePage(&d.kobj, @ptrCast(page));
+            m.* = null;
+        }
+    }
+    d.released.store(0, .release);
+    d.promised = 0;
+    d.spawn_promised = 0;
     d.lazy_left = 0;
     d.lazy_base = 0;
     d.lazy_end = 0;
 }
 
+/// Page `i`'s bit in one of the maps (absent page of bits: clear).
+/// Under `lazy_lock`, or with the commit operations held off (`mem_op`).
+fn bitOf(maps: *const [map_pages]?[*]u64, i: u64) bool {
+    const m = maps[i / pages_per_map_page] orelse return false;
+    const bit = i % pages_per_map_page;
+    return m[bit / 64] & (@as(u64, 1) << @intCast(bit % 64)) != 0;
+}
+
+/// Set or clear page `i`'s bit; its page of bits exists (`ensureMaps`).
+fn setBit(maps: *[map_pages]?[*]u64, i: u64, on: bool) void {
+    const m = maps[i / pages_per_map_page].?;
+    const bit = i % pages_per_map_page;
+    const mask = @as(u64, 1) << @intCast(bit % 64);
+    if (on) m[bit / 64] |= mask else m[bit / 64] &= ~mask;
+}
+
+/// Is page `i` of the lazy range not committed?
+fn isReleased(d: *const Domain, i: u64) bool {
+    return bitOf(&d.released_map, i);
+}
+
 /// A touch of an unpopulated .bss page: map a zero frame there. False
-/// when `va` is not a lazy page of this domain (a real fault), or no
-/// frame or table could be had — the log names which, and the caller
-/// treats it as the fault it is.
+/// when `va` is not a committed lazy page of this domain (a real fault:
+/// outside the range, or decommitted), or no frame or table could be
+/// had — the log names which of those two, and the caller treats it as
+/// the fault it is. A committed page whose frame was promised cannot
+/// fail: its tables were made at commit and its frame set aside.
 pub fn faultIn(d: *Domain, va: u64) bool {
     if (comptime !arch.mmu.demand_zero) return false;
     if (va < d.lazy_base or va >= d.lazy_end) return false;
     const page_va = va & ~@as(u64, mem.page_size - 1);
-    const irqs = d.lazy_lock.lockIrqSave();
-    defer d.lazy_lock.unlockRestore(irqs);
-    // Another thread of the domain may have taken the same fault first.
-    if (arch.mmu.userPagePresent(d.user_root_pa, page_va)) return true;
-    const pa = pmem.allocZeroed() orelse {
-        log.warn("domain {s}: no frame for a .bss page at 0x{x} ({d} KB of its budget untouched)", .{ d.name, page_va, d.lazy_left * mem.page_size / 1024 });
-        return false;
+    const Outcome = enum { mapped, released, no_frame, no_table };
+    const outcome: Outcome = blk: {
+        const irqs = d.lazy_lock.lockIrqSave();
+        defer d.lazy_lock.unlockRestore(irqs);
+        const i = (page_va - d.lazy_base) / mem.page_size;
+        if (isReleased(d, i)) break :blk .released;
+        // Another thread of the domain may have taken the same fault first.
+        if (arch.mmu.userPagePresent(d.user_root_pa, page_va)) break :blk .mapped;
+        const own_promise = bitOf(&d.promise_map, i);
+        const from_promise = own_promise or d.spawn_promised != 0;
+        const pa = if (from_promise) pmem.allocPromisedZeroed() else pmem.allocZeroed() orelse break :blk .no_frame;
+        // The frame is already in the budget (charged at spawn or at
+        // commit); only a page table may still be needed, from the
+        // kernel-object account (never, for a page committed by call).
+        arch.mmu.mapUserPage(d.user_root_pa, page_va, pa, .data, &d.kobj) catch {
+            if (from_promise) pmem.freePromised(pa) else pmem.free(pa);
+            break :blk .no_table;
+        };
+        arch.mmu.settleMappings();
+        if (own_promise) {
+            setBit(&d.promise_map, i, false);
+            d.promised -= 1;
+        } else if (from_promise) d.spawn_promised -= 1;
+        d.lazy_left -= 1;
+        break :blk .mapped;
     };
-    // The frame is already in the budget (charged whole at spawn); only
-    // a page table may still be needed, from the kernel-object account.
-    arch.mmu.mapUserPage(d.user_root_pa, page_va, pa, .data, &d.kobj) catch {
-        pmem.free(pa);
-        log.warn("domain {s}: no room in its kernel-object budget for a page table (.bss page at 0x{x})", .{ d.name, page_va });
-        return false;
-    };
-    arch.mmu.settleMappings();
-    d.lazy_left -= 1;
-    return true;
+    switch (outcome) {
+        .mapped => return true,
+        .released => return false,
+        .no_frame => log.warn("domain {s}: no frame for a .bss page at 0x{x} ({d} KB of its budget untouched)", .{ d.name, page_va, d.lazy_left * mem.page_size / 1024 }),
+        .no_table => log.warn("domain {s}: no room in its kernel-object budget for a page table (.bss page at 0x{x})", .{ d.name, page_va }),
+    }
+    return false;
+}
+
+/// The trap's question for a translation fault at EL0: a page to give
+/// (true: retry the access), or a fault. A touch of memory the domain
+/// decommitted is said by name before the fault takes its course.
+pub fn userFault(d: *Domain, va: u64) bool {
+    if (faultIn(d, va)) return true;
+    if (comptime arch.mmu.demand_zero) {
+        if (va >= d.lazy_base and va < d.lazy_end and d.released.load(.acquire) != 0) {
+            const released = blk: {
+                const irqs = d.lazy_lock.lockIrqSave();
+                defer d.lazy_lock.unlockRestore(irqs);
+                break :blk isReleased(d, (va - d.lazy_base) / mem.page_size);
+            };
+            if (released) log.warn("domain {s}: touched uncommitted memory at 0x{x}", .{ d.name, va });
+        }
+    }
+    return false;
 }
 
 /// Before the kernel touches [ptr, ptr+len) of a domain's image: the
 /// lazy pages in it are populated (a kernel store into an unmapped page
 /// would be an EL1 abort — a panic the caller could provoke). False
-/// when a page could not be had.
+/// when a page could not be had, or is not committed: the copy is then
+/// refused (`fault`), never made into memory the domain gave back.
+/// Called with the domain pinned (`uaccessEnter`): a decommit marks its
+/// pages, then waits for every pinned copy before it unmaps them.
 pub fn touchRange(d: *Domain, ptr: u64, len: u64) bool {
     if (comptime !arch.mmu.demand_zero) return true;
-    if (d.lazy_left == 0) return true;
+    // `released` first: a commit raises `lazy_left` before it lowers
+    // `released`, so a zero here means its `lazy_left` is seen below; a
+    // decommit raises `released` before it waits for pinned copies.
+    if (d.released.load(.seq_cst) == 0 and @atomicLoad(u64, &d.lazy_left, .acquire) == 0) return true;
     const lo = @max(ptr, d.lazy_base);
     const hi = @min(ptr +| len, d.lazy_end);
     if (lo >= hi) return true;
@@ -1192,13 +1356,222 @@ pub fn touchRange(d: *Domain, ptr: u64, len: u64) bool {
 
 /// A device is about to translate through this domain's tables (the
 /// IOMMU shares them, and a DMA into an unmapped page is a refused
-/// transaction, not a fault to fill): every page left is populated
-/// first. False when one could not be.
-pub fn populateLazy(d: *Domain) bool {
+/// transaction, not a fault to fill): every committed page is populated
+/// first, and from now on nothing is decommitted (`dma_bound`) — a
+/// frame the device may hold a translation for must never go back.
+/// Pages not committed stay unmapped: a DMA there is refused, as a wild
+/// one is. False when a committed page could not be had.
+pub fn bindDma(d: *Domain) bool {
     if (comptime !arch.mmu.demand_zero) return true;
+    memOpLock(d);
+    defer memOpUnlock(d);
+    d.dma_bound = true;
+    return populateLazy(d);
+}
+
+fn populateLazy(d: *Domain) bool {
+    var ok = true;
     var va = d.lazy_base;
-    while (va < d.lazy_end) : (va += mem.page_size) if (!faultIn(d, va)) return false;
-    return true;
+    while (va < d.lazy_end) : (va += mem.page_size) {
+        if (!faultIn(d, va)) {
+            const irqs = d.lazy_lock.lockIrqSave();
+            defer d.lazy_lock.unlockRestore(irqs);
+            if (!isReleased(d, (va - d.lazy_base) / mem.page_size)) ok = false;
+        }
+    }
+    return ok;
+}
+
+// ---------------------------------------------------------------- commit
+
+pub const MemError = error{
+    /// Not page-aligned, empty, or not inside the caller's lazy range.
+    BadRange,
+    /// An account in the chain has no room (user memory).
+    QuotaExceeded,
+    /// No room in the domain's kernel-object account (page tables, the
+    /// committed map).
+    KobjExceeded,
+    /// The machine's free frames are already promised.
+    OutOfFrames,
+    /// A device translates through these tables (`dma_bound`).
+    DeviceBound,
+};
+
+/// The pages of the lazy range [va, va+len) names: page-aligned, not
+/// empty, inside it.
+fn lazyPages(d: *const Domain, va: u64, len: u64) MemError!struct { first: u64, n: u64 } {
+    if (comptime !arch.mmu.demand_zero) return MemError.BadRange;
+    if (len == 0 or va % mem.page_size != 0 or len % mem.page_size != 0) return MemError.BadRange;
+    const end = va +% len;
+    if (end < va or va < d.lazy_base or end > d.lazy_end) return MemError.BadRange;
+    return .{ .first = (va - d.lazy_base) / mem.page_size, .n = len / mem.page_size };
+}
+
+/// Commits and decommits run one at a time per domain; they yield while
+/// they wait (for the copies, for a TLB shootdown), so the hold is a
+/// flag, not a spin lock.
+fn memOpLock(d: *Domain) void {
+    while (d.mem_op.cmpxchgWeak(false, true, .acquire, .monotonic) != null) sched.yield();
+}
+
+fn memOpUnlock(d: *Domain) void {
+    d.mem_op.store(false, .release);
+}
+
+/// The pages of bits for pages [first, first+n), made where missing
+/// (zeroed: committed), from the kernel-object account.
+fn ensureMaps(d: *Domain, first: u64, n: u64) MemError!void {
+    var m = first / pages_per_map_page;
+    const last = (first + n - 1) / pages_per_map_page;
+    while (m <= last) : (m += 1) {
+        for ([_]*[map_pages]?[*]u64{ &d.released_map, &d.promise_map }) |maps| {
+            if (maps[m] != null) continue;
+            const page = kalloc.allocPage(&d.kobj) catch |e| return switch (e) {
+                kalloc.Error.QuotaExceeded => MemError.KobjExceeded,
+                kalloc.Error.OutOfFrames => MemError.OutOfFrames,
+            };
+            // Published under the lock: faultIn reads the maps there.
+            const irqs = d.lazy_lock.lockIrqSave();
+            defer d.lazy_lock.unlockRestore(irqs);
+            maps[m] = @ptrCast(@alignCast(page));
+        }
+    }
+}
+
+/// `mem_commit`: make [va, va+len) of the caller's lazy range committed.
+/// Each page not yet committed is charged to the account chain, a frame
+/// is promised for it, and its tables are made, so its first touch
+/// cannot fail; it reads as zero. Pages already committed are left as
+/// they are. All or nothing: a refusal changes nothing but the tables
+/// already made (the domain's own, kept). Returns how many
+/// pages became committed. A domain bound to a device has them backed
+/// at once (its device cannot fault a page in).
+pub fn commit(d: *Domain, va: u64, len: u64) MemError!u64 {
+    const r = try lazyPages(d, va, len);
+    memOpLock(d);
+    defer memOpUnlock(d);
+    // The bits move only under mem_op, which this holds: the count is
+    // stable until the pages are marked below.
+    var n: u64 = 0;
+    for (r.first..r.first + r.n) |i| {
+        if (isReleased(d, i)) n += 1;
+    }
+    if (n == 0) return 0;
+    // Tables for every page of the range, ahead of any touch (charged to
+    // the domain's own kernel-object account; kept, like every table,
+    // until teardown). Under the lock a fault maps under, so the two
+    // never make the same table twice.
+    var t = va & ~@as(u64, (2 << 20) - 1);
+    while (t < va + len) : (t += 2 << 20) {
+        const irqs = d.lazy_lock.lockIrqSave();
+        defer d.lazy_lock.unlockRestore(irqs);
+        arch.mmu.prepareUserTables(d.user_root_pa, t, &d.kobj) catch |e| return switch (e) {
+            kalloc.Error.QuotaExceeded => MemError.KobjExceeded,
+            kalloc.Error.OutOfFrames => MemError.OutOfFrames,
+        };
+    }
+    d.user_mem.charge(n * mem.page_size) catch return MemError.QuotaExceeded;
+    if (!pmem.promise(n)) {
+        d.user_mem.credit(n * mem.page_size);
+        return MemError.OutOfFrames;
+    }
+    {
+        const irqs = d.lazy_lock.lockIrqSave();
+        defer d.lazy_lock.unlockRestore(irqs);
+        for (r.first..r.first + r.n) |i| {
+            if (!isReleased(d, i)) continue;
+            setBit(&d.released_map, i, false);
+            setBit(&d.promise_map, i, true);
+        }
+        d.lazy_left += n;
+        d.promised += n;
+    }
+    _ = d.released.fetchSub(n, .seq_cst);
+    if (d.dma_bound) {
+        var p = va;
+        while (p < va + len) : (p += mem.page_size) {
+            if (!faultIn(d, p)) std.debug.panic("domain {s}: a committed page at 0x{x} could not be backed", .{ d.name, p });
+        }
+    }
+    return n;
+}
+
+/// `mem_decommit`: give back [va, va+len) of the caller's lazy range.
+/// Each committed page leaves the account chain and its frame (if it
+/// had one) goes back to pmem, its promise (if it had none) with it; a
+/// later touch is a fault, a kernel copy there `fault`, until a commit
+/// makes the page again — zero. Pages not committed are left as they
+/// are. Returns how many pages were given back.
+///
+/// The order is what keeps every other thread of the domain safe. A
+/// batch of pages is first marked (so no fault and no kernel copy can
+/// begin on them), then the kernel's copies already under way are
+/// waited out (they checked before the mark and may still be writing),
+/// then the entries are cleared and every core made to forget them;
+/// only then do the frames go. Until the clearing a thread still sees
+/// the old page; after it, a clean fault. Never a frame that was freed.
+pub fn decommit(d: *Domain, va: u64, len: u64) MemError!u64 {
+    const r = try lazyPages(d, va, len);
+    memOpLock(d);
+    defer memOpUnlock(d);
+    if (d.dma_bound) return MemError.DeviceBound;
+    try ensureMaps(d, r.first, r.n);
+    const batch = 64;
+    var given: u64 = 0;
+    var i = r.first;
+    while (i < r.first + r.n) {
+        const count = @min(batch, r.first + r.n - i);
+        var marked: u64 = 0;
+        {
+            const irqs = d.lazy_lock.lockIrqSave();
+            defer d.lazy_lock.unlockRestore(irqs);
+            for (0..count) |k| {
+                if (!isReleased(d, i + k)) {
+                    setBit(&d.released_map, i + k, true);
+                    marked |= @as(u64, 1) << @intCast(k);
+                }
+            }
+        }
+        if (marked != 0) {
+            const nm = @popCount(marked);
+            _ = d.released.fetchAdd(nm, .seq_cst);
+            while (d.uaccess_users.load(.seq_cst) != 0) sched.yield();
+            var frames: [batch]u64 = undefined;
+            var nf: usize = 0;
+            var unpromised: u64 = 0;
+            {
+                const irqs = d.lazy_lock.lockIrqSave();
+                defer d.lazy_lock.unlockRestore(irqs);
+                for (0..count) |k| {
+                    if (marked & (@as(u64, 1) << @intCast(k)) == 0) continue;
+                    const page_va = d.lazy_base + (i + k) * mem.page_size;
+                    if (arch.mmu.takeUserPage(d.user_root_pa, page_va)) |pa| {
+                        frames[nf] = pa;
+                        nf += 1;
+                    } else {
+                        // Untouched: its promise, if it had one, goes too.
+                        d.lazy_left -= 1;
+                        if (bitOf(&d.promise_map, i + k)) {
+                            setBit(&d.promise_map, i + k, false);
+                            d.promised -= 1;
+                            unpromised += 1;
+                        } else if (d.spawn_promised != 0) {
+                            d.spawn_promised -= 1;
+                            unpromised += 1;
+                        }
+                    }
+                }
+            }
+            if (unpromised != 0) pmem.unpromise(unpromised);
+            if (nf != 0) arch.mmu.retireUserPages(d.user_root_pa, d.lazy_base + i * mem.page_size, count, d.asid);
+            for (frames[0..nf]) |pa| pmem.free(pa);
+            d.user_mem.credit(nm * mem.page_size);
+            given += nm;
+        }
+        i += count;
+    }
+    return given;
 }
 
 /// Is [ptr, ptr+len) inside one live window mapping (writable, if the
@@ -1220,8 +1593,12 @@ pub fn windowRangeOk(d: *Domain, ptr: u64, len: u64, writable: bool) bool {
 /// Pin the window against unmap while a kernel copy runs: increment
 /// BEFORE the range check, so an unmap that removed the mapping first
 /// is seen by the check, and one that comes later waits for the copy.
+/// The same pin holds off a decommit of the .bss (`touchRange`), whose
+/// check reads a counter without a lock: sequentially consistent on
+/// both sides, so of this increment and the decommit's mark, whichever
+/// comes second sees the first.
 pub fn uaccessEnter(d: *Domain) void {
-    _ = d.uaccess_users.fetchAdd(1, .acq_rel);
+    _ = d.uaccess_users.fetchAdd(1, .seq_cst);
 }
 
 pub fn uaccessLeave(d: *Domain) void {

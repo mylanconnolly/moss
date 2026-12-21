@@ -664,6 +664,8 @@ fn domainTestWorker(_: u64) void {
         sneaky.exit_code,
     });
 
+    memCommitDrill();
+
     const frames_after = pmem.stats().free_bytes;
     if (frames_after == frames_before) {
         log.info("domain-test: PASS — pmem identical ({d}MB free), quotas zero", .{
@@ -675,6 +677,161 @@ fn domainTestWorker(_: u64) void {
             frames_before -% frames_after,
         });
     }
+}
+
+/// The committed-memory part of the domain drill (`user/memprobe.zig`,
+/// DESIGN "Committed memory"): the probe calls at each step and waits
+/// while this driver reads its accounts, its parent's and pmem's.
+fn memCommitDrill() void {
+    const P = mem.page_size;
+    const S = struct {
+        var token: u64 = 0;
+        fn recv(ch: *ipc.Channel, want: u64) [4]u64 {
+            var msg: ipc.Msg = .{};
+            var badge: u64 = 0;
+            const e = ipc.recv(ch, &msg, &badge, &token);
+            if (e != .ok) std.debug.panic("domain-test: memprobe step {d}: recv {t}", .{ want, e });
+            if (msg.data[0] != want) std.debug.panic("domain-test: memprobe sent step {d}, not {d}", .{ msg.data[0], want });
+            return msg.data;
+        }
+        fn reply(ch: *ipc.Channel, w: [4]u64) void {
+            _ = ipc.replyTo(ch, .{ .data = w }, token);
+        }
+        fn expect(ok: bool, step: u64, what: []const u8) void {
+            if (!ok) std.debug.panic("domain-test: FAIL — memprobe step {d}: {s}", .{ step, what });
+        }
+        fn errs(a: shared.Errno, b: shared.Errno, c: shared.Errno) u64 {
+            return @intFromEnum(a) | @intFromEnum(b) << 8 | @intFromEnum(c) << 16;
+        }
+        fn reap(d: *domain.Domain) void {
+            while (!(d.state == .dying and domain.drained(d))) sched.sleep(1);
+            domain.finishTeardown(d);
+        }
+    };
+    const frames_before = pmem.stats().free_bytes;
+    const promised_before = pmem.stats().promised_bytes;
+
+    // The round trips, under a parent whose account the drill squeezes.
+    const parent = domain.spawn("memparent", .{ .blob = img(.hello) }, .{
+        .grant_debug_log = true,
+        .user_limit = 16 << 20,
+    }) catch |e| std.debug.panic("spawn memparent: {t}", .{e});
+    const ch = ipc.createChannel(1, 1) catch @panic("channel pool empty");
+    const probe = domain.spawn("memprobe", .{ .blob = img(.memprobe) }, .{
+        .grant_debug_log = true,
+        .grant_channel_b = ch,
+        .grant_introspect = true,
+        .arg = 1,
+        .parent = parent,
+        .user_limit = 4 << 20,
+    }) catch |e| std.debug.panic("spawn memprobe: {t}", .{e});
+    var w = S.recv(ch, 1);
+    const b0 = probe.user_mem.balance();
+    const p0 = parent.user_mem.balance();
+    const r0 = pmem.stats().promised_bytes;
+    S.expect(w[1] >= probe.lazy_base and w[1] + w[2] <= probe.lazy_end, 1, "the arena is not in the lazy range");
+    var introspect_h: u64 = 0;
+    for (probe.captable.?.entries, 0..) |e, i| {
+        if (e.cap_type == .introspect) introspect_h = @bitCast(shared.Handle{ .slot = @intCast(i), .generation = e.generation });
+    }
+    S.reply(ch, .{ introspect_h, 0, 0, 0 });
+    _ = S.recv(ch, 2);
+    S.expect(probe.user_mem.balance() == b0, 2, "a touch changed the charge");
+    const f2 = pmem.stats().free_bytes;
+    S.reply(ch, @splat(0));
+    w = S.recv(ch, 3);
+    S.expect(w[1] == 64 and w[2] == 0, 3, "decommit of 64 committed pages, then again");
+    S.expect(probe.user_mem.balance() == b0 - 64 * P and parent.user_mem.balance() == p0 - 64 * P, 3, "64 pages credited up the chain");
+    // 16 frames back, two pages of bits (released, promised) out.
+    S.expect(pmem.stats().free_bytes == f2 + 14 * P, 3, "the 16 touched frames freed");
+    S.reply(ch, @splat(0));
+    w = S.recv(ch, 4);
+    S.expect(w[1] == S.errs(.bad_arg, .bad_arg, .bad_arg), 4, "unaligned, empty, text: bad_arg");
+    S.expect(w[2] == S.errs(.bad_arg, .fault, .fault), 4, "stack bad_arg; kernel copies into and out of decommitted memory fault");
+    S.reply(ch, @splat(0));
+    w = S.recv(ch, 5);
+    S.expect(w[1] == 32 and w[2] == 1 and w[3] == 0, 5, "32 committed again, reading zero, a kernel copy through");
+    S.expect(probe.user_mem.balance() == b0 - 32 * P and parent.user_mem.balance() == p0 - 32 * P, 5, "32 pages charged up the chain");
+    S.expect(pmem.stats().promised_bytes == r0, 5, "32 promised, all taken by the reads that found them zero");
+    S.reply(ch, @splat(0));
+    w = S.recv(ch, 6);
+    S.expect(w[1] == 32 and probe.user_mem.balance() == b0, 6, "only the 32 not committed counted");
+    S.expect(pmem.stats().promised_bytes == r0 + 32 * P, 6, "32 promised");
+    S.reply(ch, @splat(0));
+    w = S.recv(ch, 7);
+    S.expect(w[1] == 64 and probe.user_mem.balance() == b0 - 64 * P, 7, "64 given back");
+    S.expect(pmem.stats().promised_bytes == r0, 7, "the promises of untouched pages returned");
+    // The parent's account: 24 pages of room.
+    const parent_limit = parent.user_mem.limit;
+    parent.user_mem.limit = parent.user_mem.balance() + 24 * P;
+    S.reply(ch, @splat(0));
+    w = S.recv(ch, 8);
+    S.expect(w[1] == (S.errs(.no_space, .ok, .no_space) | @as(u64, @intFromEnum(shared.Errno.ok)) << 24), 8, "64 refused, 16 taken, 16 refused, 8 taken");
+    S.expect(w[2] == (1 | 1 << 8) and w[3] == (16 | 8 << 8), 8, "refused by an account (1); 16 and 8 pages");
+    S.expect(probe.user_mem.balance() == b0 - 40 * P and parent.user_mem.balance() == parent.user_mem.limit, 8, "the parent at its limit");
+    parent.user_mem.limit = parent_limit;
+    // The machine's frames: all but 8 promised away.
+    const st = pmem.stats();
+    const hog = (st.free_bytes - st.promised_bytes) / P - 8;
+    if (!pmem.promise(hog)) @panic("domain-test: could not promise the free frames");
+    S.reply(ch, @splat(0));
+    w = S.recv(ch, 9);
+    pmem.unpromise(hog);
+    S.expect(w[1] == @intFromEnum(shared.Errno.no_space) and w[2] == 2, 9, "40 pages refused for want of frames (2)");
+    S.expect(probe.user_mem.balance() == b0 - 40 * P, 9, "the refused commit's charge returned");
+    S.reply(ch, @splat(0));
+    w = S.recv(ch, 10);
+    S.expect(w[1] == 40 and probe.user_mem.balance() == b0, 10, "40 taken once frames were free");
+    S.expect(pmem.stats().promised_bytes == r0 + 64 * P, 10, "64 promised");
+    S.reply(ch, @splat(0));
+    w = S.recv(ch, 11);
+    S.expect(w[3] == 0, 11, "a racing copy saw neither ok nor fault, or a neighbour's store was lost, or a call failed");
+    S.expect(probe.user_mem.balance() == b0, 11, "the race left the charge as it was");
+    log.info("domain-test: 1000 decommits under a racing thread: its kernel copies {d} through, {d} refused (fault), none astray", .{ w[1], w[2] });
+    S.reply(ch, @splat(0));
+    w = S.recv(ch, 12);
+    S.expect(w[1] == 10 and probe.user_mem.balance() == b0 - 10 * P, 12, "10 more given back");
+    S.reply(ch, @splat(0));
+    S.reap(probe);
+    S.expect(probe.exit_code == 0, 12, "the probe's exit");
+    ipc.unrefSide(ch, .a, 0);
+    domain.destroy(parent);
+    S.reap(parent);
+    log.info("domain-test: commit/decommit round trips balanced up the chain; refusals by account and by frames were errors the probe carried on from", .{});
+
+    // A touch of memory given back: killed when unsupervised, the
+    // supervisor's message when supervised; a store racing the decommit
+    // from another thread lands in the old page or faults cleanly.
+    {
+        const ch2 = ipc.createChannel(1, 1) catch @panic("channel pool empty");
+        const p2 = domain.spawn("memprobe", .{ .blob = img(.memprobe) }, .{ .grant_debug_log = true, .grant_channel_b = ch2, .arg = 2, .user_limit = 4 << 20 }) catch |e| std.debug.panic("spawn memprobe: {t}", .{e});
+        _ = S.recv(ch2, 1);
+        S.reply(ch2, @splat(0));
+        S.reap(p2);
+        S.expect(p2.exit_code == 0xdead, 2, "a touch of decommitted memory killed the unsupervised domain");
+        ipc.unrefSide(ch2, .a, 0);
+    }
+    var round: u64 = 0;
+    while (round < 9) : (round += 1) {
+        const role: u64 = if (round == 0) 3 else 4;
+        const ch3 = ipc.createChannel(1, 1) catch @panic("channel pool empty");
+        const sup = ipc.createChannel(1, 1) catch @panic("channel pool empty");
+        const p3 = domain.spawn("memprobe", .{ .blob = img(.memprobe) }, .{ .grant_debug_log = true, .grant_channel_b = ch3, .supervisor = sup, .arg = role, .user_limit = 4 << 20 }) catch |e| std.debug.panic("spawn memprobe: {t}", .{e});
+        const at = S.recv(ch3, 1)[1];
+        S.reply(ch3, @splat(0));
+        var msg: ipc.Msg = .{};
+        var badge: u64 = 0;
+        var token: u64 = 0;
+        if (ipc.recv(sup, &msg, &badge, &token) != .ok) @panic("domain-test: no fault message");
+        const fm = shared.decodeMsg(shared.FaultMsg, msg.data).?;
+        S.expect(fm.fault.far & ~@as(u64, P - 1) == at, role, "the fault names the page given back");
+        domain.destroy(p3);
+        S.reap(p3);
+        ipc.unrefSide(ch3, .a, 0);
+        ipc.unrefSide(sup, .a, 0);
+    }
+    log.info("domain-test: touching decommitted memory faults (killed alone, a message when supervised); 8 stores racing a decommit faulted cleanly", .{});
+    S.expect(pmem.stats().free_bytes == frames_before and pmem.stats().promised_bytes == promised_before, 13, "pmem identical, nothing promised");
 }
 
 /// Phase 4 exit-criterion driver: two user processes RPC through typed

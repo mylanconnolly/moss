@@ -135,7 +135,12 @@ that names a kernel object goes through a capability lookup — no syscall
 takes a raw object id. A syscall that reads a user buffer checks
 `userRangeOk`; one that WRITES a user buffer checks `userRangeWritable`
 (text and the granted blob are read-only to EL1 too — a kernel store there
-is a panic the caller provoked).
+is a panic the caller provoked). The check and the copy both sit between
+`domain.uaccessEnter(d)` and `uaccessLeave`: the check backs the .bss
+pages in the range or refuses ones the domain decommitted (`fault`), and
+the pin is what an `shm_unmap` or a `mem_decommit` on another core waits
+for before it unmaps — a copy whose check ran outside the pin can be
+left writing into a page that is gone, an EL1 abort.
 
 **A user program**: new file in `user/` opening with
 `comptime { asm (usys.imageHeader("name")); }` (the MOSS header and
@@ -938,6 +943,16 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   step's words, "the redirect did not land on about.html", hid the
   panic; a failure now says `[note] … the kernel panicked: …` too).
   Size a guest deadline from the log, under load.
+- **A .bss page may be given back.** `mem_decommit` leaves a page of
+  a domain's lazy range unmapped, uncharged and refused to every touch
+  until `mem_commit` (DESIGN, "Committed memory"). Kernel code that
+  maps, backs or walks a domain's .bss goes through `domain.faultIn`
+  (which refuses such a page) under `lazy_lock`, and anything that lets
+  a device translate through a domain's tables calls `domain.bindDma`
+  first (it backs what is committed and stops decommits for good). A
+  TLB retirement (`arch.mmu.retireUserPages`, `unmapUserPages`) runs
+  with interrupts enabled and no spin lock held: x86_64's waits for
+  the other cores' acks.
 - **Never wait without bound on another core while holding a lock
   with interrupts masked** — that core may be waiting on you, the same
   way (the scheduler's `switching` wait, 2026-11-30). Spin briefly,

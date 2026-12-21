@@ -277,6 +277,48 @@ pub fn unmapUserPages(root_pa_user: u64, va: u64, npages: u64, asid: u16) void {
     );
 }
 
+/// Make the tables under `va` in a domain's tree (from `table_account`),
+/// so that a page mapped there later needs no allocation: what a
+/// committed page's first touch relies on (domain.commit).
+pub fn prepareUserTables(root_pa_user: u64, va: u64, table_account: *kalloc.Account) !void {
+    const l2 = try walkUser(root_pa_user, l1Index(va), table_account);
+    _ = try walkUser(l2, l2Index(va), table_account);
+}
+
+/// Clear the page the domain owns at `va` (a .bss page being
+/// decommitted) and return its frame; null when nothing it owns is
+/// mapped there. The tables stay. The frame may not be reused until
+/// `retireUserPages` has run for the address.
+pub fn takeUserPage(root_pa_user: u64, va: u64) ?u64 {
+    const l2 = lookupUser(root_pa_user, l1Index(va)) orelse return null;
+    const l3 = lookupUser(l2, l2Index(va)) orelse return null;
+    const e = entryAt(l3, l3Index(va));
+    const v = e.*;
+    if (v & valid == 0 or v & sw_unowned != 0) return null;
+    e.* = 0;
+    return v & 0x0000_ffff_ffff_f000;
+}
+
+/// Every core forgets [va, va + npages) of the address space tagged
+/// `asid` (broadcast invalidation, waited for), after entries there were
+/// cleared with `takeUserPage`. Call with interrupts enabled (the x86_64
+/// port's shootdown waits on other cores).
+pub fn retireUserPages(root_pa_user: u64, va: u64, npages: u64, asid: u16) void {
+    _ = root_pa_user;
+    asm volatile ("dsb ishst" ::: .{ .memory = true });
+    for (0..npages) |i| {
+        const a = va + i * mem.page_size;
+        asm volatile ("tlbi vale1is, %[v]"
+            :
+            : [v] "r" ((@as(u64, asid) << 48) | ((a >> 12) & 0xfff_ffff_ffff)),
+        );
+    }
+    asm volatile (
+        \\dsb ish
+        \\isb
+        ::: .{ .memory = true });
+}
+
 fn lookupUser(table_pa: u64, index: usize) ?u64 {
     const entry = entryAt(table_pa, index);
     if (entry.* & valid == 0) return null;

@@ -100,6 +100,8 @@ pub fn dispatch(frame: *arch.trap.TrapFrame) void {
             break :blk errno(.ok);
         },
         .clock_set => sysClockSet(d, frame.arg(0), frame.arg(1)),
+        .mem_commit => sysMemCommit(d, frame),
+        .mem_decommit => sysMemDecommit(d, frame),
         _ => errno(.nosys),
     });
 }
@@ -556,18 +558,7 @@ fn sysSpawn(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
             // far from its limit is the child's budget too small for its
             // image and stack (the web drill's script unit, 2026-09-18).
             log.info("  child asked for: user {d} KB, kobj {d} KB", .{ manifest.user_limit / 1024, manifest.kobj_limit / 1024 });
-            // Dump the account chain so it is clear WHICH limit (memory vs
-            // kobj) at WHICH domain in the parent chain is the binding one.
-            var a: ?*domain.Domain = d;
-            while (a) |dd| : (a = dd.parent) {
-                log.info("  quota {s}: user {d}/{d} KB, kobj {d}/{d} KB", .{
-                    dd.name,
-                    dd.user_mem.used.load(.monotonic) / 1024,
-                    dd.user_mem.limit / 1024,
-                    dd.kobj.used.load(.monotonic) / 1024,
-                    dd.kobj.limit / 1024,
-                });
-            }
+            logAccountChain(d);
         }
         return errno(switch (e) {
             domain.Error.QuotaExceeded => .no_space,
@@ -588,6 +579,60 @@ fn sysSpawn(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
         return errno(.no_space);
     };
     frame.set(1, @bitCast(h));
+    return errno(.ok);
+}
+
+/// Dump the account chain from `d` up, so it is clear WHICH limit
+/// (memory vs kobj) at WHICH domain in the parent chain is the binding
+/// one: a refused spawn's and a refused commit's line.
+fn logAccountChain(d: *domain.Domain) void {
+    var a: ?*domain.Domain = d;
+    while (a) |dd| : (a = dd.parent) {
+        log.info("  quota {s}: user {d}/{d} KB, kobj {d}/{d} KB", .{
+            dd.name,
+            dd.user_mem.used.load(.monotonic) / 1024,
+            dd.user_mem.limit / 1024,
+            dd.kobj.used.load(.monotonic) / 1024,
+            dd.kobj.limit / 1024,
+        });
+    }
+}
+
+// ---------------------------------------------------------------- memory
+
+/// mem_commit(va, len): see shared.Syscall.mem_commit. The caller's own
+/// range, charged to its own account chain: no capability names it,
+/// because nothing here is anyone else's (DESIGN, "Committed memory").
+fn sysMemCommit(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
+    const va = frame.arg(0);
+    const len = frame.arg(1);
+    const n = domain.commit(d, va, len) catch |e| {
+        if (e == domain.MemError.BadRange) return errno(.bad_arg);
+        const why: u64 = switch (e) {
+            domain.MemError.QuotaExceeded => 1,
+            domain.MemError.OutOfFrames => 2,
+            else => 3,
+        };
+        log.info("commit by {s} refused: {t} ({d} KB at 0x{x})", .{ d.name, e, len / 1024, va });
+        if (why == 2) {
+            const st = pmem.stats();
+            log.info("  pmem: {d} KB free, {d} KB of them promised", .{ st.free_bytes / 1024, st.promised_bytes / 1024 });
+        } else logAccountChain(d);
+        frame.set(1, why);
+        return errno(.no_space);
+    };
+    frame.set(1, n);
+    return errno(.ok);
+}
+
+/// mem_decommit(va, len): see shared.Syscall.mem_decommit.
+fn sysMemDecommit(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
+    const n = domain.decommit(d, frame.arg(0), frame.arg(1)) catch |e| return errno(switch (e) {
+        domain.MemError.BadRange => .bad_arg,
+        domain.MemError.DeviceBound => .bad_state,
+        else => .no_space,
+    });
+    frame.set(1, n);
     return errno(.ok);
 }
 
@@ -1003,8 +1048,9 @@ fn deliver(d: *domain.Domain, msg: ipc.Msg, frame: *arch.trap.TrapFrame) void {
                 domain.ensureMsiDoorbell(d);
                 // The device translates through this domain's tables, and a
                 // DMA into a page never touched would be refused, not
-                // filled: every .bss page is populated first.
-                if (!domain.populateLazy(d)) log.warn("domain {s}: its .bss could not be populated whole before its device attached; DMA into untouched pages will be refused", .{d.name});
+                // filled: every committed .bss page is populated first,
+                // and from here on none is decommitted (domain.bindDma).
+                if (!domain.bindDma(d)) log.warn("domain {s}: its .bss could not be populated whole before its device attached; DMA into untouched pages will be refused", .{d.name});
                 arch.iommu.attach(msg.cap_obj, d.user_root_pa, d.asid, @ptrCast(d));
             } else if (ct == .device and @hasDecl(arch.platform, "platformDmaCovers") and
                 msg.cap_obj < pci.count and arch.platform.platformDmaCovers(pci.devices[msg.cap_obj].bar_pa))

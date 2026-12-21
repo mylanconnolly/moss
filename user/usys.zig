@@ -539,6 +539,31 @@ pub fn shmUnmap(va: u64) shared.Errno {
     return @enumFromInt(syscall3(.shm_unmap, va, 0, 0));
 }
 
+/// mem_commit: make `mem` (page-aligned, inside this program's .bss)
+/// committed — charged to this domain's account chain, a frame set
+/// aside per page, reading as zero. data[0] = pages that became
+/// committed; on no_space, data[0] says why (1 an account, 2 the
+/// machine's frames, 3 the kernel-object account).
+pub fn memCommit(mem: []align(4096) u8) IpcResult {
+    return memCommitAt(@intFromPtr(mem.ptr), mem.len);
+}
+
+/// mem_commit by address (an address the kernel refuses is bad_arg).
+pub fn memCommitAt(va: u64, len: u64) IpcResult {
+    return syscall6(.mem_commit, va, len, 0, 0, 0, 0);
+}
+
+/// mem_decommit: give `mem` back (frames and charge); touching it is a
+/// fault until it is committed again. data[0] = pages given back.
+pub fn memDecommit(mem: []align(4096) u8) IpcResult {
+    return memDecommitAt(@intFromPtr(mem.ptr), mem.len);
+}
+
+/// mem_decommit by address.
+pub fn memDecommitAt(va: u64, len: u64) IpcResult {
+    return syscall6(.mem_decommit, va, len, 0, 0, 0, 0);
+}
+
 /// domain_list: data[0] = DomainRec count written into buf.
 pub const LogRead = struct { n: usize, start: u64, head: u64 };
 

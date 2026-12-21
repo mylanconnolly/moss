@@ -287,6 +287,28 @@ pub const Syscall = enum(u64) {
     /// IOMMU since boot, x2 = the last one's address, x3 = 1 while it
     /// translates. bad_state for a device with no such IOMMU.
     dma_refused = 55,
+    /// mem_commit(va, len) -> x1 = pages that became committed. Commit
+    /// [va, va+len) of the caller's own .bss (the image's range past
+    /// what it loads; page-aligned, not empty, inside it: else bad_arg).
+    /// Each page not yet committed is charged to the caller's account
+    /// chain and a frame is set aside for it, so its first touch cannot
+    /// fail; it reads as zero. All or nothing. No capability: a domain
+    /// spends only its own account. no_space when refused, x1 = why:
+    /// 1 an account in the chain is full (the log names the chain), 2 the
+    /// machine's free frames are promised, 3 the domain's kernel-object
+    /// account has no room for the page tables. Until images declare
+    /// their commit (ROADMAP, the memory decision) every page starts
+    /// committed, so this matters only after a mem_decommit.
+    mem_commit = 56,
+    /// mem_decommit(va, len) -> x1 = pages given back. The caller's own
+    /// .bss range as for mem_commit: each committed page's frame and
+    /// charge go back; a later touch is a fault (the supervisor's, or
+    /// the domain dies: "touched uncommitted memory"), and a syscall
+    /// asked to copy there answers fault, until a mem_commit makes it
+    /// again, zero. bad_state once a device that translates through the
+    /// domain's tables has been handed to it (its memory stays put);
+    /// no_space when its kernel-object account cannot hold the map.
+    mem_decommit = 57,
     _,
 };
 
@@ -1005,6 +1027,8 @@ pub const ImageId = enum(u64) {
     sitefix = 77,
     /// The machine measured, one line a result (user/bench.zig, `bench`).
     bench = 78,
+    /// The domain drill's committed-memory probe (user/memprobe.zig).
+    memprobe = 79,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over

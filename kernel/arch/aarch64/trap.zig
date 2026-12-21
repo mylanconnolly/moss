@@ -236,7 +236,7 @@ fn handleUserSync(frame: *TrapFrame) void {
     const d: *domain.Domain = @ptrCast(@alignCast(t.user_ctx.?));
     // A translation fault (DFSC 0b0001xx) on an unpopulated .bss page is
     // not a fault but a page to give; the access is retried.
-    if (ec == 0x24 and (esr & 0x3c) == 0x04 and domain.faultIn(d, far)) return;
+    if (ec == 0x24 and (esr & 0x3c) == 0x04 and domain.userFault(d, far)) return;
     domain.claimExit(d, 0xdead);
     // Fault-as-message: a supervised domain's faults go to its supervisor,
     // which decides its fate; only unsupervised domains are killed here.

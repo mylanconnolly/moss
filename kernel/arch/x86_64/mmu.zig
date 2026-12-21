@@ -227,6 +227,41 @@ pub fn unmapUserPages(root_pa_user: u64, va: u64, npages: u64, asid: u16) void {
     }
 }
 
+/// Make the tables under `va` in a domain's tree (from `table_account`),
+/// so that a page mapped there later needs no allocation: what a
+/// committed page's first touch relies on (domain.commit).
+pub fn prepareUserTables(root_pa_user: u64, va: u64, table_account: *kalloc.Account) !void {
+    ensureKernelHalf(root_pa_user);
+    const pdpt = try walkUser(root_pa_user, idx(va, 39), table_account);
+    const pd = try walkUser(pdpt, idx(va, 30), table_account);
+    _ = try walkUser(pd, idx(va, 21), table_account);
+}
+
+/// Clear the page the domain owns at `va` (a .bss page being
+/// decommitted) and return its frame; null when nothing it owns is
+/// mapped there. The tables stay. The frame may not be reused until
+/// `retireUserPages` has run for the address.
+pub fn takeUserPage(root_pa_user: u64, va: u64) ?u64 {
+    const pdpt = lookup(root_pa_user, idx(va, 39)) orelse return null;
+    const pd = lookup(pdpt, idx(va, 30)) orelse return null;
+    const pt = lookup(pd, idx(va, 21)) orelse return null;
+    const e = entryAt(pt, idx(va, 12));
+    const v = e.*;
+    if (v & present == 0 or v & sw_unowned != 0) return null;
+    e.* = 0;
+    return v & addr_mask;
+}
+
+/// Every core forgets [va, va + npages) of the tree at `root_pa_user`,
+/// after entries there were cleared with `takeUserPage`: this core by
+/// `invlpg`, every other core running the tree by the shootdown, whose
+/// acks are waited for. Call with interrupts enabled.
+pub fn retireUserPages(root_pa_user: u64, va: u64, npages: u64, asid: u16) void {
+    _ = asid;
+    for (0..npages) |i| cpu.invlpg(va + i * mem.page_size);
+    shootdown(root_pa_user);
+}
+
 fn lookup(table_pa: u64, i: usize) ?u64 {
     const e = entryAt(table_pa, i);
     if (e.* & present == 0) return null;
@@ -282,8 +317,16 @@ pub fn destroyUserSpace(root_pa_user: u64, user_account: *kalloc.Account, table_
 pub fn switchUser(user_root: u64, asid: u16) void {
     _ = asid;
     const want = if (user_root != 0) user_root else root_pa;
+    // Said before the load, not after: a shootdown that clears an entry
+    // and then reads this either sees the new tree here (and asks) or
+    // was ordered before the store, so the CR3 load below — serializing,
+    // after it — walks the tree without that entry. Recorded after the
+    // load, a core could cache the entry between its load and its store
+    // and be missed by a shootdown that read in between. The tree being
+    // left needs no ack meanwhile: the scheduler touches no user page
+    // before the load flushes it.
+    @atomicStore(u64, &cpu_root[sched.thisCpu().id], want, .seq_cst);
     if (cpu.readCr3() & addr_mask != want) cpu.writeCr3(want);
-    cpu_root[sched.thisCpu().id] = want;
 }
 
 var cpu_root: [sched.max_cpus]u64 = @splat(0);
@@ -300,7 +343,7 @@ fn shootdown(root: u64) void {
     tlb_acks.store(0, .release);
     var pending: u32 = 0;
     for (0..sched.max_cpus) |i| {
-        if (i == me or cpu_root[i] != root) continue;
+        if (i == me or @atomicLoad(u64, &cpu_root[i], .seq_cst) != root) continue;
         lapic.sendIpi(smp.apicIdOf(@intCast(i)), lapic.vector_tlb);
         pending += 1;
     }

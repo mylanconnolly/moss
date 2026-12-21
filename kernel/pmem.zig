@@ -23,6 +23,11 @@ var frame_count: usize = 0;
 var alloc_limit: usize = 0;
 var free_frames: usize = 0;
 var total_frames: usize = 0;
+/// Free frames set aside for committed memory no page holds yet
+/// (`promise`): a domain's `mem_commit` takes its promise here, and its
+/// later touch takes the frame with `allocPromisedZeroed`, which cannot
+/// fail. Every other allocation leaves this many free frames alone.
+var promised: usize = 0;
 var cursor: usize = 0;
 /// The lowest frame that is memory at all.
 var first_frame: usize = 0;
@@ -111,10 +116,61 @@ pub fn reserve(base: u64, size: u64) void {
     }
 }
 
-/// Allocate one 4K frame; returns its physical address.
+/// Allocate one 4K frame; returns its physical address. Null when the
+/// only free frames left are promised.
 pub fn alloc() ?u64 {
     const irqs = lk.lockIrqSave();
     defer lk.unlockRestore(irqs);
+    if (free_frames <= promised) return null;
+    return takeLocked();
+}
+
+/// Set `n` free frames aside for memory a domain has committed and not
+/// yet touched: false (nothing set aside) when fewer than `n` free
+/// frames are unpromised. The counterpart of an account's charge: the
+/// charge says the domain may hold the memory, the promise that the
+/// machine has it.
+pub fn promise(n: usize) bool {
+    const irqs = lk.lockIrqSave();
+    defer lk.unlockRestore(irqs);
+    if (free_frames < promised + n) return false;
+    promised += n;
+    return true;
+}
+
+/// Give back `n` promised frames that will not be taken (a decommit, a
+/// teardown).
+pub fn unpromise(n: usize) void {
+    const irqs = lk.lockIrqSave();
+    defer lk.unlockRestore(irqs);
+    std.debug.assert(promised >= n);
+    promised -= n;
+}
+
+/// Take one promised frame, zeroed. Cannot fail: a promise is a free
+/// frame no other allocation may take.
+pub fn allocPromisedZeroed() u64 {
+    const pa = blk: {
+        const irqs = lk.lockIrqSave();
+        defer lk.unlockRestore(irqs);
+        std.debug.assert(promised > 0 and free_frames >= promised);
+        promised -= 1;
+        break :blk takeLocked() orelse @panic("pmem: a promised frame was not there");
+    };
+    zeroPage(mem.physToPtr([*]u8, pa));
+    return pa;
+}
+
+/// Free a frame taken with `allocPromisedZeroed` and promise it again
+/// (the page it was for could not be mapped after all).
+pub fn freePromised(pa: u64) void {
+    const irqs = lk.lockIrqSave();
+    defer lk.unlockRestore(irqs);
+    freeLocked(pa);
+    promised += 1;
+}
+
+fn takeLocked() ?u64 {
     var scanned: usize = 0;
     var f = cursor;
     while (scanned < alloc_limit) : (scanned += 1) {
@@ -135,6 +191,7 @@ pub fn alloc() ?u64 {
 pub fn allocContiguous(n: usize) ?u64 {
     const irqs = lk.lockIrqSave();
     defer lk.unlockRestore(irqs);
+    if (free_frames < promised + n) return null;
     scan = .{ .n = n, .at = 0, .calls = scan.calls + 1, .live = true };
     defer scan.live = false;
     // From the first frame there is, a byte of the map at a time where
@@ -185,7 +242,7 @@ pub fn allocContiguous(n: usize) ?u64 {
 pub var scan: struct { n: usize = 0, at: usize = 0, calls: usize = 0, live: bool = false } = .{};
 
 pub fn debugDump(comptime say: anytype) void {
-    say("pmem: {d} searches for frames in a row; the last for {d}, {s} at frame {d} of {d} ({d} free of {d})", .{ scan.calls, scan.n, if (scan.live) "STILL RUNNING" else "ended", scan.at, alloc_limit, free_frames, total_frames });
+    say("pmem: {d} searches for frames in a row; the last for {d}, {s} at frame {d} of {d} ({d} free of {d}, {d} of them promised)", .{ scan.calls, scan.n, if (scan.live) "STILL RUNNING" else "ended", scan.at, alloc_limit, free_frames, total_frames, promised });
 }
 
 pub fn freeContiguous(pa: u64, n: usize) void {
@@ -214,6 +271,10 @@ pub fn allocZeroed() ?u64 {
 pub fn free(pa: u64) void {
     const irqs = lk.lockIrqSave();
     defer lk.unlockRestore(irqs);
+    freeLocked(pa);
+}
+
+fn freeLocked(pa: u64) void {
     const f = pa / mem.page_size;
     std.debug.assert(f < frame_count);
     std.debug.assert(!testBit(f));
@@ -222,14 +283,18 @@ pub fn free(pa: u64) void {
 }
 
 pub const Stats = struct {
+    /// Every free frame, promised or not: what a leak check compares.
     free_bytes: u64,
     total_bytes: u64,
+    /// The free frames set aside for committed, untouched memory.
+    promised_bytes: u64,
 };
 
 pub fn stats() Stats {
     return .{
         .free_bytes = free_frames * mem.page_size,
         .total_bytes = total_frames * mem.page_size,
+        .promised_bytes = promised * mem.page_size,
     };
 }
 

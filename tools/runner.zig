@@ -87,7 +87,7 @@ const specs = [_]Spec{
     .{ .name = "pan", .pass = "privileged access to user memory refused (PAN)", .extra = "pan-test: touching the caller's buffer outside a uaccess window", .panic_is_failure = false, .pass_x86 = "privileged access to user memory refused (SMAP)" },
     .{ .name = "sched", .pass = "sched-test: PASS" },
     .{ .name = "cpu", .pass = "cpu-test: PASS", .extra = "a second reservation of core 3 refused", .timeout_s = 90 },
-    .{ .name = "domain", .pass = "domain-test: PASS" },
+    .{ .name = "domain", .pass = "domain-test: PASS", .extra = "domain memprobe: touched uncommitted memory at", .extra2 = "domain-test: commit/decommit round trips balanced up the chain" },
     .{ .name = "ipc", .pass = "ipc-test: PASS" },
     .{ .name = "init", .pass = "init-test: PASS" },
     .{ .name = "sandbox", .pass = "sandbox-test: PASS" },

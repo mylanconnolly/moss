@@ -238,6 +238,19 @@ mapped buffer holds a reference on its object for as long as it is
 mapped — dropping the capability cannot free frames still mapped —
 and `shm_unmap` gives a mapping back.
 
+A program's statics (its .bss) are charged at spawn and backed by a
+frame only when touched. A domain may give part of them back with
+`mem_decommit` and take it again with `mem_commit`, on its own range
+and against its own account: no capability, because nothing in it is
+anyone else's. A commit charges the account chain and sets a frame
+aside for every page, so the later touch cannot fail; when an account
+or the machine cannot afford it, the call answers `no_space` and the
+program carries on. Memory given back reads as zero when taken again;
+touching it before then is a fault like any wild access, and a
+syscall asked to copy there answers `fault`. A domain that holds a
+device translating through its tables keeps its memory where it is:
+its decommit is refused.
+
 The kernel touches user memory through one door, `kernel/arch/aarch64/uaccess.zig`.
 Every syscall that copies range-checks the pointer against the image,
 the stack, and the window's live mappings, pins the window so an unmap
@@ -336,7 +349,8 @@ it — and no claim that any of this defeats Spectre-class attacks.
   - IPC: `call`, `recv`, `reply`, `chan_create`, `chan_mint`,
     `notify_create`, `notify_signal`, `notify_wait`, `notify_bind`,
     `timer_arm`
-  - memory: `shm_create`, `shm_map`, `shm_unmap`
+  - memory: `shm_create`, `shm_map`, `shm_unmap`, `mem_commit`,
+    `mem_decommit` (a domain's own .bss, against its own account)
   - domains: `spawn`, `domain_stat`, `domain_destroy`, `watch_deaths`,
     `cap_drop`, `domain_list`, `sysinfo`, `cap_kind`, `log_read` (the
     recent log — every line printed, in a 128 KiB ring — by offset,

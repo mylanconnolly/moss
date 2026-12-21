@@ -779,6 +779,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hvsdrv", .src = "user/hvsdrv.zig" },
         .{ .name = "sitecheck", .src = "user/sitecheck.zig" },
         .{ .name = "sitefix", .src = "user/sitefix.zig" },
+        .{ .name = "memprobe", .src = "user/memprobe.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
     // program images plus the literal boot files below, laid out per the

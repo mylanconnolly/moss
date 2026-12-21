@@ -476,6 +476,180 @@ freed with one store, after everything was read from it — never by
 zeroing the struct, whose stores may land in any order, one of them
 after the next owner's.
 
+### Committed memory (as built, 2026-12-20)
+
+The user's decision (ROADMAP, locked: "Memory"): a program grows and
+shrinks its memory explicitly, and a refusal is an error at a call it
+made, never a death at an arbitrary store. Stages 2 and 3 of the plan
+are built; spawn still charges an image's whole .bss, so every page
+starts committed and a program that never calls these runs exactly as
+before.
+
+*The two calls.* `mem_commit(va, len)` and `mem_decommit(va, len)`
+(`shared.Syscall` 56 and 57; `usys.memCommit` / `memDecommit`) act on
+the caller's own lazy range, the image's pages past `load_size`
+(`lazy_base`..`lazy_end`), page-aligned and not empty; anything else is
+`bad_arg`. Each answers in x1 how many pages changed state, so both are
+idempotent per page and a range may mix states. Page by page:
+
+| page is | `mem_commit` | `mem_decommit` | a touch from EL0 | a kernel copy |
+|---|---|---|---|---|
+| committed, untouched | nothing (0) | uncharged; its promise, if any, back to pmem | a zero frame (a promised one if it has a promise) | backed first, then copied |
+| committed, backed | nothing (0) | unmapped on every core, frame freed, uncharged | the page | copied |
+| not committed | charged up the chain, a frame promised, tables made; reads zero | nothing (0) | a fault: "touched uncommitted memory at …", then the supervisor's message or the domain's death | `fault` |
+
+A commit is all or nothing: charge the chain (refused: `no_space`, x1 =
+1, and the chain logged as a refused spawn logs it), promise the frames
+(refused: x1 = 2, and pmem's free and promised logged), or, first, make
+the page tables for the range from the domain's kernel-object account
+(refused: x1 = 3). A refusal leaves nothing behind but tables already
+made, which are the domain's own and kept like every table until
+teardown. A decommit is refused only for want of kernel-object room for
+the map (`no_space`) or a device (below, `bad_state`).
+
+*No capability, and why that is not ambient authority.* Both calls
+name only the caller's own address space and spend only the caller's
+own account chain, whose limits its spawner set: a domain can do no
+more with them than it could by touching the .bss it was spawned with,
+and less (it can give back). Nothing another domain holds is reachable,
+nothing is named globally, and interposition is untouched (no channel
+is involved). The authority is the domain's existence, as for `yield`.
+
+*Granularity: the page.* One bit per page in two maps (not committed;
+promised), a 4 KB page of bits per 128 MB of range, made from the
+domain's kernel-object account the first time a page in that stretch is
+decommitted, freed at teardown. A domain that never decommits has none
+(so nothing changed for any existing program's kobj), the page domain
+at most 2 × 3 pages, the largest image 2 × 8. A 64 KB chunk would save
+nothing worth having (the maps are 1/32768 of what they cover) and
+would make every allocator round its spans up to 64 KB and keep the
+slack; the MMU, `faultIn` and the frame accounting are all per page
+already.
+
+*A decommit, in the order that keeps the domain's other threads safe.*
+Pages go in batches of 64. A batch is marked not committed under
+`lazy_lock`; from then on no fault and no kernel copy can begin on it
+(`faultIn` refuses a marked page; `touchRange` sees it). Then the
+kernel's copies already under way are waited for: `uaccess_users`, the
+same pin `shm_unmap` waits on, held by every syscall from before its
+range check until after its copy — a copy whose check passed before the
+mark may still be writing. Then, under the lock, the batch's entries are
+cleared (`arch.mmu.takeUserPage`, which hands back the frame), and with
+the lock dropped every core is made to forget them
+(`arch.mmu.retireUserPages`: a broadcast `tlbi vale1is` by ASID and
+address on aarch64; on x86_64 `invlpg` here and the IPI shootdown to
+every core whose CR3 holds the tree, acks awaited, so interrupts must be
+enabled and no spin lock held). Only then are the frames freed and the
+chain credited. A thread on another core storing into the page meets
+the old frame until its TLB entry is retired, and after that a clean
+translation fault; it can never reach a freed frame, because the frame
+is freed after the retirement and nothing maps it again before then (a
+commit of the page waits for the decommit: one commit or decommit runs
+at a time per domain, `mem_op`, a flag that yields rather than a spin
+lock, since the operation itself yields). A thread killed in the middle
+finishes the syscall first (kills land at safe points), and teardown is
+exact at every step between: a marked page still mapped is freed and
+credited frame by frame like any backed page; a marked untouched one is
+still in `lazy_left` and credited by count.
+
+*Kernel copies.* `userRangeOk` / `userRangeWritable` call `touchRange`
+for any part of a range in the image's lazy pages, which backs
+committed pages and refuses one not committed: the syscall answers
+`fault`, never writes into memory the domain gave back, and never
+backs it. Its fast path (nothing to back, nothing given back) reads two
+counters without the lock, `released` before `lazy_left`: a commit
+raises `lazy_left` before it lowers `released`, so a zero `released`
+means the commit's pages are seen; a decommit raises `released` before
+it reads the pin, and `uaccessEnter` is now sequentially consistent, so
+of the pin and the mark whichever comes second sees the first.
+
+*Devices.* An IOMMU that translates through the domain's tables may
+hold a translation for any page of them, and a DMA cannot fault a page
+in. So the moment a device cap that can DMA reaches a domain
+(`deliver`, the one place a device is attached), `domain.bindDma` sets
+`dma_bound` under `mem_op` and backs every committed page; pages not
+committed stay unmapped, and a DMA there is refused by the IOMMU as a
+wild one is. From then on, for the domain's life, `mem_decommit` is
+`bad_state` (a frame the device may hold must never go back to pmem),
+and `mem_commit` backs its pages at once, from their promises, so the
+device sees them. The flag is never cleared: a device cap passed on
+does not prove the IOTLB forgot. Platform DMA (the Pi 5's page-granted
+IOMMU, the PCIe link's kept block) maps only `dma_alloc` memory, never
+.bss, and is unaffected.
+
+*Stage 3: frames promised.* `pmem` keeps `promised`, free frames set
+aside for committed pages no frame backs yet. `pmem.promise(n)` succeeds
+only if `free − promised ≥ n`; every other allocation (`alloc`,
+`allocContiguous`, so every kernel object, page table, DMA buffer,
+shared buffer, thread stack) refuses rather than take a promised frame;
+`allocPromisedZeroed` takes one and cannot fail. A commit promises a
+frame per page and makes the page tables ahead, so the first touch of a
+committed page cannot fail, for a frame or for a table. A promise is
+per page (the second map), not per domain: a count per domain let
+commit and decommit cycles move promises onto the .bss charged at spawn
+(a decommit of an untouched promised page could not tell its promise
+from another page's), and a loop of them would have promised the whole
+range. A decommit of an untouched page returns its promise; teardown
+returns the rest. `sysinfo`'s free bytes still count promised frames
+(the leak checks compare `free_bytes`; `pmem.stats().promised_bytes` is
+the new count).
+
+*Spawn's charge is not yet a promise.* Making spawn's whole-.bss charge
+a promise too (`spawn_promises` in `kernel/domain.zig`) would make
+"committed" mean the same thing for every page, and was measured on the
+aarch64 drill machines (512 MB, 270-280 MB free when the drills' first
+large-.bss domain is spawned). Most
+programs' .bss is 6.3 MB (`fontsvc` 10.7); a booted desktop promised
+24 MB, the shell drill 42, `jsrun` 49, the graphical shell 85 with
+no page open, the `+6g` rows 18 (gui) and 32 (net); all of those
+passed. A page domain's .bss is 444 MB: with 148 MB free beside the
+browser's session (91 MB promised) it was refused 102 times and the
+`browser` drill hung, and `web`, `webpage` and `browser+1x` failed the
+same way (253 MB free before a headless page). The x86_64 browser rows'
+768 MB would not hold it either. So spawn-side promises break every
+drill that opens a page, and are not papered over: they stay off, and
+come with stage 4, when an image declares what it commits and spawn
+promises only that. Until then a page charged at
+spawn can still find no frame when touched ("no frame for a .bss page",
+the domain's death), as before, while a page committed by call cannot.
+
+*x86_64's shootdown, found by reading.* `switchUser` recorded which tree
+a core runs (`cpu_root`, what the shootdown reads to choose whom to
+ask) after loading CR3. A core could cache an entry between its load
+and its record, and a shootdown reading in between would skip it: a
+stale entry to a freed frame. It was there for `shm_unmap` already. The
+record now comes first, sequentially consistent, before the
+serializing CR3 load; a shootdown that reads after it asks, and one
+that read before it cleared its entry before the load walked the tree.
+
+*Tests.* The lazy-page self-test now also gives two backed pages back
+(frames back, maps out of kobj, a kernel copy and a fault refused,
+bad ranges refused), takes one again (a promise, taken by its touch),
+is refused by its account (nothing changed), and binds a device
+(committed pages backed, a decommit refused, a commit backed at once),
+all exact against pmem. The domain drill runs `user/memprobe.zig`
+under a parent: commit and decommit round trips with the probe's, its
+parent's and pmem's balances checked at every step while it waits in a
+call, memory taken again reading zero, refused arguments and kernel
+copies (`fault`), a refusal by the parent's account and one by the
+machine's frames (the driver promises all but 8 free frames away) with
+the probe carrying on, 1000 decommit/commit pairs under a second thread
+copying through the kernel into the page and storing next to it, and a
+mix of states left for teardown (pmem identical, nothing promised);
+then a touch of memory given back, unsupervised (killed, `0xdead`) and
+supervised (the fault message names the page), and eight runs of a
+second thread storing into a page the first gives back (each ends in a
+clean fault on that page).
+
+*Lessons.*
+- A test that reads memory to see that it is zero has touched it: the
+  first drill counted promises as if the check were free.
+- A promise kept as a count per domain is fungible, and what is
+  fungible drifts: it has to be kept where it was made, per page.
+- The order of the shootdown's record and the CR3 load is the whole of
+  its correctness, and nothing tested it; read the ordering of every
+  "who might have this cached" record against the load it describes.
+
 ## IPC
 
 **Message passing is the semantics; shared memory is a transport.** The
@@ -25752,8 +25926,10 @@ touched N of M lazy pages` says how many were). So a bigger arena costs
 a small page nothing in RAM, and costs every page host its budget in the
 accounts. The kernel keeps no "reserve large, charge as touched"; that
 would make a page's budget its peak rather than its sum of arenas, and
-is the user's decision (ROADMAP Open). Within that, the page's arenas
-and every budget around it:
+is the user's decision (made 2026-12-20: not charge-on-touch but an
+explicit commit, "Committed memory" under Domains; the arenas grow by
+commit at its stage 5). Within that, the page's arenas and every
+budget around it:
 
 | | before | after |
 |---|---|---|
