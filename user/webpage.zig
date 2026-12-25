@@ -6074,8 +6074,10 @@ fn takeFrameDamage() void {
     // A frame scrolled or laid out: its lazy frames may be near now.
     releaseLazyFrames();
     // What a frame shows may be in a pinned layer's box: the layers are
-    // painted again.
-    paint_epoch +%= 1;
+    // painted again — only when a damaged frame crosses one (a frame in
+    // the scrolling content is the layers' damage below them, which
+    // `layerDamage` carries; the pinned layers' own pixels stand).
+    if (framesCrossPins(rs[0..n])) paint_epoch +%= 1;
     for (rs[0..n]) |r| {
         if (frame_dmg_n == frame_dmg.len) {
             frame_dmg_all = true;
@@ -6084,6 +6086,23 @@ fn takeFrameDamage() void {
         frame_dmg[frame_dmg_n] = .{ .x0 = r[0], .y0 = r[1], .x1 = r[0] + r[2], .y1 = r[1] + r[3] };
         frame_dmg_n += 1;
     }
+}
+
+/// Whether any of the frames' damage rectangles (the page's document
+/// coordinates) crosses a pinned subtree's rows and columns: a fixed
+/// one where it is in the viewport now, a sticky one anywhere across its
+/// columns (where it sticks moves with the scroll).
+fn framesCrossPins(rs: []const [4]f64) bool {
+    const pins = page.pins;
+    for (rs) |r| {
+        for (pins.fixed) |p| {
+            if (r[0] < p.right and r[0] + r[2] > p.left and r[1] < p.bottom + page.scroll_y and r[1] + r[3] > p.top + page.scroll_y) return true;
+        }
+        for (pins.sticky) |p| {
+            if (r[0] < p.right and r[0] + r[2] > p.left) return true;
+        }
+    }
+    return false;
 }
 
 /// A frame's document changed and the page's did not: the frame laid out

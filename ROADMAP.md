@@ -3713,8 +3713,13 @@ not fix, each verified by reading:
   drag in a frame (`:active` in a frame since 2026-12-21), and no cursor
   shapes anywhere (the page sends none); (a5) a frame is laid out whole
   at each change of its document (not the page's incremental restyle
-  and layout), and its change repaints every pinned layer (the paint
-  epoch), not only those it crosses; (a6) ~~a frame's POST form is not
+  and layout, nor the from-scratch comparison check: the next step is
+  `layoutDocumentFrom` with the view's previous layout kept in a second
+  arena, as the page alternates two); ~~its change repaints every
+  pinned layer~~ (2026-12-21: only when its damage crosses a pinned
+  subtree — a fixed one where it is now, a sticky one across its
+  columns — and then every layer, the paint epoch being one for all; not
+  yet seen on the target with pins and frames together); (a6) ~~a frame's POST form is not
   sent~~ (2026-12-21: form-urlencoded, as the page's; multipart is the
   page's gap too; the POST's Fetch Metadata is judged against the
   frame's parent, the document the host records it under, not the

@@ -20288,6 +20288,14 @@ equals the whole paint at the frame).
 *`:active`* in a frame is its document's while the press lasts, as
 `:hover` was.
 
+*Pinned layers.* A frame's damage bumped the paint epoch (every pinned
+layer painted again) on each change; it does now only when a damaged
+frame rectangle crosses a pinned subtree (`framesCrossPins`: a fixed
+one at its place in the viewport now, a sticky one anywhere across its
+columns). Otherwise the frame is the layers' damage beneath them
+(`layerDamage`), as any change of the scrolling content is. A frame's
+layout is still whole at each change of its document (ROADMAP).
+
 *POST forms in a frame.* A frame's form with `method=post` (form-
 urlencoded, as the page's own; no multipart, which the page lacks too)
 navigates the frame with its body: `script.Page.navigateFramePost`
