@@ -897,6 +897,67 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
         host.destroy(e);
     }
 
+    // A frame's own pictures and a list that scrolls in it (2026-12-21):
+    // framepics.html frames framepic.html across www.moss.test and
+    // [::1]. The frame's picture and background are fetched as the frame
+    // (their URLs are the frame's), decoded into the page's store and
+    // painted at their places in the frame; the picture's `load` and
+    // `decode()` reach the frame's script; the wheel over the frame's list
+    // scrolls the list alone, and the frame hears its `scroll`.
+    {
+        const e = host.spawn(stage.handle, 800, 480) orelse fail("spawn refused for the frame's pictures", 250);
+        loadPage(e, "http://www.moss.test:8080/framepics.html");
+        // The load's picture passes, or an idle after the frame came.
+        var tries: usize = 0;
+        while (!std.mem.startsWith(u8, host.page(e).titleText(), "moss fixture: frame pic") and tries < 50) : (tries += 1) {
+            demand(host.send(e, .idle), "send idle", 251);
+            serveUntilParked(e);
+            const tw = usys.nowMs();
+            while (usys.nowMs() - tw < 100 and !std.mem.startsWith(u8, host.page(e).titleText(), "moss fixture: frame pic")) stepTicking(e, 252);
+        }
+        waitTitle(e, "moss fixture: frame pic", 253);
+        webhost.logf(glog, "webpagecli: frame pictures: \"{s}\"", .{host.page(e).titleText()});
+        demand(std.mem.eql(u8, host.page(e).titleText(), "moss fixture: frame pic 64x48 true"), "the frame's picture's load, size or decode() was wrong", 254);
+        settleFrames(e, 500);
+        const px = host.page(e).pixels();
+        const at = struct {
+            fn f(p: []const u32, px_x: usize, px_y: usize) u32 {
+                return if (px_y * 800 + px_x < p.len) p[px_y * 800 + px_x] & 0xffffff else 0;
+            }
+        }.f;
+        const orange = countColourIn(e, 0xff8800, .{ 40 + 20, 60 + 20, 64, 48 });
+        const orange_all = countColour(e, 0xff8800);
+        const blue = countColourIn(e, 0x2266ff, .{ 40 + 20, 60 + 100, 64, 48 });
+        webhost.logf(glog, "webpagecli: frame pictures: {d} picture pixels at its place ({d} in all), {d} background pixels, {x:0>6} at the list's top", .{ orange, orange_all, blue, at(px, 40 + 200 + 10, 60 + 20 + 10) });
+        demand(orange == 64 * 48, "the frame's picture is not painted at its place in the frame", 255);
+        demand(orange_all == 64 * 48, "the frame's picture is painted somewhere else too", 256);
+        demand(blue == 64 * 48, "the frame's background picture is not painted", 257);
+        demand(at(px, 40 + 200 + 10, 60 + 20 + 10) == 0xcc0000, "the frame's list does not start at its top", 258);
+        // The wheel over the list: the list scrolls, nothing else.
+        demand(host.send(e, .{ .pointer = .{ .kind = .move, .x = 40 + 200 + 10, .y = 60 + 20 + 10 } }), "send move", 259);
+        serveUntilParked(e);
+        demand(host.send(e, .{ .scroll = 60 }), "send scroll", 260);
+        serveUntilParked(e);
+        waitTitle(e, "moss fixture: frame scrolled", 261);
+        webhost.logf(glog, "webpagecli: frame pictures: \"{s}\"", .{host.page(e).titleText()});
+        demand(std.mem.eql(u8, host.page(e).titleText(), "moss fixture: frame scrolled 60"), "the frame's list did not scroll by the wheel's 60", 262);
+        settleFrames(e, 300);
+        const px2 = host.page(e).pixels();
+        // Its first block (100 rows) now shows 40, the second below it.
+        demand(at(px2, 40 + 200 + 10, 60 + 20 + 30) == 0xcc0000, "the list scrolled more than the wheel's 60", 263);
+        demand(at(px2, 40 + 200 + 10, 60 + 20 + 50) == 0x0000cc, "the list's second block did not come up 60 rows", 264);
+        demand(countColourIn(e, 0xff8800, .{ 40 + 20, 60 + 20, 64, 48 }) == 64 * 48, "the frame's picture moved with its list", 265);
+        demand(sameAsWhole(e), "the frame's list painted by damage differs from a whole paint", 266);
+        // Its form posts: the frame navigates with the body (the host
+        // opens it as a POST of the frame's), and its new document tells
+        // the parent what the server received.
+        click(e, 40 + 20 + 10, 60 + 160 + 10);
+        waitTitle(e, "moss fixture: frame posted", 267);
+        webhost.logf(glog, "webpagecli: frame pictures: \"{s}\"", .{host.page(e).titleText()});
+        demand(std.mem.eql(u8, host.page(e).titleText(), "moss fixture: frame posted POST word=moss"), "the frame's form was not posted with its body", 268);
+        host.destroy(e);
+    }
+
     _ = usys.log(glog, "webpagecli: page domains ok");
     host.deinit();
     usys.exit(0);

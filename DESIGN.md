@@ -20180,6 +20180,196 @@ field reaching the frame alone and its messages the page.
   realm's global; with one realm the two were the same and nothing
   showed it.
 
+**Frames' pictures, scrolls, posts and lazy loads (as built,
+2026-12-21).** *What was true before.* A frame was laid out and painted
+(above) but its `img`, `object` and background pictures were boxes of
+their attribute size, empty: the picture store was keyed by the page
+document's node numbers alone, and a frame's numbers collide with them.
+A scroll container inside a frame did not scroll (`scrollTop` read 0), a
+frame scrolled down only, a fixed `<iframe>` was told to the window at
+its document place, a frame's POST form was not sent, `loading=lazy`
+frames loaded at once, and a frame's `IntersectionObserver` had the
+threshold 0 only. The page's own pictures fired no `load` or `error`,
+had no `decode()`, and read `complete` true always.
+
+*Pictures in frames.* The page domain's picture records name their
+document: `Picture.di` and `Background.di` (0 the page's, else the
+frame's `script.Page` document index, unique for the page's life — a
+navigated frame is a new document). Every lookup is by (document, node)
+or (document, URL), so a frame's node 7 is never the page's node 7, and
+the same URL in two documents is two pictures, each fetched as its own
+document: nothing decoded for one document is shown in another
+(keying by document is stricter than by origin: two frames of one
+origin fetch twice, and that is the price of never having to argue
+that two contexts' requests would have been credentialed alike). A
+frame's layout asks its pictures through `frameview.Host.images`, a
+`layout.Images` whose context is the frame's `View` (its `di`); its
+fonts through `Host.fonts_for` (below). The pass over pictures
+(`loadPicturesBy`) takes the page and every frame near the page's view
+in one pass — `PicDoc` is a document's layout, base URL, near range (a
+screen above, two below, *its own* viewport's: lazy loading in a frame
+is against the frame's view) and in-view range (the part of the frame
+the page's view shows) — so the store's nearness bookkeeping (`begin`,
+`see`) covers both and neither lets the other's wanted pictures go. A
+frame's fetch is made as the frame: `force_req_doc` is its slot
+(`script.Page.slotOf`), so the host answers by its record of that
+frame — its origin, cookies (third-party by its chain), `Referer`, Fetch
+Metadata — exactly as for its sheets and scripts; a sandboxed or
+refused frame asks as no document. A request started early
+(`pagenet.findWhole`) is now matched by URL *and* document: before, a
+frame's script prefetch could be taken by the page's fetch of the same
+URL and the other way round. A frame's picture whose size became known
+lays the frame out again (`markFrameChanged`), one whose pixels came
+back repaints its box; the frame's pictures are released when its
+document goes (`releaseFrameResources`, after each sync that saw a
+frame torn down, and before each pass), and a frame node the collector
+reclaims drops its picture (`Host.swept_frame`). A frame laid out after
+the load's passes with pictures not asked for yet asks the window for
+an idle (`framesWantPictures`).
+
+*Bounds.* Frames share the page's store (`web.budget.picture_store`,
+40 MB, committed as it fills) and its tables: a frame document at most
+64 element pictures and 8 backgrounds, all frames together half of
+each table (256 and 32), and a frame's kept pixels at most a quarter of
+the store (10 MB, `frame_store_share`: a picture that would pass it
+waits, said once a page). The picture scratch is the page's (one
+picture decoded at a time). Nothing new is reserved: the memory is
+inside the page domain's existing regions.
+
+*Events.* `script.Page.pictureSettled(di, node, ok)` queues `load` or
+`error` at the element for the next turn (HTML's "update the image
+data" tasks; neither bubbles) — now for the page's pictures too, at
+their first decode or first failure. `complete` asks the host
+(`Host.picture_state`): false while it fetches or decodes, true
+otherwise (a picture far from the view, which the host has not asked
+for, reads true as it did). `decode()` (prelude) resolves once
+`naturalWidth` is known or `load` comes, rejects with EncodingError on
+`error` or with no `src`. `naturalWidth` in a frame is the frame's
+picture's (the host answers for `Page.cur`).
+
+*Fonts.* A frame's `@font-face` faces are fetched as the frame
+(`Host.faces`, before its cascade) into the page's document heap and
+added to the page's face set tagged with the frame's document
+(`FaceFonts.addWebFaceFor`); a family name matches only in the
+document that declared it (`FaceFonts.doc`, set around each call by a
+`ForDoc` wrapper the frame's layout keeps), so a frame cannot restyle
+the page's text by naming its family, nor the page a frame's. At most
+four faces a frame, eight in all with the page's (`fonts.max_web`);
+they go with the frame's document (`forgetWebFacesOf`, the glyph cache
+and shaper runs dropped since face indices move).
+
+*Scrolling inside frames.* A `View` keeps its scroll containers'
+offsets (`scrolls`, by node, set on their boxes after each of its
+layouts, as the page's `applyContainerScrolls`). The wheel over a
+frame goes to the innermost container under the pointer that can move
+(`Views.wheel`, snapping as the page's), then the frame's viewport,
+then the containers around the frame's element in the frame above, and
+at last the page's containers and the page (`pageWheel`). A frame's
+script's `scrollTop`/`scrollLeft`, `scrollWidth`/`scrollHeight` are its
+own layout's; a container's move is its frame's box as damage and a
+`scroll` at the element at the next turn
+(`script.Page.frameElementScrolled`). A frame scrolls across too
+(`scroll_x`: by its script's `scrollTo`/`scrollBy`, and the left and
+right keys when the focus is in it; the window's wheel has no
+horizontal axis, for the page either): the painter's new
+`Options.scroll_x` moves what scrolls and not a fixed subtree nor a
+background attached to the viewport, and the hit test takes it
+(`layout.hitTestScrolled`). Sticky boxes in a frame hold against its
+viewport (the painter's sticky offset is taken at the frame's scroll).
+A frame holding a scroll container is told to the window as a scroller
+even when the frame itself does not scroll. A frame whose element is
+fixed (`View.fixed`) keeps its viewport place (`fixed_y`) and is placed
+by the page's scroll of the moment (`Views.root_scroll`), so the hit
+test, its damage and the window's scroller record (`fixed`, at its
+viewport place) follow the page's scroll; as a pinned layer it is the
+iframe's subtree, which paints the frame (host test: the pinned paint
+equals the whole paint at the frame).
+
+*`:active`* in a frame is its document's while the press lasts, as
+`:hover` was.
+
+*POST forms in a frame.* A frame's form with `method=post` (form-
+urlencoded, as the page's own; no multipart, which the page lacks too)
+navigates the frame with its body: `script.Page.navigateFramePost`
+queues it, and the host's `frame_load` reads `frame_nav_body` while it
+opens the frame's document — cleared before the new document's own
+frames load. The page domain's open carries it as a POST of the frame
+(`wire.Req.frame_nav`, the body after the URL as any open's) and the
+host's `openFrame` sends it, judged by framing and recorded as any
+frame navigation. `target=_top` posts the page (the user's own
+submission; a sandbox without `allow-top-navigation` refuses); a
+sandbox without `allow-forms` submits nothing, as before.
+
+*Lazy frames.* With a host that lays frames out, an `<iframe
+loading=lazy>` with something to load is not loaded by the parser or
+an insertion (`script.Page.lazy_frames`), and its document's `load`
+does not wait for it; the page domain releases it when its element is
+within a screen above to two below its document's view
+(`releaseLazyFrames`, after each layout, page scroll and frame scroll),
+and it loads at the next turn and hears `load`. A script that touches
+its `contentWindow` first loads it then, as before.
+
+*Observers.* A frame's `IntersectionObserver` takes `threshold` (a
+number or a list in [0, 1], sorted; RangeError otherwise) and reports
+when the target's ratio crosses one or the target comes or goes.
+
+*Security, where enforced.* (1) A frame's pictures, backgrounds and
+faces are fetched with the frame's slot (`webpage.zig` `decodeImage`,
+`loadBackground`, `prefetchPictures`, `frameFaces`), so the host
+(`webhost.zig`, its frame table) decides origin, cookies, referrer and
+Fetch Metadata for them; an early request is taken only by the
+document it was made for (`pagenet.findWhole`). (2) Decoded pixels,
+kept files and faces are keyed by document: nothing fetched for one
+document paints in another, whatever the URL (`pictureIn`,
+`findBackgroundIn`, `FaceFonts.webIndex`). (3) No pixel reaches a
+script: `naturalWidth`, `complete` and the events say a size and an
+outcome of the document's own pictures only (`Page.cur`), as before
+for the page. (4) A frame's POST is sent only by the user's or its own
+script's submission in that frame, the host deciding as for any frame
+navigation; `allow-forms` and `allow-top-navigation` are checked in
+`frameSubmitOf`. As before, all of a tab's frames live in one page
+domain: a compromised domain can ask as any document the host loaded
+for it — site isolation is still the remedy.
+
+*Found on the way.* (1) A frame a load task loaded was not laid out
+until something else changed in a frame: a new frame document never
+said it was one to lay out (`frames_dirty` is set now when its realm
+is made), and the load-task turn never synced frames (it does now).
+The frameclick fixture hid it — its timer changes its frame — and the
+new one, whose frame changes nothing after its load, showed it: no
+picture pass ever saw the frame. (2) `pagenet.findWhole` matched by
+URL only (above). (3) The page's own pictures never fired `load` or
+`error`. (4) A `srcdoc` or `about:blank` frame's relative URLs
+(pictures, sheets, faces, links, forms) resolved against
+`about:srcdoc` and failed: they resolve against the parent's now
+(`script.Page.docBase`, HTML's fallback base URL).
+
+*Tests.* Host (`frameview: …`): a frame's pictures are its own (asked
+as the frame's slot, painted in it beside the page's of another colour,
+`load`, `error`, `naturalWidth`, `complete`, `decode()`); a scroll
+container in a frame by the wheel and by script, with its `scroll`,
+chaining to the frame at its end; a frame scrolled across by script,
+its fixed box holding on both axes and its sticky box at its top; a
+fixed iframe hit, placed and painted at its viewport place at another
+page scroll, and its pinned-layer paint equal to the whole paint; a
+frame's observer's thresholds; a lazy frame waiting for its host while
+the page's `load` does not; a frame's POST body reaching the host and
+not its nested frames' loads. `fonts: a frame's web face sets the
+frame's text only, and goes with its document`. On the target, the
+webpage drill's step 13 (`framepics.html` framing `framepic.html`
+across `www.moss.test` and `[::1]`): the frame's picture painted at
+exactly its 64×48 pixels at its place and nowhere else, its background,
+`load` and `decode()` heard, the wheel over its list scrolling the list
+alone (its `scroll` heard, its picture unmoved, the damage paint equal
+to a whole paint), and its form posting `word=moss` with the frame
+navigated (the fixture server's `/posted-frame.html` echoes it).
+Reference render: `tools/testdata/web/frame-pictures.html` under
+`WEBSHOT_SCRIPTS=1` (webshot fetches a frame's pictures by document
+and node too) shows the frame's orange picture and blue background
+where the base engine painted the frame's grey ground; every other
+fixture under `boot/web/` renders byte-identical PPM and geometry to
+the base, scripts on and off.
+
 **Stage 12, a page on another node (as built, 2026-10-06).** The
 fabric decided the shape before a line was written: a remote channel
 carries four words and one attached buffer of at most eight pages,

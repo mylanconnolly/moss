@@ -3885,6 +3885,12 @@ pub const Host = struct {
         if (req.target == 0 or req.target == req.doc) return h.refuse(.bad_url);
         // The parent must be a document the host loaded for this page.
         if (req.doc != 0 and !p.frames[req.doc].live) return h.refuse(.policy);
+        // A frame's form posted (its body follows the URL, as an open's
+        // does): the navigation is a POST, judged and recorded as any.
+        const post = flags & 1 != 0;
+        const body_len: usize = if (post) @intCast(@min((flags >> 8) & 0xffffff, h.body.len)) else 0;
+        if (off + len + body_len > d.len) return h.refuse(.bad_url);
+        @memcpy(h.body[0..body_len], d[off + len .. off + len + body_len]);
         const f = &p.frames[req.target];
         f.live = false;
         var tag_buf: [32]u8 = undefined;
@@ -3892,7 +3898,7 @@ pub const Host = struct {
         p.client.look = false;
         p.client.image = false;
         p.client.jar = jarReqFor(p, flags & ~(wire.open_look | wire.open_cors), false, req);
-        switch (h.brokerOpenFrom(&p.client, d[off .. off + len], false, "", "", tag)) {
+        switch (h.brokerOpenFrom(&p.client, d[off .. off + len], post, h.body[0..body_len], "", tag)) {
             .refused => |code| h.refuse(code),
             .opened => |op| {
                 const verdict = frameVerdict(p, &p.client, req.doc, op.url);

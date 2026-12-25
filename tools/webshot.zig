@@ -409,6 +409,45 @@ fn frameLog(_: *anyopaque, text: []const u8) void {
     std.debug.print("webshot: {s}\n", .{text});
 }
 
+/// A frame's pictures, as the page domain keeps them: by the frame's
+/// document and node (`web.frameview.Host.images`, whose context is the
+/// frame's view), each fetched once, resolved against the frame's own
+/// URL; its backgrounds by document and URL.
+const FramePic = struct { di: u32, node: dom.NodeId = 0, href: []const u8 = "", bm: ?web.layout.Bitmap };
+var frame_pics: std.ArrayList(FramePic) = .empty;
+
+fn framePicFetch(di: u32, rel: []const u8, base_text: ?[]const u8) ?web.layout.Bitmap {
+    const b = web.url.parse(gpa, base_text orelse page.docBase(di), null) catch return null;
+    const u = web.url.resolve(gpa, rel, &b) catch return null;
+    const href = u.href(gpa) catch return null;
+    const f = fetch(href) orelse return null;
+    if (f.status >= 400) return null;
+    const bm = decodePicture(f.body, href) orelse return null;
+    std.debug.print("webshot: frame {d}'s picture {d}x{d} {s}\n", .{ di, bm.w, bm.h, href[0..@min(href.len, 120)] });
+    return bm;
+}
+
+fn frameImagesGet(ctx: *anyopaque, node: dom.NodeId) ?web.layout.Bitmap {
+    const v: *const web.frameview.View = @ptrCast(@alignCast(ctx));
+    for (frame_pics.items) |p| if (p.di == v.di and p.href.len == 0 and p.node == node) return p.bm;
+    const doc = page.docAt(v.di);
+    const src = doc.getAttr(node, if (doc.isHtml(node, "object")) "data" else "src") orelse return null;
+    const bm = framePicFetch(v.di, src, null);
+    frame_pics.append(gpa, .{ .di = v.di, .node = node, .bm = bm }) catch {};
+    return bm;
+}
+
+fn frameImagesBackground(ctx: *anyopaque, url_text: []const u8, base: ?[]const u8) ?web.layout.Bitmap {
+    const v: *const web.frameview.View = @ptrCast(@alignCast(ctx));
+    const key = std.fmt.allocPrint(gpa, "{s}|{s}", .{ base orelse "", url_text }) catch return null;
+    for (frame_pics.items) |p| if (p.di == v.di and std.mem.eql(u8, p.href, key)) return p.bm;
+    const bm = framePicFetch(v.di, url_text, base);
+    frame_pics.append(gpa, .{ .di = v.di, .href = key, .bm = bm }) catch {};
+    return bm;
+}
+
+const frame_images_vtable: web.layout.Images.VTable = .{ .get = frameImagesGet, .background = frameImagesBackground };
+
 fn paintOpts() web.paint.Options {
     return paintOptsWith(false);
 }
@@ -788,7 +827,7 @@ pub fn main(init: std.process.Init) !u8 {
     // The frames, laid out in their boxes (scripts on: the engine holds
     // their documents).
     if (scripts_on and page.live_frames > 0) {
-        const fs = frame_views.sync(&page, l, 0, .{ .ctx = @ptrCast(&dummy), .alloc = gpa, .fonts = faces.fonts(), .ua = ua, .env = env, .scale = zoom, .sheet = frameSheet, .log = frameLog });
+        const fs = frame_views.sync(&page, l, 0, .{ .ctx = @ptrCast(&dummy), .alloc = gpa, .fonts = faces.fonts(), .ua = ua, .env = env, .scale = zoom, .sheet = frameSheet, .log = frameLog, .images = &frame_images_vtable });
         std.debug.print("webshot: frames: {d} shown, {d} laid out, {d} out of memory\n", .{ frame_views.count(), fs.laid_out, fs.failed });
     }
     // WEBSHOT_GEOM=PATH: every element's box as JSON, the shape

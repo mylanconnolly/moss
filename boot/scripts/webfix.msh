@@ -64,6 +64,8 @@ let pages = [
   { path: "/widget.html", file: "widget.html" }
   { path: "/frameclick.html", file: "frameclick.html" }
   { path: "/framebtn.html", file: "framebtn.html" }
+  { path: "/framepics.html", file: "framepics.html" }
+  { path: "/framepic.html", file: "framepic.html" }
 
   { path: "/churn.html", file: "churn.html" }
   { path: "/app.js", file: "app.js" }
@@ -120,6 +122,9 @@ def page [req] {
     "/fa-none.html" => { status: 200, headers: { content-type: "text/html; charset=utf-8", content-security-policy: "default-src 'self'; frame-ancestors 'none'" }, body: "<!DOCTYPE html><title>none</title><script>parent.leaked = 1</script>" }
     "/meta" => { status: 200, headers: { content-type: "text/plain; charset=utf-8" }, body: (meta-of $req) }
     "/meta-frame.html" => { status: 200, headers: { content-type: "text/html; charset=utf-8" }, body: ("<!DOCTYPE html><title>meta</title><script>parent.postMessage('nav:" + (meta-of $req) + "', '*')</script>") }
+    # A frame's form posted here: the frame's new document tells its
+    # parent the method and the body it was sent (the drill's word only).
+    "/posted-frame.html" => { status: 200, headers: { content-type: "text/html; charset=utf-8" }, body: ("<!DOCTYPE html><title>posted</title><script>parent.postMessage('posted ' + " + "'" + $req.method + " " + $req.body + "', '*')</script>") }
     "/r1" => { status: 301, headers: { location: "/r2" }, body: "moved" }
     "/r2" => { status: 302, headers: { location: "r3" }, body: "found" }
     "/r3" => { status: 303, headers: { location: "/about.html" }, body: "see other" }

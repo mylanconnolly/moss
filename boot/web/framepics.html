@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html><head><title>moss fixture: waiting for the frame</title>
+<style>
+body { margin: 0; background: #ffffff; }
+#f { position: absolute; left: 40px; top: 60px; width: 400px; height: 200px; border: 0; }
+</style></head>
+<body>
+<p style="margin: 8px">A frame of another origin with its own pictures and a list that scrolls.</p>
+<iframe id="f" src="http://[::1]:8080/framepic.html"></iframe>
+<script>
+// moss's own fixture (2026-12-21): a frame of another origin ([::1])
+// in a page of www.moss.test whose picture and background are fetched
+// as the frame, painted in it, and whose list scrolls inside it.
+// The frame says by messages what its picture's load and its list's
+// scroll were; the title says the last of them and anything wrong.
+var f = document.getElementById('f'), notes = [];
+window.addEventListener('message', function (e) {
+  if (e.source !== f.contentWindow) notes.push('a message from elsewhere');
+  if (e.origin !== 'http://[::1]:8080') notes.push('origin ' + e.origin);
+  document.title = 'moss fixture: frame ' + String(e.data) + (notes.length ? ' fail: ' + notes.join(', ') : '');
+});
+</script>
+</body></html>

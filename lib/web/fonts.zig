@@ -100,8 +100,15 @@ pub const FaceFonts = struct {
     /// The style `chosen` is matching a web face for (`webIndex`).
     want_weight: u16 = 400,
     want_italic: bool = false,
+    /// The document whose text is being measured or drawn: its web faces
+    /// only are matched by name (`ForDoc` sets it around each call).
+    doc: u32 = 0,
 
-    pub const WebFace = struct { name: [64]u8, name_len: usize, face: font.Font, used: bool = false, weight: [2]u16 = .{ 400, 400 }, italic: bool = false };
+    /// `doc`: the document whose sheets declared it (0: the page's own; a
+    /// frame's, `script.Page.docs`): a family name is matched only in the
+    /// document that declared it (`doc` below), so a frame's face never
+    /// sets the page's text, nor the page's a frame's.
+    pub const WebFace = struct { name: [64]u8, name_len: usize, face: font.Font, used: bool = false, weight: [2]u16 = .{ 400, 400 }, italic: bool = false, doc: u32 = 0 };
     const Entry = struct { key: u64, glyph: font.Glyph };
     const cache_slots = 4096;
     const cache_fill = cache_slots * 3 / 4;
@@ -152,6 +159,12 @@ pub const FaceFonts = struct {
     /// Add a fetched face with its `@font-face` weight range and style:
     /// a family's faces are told apart by them (`webIndex`).
     pub fn addWebFaceAs(self: *FaceFonts, family: []const u8, face: font.Font, weight: [2]u16, italic: bool) bool {
+        return self.addWebFaceFor(0, family, face, weight, italic);
+    }
+
+    /// A fetched face of document `doc` (a frame's: matched only in its
+    /// text, `ForDoc`).
+    pub fn addWebFaceFor(self: *FaceFonts, doc: u32, family: []const u8, face: font.Font, weight: [2]u16, italic: bool) bool {
         if (self.n_web == max_web) return false;
         const w = &self.web[self.n_web];
         w.name_len = @min(family.len, w.name.len);
@@ -160,10 +173,87 @@ pub const FaceFonts = struct {
         w.used = false;
         w.weight = weight;
         w.italic = italic;
+        w.doc = doc;
         web_bold[self.n_web] = weight[0] >= 600;
         self.n_web += 1;
         return true;
     }
+
+    /// The web faces of document `doc` let go (a frame's document went):
+    /// the others keep their order, and the glyph cache and the shaper's
+    /// runs go (they are keyed by face index, which moved).
+    pub fn forgetWebFacesOf(self: *FaceFonts, doc: u32) void {
+        var k: usize = 0;
+        var gone = false;
+        for (0..self.n_web) |i| {
+            if (self.web[i].doc == doc) {
+                gone = true;
+                continue;
+            }
+            self.web[k] = self.web[i];
+            web_bold[k] = web_bold[i];
+            k += 1;
+        }
+        if (!gone) return;
+        self.n_web = k;
+        self.dropCache();
+        if (self.shaper_state == .ready) self.shaper.clear();
+    }
+
+    /// Faces document `doc` has.
+    pub fn webFacesOf(self: *const FaceFonts, doc: u32) usize {
+        var n: usize = 0;
+        for (self.web[0..self.n_web]) |w| n += @intFromBool(w.doc == doc);
+        return n;
+    }
+
+    /// The fonts for one document's text: the same faces and caches, its
+    /// own web faces matched by name (`FaceFonts.doc` set around each
+    /// call). Kept where the layout that holds it can find it as long as
+    /// that layout lives (a frame's view).
+    pub const ForDoc = struct {
+        ff: *FaceFonts,
+        doc: u32,
+
+        pub fn fonts(fd: *ForDoc) layout.Fonts {
+            if (fd.ff.primary() == null) return fd.ff.fixed.fonts();
+            return .{ .ctx = @ptrCast(fd), .vtable = &doc_vtable };
+        }
+
+        const doc_vtable: layout.Fonts.VTable = .{ .advance = dAdv, .metrics = dMet, .draw = dDraw, .stops = dStops, .extent = dExtent };
+
+        fn enter(ctx: *anyopaque) struct { ff: *FaceFonts, was: u32 } {
+            const fd: *ForDoc = @ptrCast(@alignCast(ctx));
+            const was = fd.ff.doc;
+            fd.ff.doc = fd.doc;
+            return .{ .ff = fd.ff, .was = was };
+        }
+        fn dAdv(ctx: *anyopaque, f: layout.Font, text: []const u8) f64 {
+            const e = enter(ctx);
+            defer e.ff.doc = e.was;
+            return adv(@ptrCast(e.ff), f, text);
+        }
+        fn dMet(ctx: *anyopaque, f: layout.Font) layout.FontMetrics {
+            const e = enter(ctx);
+            defer e.ff.doc = e.was;
+            return met(@ptrCast(e.ff), f);
+        }
+        fn dDraw(ctx: *anyopaque, canvas: *const ui.Canvas, f: layout.Font, x: f64, baseline: f64, text: []const u8, color: u32) void {
+            const e = enter(ctx);
+            defer e.ff.doc = e.was;
+            draw(@ptrCast(e.ff), canvas, f, x, baseline, text, color);
+        }
+        fn dStops(ctx: *anyopaque, f: layout.Font, text: []const u8, out: []shape.Stop) []shape.Stop {
+            const e = enter(ctx);
+            defer e.ff.doc = e.was;
+            return stopsOf(@ptrCast(e.ff), f, text, out);
+        }
+        fn dExtent(ctx: *anyopaque, f: layout.Font, text: []const u8) layout.FontMetrics {
+            const e = enter(ctx);
+            defer e.ff.doc = e.was;
+            return extent(@ptrCast(e.ff), f, text);
+        }
+    };
 
     /// A new page: its web faces go (their bytes went with its arena),
     /// and the glyph cache with them (their indices are reused).
@@ -264,6 +354,7 @@ pub const FaceFonts = struct {
         var best_score: u32 = std.math.maxInt(u32);
         const want = self.want_weight;
         for (self.web[0..self.n_web], 0..) |*w, i| {
+            if (w.doc != self.doc) continue;
             if (!std.ascii.eqlIgnoreCase(w.name[0..w.name_len], name)) continue;
             var score: u32 = if (w.italic == self.want_italic) 0 else 100000;
             const lo = w.weight[0];
@@ -851,6 +942,34 @@ test "fonts: a web family's faces are told apart by weight and style, and a decl
     ff.forgetWebFaces();
     try std.testing.expect(ff.addWebFaceAs("Site Sans", ff.faceAt(reg).*, .{ 400, 400 }, false));
     try std.testing.expect(fs.advance(f7, text) > hmtxWidth(ff.faceAt(web0), text, 16) + 1);
+}
+
+test "fonts: a frame's web face sets the frame's text only, and goes with its document" {
+    const heap = try std.testing.allocator.alloc(u8, 2 << 20);
+    defer std.testing.allocator.free(heap);
+    const ff = try testFaces(heap);
+    defer std.testing.allocator.destroy(ff);
+    const bold = ff.familyFace(.arimo, .bold).?;
+    // Frame document 3 declares "Site Sans"; the page does not.
+    try std.testing.expect(ff.addWebFaceFor(3, "Site Sans", ff.faceAt(bold).*, .{ 400, 400 }, false));
+    const fams = [_][]const u8{"Site Sans"};
+    const f: layout.Font = .{ .size = 16, .families = &fams };
+    const text = "Frame words";
+    var fd: FaceFonts.ForDoc = .{ .ff = ff, .doc = 3 };
+    const in_frame = fd.fonts().advance(f, text);
+    try std.testing.expectApproxEqAbs(hmtxWidth(ff.faceAt(FaceFonts.web_base), text, 16), in_frame, 0.001);
+    // The page's text of that family is the fallback's, as another
+    // frame's is.
+    const in_page = ff.fonts().advance(f, text);
+    try std.testing.expect(@abs(in_page - in_frame) > 1);
+    var other: FaceFonts.ForDoc = .{ .ff = ff, .doc = 4 };
+    try std.testing.expectApproxEqAbs(in_page, other.fonts().advance(f, text), 0.001);
+    try std.testing.expectEqual(@as(u32, 0), ff.doc);
+    // The frame's document went: its face with it.
+    try std.testing.expectEqual(@as(usize, 1), ff.webFacesOf(3));
+    ff.forgetWebFacesOf(3);
+    try std.testing.expectEqual(@as(usize, 0), ff.n_web);
+    try std.testing.expectApproxEqAbs(in_page, fd.fonts().advance(f, text), 0.001);
 }
 
 test "fonts: Arial at 16 px measures with Arimo's metrics" {

@@ -62,6 +62,13 @@ pub const Host = struct {
     /// A node's slot was reclaimed: whatever the host kept by its id (a
     /// decoded picture) goes.
     swept: ?*const fn (ctx: *anyopaque, id: NodeId) void = null,
+    /// The same for a node of frame document `di` (a host that keeps a
+    /// frame's pictures by their document and node).
+    swept_frame: ?*const fn (ctx: *anyopaque, di: u32, id: NodeId) void = null,
+    /// Where the host is with picture element `id` of the current
+    /// document (`Page.cur`): `img.complete` is false while it is
+    /// fetching or decoding it. Null hook: always complete.
+    picture_state: ?*const fn (ctx: *anyopaque, id: NodeId) PictureState = null,
     /// An element's box in CSS pixels relative to the viewport (x, y, w,
     /// h), laid out fresh if the document changed; null when it has no box.
     rect: ?*const fn (ctx: *anyopaque, id: NodeId) ?[4]f64 = null,
@@ -778,7 +785,7 @@ pub const interfaces = [_]Iface{
         .{ .name = "height", .get = imageHeight, .set = setHeightAttr },
         .{ .name = "naturalWidth", .get = naturalWidth },
         .{ .name = "naturalHeight", .get = naturalHeight },
-        .{ .name = "complete", .get = trueNative },
+        .{ .name = "complete", .get = imageComplete },
     } },
     // Media elements: the interfaces, whose members the prelude gives
     // (this engine plays no media, and says so as a browser that cannot
@@ -1089,6 +1096,23 @@ const Ifaces = struct { protos: [interfaces.len]*Object = undefined, ctors: [int
 /// The element a frame document hangs from, in which document.
 const FrameOwner = struct { doc: u32, id: NodeId };
 
+/// What a host knows of a picture element (`Host.picture_state`): nothing
+/// yet (not near the view, never asked), on its way, decoded, or given up.
+pub const PictureState = enum { unknown, pending, loaded, failed };
+
+/// An element of one of the page's documents, for an event the host owes
+/// it (`ok`: a picture's `load`, else its `error`).
+const DocNode = struct { doc: u32, id: NodeId, ok: bool = true };
+
+/// Remove (`doc`, `id`) from `list`: true when it was there.
+fn takeDocNode(list: *std.ArrayList(DocNode), doc: u32, id: NodeId) bool {
+    for (list.items, 0..) |e, i| if (e.doc == doc and e.id == id) {
+        _ = list.swapRemove(i);
+        return true;
+    };
+    return false;
+}
+
 const DocEntry = struct {
     doc: *dom.Document,
     /// The arena the document lives in (null: the page's, not ours).
@@ -1374,6 +1398,24 @@ pub const Page = struct {
     /// A frame's window owes a `resize` or its document a `scroll`
     /// (`setFrameViewport`, `setFrameScroll`): the next turn fires them.
     frame_steps_owed: bool = false,
+    /// Elements of frames' documents the host scrolled
+    /// (`frameElementScrolled`), and pictures it decoded or gave up on
+    /// (`pictureSettled`): their `scroll`, `load` or `error` at the next
+    /// turn, with the frames' steps.
+    frame_scrolled: std.ArrayList(DocNode) = .empty,
+    pic_events: std.ArrayList(DocNode) = .empty,
+    /// The frame document a sweep is reclaiming nodes of (`sweptInFrame`).
+    sweep_di: u32 = 0,
+    /// While the host's `frame_load` runs for a frame's POST navigation:
+    /// the body it posts (null: a GET).
+    frame_nav_body: ?[]const u8 = null,
+    /// `loading=lazy` frames waiting for their host to see them near the
+    /// view (HTML §4.8.5's "will lazy load element steps", for a host
+    /// that lays frames out): not loaded, and their documents' `load` not
+    /// waiting for them; and those the host released
+    /// (`releaseLazyFrame`), loaded at the next turn.
+    lazy_frames: std.ArrayList(DocNode) = .empty,
+    lazy_released: std.ArrayList(DocNode) = .empty,
     xo: std.ArrayList(XoEntry) = .empty,
     messages: std.ArrayList(Message) = .empty,
     next_msg: u64 = 0,
@@ -1542,7 +1584,10 @@ pub const Page = struct {
         p.posted.deinit(p.a);
         for (p.messages.items) |m| p.a.free(m.origin);
         p.messages.deinit(p.a);
-        for (p.frame_navs.items) |n| p.a.free(n.url);
+        for (p.frame_navs.items) |n| {
+            p.a.free(n.url);
+            if (n.body) |b| p.a.free(b);
+        }
         p.frame_navs.deinit(p.a);
         p.xo.deinit(p.a);
         for (p.observers.items) |*ob| ob.free(p.a);
@@ -1555,6 +1600,10 @@ pub const Page = struct {
         p.load_list.deinit(p.a);
         p.scrolled_elements.deinit(p.a);
         p.scrollend_elements.deinit(p.a);
+        p.frame_scrolled.deinit(p.a);
+        p.pic_events.deinit(p.a);
+        p.lazy_frames.deinit(p.a);
+        p.lazy_released.deinit(p.a);
         p.slot_seen.deinit(p.a);
         p.caught_seen.deinit(p.a);
         p.watched.deinit(p.a);
@@ -1820,6 +1869,9 @@ pub const Page = struct {
         r.tag = idx;
         p.docs.items[idx].realm = r;
         p.live_frames += 1;
+        // A new frame document: its host lays it out (nothing else may
+        // change after its load to say so).
+        p.frames_dirty = true;
         defer {
             vm.switchRealm(saved_realm);
             p.switchTo(saved_doc);
@@ -1871,6 +1923,21 @@ pub const Page = struct {
     /// Document `di`'s URL, the base its sheets' URLs resolve against.
     pub fn docUrl(p: *const Page, di: u32) []const u8 {
         return p.docUrlOf(di);
+    }
+
+    /// The URL document `di`'s relative URLs resolve against (HTML's
+    /// fallback base URL): its own, but an `about:srcdoc` or
+    /// `about:blank` document's is its parent's (a `srcdoc` frame's
+    /// picture `a.png` is the parent's `a.png`).
+    pub fn docBase(p: *const Page, di: u32) []const u8 {
+        var d = di;
+        var guard: u32 = 0;
+        while (d != 0 and guard <= max_frame_depth + 1) : (guard += 1) {
+            const u = p.docUrlOf(d);
+            if (!std.ascii.eqlIgnoreCase(u, "about:srcdoc") and !std.ascii.eqlIgnoreCase(u, "about:blank")) return u;
+            d = p.parentDoc(d);
+        }
+        return p.docUrlOf(d);
     }
 
     /// Which document `di`'s requests are for, as the host numbers them
@@ -2021,6 +2088,54 @@ pub const Page = struct {
         _ = vm.callRooted(f, g.asValue(), &.{}) catch |err| p.reportError(err, "a frame's observers");
     }
 
+    /// Element `id` of frame `di`'s document was scrolled by the host (the
+    /// wheel over a scroll container in a frame, its script's
+    /// `scrollTop`): its `scroll` at the next turn, not bubbling, as the
+    /// page's own (`elementScrolled`).
+    pub fn frameElementScrolled(p: *Page, di: u32, id: NodeId) void {
+        if (!p.liveFrame(di)) return;
+        for (p.frame_scrolled.items) |e| if (e.doc == di and e.id == id) return;
+        p.frame_scrolled.append(p.a, .{ .doc = di, .id = id }) catch return;
+        p.frame_steps_owed = true;
+    }
+
+    /// The host decoded picture element `id` of document `di` (0: the
+    /// page's own) for the first time (`ok`), or gave it up: `load` or
+    /// `error` at it at the next turn (HTML §4.8.4.3's "update the image
+    /// data" queues them as tasks; neither bubbles). A host fires them
+    /// for the pictures it fetches — those near the view (DESIGN, "A
+    /// picture store that keeps what is near the view").
+    pub fn pictureSettled(p: *Page, di: u32, id: NodeId, ok: bool) void {
+        if (di != 0 and !p.liveFrame(di)) return;
+        p.pic_events.append(p.a, .{ .doc = di, .id = id, .ok = ok }) catch return;
+        p.frame_steps_owed = true;
+    }
+
+    fn hostElementEvents(p: *Page) void {
+        if (p.frame_scrolled.items.len > 0) {
+            const els = p.frame_scrolled.toOwnedSlice(p.a) catch return;
+            defer p.a.free(els);
+            for (els) |e| p.fireAtNode(e.doc, e.id, "scroll");
+        }
+        if (p.pic_events.items.len > 0) {
+            const evs = p.pic_events.toOwnedSlice(p.a) catch return;
+            defer p.a.free(evs);
+            for (evs) |e| p.fireAtNode(e.doc, e.id, if (e.ok) "load" else "error");
+        }
+    }
+
+    /// A simple event (not bubbling, not cancelable) at element `id` of
+    /// document `di`, if both are still there.
+    fn fireAtNode(p: *Page, di: u32, id: NodeId, name: []const u8) void {
+        if (di != 0 and !p.liveFrame(di)) return;
+        p.switchTo(di);
+        defer p.resetDoc();
+        if (id >= p.doc.nodes.len or p.doc.get(id).kind != .element) return;
+        const target = p.wrapValue(id) catch return;
+        _ = p.fireSimple(target, name, false, false);
+        p.runJobs();
+    }
+
     /// The host laid frame `di` out (again): its observers look at the
     /// next turn.
     pub fn frameLaidOut(p: *Page, di: u32) void {
@@ -2048,6 +2163,14 @@ pub const Page = struct {
     /// script's `location` would.
     pub fn navigateFrame(p: *Page, di: u32, abs: []const u8) void {
         p.queueFrameNav(di, abs) catch {};
+    }
+
+    /// The host navigates frame `di` to `abs` with a POST of `body` (a
+    /// form of the frame's submitted, form-urlencoded): from the loop's
+    /// next turn; the host's `frame_load` reads the body as
+    /// `frame_nav_body` while it opens the frame's document.
+    pub fn navigateFramePost(p: *Page, di: u32, abs: []const u8, body: []const u8) void {
+        p.queueFramePost(di, abs, body) catch {};
     }
 
     /// Document `di`'s viewport (the page's, or a frame's as its host
@@ -2139,6 +2262,10 @@ pub const Page = struct {
     /// records it as the frame's — or `about:blank`. The document gets
     /// its own URL, origin, referrer, name and realm, and its scripts run.
     fn loadFrame(p: *Page, owner_doc: u32, id: NodeId, nav_url: ?[]const u8) Error!u32 {
+        // A POST's body is this navigation's alone: the frames its
+        // document holds load with none.
+        const post_body = p.frame_nav_body;
+        p.frame_nav_body = null;
         p.switchTo(owner_doc);
         var scratch = std.heap.ArenaAllocator.init(p.a);
         defer scratch.deinit();
@@ -2219,7 +2346,10 @@ pub const Page = struct {
                         slot = no_document_slot;
                     } else {
                         var res: Response = .{};
-                        if (fl(p.host.ctx, sa, abs, p.docs.items[owner_doc].slot, own_slot, @intFromEnum(policy), &res)) {
+                        p.frame_nav_body = post_body;
+                        const loaded = fl(p.host.ctx, sa, abs, p.docs.items[owner_doc].slot, own_slot, @intFromEnum(policy), &res);
+                        p.frame_nav_body = null;
+                        if (loaded) {
                             markup = res.body;
                             abs = try sa.dupe(u8, res.url);
                             origin = try sa.dupe(u8, originText(sa, abs));
@@ -2557,6 +2687,7 @@ pub const Page = struct {
         while (n < p.frame_navs.items.len) {
             if (p.frame_navs.items[n].doc == di) {
                 p.a.free(p.frame_navs.items[n].url);
+                if (p.frame_navs.items[n].body) |b| p.a.free(b);
                 _ = p.frame_navs.orderedRemove(n);
                 continue;
             }
@@ -2585,12 +2716,25 @@ pub const Page = struct {
         try p.frame_navs.append(p.a, .{ .doc = di, .url = try p.a.dupe(u8, abs) });
     }
 
+    /// A frame's form posted (`method=post`, form-urlencoded): the frame
+    /// navigated to `abs` with `body` from the loop's next turn, the host
+    /// asked for a POST (`frame_nav_body` around its `frame_load`).
+    fn queueFramePost(p: *Page, di: u32, abs: []const u8, body: []const u8) Error!void {
+        if (di == 0 or di >= p.docs.items.len or p.docs.items[di].gone) return;
+        const u = try p.a.dupe(u8, abs);
+        errdefer p.a.free(u);
+        try p.frame_navs.append(p.a, .{ .doc = di, .url = u, .body = try p.a.dupe(u8, body) });
+    }
+
     fn runFrameNav(p: *Page, nav: FrameNav) void {
         defer p.a.free(nav.url);
+        defer if (nav.body) |b| p.a.free(b);
         if (nav.doc >= p.docs.items.len or p.docs.items[nav.doc].gone) return;
         const o = p.docs.items[nav.doc].owner orelse return;
         p.tearDownFrame(nav.doc);
+        p.frame_nav_body = nav.body;
         _ = p.loadFrame(o.doc, o.id, nav.url) catch |e| p.reportError(e, "a frame's navigation");
+        p.frame_nav_body = null;
         p.switchTo(o.doc);
         const target = p.wrapValue(o.id) catch return;
         p.task = .load_event;
@@ -3721,12 +3865,22 @@ pub const Page = struct {
         for (p.docs.items) |e| if (e.owner) |ow| if (ow.doc == di) p.markRoot(ow.id);
         // The host's references are to the page's own document.
         if (di == 0) if (p.host.roots) |f| f(p.host.ctx, p);
-        const freed = d.sweep(bits, p.host.ctx, if (di == 0) p.host.swept else null);
+        // A frame's node reclaimed is the host's to forget by its
+        // document too (`swept_frame`): its picture is the frame's.
+        const freed = if (di != 0 and p.host.swept_frame != null) blk: {
+            p.sweep_di = di;
+            break :blk d.sweep(bits, @ptrCast(p), sweptInFrame);
+        } else d.sweep(bits, p.host.ctx, if (di == 0) p.host.swept else null);
         if (di == 0) {
             p.reclaimed = freed;
             if (freed > 0) p.touchAt(.reclaim, dom.document_id, "");
         }
         return freed;
+    }
+
+    fn sweptInFrame(ctx: *anyopaque, id: NodeId) void {
+        const p: *Page = @ptrCast(@alignCast(ctx));
+        if (p.host.swept_frame) |f| f(p.host.ctx, p.sweep_di, id);
     }
 
     /// The node's wrapper, made on first touch.
@@ -3919,6 +4073,15 @@ pub const Page = struct {
         if (item.id >= p.doc.nodes.len or p.doc.get(item.id).kind != .element) return;
         if (p.doc.isHtml(item.id, "iframe") or p.doc.isHtml(item.id, "object") or p.doc.isHtml(item.id, "frame")) {
             if (!isConnected(p.doc, item.id)) return;
+            // A lazy frame waits for its host to see it near the view:
+            // nothing loads, and its `load` comes when it does.
+            if (p.lazyFrame(item.id)) {
+                if (!takeDocNode(&p.lazy_released, item.doc, item.id)) {
+                    for (p.lazy_frames.items) |e| if (e.doc == item.doc and e.id == item.id) return;
+                    p.lazy_frames.append(p.a, .{ .doc = item.doc, .id = item.id }) catch {};
+                    return;
+                }
+            }
             _ = p.frameDocument(item.id) catch {};
             p.switchTo(item.doc);
         }
@@ -3927,6 +4090,25 @@ pub const Page = struct {
         _ = p.fireSimple(target, "load", false, false);
         p.runJobs();
         p.resetDoc();
+    }
+
+    /// Whether frame element `id` of the current document loads lazily:
+    /// an `<iframe loading=lazy>` with something to load, in a page whose
+    /// host lays frames out (and so can say when it is near the view).
+    fn lazyFrame(p: *Page, id: NodeId) bool {
+        if (!p.host.frames or !p.doc.isHtml(id, "iframe")) return false;
+        const l = p.doc.getAttr(id, "loading") orelse return false;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, l, " \t\r\n"), "lazy")) return false;
+        const src: []const u8 = p.doc.getAttr(id, "src") orelse "";
+        return src.len > 0 or p.doc.getAttr(id, "srcdoc") != null;
+    }
+
+    /// The host saw lazy frame element `id` of document `di` near its
+    /// view: it loads at the next turn, then its element hears `load`.
+    pub fn releaseLazyFrame(p: *Page, di: u32, id: NodeId) void {
+        if (!takeDocNode(&p.lazy_frames, di, id)) return;
+        p.lazy_released.append(p.a, .{ .doc = di, .id = id }) catch return;
+        p.pending_loads.append(p.a, .{ .doc = di, .id = id }) catch {};
     }
 
     /// The page's own document's frames the parser made (an `<iframe>`
@@ -5753,6 +5935,7 @@ pub const Page = struct {
             p.frame_steps_owed = false;
             p.frameViewportSteps();
             p.runJobs();
+            p.hostElementEvents();
             ran = true;
         }
         // Scripts a script inserted, in order, each once its bytes are in.
@@ -12021,7 +12204,9 @@ fn imageWidth(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
 fn naturalSize(vm: *Vm, this: Value, axis: u8) Error!Value {
     const p = pageOf(vm);
     const id = try thisElement(vm, this);
-    if (p.cur == 0) if (p.host.natural) |f| {
+    // A host that lays frames out answers for the current document, a
+    // frame's included (its pictures are kept by document and node).
+    if (p.cur == 0 or p.host.frames) if (p.host.natural) |f| {
         const s = f(p.host.ctx, id) orelse return Value.fromInt(0);
         return Value.fromF64(@round(s[axis]));
     };
@@ -12029,6 +12214,17 @@ fn naturalSize(vm: *Vm, this: Value, axis: u8) Error!Value {
 }
 fn naturalWidth(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     return naturalSize(vm, this, 0);
+}
+/// `complete` (HTML §4.8.4.3): false while the host is fetching or
+/// decoding the picture; true otherwise — decoded, broken, no `src`, or
+/// one the host has not asked for (it fetches what is near the view; a
+/// picture far from it reads complete, as it did before the hook).
+fn imageComplete(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
+    const p = pageOf(vm);
+    const id = try thisElement(vm, this);
+    if (p.doc.getAttr(id, "src") == null) return Value.true_;
+    if (p.cur == 0 or p.host.frames) if (p.host.picture_state) |f| return Value.fromBool(f(p.host.ctx, id) != .pending);
+    return Value.true_;
 }
 fn naturalHeight(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     return naturalSize(vm, this, 1);
@@ -12830,7 +13026,9 @@ fn deliverQueuedMessage(vm: *Vm, _: Value, _: []const Value, _: Value) Error!Val
 }
 
 /// A frame's navigation waiting for the loop (`Page.queueFrameNav`).
-const FrameNav = struct { doc: u32, url: []u8 };
+/// A frame navigation queued for the next turn; `body`: a POST's
+/// (form-urlencoded), null for a GET.
+const FrameNav = struct { doc: u32, url: []u8, body: ?[]u8 = null };
 
 /// A URL's origin, serialized ("null" when it has none).
 fn originText(a: std.mem.Allocator, u_text: []const u8) []const u8 {

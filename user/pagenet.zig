@@ -405,10 +405,14 @@ pub const Net = struct {
         return (@intFromPtr(r) - @intFromPtr(&n.reqs[0])) / @sizeOf(Req);
     }
 
-    /// The `whole` request for `url` started early and not taken yet.
-    pub fn findWhole(n: *Net, url: []const u8) ?u32 {
+    /// The `whole` request for `url` started early for document `doc`
+    /// (`wire.Req.doc`) and not taken yet. Never another document's: a
+    /// frame's request was made as the frame (its cookies, its referrer,
+    /// its CORS by the host's record of it), and its answer is not the
+    /// page's to take, nor the page's a frame's.
+    pub fn findWhole(n: *Net, url: []const u8, doc: u4) ?u32 {
         for (n.reqs, 0..) |*r, i| {
-            if (r.used and r.kind == .whole and !r.taken and std.mem.eql(u8, r.url, url)) return n.handle(i);
+            if (r.used and r.kind == .whole and !r.taken and r.req.doc == doc and std.mem.eql(u8, r.url, url)) return n.handle(i);
         }
         return null;
     }

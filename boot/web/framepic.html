@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html><head><title>framed pictures</title>
+<style>
+body { margin: 0; background: #ffffff; }
+#p { position: absolute; left: 20px; top: 20px; width: 64px; height: 48px; }
+#bg { position: absolute; left: 20px; top: 100px; width: 64px; height: 48px; background: url(/img/blue.gif); }
+#s { position: absolute; left: 200px; top: 20px; width: 150px; height: 100px; overflow: auto; }
+#s .a { height: 100px; background: #cc0000; }
+#s .b { height: 300px; background: #0000cc; }
+#fm { position: absolute; left: 20px; top: 160px; margin: 0; }
+#go { width: 80px; height: 24px; border: 0; background: #00aa00; }
+</style></head>
+<body>
+<img id="p" src="/img/solid.png" alt="a picture of the frame's">
+<div id="bg"></div>
+<div id="s"><div class="a"></div><div class="b"></div></div>
+<form id="fm" action="/posted-frame.html" method="post"><input type="hidden" name="word" value="moss"><button id="go">Send</button></form>
+<script>
+// Framed by framepics.html from another origin: its picture is fetched
+// as this frame (its URL is relative to this document, not the page's),
+// and its list scrolls inside it. What happened goes to the parent.
+var p = document.getElementById('p'), s = document.getElementById('s');
+p.addEventListener('load', function () {
+  p.decode().then(function () { parent.postMessage('pic ' + p.naturalWidth + 'x' + p.naturalHeight + ' ' + p.complete, '*'); });
+});
+p.addEventListener('error', function () { parent.postMessage('pic failed', '*'); });
+s.addEventListener('scroll', function () { parent.postMessage('scrolled ' + s.scrollTop, '*'); });
+</script>
+</body></html>

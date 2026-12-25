@@ -72,7 +72,23 @@ pub const Host = struct {
     sheet: ?*const fn (ctx: *anyopaque, di: u32, abs_url: []const u8, a: std.mem.Allocator) ?[]const u8 = null,
     /// A line for the host's log.
     log: ?*const fn (ctx: *anyopaque, text: []const u8) void = null,
+    /// A frame's pictures, as its layout and paint ask for them
+    /// (`layout.Images`, whose context is the frame's `View`: its `di`
+    /// says whose node a number is). Null: a frame's pictures are boxes
+    /// of their attribute size, empty.
+    images: ?*const layout.Images.VTable = null,
+    /// The fonts frame view `v`'s text is set in (the system's and its
+    /// own `@font-face` faces, never another document's). Null: `fonts`.
+    fonts_for: ?*const fn (ctx: *anyopaque, v: *View) layout.Fonts = null,
+    /// Frame `di`'s sheets were read: the host loads the faces their
+    /// `@font-face` rules declare (fetched as the frame), before its
+    /// layout. Null: a frame's faces are not loaded.
+    faces: ?*const fn (ctx: *anyopaque, di: u32, sheets: []const style.Sheet) void = null,
 };
+
+/// Scroll containers kept per frame (their offsets survive its layouts).
+pub const max_scrolls = 16;
+pub const Scroll = struct { node: NodeId, top: f64 = 0, left: f64 = 0 };
 
 /// A counting allocator over the host's: refuses past its limit (the
 /// frame's budget) and past the views' total.
@@ -149,8 +165,26 @@ pub const View = struct {
     /// and the parent's scroll when it was found.
     x: f64 = 0,
     y: f64 = 0,
-    /// Its own scroll (device pixels).
+    /// Its element is in a fixed subtree of its parent's layout: it stays
+    /// where it is in the parent's viewport whatever the parent's scroll,
+    /// `fixed_y` being its place there (`y` less the parent's scroll when
+    /// it was found; `x` is the viewport's already).
+    fixed: bool = false,
+    fixed_y: f64 = 0,
+    /// Its own scroll (device pixels), down and across.
     scroll_y: f64 = 0,
+    scroll_x: f64 = 0,
+    /// Its scroll containers' offsets (`overflow: auto` boxes inside it),
+    /// by node, set on their boxes after each of its layouts.
+    scrolls: [max_scrolls]Scroll = undefined,
+    n_scrolls: usize = 0,
+    /// How far its document reaches across (device pixels), found at its
+    /// layout.
+    extent_x: f64 = 0,
+    /// It holds a scroll container that can scroll (the window must give
+    /// a wheel over it to the page even when the frame itself does not
+    /// scroll).
+    scrollers: bool = false,
     limited: Limited = undefined,
     arena: std.heap.ArenaAllocator = undefined,
     styles: ?*style.Styles = null,
@@ -178,7 +212,51 @@ pub const View = struct {
     pub fn maxScroll(v: *const View) f64 {
         return @max(0, v.extent() - v.h);
     }
+    pub fn maxScrollX(v: *const View) f64 {
+        return @max(0, @round(v.extent_x - v.w));
+    }
+
+    /// The kept offset of scroll container `node` ([top, left]).
+    pub fn containerScroll(v: *const View, node: NodeId) [2]f64 {
+        for (v.scrolls[0..v.n_scrolls]) |s| if (s.node == node) return .{ s.top, s.left };
+        return .{ 0, 0 };
+    }
+
+    fn scrollEntry(v: *View, node: NodeId) ?*Scroll {
+        for (v.scrolls[0..v.n_scrolls]) |*s| if (s.node == node) return s;
+        if (v.n_scrolls == max_scrolls) return null;
+        v.scrolls[v.n_scrolls] = .{ .node = node };
+        v.n_scrolls += 1;
+        return &v.scrolls[v.n_scrolls - 1];
+    }
+
+    /// Every kept container offset set on its box, clamped to what this
+    /// layout allows (the page's `applyContainerScrolls`, for a frame).
+    fn applyScrolls(v: *View) void {
+        const l = v.l orelse return;
+        l.has_scrolled = false;
+        for (v.scrolls[0..v.n_scrolls]) |*s| {
+            const bid = boxOf(l, s.node) orelse continue;
+            s.top = @min(s.top, layout.scrollMax(l, bid));
+            s.left = @min(s.left, layout.scrollMaxX(l, bid));
+            l.box(bid).scroll_top = s.top;
+            l.box(bid).scroll_left = s.left;
+            if (s.top > 0 or s.left > 0) l.has_scrolled = true;
+        }
+    }
 };
+
+/// The principal box of element `node` in `l`, if laid out.
+pub fn boxOf(l: *const Layout, node: NodeId) ?layout.BoxId {
+    var bi: usize = 0;
+    while (bi < l.boxes.len) {
+        const run = l.boxes.slice(bi);
+        const base = bi;
+        bi += run.len;
+        for (run, 0..) |*b, k| if (b.node == node and b.kind != .text and b.kind != .inline_box and b.laid_out) return @intCast(base + k);
+    }
+    return null;
+}
 
 /// Where a point lands: document `di` (0: the page's own), the node
 /// there (null: the viewport), and the point in that document's viewport
@@ -200,6 +278,10 @@ pub const Views = struct {
     /// The host took the views' memory back (`dropAll` under pressure):
     /// no frame is laid out until `release`.
     held: bool = false,
+    /// The page's own scroll as the host last said it (`sync`, `hit`, or
+    /// set when it scrolls): where a frame fixed in the page's viewport
+    /// is in its document.
+    root_scroll: f64 = 0,
 
     /// The painter's hook (`paint.Options.frames`).
     pub fn painter(vs: *Views) paint.Frames {
@@ -264,6 +346,7 @@ pub const Views = struct {
     /// frames' windows hear their sizes (`setFrameViewport`).
     pub fn sync(vs: *Views, page: *script.Page, root: *const Layout, root_scroll: f64, host: Host) Synced {
         var out: Synced = .{};
+        vs.root_scroll = root_scroll;
         for (&vs.list) |*v| v.seen = false;
         if (!vs.held and page.live_frames > 0) vs.walk(page, 0, root, root_scroll, 1, host, &out);
         for (&vs.list) |*v| if (v.used and !v.seen) {
@@ -319,7 +402,9 @@ pub const Views = struct {
                 const cw = @round(@max(0, b.w - b.border[1] - b.border[3] - b.padding[1] - b.padding[3]));
                 const ch = @round(@max(0, b.h - b.border[0] - b.border[2] - b.padding[0] - b.padding[2]));
                 v.x = @round(b.x + b.border[3] + b.padding[3] + layout.flowOffsetX(l, id));
-                v.y = @round(b.y + b.border[0] + b.padding[0] + layout.flowOffset(l, id, scroll_y) + (if (layout.inFixed(l, id)) scroll_y else 0));
+                v.fixed = layout.inFixed(l, id);
+                v.y = @round(b.y + b.border[0] + b.padding[0] + layout.flowOffset(l, id, scroll_y) + (if (v.fixed) scroll_y else 0));
+                v.fixed_y = v.y - scroll_y;
                 if (cw != v.w or ch != v.h) {
                     v.w = cw;
                     v.h = ch;
@@ -361,7 +446,7 @@ pub const Views = struct {
         env.width = v.w / s;
         env.height = v.h / s;
         const doc = page.docAt(v.di);
-        var lctx: SheetCtx = .{ .host = host, .di = v.di, .base = page.docUrl(v.di), .a = a };
+        var lctx: SheetCtx = .{ .host = host, .di = v.di, .base = page.docBase(v.di), .a = a };
         const loader: ?style.Loader = if (host.sheet != null) .{ .ctx = @ptrCast(&lctx), .fetch = SheetCtx.fetch } else null;
         const saved_scale = style.px_scale;
         style.px_scale = s;
@@ -371,9 +456,12 @@ pub const Views = struct {
         defer layout.in_progress = null;
         const made = blk: {
             const sheets = style.collectDocumentSheetsLoading(a, doc, env, host.ua, loader) catch break :blk false;
+            if (host.faces) |f| f(host.ctx, v.di, sheets);
             const st = a.create(style.Styles) catch break :blk false;
             st.* = style.compute(a, doc, sheets, env) catch break :blk false;
-            const fl = layout.layoutDocumentWith(a, doc, st, host.fonts, noImages(), v.w, v.h) catch break :blk false;
+            const fonts = if (host.fonts_for) |f| f(host.ctx, v) else host.fonts;
+            const images: ?layout.Images = if (host.images) |vt| .{ .ctx = @ptrCast(v), .vtable = vt } else null;
+            const fl = layout.layoutDocumentWith(a, doc, st, fonts, images, v.w, v.h) catch break :blk false;
             v.interactive = style.sheetsInteractive(sheets);
             v.styles = st;
             v.l = fl;
@@ -391,10 +479,39 @@ pub const Views = struct {
             say(host, "frames: {s} is painted empty: its layout ran out of memory at {d} KB (a frame may hold {d} KB, the frames {d} KB together)", .{ std.fmt.bufPrint(&ub, "{s}", .{u[0..@min(u.len, 120)]}) catch "a frame", peak / 1024, frame_budget / 1024, total_budget / 1024 });
             return;
         }
+        v.applyScrolls();
+        v.extent_x = if (v.l) |fl| layout.scrollExtentX(fl, fl.root) else 0;
+        v.scrollers = false;
+        if (v.l) |fl| {
+            var bi: usize = 0;
+            while (bi < fl.boxes.len and !v.scrollers) : (bi += 1) {
+                const b = fl.get(@intCast(bi));
+                if (b.laid_out and layout.isScrollContainer(b) and layout.scrollMax(fl, @intCast(bi)) > 0) v.scrollers = true;
+            }
+        }
         v.scroll_y = std.math.clamp(v.scroll_y, 0, v.maxScroll());
+        v.scroll_x = std.math.clamp(v.scroll_x, 0, v.maxScrollX());
         // Its window's observers look at the next turn (the page's own
         // update after each of its layouts likewise).
         page.frameLaidOut(v.di);
+    }
+
+    /// Where view `v`'s content box is in its parent's layout, as
+    /// `layout.hitTest` takes coordinates there: a fixed one moves with
+    /// the parent's scroll (it stays in the parent's viewport).
+    fn placeX(vs: *Views, v: *const View) f64 {
+        if (!v.fixed) return v.x;
+        return v.x + vs.parentScroll(v)[0];
+    }
+    fn placeY(vs: *Views, v: *const View) f64 {
+        if (!v.fixed) return v.y;
+        return v.fixed_y + vs.parentScroll(v)[1];
+    }
+    /// The scroll ([across, down]) of the document holding `v`'s element.
+    fn parentScroll(vs: *Views, v: *const View) [2]f64 {
+        if (v.parent == 0) return .{ 0, vs.root_scroll };
+        const p = vs.ofDoc(v.parent) orelse return .{ 0, 0 };
+        return .{ p.scroll_x, p.scroll_y };
     }
 
     /// Take the damage the views made since the last take: each view laid
@@ -421,19 +538,21 @@ pub const Views = struct {
     /// scroll and clips it to its viewport); null when nothing of it
     /// shows.
     pub fn rootRect(vs: *Views, v: *const View) ?[4]f64 {
-        var x0 = v.x;
-        var y0 = v.y;
-        var x1 = v.x + v.w;
-        var y1 = v.y + v.h;
+        var x0 = vs.placeX(v);
+        var y0 = vs.placeY(v);
+        var x1 = x0 + v.w;
+        var y1 = y0 + v.h;
         var cur = v;
         var guard: usize = 0;
         while (cur.parent != 0) : (guard += 1) {
             if (guard > max_depth) return null;
             const p = vs.ofDoc(cur.parent) orelse return null;
-            x0 = @max(0, x0) + p.x;
-            x1 = @min(p.w, x1) + p.x;
-            y0 = @max(0, y0 - p.scroll_y) + p.y;
-            y1 = @min(p.h, y1 - p.scroll_y) + p.y;
+            const px = vs.placeX(p);
+            const py = vs.placeY(p);
+            x0 = @max(0, x0 - p.scroll_x) + px;
+            x1 = @min(p.w, x1 - p.scroll_x) + px;
+            y0 = @max(0, y0 - p.scroll_y) + py;
+            y1 = @min(p.h, y1 - p.scroll_y) + py;
             cur = p;
         }
         if (x1 <= x0 or y1 <= y0) return null;
@@ -444,17 +563,30 @@ pub const Views = struct {
     /// the frames around it (unclipped): where its (0, 0) is drawn, less
     /// the page's scroll.
     pub fn origin(vs: *Views, v: *const View) [2]f64 {
-        var x = v.x;
-        var y = v.y;
+        var x = vs.placeX(v);
+        var y = vs.placeY(v);
         var cur = v;
         var guard: usize = 0;
         while (cur.parent != 0 and guard <= max_depth) : (guard += 1) {
             const p = vs.ofDoc(cur.parent) orelse break;
-            x += p.x;
-            y += p.y - p.scroll_y;
+            x += vs.placeX(p) - p.scroll_x;
+            y += vs.placeY(p) - p.scroll_y;
             cur = p;
         }
         return .{ x, y };
+    }
+
+    /// Whether view `v`'s element is fixed in the page's viewport (it or
+    /// a frame around it): the window is told so, and its place is the
+    /// viewport's whatever the page's scroll.
+    pub fn pinned(vs: *Views, v: *const View) bool {
+        var cur = v;
+        var guard: usize = 0;
+        while (guard <= max_depth) : (guard += 1) {
+            if (cur.parent == 0) return cur.fixed;
+            cur = vs.ofDoc(cur.parent) orelse return false;
+        }
+        return false;
     }
 
     /// Where the page's viewport point (`x`, `y`: device pixels, `y` with
@@ -462,14 +594,16 @@ pub const Views = struct {
     /// through every frame it falls in: the innermost document and node,
     /// and the point in that document's viewport.
     pub fn hit(vs: *Views, root: *const Layout, root_scroll: f64, x: f64, y: f64) Hit {
+        vs.root_scroll = root_scroll;
         var out: Hit = .{ .di = 0, .x = x, .y = y - root_scroll };
         var l = root;
         var sx = x;
         var sy = y;
         var scroll = root_scroll;
+        var scroll_x: f64 = 0;
         var guard: usize = 0;
         while (guard <= max_depth) : (guard += 1) {
-            const node = layout.hitTest(l, sx, sy, scroll) orelse {
+            const node = layout.hitTestScrolled(l, sx, sy, scroll_x, scroll) orelse {
                 out.node = null;
                 return out;
             };
@@ -478,14 +612,17 @@ pub const Views = struct {
             const v = vs.find(l.doc, node) orelse return out;
             const fl = v.l orelse return out;
             // On its border or padding: the element itself.
-            if (sx < v.x or sx >= v.x + v.w or sy < v.y or sy >= v.y + v.h) return out;
-            const vx = sx - v.x;
-            const vy = sy - v.y;
+            const px = vs.placeX(v);
+            const py = vs.placeY(v);
+            if (sx < px or sx >= px + v.w or sy < py or sy >= py + v.h) return out;
+            const vx = sx - px;
+            const vy = sy - py;
             out = .{ .di = v.di, .node = null, .x = vx, .y = vy, .view = v };
             l = fl;
-            sx = vx;
+            sx = vx + v.scroll_x;
             sy = vy + v.scroll_y;
             scroll = v.scroll_y;
+            scroll_x = v.scroll_x;
         }
         return out;
     }
@@ -500,15 +637,76 @@ pub const Views = struct {
         if (v.scroll_y != was) {
             v.dirty = true;
             const s = if (scale > 0) scale else 1;
-            page.setFrameScroll(v.di, 0, v.scroll_y / s);
+            page.setFrameScroll(v.di, v.scroll_x / s, v.scroll_y / s);
         }
         return dy - (v.scroll_y - was);
     }
 
-    /// Frame `di` scrolled to `y` (device pixels) by its own script.
-    pub fn scrollTo(vs: *Views, page: *script.Page, di: u32, y: f64, scale: f64) void {
+    /// Scroll frame view `v` across by `dx` (device pixels), within its
+    /// reach; what it could not take.
+    pub fn scrollByX(vs: *Views, page: *script.Page, v: *View, dx: f64, scale: f64) f64 {
+        _ = vs;
+        const was = v.scroll_x;
+        v.scroll_x = std.math.clamp(@round(v.scroll_x + dx), 0, v.maxScrollX());
+        if (v.scroll_x != was) {
+            v.dirty = true;
+            const s = if (scale > 0) scale else 1;
+            page.setFrameScroll(v.di, v.scroll_x / s, v.scroll_y / s);
+        }
+        return dx - (v.scroll_x - was);
+    }
+
+    /// Frame `di` scrolled to (`x`, `y`) (device pixels) by its own script.
+    pub fn scrollTo(vs: *Views, page: *script.Page, di: u32, x: f64, y: f64, scale: f64) void {
         const v = vs.ofDoc(di) orelse return;
+        _ = vs.scrollByX(page, v, x - v.scroll_x, scale);
         _ = vs.scrollBy(page, v, y - v.scroll_y, scale);
+    }
+
+    /// The wheel over node `at` of frame view `v` (null: its viewport):
+    /// the innermost scroll container around it that can move that way
+    /// takes it (its `scroll` event owed, `script.Page.frameElementScrolled`),
+    /// else the frame's viewport; what neither could take is returned, to
+    /// chain to the frame around it.
+    pub fn wheel(vs: *Views, page: *script.Page, v: *View, at: ?NodeId, dy: f64, scale: f64) f64 {
+        if (v.l) |l| if (at) |start| {
+            const doc = l.doc;
+            var cur: ?NodeId = start;
+            while (cur) |n| : (cur = doc.flatParent(n)) {
+                const bid = boxOf(l, n) orelse continue;
+                const b = l.get(bid);
+                if (!layout.isScrollContainer(b)) continue;
+                const max = layout.scrollMax(l, bid);
+                if (max <= 0) continue;
+                const top = v.containerScroll(n)[0];
+                const want = @floor(@min(max, @max(0, layout.snapScroll(l, bid, 1, top, top + dy, dy))));
+                if (want == top) continue; // at its end: the wheel goes on up
+                if (vs.setContainer(page, v, n, 1, want)) return 0;
+            }
+        };
+        return vs.scrollBy(page, v, dy, scale);
+    }
+
+    /// Scroll container `node` of frame view `v` set to `value` on `axis`
+    /// (0 across, 1 down: device pixels, clamped to its reach) — by the
+    /// wheel or its script's `scrollTop`/`scrollLeft`. True when it moved:
+    /// its box is damage, its `scroll` event owed.
+    pub fn setContainer(vs: *Views, page: *script.Page, v: *View, node: NodeId, axis: u1, value: f64) bool {
+        _ = vs;
+        const l = v.l orelse return false;
+        const bid = boxOf(l, node) orelse return false;
+        const max = if (axis == 1) layout.scrollMax(l, bid) else layout.scrollMaxX(l, bid);
+        const want = @floor(std.math.clamp(value, 0, @max(0, max)));
+        const e = v.scrollEntry(node) orelse return false;
+        const was = if (axis == 1) e.top else e.left;
+        if (want == was) return false;
+        if (axis == 1) e.top = want else e.left = want;
+        v.applyScrolls();
+        v.dirty = true;
+        page.frameElementScrolled(v.di, node);
+        // Its observers look again (what is in view moved).
+        page.frameLaidOut(v.di);
+        return true;
     }
 };
 
@@ -516,13 +714,6 @@ fn say(host: Host, comptime fmt: []const u8, args: anytype) void {
     const f = host.log orelse return;
     var buf: [320]u8 = undefined;
     f(host.ctx, std.fmt.bufPrint(&buf, fmt, args) catch return);
-}
-
-/// A frame's pictures: none yet (the host's picture store is the page's
-/// document's; a frame's `img` is sized by its attributes and painted as
-/// its box). See DESIGN's residuals.
-fn noImages() ?layout.Images {
-    return null;
 }
 
 /// A frame's linked sheets: resolved against the frame's own URL (or the
@@ -567,6 +758,7 @@ fn paintFrame(ctx: *anyopaque, parent: *const Layout, node: NodeId, canvas: *con
         .frames = opts.frames,
         .view_top = y,
         .dx = -x,
+        .scroll_x = v.scroll_x,
     };
     if (vs.focus_di == v.di) {
         o.focus = vs.focus;
@@ -579,6 +771,12 @@ fn paintFrame(ctx: *anyopaque, parent: *const Layout, node: NodeId, canvas: *con
 
 const html = @import("html.zig");
 const js = @import("../js.zig");
+
+fn byId(doc: *const dom.Document, want: []const u8) ?NodeId {
+    var w = doc.walk(dom.document_id);
+    while (w.next()) |n| if (doc.get(n).kind == .element) if (doc.getAttr(n, "id")) |v| if (std.mem.eql(u8, v, want)) return n;
+    return null;
+}
 
 /// A page with frames, as a host has it: the engine over the markup, the
 /// frames' documents from `docs` (by URL), the page laid out, the views
@@ -613,7 +811,9 @@ const TestFrames = struct {
         try t.vm.init(t.region, ta);
         t.doc = try html.parse(a, markup, .{ .scripting = true });
         t.ua = try style.parseSheet(a, style.ua_sheet, .user_agent, .{ .width = @floatFromInt(w), .height = @floatFromInt(h) });
-        try t.page.init(t.vm, t.doc, ta, .{ .ctx = t, .log = log, .fetch = fetch, .frame_load = frameLoad, .rect = rect, .hit = hitHook, .ua_sheet = &t.ua, .frames = true, .scroll = scrollHook });
+        n_pics = 0;
+        n_slots = 0;
+        try t.page.init(t.vm, t.doc, ta, .{ .ctx = t, .log = log, .fetch = fetch, .frame_load = frameLoad, .rect = rect, .hit = hitHook, .ua_sheet = &t.ua, .frames = true, .scroll = scrollHook, .natural = natural, .picture_state = pictureState, .element_scroll = elementScroll });
         try t.page.setUrl("http://top.test/page.html");
         t.page.log_caught = false;
         t.page.setViewport(@intCast(w), @intCast(h));
@@ -659,6 +859,11 @@ const TestFrames = struct {
     /// framing would) when its markup is "REFUSE".
     fn frameLoad(ctx: *anyopaque, a: std.mem.Allocator, abs: []const u8, _: u4, _: u4, _: u3, out: *script.Response) bool {
         const t: *TestFrames = @ptrCast(@alignCast(ctx));
+        // What each navigation posted ("GET" for none), in order.
+        t.lines.appendSlice(std.testing.allocator, "nav ") catch {};
+        t.lines.appendSlice(std.testing.allocator, abs) catch {};
+        t.lines.appendSlice(std.testing.allocator, if (t.page.frame_nav_body) |b| b else " GET") catch {};
+        t.lines.append(std.testing.allocator, '\n') catch {};
         for (t.docs) |d| if (std.mem.eql(u8, d[0], abs)) {
             if (std.mem.eql(u8, d[1], "REFUSE")) {
                 out.refused = "framing";
@@ -674,31 +879,103 @@ const TestFrames = struct {
         const t: *TestFrames = @ptrCast(@alignCast(ctx));
         if (t.page.cur == 0) return layout.hitTest(t.l orelse return null, x, y + t.scroll, t.scroll);
         const v = t.views.ofDoc(t.page.cur) orelse return null;
-        return layout.hitTest(v.l orelse return null, x, y + v.scroll_y, v.scroll_y);
+        return layout.hitTestScrolled(v.l orelse return null, x + v.scroll_x, y + v.scroll_y, v.scroll_x, v.scroll_y);
     }
-    fn scrollHook(ctx: *anyopaque, _: f64, y: f64) void {
+    fn scrollHook(ctx: *anyopaque, x: f64, y: f64) void {
         const t: *TestFrames = @ptrCast(@alignCast(ctx));
-        if (t.page.cur != 0) t.views.scrollTo(&t.page, t.page.cur, y, 1);
+        if (t.page.cur != 0) t.views.scrollTo(&t.page, t.page.cur, x, y, 1);
     }
     /// `getBoundingClientRect` for the current document: a frame's node
     /// from its view's layout, in its viewport.
     fn rect(ctx: *anyopaque, id: NodeId) ?[4]f64 {
         const t: *TestFrames = @ptrCast(@alignCast(ctx));
         const di = t.page.cur;
-        const pair: struct { l: *const Layout, scroll: f64 } = if (di == 0) .{ .l = t.l orelse return null, .scroll = t.scroll } else blk: {
+        const pair: struct { l: *const Layout, scroll: f64, scroll_x: f64 = 0 } = if (di == 0) .{ .l = t.l orelse return null, .scroll = t.scroll } else blk: {
             const v = t.views.ofDoc(di) orelse return null;
-            break :blk .{ .l = v.l orelse return null, .scroll = v.scroll_y };
+            break :blk .{ .l = v.l orelse return null, .scroll = v.scroll_y, .scroll_x = v.scroll_x };
         };
         var bi: usize = 0;
         while (bi < pair.l.boxes.len) : (bi += 1) {
             const b = pair.l.get(@intCast(bi));
-            if (b.node == id and b.kind != .text) return .{ b.x, b.y - pair.scroll, b.w, b.h };
+            if (b.node == id and b.kind != .text) return .{ b.x - pair.scroll_x, b.y - pair.scroll, b.w, b.h };
         }
         return null;
     }
 
     fn host(t: *TestFrames) Host {
-        return .{ .ctx = t, .alloc = t.frame_mem.allocator(), .fonts = t.fixed.fonts(), .ua = t.ua, .env = .{ .width = @floatFromInt(t.w), .height = @floatFromInt(t.h) }, .log = hostLog };
+        return .{ .ctx = t, .alloc = t.frame_mem.allocator(), .fonts = t.fixed.fonts(), .ua = t.ua, .env = .{ .width = @floatFromInt(t.w), .height = @floatFromInt(t.h) }, .log = hostLog, .images = &frame_pic_vtable };
+    }
+
+    // The host's pictures, as the page domain keeps them: by document and
+    // node (a frame's node numbers are its own), each asked for as its
+    // document (`slots`: what `page.slotOf` said for each fetch). A URL
+    // ending `red.png` is a red picture, `green.png` green, anything else
+    // fails.
+    const TestPic = struct { di: u32, node: NodeId, px: [4]u8 = .{ 0, 0, 0, 255 }, ok: bool };
+    var pics: [16]TestPic = undefined;
+    var n_pics: usize = 0;
+    var slots: [16]u4 = undefined;
+    var n_slots: usize = 0;
+
+    fn picOf(di: u32, node: NodeId) ?*TestPic {
+        for (pics[0..n_pics]) |*p| if (p.di == di and p.node == node) return p;
+        return null;
+    }
+    fn frameGet(ctx: *anyopaque, node: NodeId) ?layout.Bitmap {
+        const v: *const View = @ptrCast(@alignCast(ctx));
+        const p = picOf(v.di, node) orelse return null;
+        if (!p.ok) return null;
+        return .{ .w = 1, .h = 1, .rgba = &p.px, .density = 1.0 / 4.0 };
+    }
+    const frame_pic_vtable: layout.Images.VTable = .{ .get = frameGet };
+    fn pageGet(_: *anyopaque, node: NodeId) ?layout.Bitmap {
+        const p = picOf(0, node) orelse return null;
+        if (!p.ok) return null;
+        return .{ .w = 1, .h = 1, .rgba = &p.px, .density = 1.0 / 4.0 };
+    }
+    const page_pic_vtable: layout.Images.VTable = .{ .get = pageGet };
+
+    /// One pass over the pictures of the page and of every frame shown:
+    /// each `img` not known yet fetched as its document, decoded (or not),
+    /// its element told (`pictureSettled`), its frame laid out again.
+    fn loadPictures(t: *TestFrames) void {
+        t.picturesIn(0, t.l.?);
+        for (&t.views.list) |*v| if (v.used) if (v.l) |fl| t.picturesIn(v.di, fl);
+    }
+    fn picturesIn(t: *TestFrames, di: u32, l: *const Layout) void {
+        for (0..l.boxes.len) |bi| {
+            const b = l.boxes.get(bi);
+            const node = b.node orelse continue;
+            if (b.kind == .text or !l.doc.isHtml(node, "img") or picOf(di, node) != null) continue;
+            const src = l.doc.getAttr(node, "src") orelse continue;
+            if (n_slots < slots.len) {
+                slots[n_slots] = t.page.slotOf(di);
+                n_slots += 1;
+            }
+            const red = std.mem.endsWith(u8, src, "red.png");
+            const green = std.mem.endsWith(u8, src, "green.png");
+            pics[n_pics] = .{ .di = di, .node = node, .ok = red or green, .px = if (red) .{ 255, 0, 0, 255 } else .{ 0, 255, 0, 255 } };
+            n_pics += 1;
+            t.page.pictureSettled(di, node, red or green);
+            if (di != 0) t.page.markFrameChanged(di);
+        }
+    }
+    fn natural(ctx: *anyopaque, id: NodeId) ?[2]f64 {
+        const t: *TestFrames = @ptrCast(@alignCast(ctx));
+        const p = picOf(t.page.cur, id) orelse return null;
+        return if (p.ok) .{ 4, 4 } else null;
+    }
+    fn pictureState(ctx: *anyopaque, id: NodeId) script.PictureState {
+        const t: *TestFrames = @ptrCast(@alignCast(ctx));
+        const p = picOf(t.page.cur, id) orelse return .pending;
+        return if (p.ok) .loaded else .failed;
+    }
+    /// A frame's script's `scrollTop`: its view's container.
+    fn elementScroll(ctx: *anyopaque, id: NodeId, set: ?f64) f64 {
+        const t: *TestFrames = @ptrCast(@alignCast(ctx));
+        const v = t.views.ofDoc(t.page.cur) orelse return 0;
+        if (set) |s| _ = t.views.setContainer(&t.page, v, id, 1, s);
+        return v.containerScroll(id)[0];
     }
     fn hostLog(ctx: *anyopaque, text: []const u8) void {
         log(ctx, .log, text);
@@ -714,7 +991,7 @@ const TestFrames = struct {
         const st = try a.create(style.Styles);
         st.* = try style.compute(a, t.doc, sheets, env);
         t.styles = st;
-        t.l = try layout.layoutDocumentWith(a, t.doc, st, t.fixed.fonts(), null, @floatFromInt(t.w), @floatFromInt(t.h));
+        t.l =try layout.layoutDocumentWith(a, t.doc, st, t.fixed.fonts(), .{ .ctx = @ptrCast(t), .vtable = &page_pic_vtable }, @floatFromInt(t.w), @floatFromInt(t.h));
         const s = t.views.sync(&t.page, t.l.?, t.scroll, t.host());
         try t.paintAll();
         return s;
@@ -973,4 +1250,192 @@ test "frameview: a refused frame is painted empty and said; a sandboxed one is p
     const out = try t.eval("String(window.leaked) + ' ' + document.getElementById('s').contentDocument");
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualStrings("undefined null", out);
+}
+
+test "frameview: a frame's pictures are its own: asked as the frame, painted in it, its load, error, naturalWidth, complete and decode()" {
+    // The page's picture is red, the frame's green; the frame is of
+    // another origin, so it reports by message. Its node numbers are its
+    // own: the host's pictures are kept by document and node.
+    const t = try TestFrames.open(
+        \\<body style="margin:0"><img id=pi src="http://top.test/red.png" style="display:block;width:20px;height:20px"><iframe id=f style="border:0;display:block;width:100px;height:60px" src="http://other.test/f.html"></iframe><script>var got = []; addEventListener('message', function (e) { got.push(e.data); });</script></body>
+    , &.{.{ "http://other.test/f.html", "<body style='margin:0'><img id=a src='green.png' style='display:block;width:30px;height:20px'><img id=b src='missing.png'><script>var a = document.getElementById('a'), b = document.getElementById('b'), out = []; a.onload = function () { out.push('a:load:' + a.naturalWidth + ':' + a.complete); }; b.onerror = function () { out.push('b:error:' + b.naturalWidth + ':' + b.complete); parent.postMessage(out.join(' '), '*'); }; out.push('before:' + a.complete); a.decode().then(function () { out.push('decoded'); }); document.createElement('img').decode().catch(function (e) { out.push(e.name); });</script>" }}, 200, 120);
+    defer t.close();
+    _ = try t.render();
+    t.loadPictures();
+    t.settle(50);
+    _ = try t.render();
+    // The page's picture red, the frame's green at its box in the frame
+    // (the frame at y 20).
+    try std.testing.expectEqual(@as(u32, 0xff0000), t.at(5, 5));
+    try std.testing.expectEqual(@as(u32, 0x00ff00), t.at(5, 25));
+    try std.testing.expectEqual(@as(u32, 0x00ff00), t.at(29, 39));
+    try std.testing.expectEqual(@as(u32, 0xffffff), t.at(31, 25));
+    // The frame's pictures were asked for as the frame (its slot, not
+    // the page's 0).
+    var frame_asked: usize = 0;
+    for (TestFrames.slots[0..TestFrames.n_slots]) |s| frame_asked += @intFromBool(s == t.page.slotOf(1));
+    try std.testing.expectEqual(@as(usize, 2), frame_asked);
+    try std.testing.expect(t.page.slotOf(1) != 0);
+    const out = try t.eval("got.join('|')");
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("before:false EncodingError a:load:4:true decoded b:error:0:true", out);
+}
+
+test "frameview: a scroll container in a frame scrolls by the wheel and by its script, and chains to the frame at its end" {
+    const t = try TestFrames.open(
+        \\<body style="margin:0"><iframe id=f style="border:0;width:120px;height:60px" srcdoc="<body style='margin:0'><div id=s style='overflow:auto;height:40px;width:80px'><div style='height:30px;background:#ff0000'></div><div style='height:100px;background:#0000ff'></div></div><div style='height:200px;background:#00ff00'></div><script>var n = 0; document.getElementById('s').addEventListener('scroll', function () { n++; parent.seen = n + ':' + this.scrollTop; });</script>"></iframe></body>
+    , &.{}, 320, 200);
+    defer t.close();
+    _ = try t.render();
+    try std.testing.expectEqual(@as(u32, 0xff0000), t.at(5, 5));
+    const v = t.views.ofDoc(1).?;
+    try std.testing.expect(v.scrollers);
+    const h = t.views.hit(t.l.?, 0, 5, 5);
+    try std.testing.expectEqual(@as(u32, 1), h.di);
+    // The wheel over the container: it takes all of it.
+    try std.testing.expectEqual(@as(f64, 0), t.views.wheel(&t.page, v, h.node, 40, 1));
+    try std.testing.expectEqual(@as(f64, 0), v.scroll_y);
+    try std.testing.expectEqual(@as(f64, 40), v.containerScroll(byId(t.page.docAt(1), "s").?)[0]);
+    try t.paintAll();
+    try std.testing.expectEqual(@as(u32, 0x0000ff), t.at(5, 5));
+    t.settle(30);
+    const o1 = try t.eval("String(window.seen) + ' ' + document.getElementById('f').contentDocument.getElementById('s').scrollTop");
+    defer std.testing.allocator.free(o1);
+    try std.testing.expectEqualStrings("1:40 40", o1);
+    // Its script sets it back; the paint follows.
+    const o2 = try t.eval("document.getElementById('f').contentDocument.getElementById('s').scrollTop = 0; 1");
+    std.testing.allocator.free(o2);
+    try t.paintAll();
+    try std.testing.expectEqual(@as(u32, 0xff0000), t.at(5, 5));
+    // At its end the rest goes to the frame's own scroll (90 is the
+    // container's reach).
+    try std.testing.expectEqual(@as(f64, 0), t.views.wheel(&t.page, v, h.node, 90, 1));
+    try std.testing.expectEqual(@as(f64, 0), t.views.wheel(&t.page, v, h.node, 30, 1));
+    try std.testing.expectEqual(@as(f64, 30), v.scroll_y);
+}
+
+test "frameview: a frame scrolls across by its script; its fixed box holds on both axes, its sticky box against its own viewport" {
+    const t = try TestFrames.open(
+        \\<body style="margin:0"><iframe id=f style="border:0;position:absolute;left:10px;top:10px;width:100px;height:50px" srcdoc="<body style='margin:0;width:300px'><div style='position:sticky;top:0;height:10px;background:#ff00ff'></div><div style='display:flex'><div style='width:150px;height:300px;background:#ff0000'></div><div id=bl style='width:150px;height:300px;background:#0000ff'></div></div><div id=fx style='position:fixed;right:0;bottom:0;width:10px;height:10px;background:#00ff00'></div>"></iframe></body>
+    , &.{}, 320, 200);
+    defer t.close();
+    _ = try t.render();
+    const v = t.views.ofDoc(1).?;
+    try std.testing.expectEqual(@as(f64, 200), v.maxScrollX());
+    try std.testing.expectEqual(@as(u32, 0xff0000), t.at(15, 30));
+    // Its script scrolls it 150 across and 100 down.
+    const o = try t.eval("var w = document.getElementById('f').contentWindow; w.scrollTo(150, 100); [w.scrollX, w.scrollY].join(',')");
+    defer std.testing.allocator.free(o);
+    try std.testing.expectEqualStrings("150,100", o);
+    try t.paintAll();
+    // The blue half at its left now; the sticky bar at its top; the
+    // fixed box at its bottom right, where it was.
+    try std.testing.expectEqual(@as(u32, 0x0000ff), t.at(15, 30));
+    try std.testing.expectEqual(@as(u32, 0xff00ff), t.at(15, 12));
+    try std.testing.expectEqual(@as(u32, 0x00ff00), t.at(105, 55));
+    // The hit test agrees: the blue half under the frame's left.
+    const h = t.views.hit(t.l.?, 0, 15, 40);
+    try std.testing.expectEqual(@as(u32, 1), h.di);
+    try std.testing.expectEqual(byId(t.page.docAt(1), "bl"), h.node);
+    try std.testing.expectEqual(@as(?NodeId, null), byId(t.page.docAt(1), "nothing"));
+}
+
+test "frameview: a frame's intersection observer hears each threshold its target's ratio crosses" {
+    // The target is 40 px tall, from 60 in a 100 px frame (60..100: all
+    // in view); each 20 px scroll down moves it up; then it leaves.
+    const t = try TestFrames.open(
+        \\<body style="margin:0"><iframe id=f style="border:0;width:100px;height:100px" srcdoc="<body style='margin:0'><div style='height:120px'></div><div id=a style='height:40px'></div><div style='height:400px'></div><script>var got = []; new IntersectionObserver(function (es) { es.forEach(function (e) { got.push(Math.round(e.intersectionRatio * 100) + (e.isIntersecting ? '' : 'x')); }); parent.seen = got.join(' '); }, { threshold: [0, 0.5, 1] }).observe(document.getElementById('a')); try { new IntersectionObserver(function () {}, { threshold: 2 }); } catch (e) { parent.bad = e.name; }</script>"></iframe></body>
+    , &.{}, 320, 200);
+    defer t.close();
+    _ = try t.render();
+    t.settle(30);
+    const v = t.views.ofDoc(1).?;
+    // 120..160 below a 100 px view: out. Then 40 px down: 80..100 shows
+    // half; 20 more: all of it; 110 more: gone above.
+    for ([_]f64{ 40, 20, 110 }) |dy| {
+        _ = t.views.scrollBy(&t.page, v, dy, 1);
+        t.settle(30);
+    }
+    const out = try t.eval("window.seen + ' ' + window.bad");
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("0x 50 100 0x RangeError", out);
+}
+
+test "frameview: a lazy frame waits for its host to see it, and the page's load does not wait for it" {
+    const t = try TestFrames.open(
+        \\<body style="margin:0"><script>var heard = []; addEventListener('load', function () { heard.push('page'); });</script><iframe id=e src="http://other.test/eager.html" onload="heard.push('eager')"></iframe><iframe id=l loading=lazy src="http://other.test/lazy.html" onload="heard.push('lazy')"></iframe></body>
+    , &.{
+        .{ "http://other.test/eager.html", "<p>eager</p>" },
+        .{ "http://other.test/lazy.html", "<p>lazy</p>" },
+    }, 320, 200);
+    defer t.close();
+    try std.testing.expectEqual(@as(usize, 1), t.page.lazy_frames.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, t.lines.items, "nav http://other.test/lazy.html") == null);
+    const o1 = try t.eval("heard.join(' ')");
+    defer std.testing.allocator.free(o1);
+    try std.testing.expectEqualStrings("eager page", o1);
+    // The host saw it near its view.
+    const lf = t.page.lazy_frames.items[0];
+    t.page.releaseLazyFrame(lf.doc, lf.id);
+    t.settle(30);
+    try std.testing.expect(std.mem.indexOf(u8, t.lines.items, "nav http://other.test/lazy.html GET") != null);
+    const o2 = try t.eval("heard.join(' ')");
+    defer std.testing.allocator.free(o2);
+    try std.testing.expectEqualStrings("eager page lazy", o2);
+    try std.testing.expectEqual(@as(usize, 0), t.page.lazy_frames.items.len);
+}
+
+test "frameview: a frame's POST navigation carries its body to the host, and its own frames load without it" {
+    const t = try TestFrames.open(
+        \\<body style="margin:0"><iframe id=f src="http://other.test/form.html"></iframe></body>
+    , &.{
+        .{ "http://other.test/form.html", "<form method=post action=done.html><input name=word value=moss></form>" },
+        .{ "http://other.test/done.html", "<p>posted</p><iframe src='inner.html'></iframe>" },
+        .{ "http://other.test/inner.html", "<p>inner</p>" },
+    }, 320, 200);
+    defer t.close();
+    t.page.navigateFramePost(1, "http://other.test/done.html", "word=moss");
+    t.settle(50);
+    try std.testing.expect(std.mem.indexOf(u8, t.lines.items, "nav http://other.test/form.html GET\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t.lines.items, "nav http://other.test/done.htmlword=moss\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t.lines.items, "nav http://other.test/inner.html GET\n") != null);
+    try std.testing.expectEqual(@as(?[]const u8, null), t.page.frame_nav_body);
+}
+
+test "frameview: a fixed iframe stays at its place in the page's viewport whatever the page's scroll" {
+    const t = try TestFrames.open(
+        \\<body style="margin:0"><div style="height:2000px"></div><iframe id=f style="border:0;position:fixed;left:20px;top:30px;width:100px;height:50px" srcdoc="<body style='margin:0;background:#00ff00'><button id=b style='width:50px;height:20px'>x</button>"></iframe></body>
+    , &.{}, 320, 200);
+    defer t.close();
+    _ = try t.render();
+    const v = t.views.ofDoc(1).?;
+    try std.testing.expect(v.fixed);
+    try std.testing.expect(t.views.pinned(v));
+    // The page scrolled 500 since the frame was synced: the frame is
+    // still at (20, 30) in the viewport, (20, 530) in the document.
+    const h = t.views.hit(t.l.?, 500, 25, 535);
+    try std.testing.expectEqual(@as(u32, 1), h.di);
+    try std.testing.expectEqual(@as(f64, 5), h.x);
+    try std.testing.expectEqual(@as(f64, 5), h.y);
+    const r = t.views.rootRect(v).?;
+    try std.testing.expectEqual(@as(f64, 530), r[1]);
+    // Painted there at that scroll.
+    t.scroll = 500;
+    try t.paintAll();
+    try std.testing.expectEqual(@as(u32, 0x00ff00), t.at(110, 70));
+    // As a pinned layer (what an asynchronous scroll holds above the
+    // scrolling content): the iframe's subtree alone paints the frame's
+    // document, the same pixels as the whole paint.
+    const whole = try std.testing.allocator.dupe(u32, t.px);
+    defer std.testing.allocator.free(whole);
+    const c = Canvas.init(t.px.ptr, t.w, t.h);
+    c.fillAll(0xffffff);
+    const bid = boxOf(t.l.?, byId(t.doc, "f").?).?;
+    try paint.paintPinned(t.l.?, &c, t.scroll, .{ .scratch = t.lay.allocator(), .frames = t.views.painter() }, bid);
+    var differ: usize = 0;
+    for (20..120) |x| for (30..80) |y| {
+        differ += @intFromBool(whole[y * t.w + x] != t.px[y * t.w + x]);
+    };
+    try std.testing.expectEqual(@as(usize, 0), differ);
+    try std.testing.expectEqual(@as(u32, 0x00ff00), t.at(110, 70));
 }

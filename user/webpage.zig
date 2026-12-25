@@ -787,9 +787,19 @@ fn scriptRoots(_: *anyopaque, p: *script.Page) void {
 /// A node's slot was reclaimed: its picture, if any, goes with it (the
 /// id will name another node).
 fn scriptSwept(_: *anyopaque, id: dom.NodeId) void {
+    sweptIn(0, id);
+}
+
+/// A frame's node reclaimed: its picture goes (the node's number is the
+/// next node's of that document).
+fn scriptSweptFrame(_: *anyopaque, di: u32, id: dom.NodeId) void {
+    sweptIn(di, id);
+}
+
+fn sweptIn(di: u32, id: dom.NodeId) void {
     var i: usize = 0;
     while (i < page.n_pictures) {
-        if (page.pictures[i].node == id) {
+        if (page.pictures[i].node == id and page.pictures[i].di == di) {
             const pic = page.pictures[i].pic;
             page.pictures[i] = page.pictures[page.n_pictures - 1];
             page.n_pictures -= 1;
@@ -867,7 +877,7 @@ fn scriptHit(_: *anyopaque, x: f64, y: f64) ?dom.NodeId {
         frameLayoutNow(scripts.cur);
         const v = frames.ofDoc(scripts.cur) orelse return null;
         const l = v.l orelse return null;
-        return web.layout.hitTest(l, x * s, y * s + v.scroll_y, v.scroll_y);
+        return web.layout.hitTestScrolled(l, x * s + v.scroll_x, y * s + v.scroll_y, v.scroll_x, v.scroll_y);
     }
     const l = page.layout orelse return null;
     return web.layout.hitTest(l, x * s, y * s + page.scroll_y, page.scroll_y);
@@ -883,9 +893,19 @@ fn scriptScratch(_: *anyopaque) std.mem.Allocator {
 /// or layout; null while none is decoded for it (not yet, broken, or
 /// just inserted), which reads as 0.
 fn scriptNatural(_: *anyopaque, id: dom.NodeId) ?[2]f64 {
-    if (scripts.cur != 0) return null; // a frame has no pictures yet
-    for (page.pictures[0..page.n_pictures]) |p| if (p.node == id) return pstore.pics[p.pic].size;
-    return null;
+    const p = pictureIn(scripts.cur, id) orelse return null;
+    return pstore.pics[p.pic].size;
+}
+
+/// Where the host is with a picture of the current document (its
+/// `complete`): unknown until a pass near the view takes it.
+fn scriptPictureState(_: *anyopaque, id: dom.NodeId) script.PictureState {
+    const p = pictureIn(scripts.cur, id) orelse return .unknown;
+    return switch (pstore.pics[p.pic].state) {
+        .pending => .pending,
+        .loaded => .loaded,
+        .failed => .failed,
+    };
 }
 
 fn scriptComputed(_: *anyopaque, id: dom.NodeId, name: []const u8, buf: []u8) ?[]const u8 {
@@ -949,7 +969,7 @@ fn netNews(mask: u64) void {
 /// that is not fetched (`data:`), or a host that makes requests whole.
 fn prefetch(url_text: []const u8, prio: web.netqueue.Priority, image: bool) void {
     if (!std.ascii.startsWithIgnoreCase(url_text, "http:") and !std.ascii.startsWithIgnoreCase(url_text, "https:")) return;
-    if (net_page.findWhole(url_text) != null) return;
+    if (net_page.findWhole(url_text, reqNow().doc) != null) return;
     net_page.next_req = reqNow();
     _ = net_page.start(url_text, false, "", "", "", .whole, prio, 4 << 20, image, 0);
 }
@@ -963,7 +983,7 @@ fn scriptPrefetch(_: *anyopaque, abs_url: []const u8, prio: u3) void {
 /// Whether `fetchResource(abs_url)` would not wait on the network: true
 /// unless what was started early for it is still on its way.
 fn scriptReady(_: *anyopaque, abs_url: []const u8) bool {
-    const h = net_page.findWhole(abs_url) orelse return true;
+    const h = net_page.findWhole(abs_url, reqNow().doc) orelse return true;
     return net_page.ended(h);
 }
 
@@ -1053,7 +1073,10 @@ fn scriptFrameLoad(_: *anyopaque, a: std.mem.Allocator, url_text: []const u8, pa
     costs.requests += 1;
     defer costs.request_us += usSince(t);
     const t_ms = usys.nowMs();
-    switch (openUrlReq(url_text, false, "", "", 0, .{ .doc = parent, .target = slot, .policy = policy, .frame_nav = true })) {
+    // A frame's form posted: the navigation carries its body (the host
+    // opens it as a POST from the frame's parent, as it records frames).
+    const post_body = scripts.frame_nav_body;
+    switch (openUrlReq(url_text, post_body != null, post_body orelse "", "", 0, .{ .doc = parent, .target = slot, .policy = policy, .frame_nav = true })) {
         .ok => |st| out.status = @intCast(@min(st, 999)),
         .refused => |code| {
             out.refused = @tagName(code);
@@ -1280,11 +1303,12 @@ fn scriptStorage(_: *anyopaque, op: script.StorageOp, session: bool, k: []const 
     }
 }
 
-fn scriptScroll(_: *anyopaque, _: f64, y: f64) void {
+fn scriptScroll(_: *anyopaque, x: f64, y: f64) void {
     if (scripts.cur != 0) {
-        // A frame's own `scrollTo`: its view moves, its box is damage.
+        // A frame's own `scrollTo`: its view moves (across too), its box
+        // is damage.
         frameLayoutNow(scripts.cur);
-        frames.scrollTo(&scripts, scripts.cur, y * zoomScale(), zoomScale());
+        frames.scrollTo(&scripts, scripts.cur, x * zoomScale(), y * zoomScale(), zoomScale());
         takeFrameDamage();
         return;
     }
@@ -1361,7 +1385,7 @@ fn runScripts(doc: *dom.Document) void {
     // The bindings cascade a frame's document themselves (the page lays
     // out only its own): they need the user-agent sheet, parsed once.
     _ = uaSheet(env());
-    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .natural = scriptNatural, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .element_scroll_x = scriptElementScrollX, .scroll_size = scriptScrollSize, .boxes = scriptBoxes, .request = scriptRequest, .frame_load = scriptFrameLoad, .start = scriptStart, .abort = scriptAbort, .wait = scriptWait, .note = scriptNote, .prefetch = scriptPrefetch, .ready = scriptReady, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .focused = scriptFocused, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock, .ns_clock = scriptNsClock, .hit = scriptHit, .frames = true }) catch {
+    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .swept_frame = scriptSweptFrame, .picture_state = scriptPictureState, .rect = scriptRect, .natural = scriptNatural, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .element_scroll_x = scriptElementScrollX, .scroll_size = scriptScrollSize, .boxes = scriptBoxes, .request = scriptRequest, .frame_load = scriptFrameLoad, .start = scriptStart, .abort = scriptAbort, .wait = scriptWait, .note = scriptNote, .prefetch = scriptPrefetch, .ready = scriptReady, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .focused = scriptFocused, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock, .ns_clock = scriptNsClock, .hit = scriptHit, .frames = true }) catch {
         _ = usys.warn(glog, "webpage: the bindings did not fit");
         return;
     };
@@ -2207,8 +2231,22 @@ const max_picture_bytes: usize = web.budget.picture_store;
 /// sums (16 bytes a pixel for an 8,000-pixel-wide 16-bit picture).
 const picture_working: usize = 512 << 10;
 
-/// An element's picture: its slot in the store (`pstore`).
-const Picture = struct { node: dom.NodeId, pic: usize };
+/// An element's picture: its slot in the store (`pstore`), and whose
+/// element it is — `di` 0 the page's own document, else a frame's
+/// (`script.Page.docs`): a frame's node numbers are its document's, so a
+/// picture is known by both, never by its node alone.
+const Picture = struct { node: dom.NodeId, pic: usize, di: u32 = 0 };
+
+/// What the frames' pictures may take of the page's tables and store
+/// (DESIGN, "Pictures in frames"): each frame document at most
+/// `max_frame_pictures` elements' pictures and `max_frame_backgrounds`
+/// background pictures, all frames together half of each table (the
+/// page's own keep the other half), and a frame's kept pixels at most
+/// `frame_store_share` of the store — the rest is let go by nearness to
+/// the view like the page's, the frames' and the page's in one pass.
+const max_frame_pictures = 64;
+const max_frame_backgrounds = 8;
+const frame_store_share: usize = web.budget.picture_store / 4;
 
 /// A `background-image` picture, by the URL it resolved to; `url` and
 /// `base` are the slices the style held when it was last looked up (a
@@ -2222,6 +2260,10 @@ const Background = struct {
     base_ptr: usize = 0,
     /// Its slot in the store, once it was asked for.
     pic: ?usize = null,
+    /// The document whose sheets asked for it (0: the page's): a frame's
+    /// background is fetched as the frame and kept as its own, never
+    /// shared with the page's or another frame's of the same URL.
+    di: u32 = 0,
 };
 
 const max_scrolls = 32;
@@ -2414,7 +2456,7 @@ fn fetchResourceInto(a: std.mem.Allocator, url_text: []const u8, max: usize) ?[]
         @memcpy(res_type[0..res_type_len], d.mime[0..res_type_len]);
         return @constCast(d.bytes);
     }
-    if (net_page.findWhole(url_text)) |h| {
+    if (net_page.findWhole(url_text, reqNow().doc)) |h| {
         if (fetch_no_wait and !net_page.ended(h)) {
             fetch_pending = true;
             return null;
@@ -2642,8 +2684,11 @@ fn fresh() void {
     _ = scratch_reg.reset(0);
     bg_href_fba.reset();
     store_full_at = null;
+    frame_share_said = false;
     n_sheet_cache = 0;
     page_fonts.forgetWebFaces();
+    // The frames' faces went with the document heap.
+    n_frame_faces = 0;
 }
 
 fn showError(code: wire.RefuseCode) void {
@@ -3252,8 +3297,78 @@ fn logLine(prefix: []const u8, text: []const u8) void {
 }
 
 fn pictureOf(node: dom.NodeId) ?*Picture {
-    for (page.pictures[0..page.n_pictures]) |*p| if (p.node == node) return p;
+    return pictureIn(0, node);
+}
+
+/// The picture of element `node` of document `di` (0: the page's).
+fn pictureIn(di: u32, node: dom.NodeId) ?*Picture {
+    for (page.pictures[0..page.n_pictures]) |*p| if (p.node == node and p.di == di) return p;
     return null;
+}
+
+/// Whether document `di` may have another element's picture (a frame's
+/// within its share: `max_frame_pictures`, the frames half the table).
+fn pictureRoom(di: u32) bool {
+    if (page.n_pictures == max_pictures) return false;
+    if (di == 0) return true;
+    var mine: usize = 0;
+    var frames_n: usize = 0;
+    for (page.pictures[0..page.n_pictures]) |p| if (p.di != 0) {
+        frames_n += 1;
+        if (p.di == di) mine += 1;
+    };
+    return mine < max_frame_pictures and frames_n < max_pictures / 2;
+}
+
+/// The pixels frame `di`'s pictures keep in the store now, but picture
+/// `except`'s.
+fn framePixelBytes(di: u32, except: usize) usize {
+    var n: usize = 0;
+    for (page.pictures[0..page.n_pictures]) |p| if (p.di == di and p.pic != except) if (pstore.pics[p.pic].pixels) |bm| {
+        n += bm.rgba.len;
+    };
+    for (page.backgrounds[0..page.n_backgrounds]) |bg| if (bg.di == di) if (bg.pic) |i| if (i != except) if (pstore.pics[i].pixels) |bm| {
+        n += bm.rgba.len;
+    };
+    return n;
+}
+
+/// Whether frame `di` may keep `len` more bytes of pixels for picture
+/// `i` (its share of the store, `frame_store_share`); said once a page.
+fn frameShareAllows(di: u32, i: usize, len: usize) bool {
+    if (di == 0) return true;
+    if (framePixelBytes(di, i) + len <= frame_store_share) return true;
+    if (!frame_share_said) {
+        frame_share_said = true;
+        var line: [200]u8 = undefined;
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: frame {d}'s pictures would hold more than its {d} KB of the picture store: the rest wait until its own are let go", .{ di, frame_store_share / 1024 }) catch "webpage: a frame's pictures past its share");
+    }
+    return false;
+}
+var frame_share_said = false;
+
+/// The pictures and backgrounds of frame documents that went (a frame
+/// navigated or removed, the scripts stopped): their slots and pixels
+/// given back.
+fn releaseFramePictures() void {
+    var i: usize = 0;
+    while (i < page.n_pictures) {
+        const p = page.pictures[i];
+        if (p.di != 0 and !(scripts_up and scripts.liveFrame(p.di))) {
+            page.pictures[i] = page.pictures[page.n_pictures - 1];
+            page.n_pictures -= 1;
+            dropPic(p.pic);
+        } else i += 1;
+    }
+    i = 0;
+    while (i < page.n_backgrounds) {
+        const bg = page.backgrounds[i];
+        if (bg.di != 0 and !(scripts_up and scripts.liveFrame(bg.di))) {
+            page.backgrounds[i] = page.backgrounds[page.n_backgrounds - 1];
+            page.n_backgrounds -= 1;
+            if (bg.pic) |pi| dropPic(pi);
+        } else i += 1;
+    }
 }
 
 /// A picture decoded: its pixels (in the scratch) and its size in CSS
@@ -3340,8 +3455,9 @@ fn storeName(_: ?*anyopaque, i: usize, buf: []u8) []const u8 {
     for (page.backgrounds[0..page.n_backgrounds]) |*bg| if (bg.pic) |b| if (b == i) {
         return std.fmt.bufPrint(buf, "{s}", .{bg.href[0..@min(bg.href.len, buf.len)]}) catch "a background";
     };
-    const doc = page.doc orelse return "a picture";
+    const page_doc = page.doc orelse return "a picture";
     for (page.pictures[0..page.n_pictures]) |*p| if (p.pic == i) {
+        const doc = if (p.di == 0) page_doc else if (scripts_up and scripts.liveFrame(p.di)) scripts.docAt(p.di) else return "a frame's picture";
         const src = doc.getAttr(p.node, "src") orelse doc.getAttr(p.node, "data") orelse return "an inline svg";
         return std.fmt.bufPrint(buf, "{s}", .{src[0..@min(src.len, buf.len)]}) catch "a picture";
     };
@@ -3370,6 +3486,16 @@ fn dropPic(i: usize) void {
 fn backgroundHref(a: std.mem.Allocator, url_text: []const u8, base_text: ?[]const u8) ?[]const u8 {
     const page_base = &(page.base orelse return null);
     const b: web.url.Url = if (base_text) |bt| (web.url.parse(a, bt, null) catch page_base.*) else page_base.*;
+    const u = web.url.resolve(a, url_text, &b) catch return null;
+    return u.href(a) catch null;
+}
+
+/// A background url of document `di`, resolved against its sheet, else
+/// the document's own URL (a frame's, never the page's).
+fn backgroundHrefIn(a: std.mem.Allocator, di: u32, url_text: []const u8, base_text: ?[]const u8) ?[]const u8 {
+    if (di == 0) return backgroundHref(a, url_text, base_text);
+    if (!scripts_up or !scripts.liveFrame(di)) return null;
+    const b = web.url.parse(a, base_text orelse scripts.docBase(di), null) catch return null;
     const u = web.url.resolve(a, url_text, &b) catch return null;
     return u.href(a) catch null;
 }
@@ -3409,8 +3535,7 @@ const PicturePass = enum { all, in_view, near };
 /// every picture in four viewports in one stretch until 2026-12-18:
 /// 1.7 s without input on the board). True when some remain.
 fn loadPicturesBy(budget: usize, pass: PicturePass, deadline: ?u64) bool {
-    var fetched: usize = 0;
-    var more = false;
+    var st: PassState = .{ .budget = budget, .pass = pass, .deadline = deadline };
     var rounds: usize = 0;
     pics_progressed = false;
     while (rounds < 3) : (rounds += 1) {
@@ -3418,124 +3543,262 @@ fn loadPicturesBy(budget: usize, pass: PicturePass, deadline: ?u64) bool {
         const doc = page.doc orelse return false;
         const base = &(page.base orelse return false);
         const vhf: f64 = @floatFromInt(vh);
-        const top = page.scroll_y - vhf;
-        const bottom = page.scroll_y + 3 * vhf;
+        const pd: PicDoc = .{ .l = l, .doc = doc, .base = base, .top = page.scroll_y - vhf, .bottom = page.scroll_y + 3 * vhf, .view_top = page.scroll_y, .view_bottom = page.scroll_y + vhf };
+        // The frames near the view, each with its own viewport: their
+        // pictures are taken in the same pass, so none of the page's is
+        // let go for a frame's it would want, nor the other way round.
+        releaseFrameResources();
+        var fbases: [web.frameview.max_views]web.url.Url = undefined;
+        var fds: [web.frameview.max_views]PicDoc = undefined;
+        var ubuf: [web.frameview.max_views * 512]u8 = undefined;
+        var ufba = std.heap.FixedBufferAllocator.init(&ubuf);
+        const n_fd = framePicDocs(&fds, &fbases, ufba.allocator());
         // Every picture of the pass not in yet starts now, nearest the
         // view first (`prefetch`); the decodes below take each in turn.
-        if (rounds == 0) prefetchPictures(l, doc, base, pass, top, bottom);
+        if (rounds == 0) {
+            prefetchPictures(pd, pass);
+            for (fds[0..n_fd]) |f| prefetchPictures(f, pass);
+        }
         // First what is near the view and what is in it, before any
         // load: no load lets go of a picture this pass will want.
         pstore.begin();
-        for (0..l.boxes.len) |bi| {
-            const b = l.boxes.get(bi);
-            if (b.kind == .text or b.y + b.h < top or b.y > bottom) continue;
-            const in_view = b.y + b.h > page.scroll_y and b.y < page.scroll_y + vhf;
-            if (b.style.background_image == .url) if (findBackground(b.style.background_image.url, b.style.background_base)) |bg| if (bg.pic) |i| pstore.see(i, .{ 0, 0 }, in_view);
-            if (b.style.mask_image == .url) if (findBackground(b.style.mask_image.url, b.style.mask_base)) |bg| if (bg.pic) |i| pstore.see(i, .{ 0, 0 }, in_view);
-            const node = b.node orelse continue;
-            if (pictureOf(node)) |p| pstore.see(p.pic, contentSize(b), in_view);
-        }
-        const full = if (store_full_at) |k| k[0] == viewKey()[0] and k[1] == viewKey()[1] else false;
-        var sized: usize = 0;
-        var returned: usize = 0;
-        for (0..l.boxes.len) |bi| {
-            const b = l.boxes.get(bi);
-            if (b.y + b.h < top or b.y > bottom) continue;
-            const in_view_box = b.y + b.h > page.scroll_y and b.y < page.scroll_y + vhf;
-            if (pass == .in_view and !in_view_box) continue;
-            if (pass == .near and in_view_box) continue;
-            if (fetched >= budget or (fetched > 0 and deadline != null and usys.nowMs() >= deadline.?)) {
-                more = true;
-                break;
-            }
-            if (b.kind != .text and b.style.background_image == .url) {
-                if (loadBackground(b.style.background_image.url, b.style.background_base, full)) {
-                    returned += 1;
-                    fetched += 1;
-                }
-            }
-            if (b.kind != .text and b.style.mask_image == .url) {
-                if (loadBackground(b.style.mask_image.url, b.style.mask_base, full)) {
-                    returned += 1;
-                    fetched += 1;
-                }
-            }
-            const node = b.node orelse continue;
-            if (b.kind != .text and doc.get(node).namespace == .svg and std.mem.eql(u8, doc.get(node).name, "svg")) {
-                if (pictureOf(node)) |p| {
-                    if (pstore.wanted(p.pic) and !(full and !pstore.pics[p.pic].in_view) and renderSvg(p.pic, doc, node, b)) returned += 1;
-                } else if (page.n_pictures < max_pictures) {
-                    const i = pstore.add(.svg) orelse continue;
-                    page.pictures[page.n_pictures] = .{ .node = node, .pic = i };
-                    page.n_pictures += 1;
-                    pstore.see(i, contentSize(b), b.y + b.h > page.scroll_y and b.y < page.scroll_y + vhf);
-                    if (renderSvg(i, doc, node, b)) {
-                        sized += 1;
-                        pictureArrived(node);
-                    }
-                }
-                continue;
-            }
-            // An `<object>` whose data is a picture is one; one whose
-            // data is not (or does not load) shows its fallback content.
-            const is_object = doc.isHtml(node, "object");
-            if (!doc.isHtml(node, "img") and !is_object) continue;
-            if (pictureOf(node)) |p| {
-                if (!pstore.wanted(p.pic)) {
-                    pstore.fitToDrawn(p.pic);
-                    continue;
-                }
-                if (full and !pstore.pics[p.pic].in_view) continue;
-                fetched += 1;
-                if (decodeImage(p.pic, doc, node, base, is_object)) returned += 1;
-                continue;
-            }
-            if (page.n_pictures == max_pictures) continue;
-            const i = pstore.add(.img) orelse continue;
-            page.pictures[page.n_pictures] = .{ .node = node, .pic = i };
-            page.n_pictures += 1;
-            // A box laid out before its picture is known has the size
-            // its attributes or its style give it (else it is 0 by 0):
-            // the first decode is at that size, not the file's (a 720x480
-            // picture drawn 300x200 asked 1350 KB on the board).
-            pstore.see(i, contentSize(b), b.y + b.h > page.scroll_y and b.y < page.scroll_y + vhf);
-            fetched += 1;
-            if (decodeImage(i, doc, node, base, is_object)) {
-                sized += 1;
-                pictureArrived(node);
-            }
+        seePictures(pd);
+        for (fds[0..n_fd]) |f| seePictures(f);
+        st.full = if (store_full_at) |k| k[0] == viewKey()[0] and k[1] == viewKey()[1] else false;
+        st.sized = 0;
+        st.returned = 0;
+        st.frames_touched = false;
+        if (loadPicturesOf(pd, &st)) for (fds[0..n_fd]) |f| if (!loadPicturesOf(f, &st)) break;
+        // A frame whose picture arrived: laid out again (its size is
+        // known now) or painted (its pixels came back), its box damage.
+        if (st.frames_touched and st.sized == 0) {
+            if (st.returned > 0) {
+                syncFrames();
+                paintAll();
+            } else refreshFrames();
+            return st.more;
         }
         // Pixels back for a picture whose size was known change no box:
         // a repaint shows them.
-        if (sized == 0) {
-            if (returned > 0) paintAll();
-            return more;
+        if (st.sized == 0) {
+            if (st.returned > 0) paintAll();
+            return st.more;
         }
         // Laid out again (their sizes are known now) and painted where
         // the layout moved and where the pictures are: during a scroll
         // through Reddit's feed each picture batch was a whole relayout
-        // and a whole paint between steps (2026-12-17).
+        // and a whole paint between steps (2026-12-17). (The frames
+        // touched are synced by the page's layout.)
         noteCause("pictures arrived");
         noteScrollCause("pictures arrived");
-        restyleFor(false, if (returned > 0) .whole else .damage, .{ .changes = &.{}, .layout = true });
-        if (more) return true;
+        restyleFor(false, if (st.returned > 0) .whole else .damage, .{ .changes = &.{}, .layout = true });
+        if (st.more) return true;
     }
-    return more;
+    return st.more;
+}
+
+/// One document's pictures as a pass sees them: the page's own (`di` 0)
+/// or a frame's — its view's layout, its URL, its own viewport (what is
+/// near and in view is measured against the frame's scroll and size,
+/// as lazy loading in a frame is), and whether any of it is on the
+/// screen at all.
+const PicDoc = struct {
+    di: u32 = 0,
+    l: *const web.layout.Layout,
+    doc: *const dom.Document,
+    base: *const web.url.Url,
+    /// What is near (a screen above, two below) and what is in view, in
+    /// the layout's own coordinates.
+    top: f64,
+    bottom: f64,
+    view_top: f64,
+    view_bottom: f64,
+
+    fn inView(pd: *const PicDoc, b: *const web.layout.Box) bool {
+        return b.y + b.h > pd.view_top and b.y < pd.view_bottom;
+    }
+    fn near(pd: *const PicDoc, b: *const web.layout.Box) bool {
+        return !(b.y + b.h < pd.top or b.y > pd.bottom);
+    }
+};
+
+/// What a pass has done so far, across its documents.
+const PassState = struct {
+    budget: usize,
+    pass: PicturePass,
+    deadline: ?u64,
+    full: bool = false,
+    fetched: usize = 0,
+    more: bool = false,
+    /// The page's own pictures whose size became known, or whose pixels
+    /// came back; a frame's picture of either kind.
+    sized: usize = 0,
+    returned: usize = 0,
+    frames_touched: bool = false,
+};
+
+/// The frames shown near the page's view, as documents a pass takes:
+/// each frame's near range a screen of its own above and two below its
+/// scroll, what is in view the part of its viewport the page's view
+/// shows (a frame half on the screen has half a view). A frame not near
+/// the page's view is not taken (its pictures wait, as the page's below
+/// the fold do).
+fn framePicDocs(out: []PicDoc, bases: []web.url.Url, a: std.mem.Allocator) usize {
+    if (!scripts_up or frames.count() == 0) return 0;
+    var n: usize = 0;
+    const vhf: f64 = @floatFromInt(vh);
+    frames.root_scroll = page.scroll_y;
+    for (&frames.list) |*v| {
+        if (!v.used or n == out.len) continue;
+        const fl = v.l orelse continue;
+        if (!scripts.liveFrame(v.di)) continue;
+        const r = frames.rootRect(v) orelse continue;
+        // Near the page's view at all?
+        if (r[1] + r[3] < page.scroll_y - vhf or r[1] > page.scroll_y + 3 * vhf) continue;
+        const o = frames.origin(v);
+        // The page's view in the frame's own coordinates, cut to the part
+        // of the frame that shows.
+        const shown_top = @max(page.scroll_y, r[1]);
+        const shown_bottom = @min(page.scroll_y + vhf, r[1] + r[3]);
+        var view_top = shown_top - o[1] + v.scroll_y;
+        var view_bottom = shown_bottom - o[1] + v.scroll_y;
+        if (view_bottom <= view_top) {
+            view_top = 0;
+            view_bottom = 0;
+        }
+        bases[n] = web.url.parse(a, scripts.docBase(v.di), null) catch continue;
+        out[n] = .{ .di = v.di, .l = fl, .doc = scripts.docAt(v.di), .base = &bases[n], .top = v.scroll_y - v.h, .bottom = v.scroll_y + 3 * v.h, .view_top = view_top, .view_bottom = view_bottom };
+        n += 1;
+    }
+    return n;
+}
+
+/// A pass's first look at a document: its pictures near the view (and
+/// in it) said to the store before anything is loaded.
+fn seePictures(pd: PicDoc) void {
+    const l = pd.l;
+    for (0..l.boxes.len) |bi| {
+        const b = l.boxes.get(bi);
+        if (b.kind == .text or !pd.near(b)) continue;
+        const in_view = pd.inView(b);
+        if (b.style.background_image == .url) if (findBackgroundIn(pd.di, b.style.background_image.url, b.style.background_base)) |bg| if (bg.pic) |i| pstore.see(i, .{ 0, 0 }, in_view);
+        if (b.style.mask_image == .url) if (findBackgroundIn(pd.di, b.style.mask_image.url, b.style.mask_base)) |bg| if (bg.pic) |i| pstore.see(i, .{ 0, 0 }, in_view);
+        const node = b.node orelse continue;
+        if (pictureIn(pd.di, node)) |p| pstore.see(p.pic, contentSize(b), in_view);
+    }
+}
+
+/// Fetch and decode the pictures of one document a pass takes, within
+/// its budget; false when the budget or the deadline stopped it.
+fn loadPicturesOf(pd: PicDoc, st: *PassState) bool {
+    const l = pd.l;
+    const doc = pd.doc;
+    for (0..l.boxes.len) |bi| {
+        const b = l.boxes.get(bi);
+        if (!pd.near(b)) continue;
+        const in_view_box = pd.inView(b);
+        if (st.pass == .in_view and !in_view_box) continue;
+        if (st.pass == .near and in_view_box) continue;
+        if (st.fetched >= st.budget or (st.fetched > 0 and st.deadline != null and usys.nowMs() >= st.deadline.?)) {
+            st.more = true;
+            return false;
+        }
+        if (b.kind != .text and b.style.background_image == .url) {
+            if (loadBackground(pd.di, b.style.background_image.url, b.style.background_base, st.full)) {
+                pictureBack(pd.di, st);
+                st.fetched += 1;
+            }
+        }
+        if (b.kind != .text and b.style.mask_image == .url) {
+            if (loadBackground(pd.di, b.style.mask_image.url, b.style.mask_base, st.full)) {
+                pictureBack(pd.di, st);
+                st.fetched += 1;
+            }
+        }
+        const node = b.node orelse continue;
+        if (b.kind != .text and doc.get(node).namespace == .svg and std.mem.eql(u8, doc.get(node).name, "svg")) {
+            if (pictureIn(pd.di, node)) |p| {
+                if (pstore.wanted(p.pic) and !(st.full and !pstore.pics[p.pic].in_view) and renderSvg(p.pic, doc, node, b)) pictureBack(pd.di, st);
+            } else if (pictureRoom(pd.di)) {
+                const i = pstore.add(.svg) orelse continue;
+                page.pictures[page.n_pictures] = .{ .node = node, .pic = i, .di = pd.di };
+                page.n_pictures += 1;
+                pstore.see(i, contentSize(b), in_view_box);
+                if (renderSvg(i, doc, node, b)) pictureSized(pd.di, node, st);
+            }
+            continue;
+        }
+        // An `<object>` whose data is a picture is one; one whose
+        // data is not (or does not load) shows its fallback content.
+        const is_object = doc.isHtml(node, "object");
+        if (!doc.isHtml(node, "img") and !is_object) continue;
+        if (pictureIn(pd.di, node)) |p| {
+            if (!pstore.wanted(p.pic)) {
+                pstore.fitToDrawn(p.pic);
+                continue;
+            }
+            if (st.full and !pstore.pics[p.pic].in_view) continue;
+            st.fetched += 1;
+            if (decodeImage(p.pic, pd, node, is_object)) pictureBack(pd.di, st);
+            continue;
+        }
+        if (!pictureRoom(pd.di)) continue;
+        const i = pstore.add(.img) orelse continue;
+        page.pictures[page.n_pictures] = .{ .node = node, .pic = i, .di = pd.di };
+        page.n_pictures += 1;
+        // A box laid out before its picture is known has the size
+        // its attributes or its style give it (else it is 0 by 0):
+        // the first decode is at that size, not the file's (a 720x480
+        // picture drawn 300x200 asked 1350 KB on the board).
+        pstore.see(i, contentSize(b), in_view_box);
+        st.fetched += 1;
+        if (decodeImage(i, pd, node, is_object)) pictureSized(pd.di, node, st);
+    }
+    return true;
+}
+
+/// Pixels came back (or a background arrived) for document `di`: the
+/// page's are a repaint, a frame's its box's.
+fn pictureBack(di: u32, st: *PassState) void {
+    if (di == 0) {
+        st.returned += 1;
+        return;
+    }
+    st.frames_touched = true;
+    if (frames.ofDoc(di)) |v| v.dirty = true;
+}
+
+/// A picture's size became known in document `di`: the page's is laid
+/// out again and painted at its box (`pictureArrived`), a frame is laid
+/// out again.
+fn pictureSized(di: u32, node: dom.NodeId, st: *PassState) void {
+    if (di == 0) {
+        st.sized += 1;
+        pictureArrived(node);
+        return;
+    }
+    picture_shown = true;
+    st.frames_touched = true;
+    if (scripts_up) scripts.markFrameChanged(di);
 }
 
 /// The pictures a pass will take, started side by side: those in the
 /// view at `picture_view`, the rest at `picture_near` (the host's order,
-/// `netqueue`), at most `max_started` a pass.
-fn prefetchPictures(l: *const web.layout.Layout, doc: *const dom.Document, base: *const web.url.Url, pass: PicturePass, top: f64, bottom: f64) void {
+/// `netqueue`), at most `max_started` a pass — a frame's asked for as
+/// the frame (`force_req_doc`: the host answers by its record of it).
+fn prefetchPictures(pd: PicDoc, pass: PicturePass) void {
     const max_started = 24;
     var started: usize = 0;
-    const vhf: f64 = @floatFromInt(vh);
+    const l = pd.l;
+    const doc = pd.doc;
+    if (pd.di != 0) force_req_doc = scripts.slotOf(pd.di);
+    defer force_req_doc = null;
     for (0..2) |round| {
         for (0..l.boxes.len) |bi| {
             if (started == max_started) return;
             const b = l.boxes.get(bi);
-            if (b.kind == .text or b.y + b.h < top or b.y > bottom) continue;
-            const in_view = b.y + b.h > page.scroll_y and b.y < page.scroll_y + vhf;
+            if (b.kind == .text or !pd.near(b)) continue;
+            const in_view = pd.inView(b);
             if (pass == .in_view and !in_view) continue;
             if (pass == .near and in_view) continue;
             // The view's first, then the rest.
@@ -3543,8 +3806,8 @@ fn prefetchPictures(l: *const web.layout.Layout, doc: *const dom.Document, base:
             const prio: web.netqueue.Priority = if (in_view) .picture_view else .picture_near;
             var ubuf: [8 << 10]u8 = undefined;
             var ufba = std.heap.FixedBufferAllocator.init(&ubuf);
-            if (b.style.background_image == .url and findBackground(b.style.background_image.url, b.style.background_base) == null) {
-                if (backgroundHref(ufba.allocator(), b.style.background_image.url, b.style.background_base)) |href| {
+            if (b.style.background_image == .url and findBackgroundIn(pd.di, b.style.background_image.url, b.style.background_base) == null) {
+                if (backgroundHrefIn(ufba.allocator(), pd.di, b.style.background_image.url, b.style.background_base)) |href| {
                     prefetch(href, prio, true);
                     started += 1;
                 }
@@ -3553,9 +3816,9 @@ fn prefetchPictures(l: *const web.layout.Layout, doc: *const dom.Document, base:
             const node = b.node orelse continue;
             const is_object = doc.isHtml(node, "object");
             if (!doc.isHtml(node, "img") and !is_object) continue;
-            if (pictureOf(node)) |p| if (pstore.pics[p.pic].file != null or pstore.pics[p.pic].state == .failed or !pstore.wanted(p.pic)) continue;
+            if (pictureIn(pd.di, node)) |p| if (pstore.pics[p.pic].file != null or pstore.pics[p.pic].state == .failed or !pstore.wanted(p.pic)) continue;
             const src = doc.getAttr(node, if (is_object) "data" else "src") orelse continue;
-            const u = web.url.resolve(ufba.allocator(), src, base) catch continue;
+            const u = web.url.resolve(ufba.allocator(), src, pd.base) catch continue;
             prefetch(u.href(ufba.allocator()) catch continue, prio, true);
             started += 1;
         }
@@ -3576,39 +3839,52 @@ fn pictureArrived(node: dom.NodeId) void {
 }
 
 /// Fetch (or take the store's kept file) and decode picture `i`, an
-/// `img` or a picture `object`, at the size it is drawn; true when its
-/// pixels are kept. A first failure marks it failed (it keeps its
-/// placeholder); a picture decoded before keeps its size whatever
-/// happens.
-fn decodeImage(i: usize, doc: *const dom.Document, node: dom.NodeId, base: *const web.url.Url, is_object: bool) bool {
+/// `img` or a picture `object` of document `pd`, at the size it is
+/// drawn; true when its pixels are kept. A first failure marks it failed
+/// (it keeps its placeholder); a picture decoded before keeps its size
+/// whatever happens. Its first decode, or its first failure, is its
+/// element's `load` or `error` (`script.Page.pictureSettled`). A frame's
+/// picture is fetched as the frame (`force_req_doc`: its origin, its
+/// cookies, its referrer, its CORS, by the host's record of it), and
+/// kept within the frame's share of the store.
+fn decodeImage(i: usize, pd: PicDoc, node: dom.NodeId, is_object: bool) bool {
     const p = &pstore.pics[i];
     const first = p.size == null;
-    const src = doc.getAttr(node, if (is_object) "data" else "src") orelse return failed(i, first);
+    const doc = pd.doc;
+    const src = doc.getAttr(node, if (is_object) "data" else "src") orelse return failedAt(i, first, pd.di, node);
+    if (pd.di != 0 and p.drawn[0] > 0 and !frameShareAllows(pd.di, i, @as(usize, p.drawn[0]) * p.drawn[1] * 4)) return false;
     // The file and the decoder's working memory in the scratch, reset
     // per picture; the pixels (and the file, while there is room) are
     // kept in the store.
     const scratch = pictureScratch();
-    const u = web.url.resolve(scratch, src, base) catch return failed(i, first);
-    const href = u.href(scratch) catch return failed(i, first);
+    const u = web.url.resolve(scratch, src, pd.base) catch return failedAt(i, first, pd.di, node);
+    const href = u.href(scratch) catch return failedAt(i, first, pd.di, node);
     const kept_file = p.file;
     fetch_pending = false;
-    const bytes = kept_file orelse (fetchPicture(scratch, href, 2 << 20) orelse {
+    if (pd.di != 0) force_req_doc = scripts.slotOf(pd.di);
+    const fetched = if (kept_file == null) fetchPicture(scratch, href, 2 << 20) else null;
+    force_req_doc = null;
+    const bytes = kept_file orelse (fetched orelse {
         // Still on its way: the pass comes back for it.
         if (fetch_pending) {
             pics_pending = true;
             return false;
         }
-        return failed(i, first);
+        return failedAt(i, first, pd.di, node);
     });
     pics_progressed = true;
     // The size it is drawn at, its first time too when its box has one
     // before the picture is known (`width` and `height`, a CSS size).
-    const d = decodePicture(scratch, bytes, href, p.drawn) orelse return failed(i, first);
+    const d = decodePicture(scratch, bytes, href, p.drawn) orelse return failedAt(i, first, pd.di, node);
+    if (pd.di != 0 and !frameShareAllows(pd.di, i, d.bm.rgba.len)) return false;
     if (!keepPixels(i, d, href)) return false;
     if (kept_file == null) pstore.keepFile(i, bytes);
     var line: [240]u8 = undefined;
     if (first) {
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: image {s} {d}x{d}", .{ src[0..@min(src.len, 120)], d.bm.w, d.bm.h }) catch "webpage: image");
+        if (scripts_up) scripts.pictureSettled(pd.di, node, true);
+        if (pd.di != 0) {
+            _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: image in frame {d} {s} {d}x{d}", .{ pd.di, src[0..@min(src.len, 120)], d.bm.w, d.bm.h }) catch "webpage: image in a frame");
+        } else _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: image {s} {d}x{d}", .{ src[0..@min(src.len, 120)], d.bm.w, d.bm.h }) catch "webpage: image");
     } else {
         _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: picture back: {s} as {d}x{d} for {d}x{d} drawn ({s})", .{ src[0..@min(src.len, 120)], d.bm.w, d.bm.h, p.drawn[0], p.drawn[1], if (kept_file != null) "from its kept file" else "fetched again" }) catch "webpage: picture back");
     }
@@ -3620,6 +3896,12 @@ fn decodeImage(i: usize, doc: *const dom.Document, node: dom.NodeId, base: *cons
 fn failed(i: usize, first: bool) bool {
     if (first) pstore.pics[i].state = .failed;
     return false;
+}
+
+/// `failed` for an element's picture: its first failure is its `error`.
+fn failedAt(i: usize, first: bool, di: u32, node: dom.NodeId) bool {
+    if (first and pstore.pics[i].state != .failed and scripts_up) scripts.pictureSettled(di, node, false);
+    return failed(i, first);
 }
 
 /// The fill page CSS gives an inline `<svg>`, as the renderer takes it.
@@ -3659,24 +3941,39 @@ fn renderSvg(i: usize, doc: *const dom.Document, node: dom.NodeId, b: *const web
     return keepPixels(i, d, "an inline svg");
 }
 
-/// Fetch and decode one background picture unless it is known and kept;
-/// true when its pixels arrived (new, or back after the store let them
-/// go). `full`: the store refused a picture since the view last moved,
-/// so one not in view waits.
-fn loadBackground(url_text: []const u8, base_text: ?[]const u8, full: bool) bool {
-    if (findBackground(url_text, base_text)) |bg| return reloadBackground(bg, full);
+/// Whether document `di` may have another background picture (a
+/// frame's within its share, the frames half the table).
+fn backgroundRoom(di: u32) bool {
+    if (page.n_backgrounds == max_backgrounds) return false;
+    if (di == 0) return true;
+    var mine: usize = 0;
+    var frames_n: usize = 0;
+    for (page.backgrounds[0..page.n_backgrounds]) |bg| if (bg.di != 0) {
+        frames_n += 1;
+        if (bg.di == di) mine += 1;
+    };
+    return mine < max_frame_backgrounds and frames_n < max_backgrounds / 2;
+}
+
+/// Fetch and decode one background picture of document `di` unless it
+/// is known and kept; true when its pixels arrived (new, or back after
+/// the store let them go). `full`: the store refused a picture since the
+/// view last moved, so one not in view waits. A frame's is fetched as
+/// the frame and kept as its own.
+fn loadBackground(di: u32, url_text: []const u8, base_text: ?[]const u8, full: bool) bool {
+    if (findBackgroundIn(di, url_text, base_text)) |bg| return reloadBackground(bg, full);
     const scratch = pictureScratch();
-    const href = backgroundHref(scratch, url_text, base_text) orelse return false;
-    for (page.backgrounds[0..page.n_backgrounds]) |*bg| if (std.mem.eql(u8, bg.href, href)) {
+    const href = backgroundHrefIn(scratch, di, url_text, base_text) orelse return false;
+    for (page.backgrounds[0..page.n_backgrounds]) |*bg| if (bg.di == di and std.mem.eql(u8, bg.href, href)) {
         // The same picture under another spelling (or sheet).
         bg.url_ptr = @intFromPtr(url_text.ptr);
         bg.url_len = url_text.len;
         bg.base_ptr = if (base_text) |bt| @intFromPtr(bt.ptr) else 0;
         return reloadBackground(bg, full);
     };
-    if (page.n_backgrounds == max_backgrounds) return false;
+    if (!backgroundRoom(di)) return false;
     const slot = &page.backgrounds[page.n_backgrounds];
-    slot.* = .{};
+    slot.* = .{ .di = di };
     slot.href = bg_href_fba.allocator().dupe(u8, href) catch return false;
     slot.url_ptr = @intFromPtr(url_text.ptr);
     slot.url_len = url_text.len;
@@ -3686,7 +3983,10 @@ fn loadBackground(url_text: []const u8, base_text: ?[]const u8, full: bool) bool
     slot.pic = i;
     pstore.see(i, .{ 0, 0 }, false);
     fetch_pending = false;
-    const bytes = fetchPicture(scratch, href, 2 << 20) orelse {
+    if (di != 0) force_req_doc = scripts.slotOf(di);
+    const fetched = fetchPicture(scratch, href, 2 << 20);
+    force_req_doc = null;
+    const bytes = fetched orelse {
         // Still on its way: the pass comes back for it.
         if (fetch_pending) {
             pics_pending = true;
@@ -3700,6 +4000,7 @@ fn loadBackground(url_text: []const u8, base_text: ?[]const u8, full: bool) bool
         pstore.pics[i].state = .failed;
         return false;
     };
+    if (di != 0 and !frameShareAllows(di, i, d.bm.rgba.len)) return false;
     if (!keepPixels(i, d, href)) return false;
     pstore.keepFile(i, bytes);
     logLine("webpage: background ", href[0..@min(href.len, 100)]);
@@ -3707,7 +4008,7 @@ fn loadBackground(url_text: []const u8, base_text: ?[]const u8, full: bool) bool
 }
 
 /// A known background the store let go, near the view again: decoded
-/// again from its kept file, or fetched.
+/// again from its kept file, or fetched (a frame's as the frame).
 fn reloadBackground(bg: *Background, full: bool) bool {
     const i = bg.pic orelse return false;
     if (!pstore.wanted(i)) return false;
@@ -3715,34 +4016,49 @@ fn reloadBackground(bg: *Background, full: bool) bool {
     const scratch = pictureScratch();
     const kept_file = pstore.pics[i].file;
     fetch_pending = false;
-    const bytes = kept_file orelse (fetchPicture(scratch, bg.href, 2 << 20) orelse {
+    if (bg.di != 0) force_req_doc = scripts.slotOf(bg.di);
+    const fetched = if (kept_file == null) fetchPicture(scratch, bg.href, 2 << 20) else null;
+    force_req_doc = null;
+    const bytes = kept_file orelse (fetched orelse {
         if (fetch_pending) pics_pending = true;
         return false;
     });
     pics_progressed = true;
     const d = decodePicture(scratch, bytes, bg.href, .{ 0, 0 }) orelse return false;
+    if (bg.di != 0 and !frameShareAllows(bg.di, i, d.bm.rgba.len)) return false;
     if (!keepPixels(i, d, bg.href)) return false;
     if (kept_file == null) pstore.keepFile(i, bytes);
     return true;
 }
 
 fn findBackground(url_text: []const u8, base_text: ?[]const u8) ?*Background {
+    return findBackgroundIn(0, url_text, base_text);
+}
+
+/// Document `di`'s background picture for a url as its style holds it
+/// (by the slices' identity: a relayout keeps them).
+fn findBackgroundIn(di: u32, url_text: []const u8, base_text: ?[]const u8) ?*Background {
     const bp: usize = if (base_text) |bt| @intFromPtr(bt.ptr) else 0;
     for (page.backgrounds[0..page.n_backgrounds]) |*bg| {
-        if (bg.url_ptr == @intFromPtr(url_text.ptr) and bg.url_len == url_text.len and bg.base_ptr == bp) return bg;
+        if (bg.di == di and bg.url_ptr == @intFromPtr(url_text.ptr) and bg.url_len == url_text.len and bg.base_ptr == bp) return bg;
     }
     return null;
 }
 
 fn imagesBackground(_: *anyopaque, url_text: []const u8, base_text: ?[]const u8) ?web.layout.Bitmap {
-    const bg = findBackground(url_text, base_text) orelse blk: {
-        // The sheets were read again (a theme or zoom change): the same
-        // url is a new slice. Matched by what it resolves to, and
-        // rebound so the next lookup is by identity.
+    return backgroundIn(0, url_text, base_text);
+}
+
+/// What the layout and paint get for a background of document `di`.
+fn backgroundIn(di: u32, url_text: []const u8, base_text: ?[]const u8) ?web.layout.Bitmap {
+    const bg = findBackgroundIn(di, url_text, base_text) orelse blk: {
+        // The sheets were read again (a theme or zoom change, a frame's
+        // layout): the same url is a new slice. Matched by what it
+        // resolves to, and rebound so the next lookup is by identity.
         var buf: [4096]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&buf);
-        const href = backgroundHref(fba.allocator(), url_text, base_text) orelse return null;
-        for (page.backgrounds[0..page.n_backgrounds]) |*b| if (std.mem.eql(u8, b.href, href)) {
+        const href = backgroundHrefIn(fba.allocator(), di, url_text, base_text) orelse return null;
+        for (page.backgrounds[0..page.n_backgrounds]) |*b| if (b.di == di and std.mem.eql(u8, b.href, href)) {
             b.url_ptr = @intFromPtr(url_text.ptr);
             b.url_len = url_text.len;
             b.base_ptr = if (base_text) |bt| @intFromPtr(bt.ptr) else 0;
@@ -3766,6 +4082,22 @@ const images_vtable: web.layout.Images.VTable = .{ .get = imagesGet, .background
 fn imagesProvider() web.layout.Images {
     return .{ .ctx = @ptrCast(&page), .vtable = &images_vtable };
 }
+
+/// A frame's pictures, as its layout and paint ask (`frameview.Host
+/// .images`): the context is the frame's view, whose document decides
+/// which pictures a node number means.
+fn frameImagesGet(ctx: *anyopaque, node: dom.NodeId) ?web.layout.Bitmap {
+    const v: *const web.frameview.View = @ptrCast(@alignCast(ctx));
+    const p = pictureIn(v.di, node) orelse return null;
+    return pstore.bitmap(p.pic);
+}
+
+fn frameImagesBackground(ctx: *anyopaque, url_text: []const u8, base_text: ?[]const u8) ?web.layout.Bitmap {
+    const v: *const web.frameview.View = @ptrCast(@alignCast(ctx));
+    return backgroundIn(v.di, url_text, base_text);
+}
+
+const frame_images_vtable: web.layout.Images.VTable = .{ .get = frameImagesGet, .background = frameImagesBackground };
 
 /// Style, lay out and paint the parsed document for the viewport as it
 /// is now, in the layout arena, reset whole first. `recollect` re-reads
@@ -4502,6 +4834,7 @@ fn showLayout(l: *web.layout.Layout, pins: web.scroll.Pins, snap_in: ?web.damage
     const max_y = @max(0, page.extent - @as(f64, @floatFromInt(vh)));
     const scroll_before = page.scroll_y;
     page.scroll_y = @min(page.scroll_y, max_y);
+    frames.root_scroll = page.scroll_y;
     // The window wants the extent when it changes, not every layout.
     const extent_px: u64 = @intFromFloat(@max(0, page.extent));
     if (extent_px != extent_sent) {
@@ -4765,31 +5098,44 @@ fn scrollWheel(dy: f64, shown: bool) void {
     // a long page): only when a container that can scroll is under the
     // pointer may the wheel be anyone's but the page's.
     const over_scroller = if (page.layout) |l| page.pins.scrollerAt(l, @floatFromInt(page.ptr_x), @floatFromInt(page.ptr_y), page.scroll_y) else false;
-    if (page.layout) |l| if (!over_scroller) {} else if (hitNode(page.ptr_x, page.ptr_y)) |hit| {
-        const doc = page.doc.?;
-        var cur: ?dom.NodeId = hit;
-        while (cur) |n| : (cur = doc.flatParent(n)) {
-            const bid = boxOfNode(l, n) orelse continue;
-            const b = l.get(bid);
-            if (!web.layout.isScrollContainer(b)) continue;
-            const max = web.layout.scrollMax(l, bid);
-            if (max <= 0) continue;
-            const top = containerScroll(n);
-            // A snapping container steps to its next snap position the
-            // way the wheel went (CSS Scroll Snap 1 §6).
-            const want = @floor(@min(max, @max(0, web.layout.snapScroll(l, bid, 1, top, top + dy, dy))));
-            if (want == top) continue; // at its end: the wheel goes on up
-            scroll_stats.hit_us += usSince(t_hit);
-            setContainerScroll(n, want);
-            // Its `scroll` event at the page's next turn.
-            if (scripts_up) scripts.elementScrolled(n);
-            applyContainerScrolls();
-            paintAll();
-            return;
-        }
-    };
+    if (over_scroller) if (hitNode(page.ptr_x, page.ptr_y)) |hit| if (pageContainerWheel(hit, dy, t_hit)) return;
     scroll_stats.hit_us += usSince(t_hit);
     scrollBy(dy);
+}
+
+/// What a frame's wheel left (`frameWheel`): the page's scroll containers
+/// around the frame's element `at` first, then the page.
+fn pageWheel(at: ?dom.NodeId, dy: f64) void {
+    if (at) |n| if (pageContainerWheel(n, dy, usys.cycles())) return;
+    scrollBy(dy);
+}
+
+/// The innermost of the page's scroll containers around `hit` that can
+/// move the wheel's way takes it: true when one did.
+fn pageContainerWheel(hit: dom.NodeId, dy: f64, t_hit: u64) bool {
+    const l = page.layout orelse return false;
+    const doc = page.doc orelse return false;
+    var cur: ?dom.NodeId = hit;
+    while (cur) |n| : (cur = doc.flatParent(n)) {
+        const bid = boxOfNode(l, n) orelse continue;
+        const b = l.get(bid);
+        if (!web.layout.isScrollContainer(b)) continue;
+        const max = web.layout.scrollMax(l, bid);
+        if (max <= 0) continue;
+        const top = containerScroll(n);
+        // A snapping container steps to its next snap position the
+        // way the wheel went (CSS Scroll Snap 1 §6).
+        const want = @floor(@min(max, @max(0, web.layout.snapScroll(l, bid, 1, top, top + dy, dy))));
+        if (want == top) continue; // at its end: the wheel goes on up
+        scroll_stats.hit_us += usSince(t_hit);
+        setContainerScroll(n, want);
+        // Its `scroll` event at the page's next turn.
+        if (scripts_up) scripts.elementScrolled(n);
+        applyContainerScrolls();
+        paintAll();
+        return true;
+    }
+    return false;
 }
 
 /// The box of an element (its principal one), if laid out.
@@ -4854,7 +5200,7 @@ fn applyContainerScrolls() void {
 /// snapped to its snap positions (CSS Scroll Snap 1 §5.2: a
 /// programmatic scroll is snapped as a user's is).
 fn scriptElementScroll(_: *anyopaque, id: dom.NodeId, set: ?f64) f64 {
-    if (scripts.cur != 0) return 0; // a frame's scroll containers: not yet (DESIGN)
+    if (scripts.cur != 0) return frameElementScroll(scripts.cur, id, 1, set);
     if (set) |v| {
         const l = page.layout orelse return 0;
         const bid = boxOfNode(l, id) orelse return 0;
@@ -4872,7 +5218,7 @@ fn scriptElementScroll(_: *anyopaque, id: dom.NodeId, set: ?f64) f64 {
 
 /// `element.scrollLeft`: the same across.
 fn scriptElementScrollX(_: *anyopaque, id: dom.NodeId, set: ?f64) f64 {
-    if (scripts.cur != 0) return 0;
+    if (scripts.cur != 0) return frameElementScroll(scripts.cur, id, 0, set);
     if (set) |v| {
         const l = page.layout orelse return 0;
         const bid = boxOfNode(l, id) orelse return 0;
@@ -4892,13 +5238,38 @@ fn scriptElementScrollX(_: *anyopaque, id: dom.NodeId, set: ?f64) f64 {
 /// box and what overflows it.
 fn scriptScrollSize(_: *anyopaque, id: dom.NodeId) ?[2]f64 {
     if (scriptsDirty()) forcedRelayout();
-    if (scripts.cur != 0) return null;
-    const l = page.layout orelse return null;
+    const l = if (scripts.cur != 0) blk: {
+        frameLayoutNow(scripts.cur);
+        const v = frames.ofDoc(scripts.cur) orelse return null;
+        break :blk v.l orelse return null;
+    } else page.layout orelse return null;
     const bid = boxOfNode(l, id) orelse return null;
     const b = l.get(bid);
     if (!web.layout.clipsOverflow(b)) return null;
     const s = zoomScale();
     return .{ web.layout.scrollExtentX(l, bid) / s, web.layout.scrollExtent(l, bid) / s };
+}
+
+/// A frame's script reads or sets a scroll container's `scrollTop`
+/// (`axis` 1) or `scrollLeft` (0), CSS pixels: the frame's own layout
+/// (laid out first when its document changed), snapped as the page's
+/// are; a change is its box's damage and its `scroll` event.
+fn frameElementScroll(di: u32, id: dom.NodeId, axis: u1, set: ?f64) f64 {
+    frameLayoutNow(di);
+    const v = frames.ofDoc(di) orelse return 0;
+    const s = zoomScale();
+    if (set) |want_css| {
+        const l = v.l orelse return 0;
+        const bid = boxOfNode(l, id) orelse return 0;
+        if (!web.layout.scrollsOn(l.get(bid), axis, false)) return 0;
+        const from = v.containerScroll(id)[1 - @as(usize, axis)];
+        const want = web.layout.snapScroll(l, bid, axis, from, want_css * s, 0);
+        if (frames.setContainer(&scripts, v, id, axis, want)) {
+            takeFrameDamage();
+            paintFrameDamage();
+        }
+    }
+    return v.containerScroll(id)[1 - @as(usize, axis)] / s;
 }
 
 /// What a paint gets: the highlights, the focus, and the pictures'
@@ -4957,7 +5328,104 @@ fn sayFrameStats() void {
 }
 
 fn frameHost() web.frameview.Host {
-    return .{ .ctx = @ptrCast(&page), .alloc = layOwned(.frames), .fonts = page_fonts.fonts(), .ua = uaSheet(env()), .env = env(), .scale = zoomScale(), .sheet = frameSheet, .log = frameLog };
+    return .{ .ctx = @ptrCast(&page), .alloc = layOwned(.frames), .fonts = page_fonts.fonts(), .ua = uaSheet(env()), .env = env(), .scale = zoomScale(), .sheet = frameSheet, .log = frameLog, .images = &frame_images_vtable, .fonts_for = frameFonts, .faces = frameFaces };
+}
+
+/// Each view's fonts: the page's faces, its own document's web faces
+/// matched by name (`web.fonts.FaceFonts.ForDoc`), kept per view slot as
+/// long as the layout made with them.
+var frame_fonts: [web.frameview.max_views]web.fonts.FaceFonts.ForDoc = undefined;
+
+fn frameFonts(_: *anyopaque, v: *web.frameview.View) web.layout.Fonts {
+    const k = (@intFromPtr(v) - @intFromPtr(&frames.list[0])) / @sizeOf(web.frameview.View);
+    frame_fonts[k] = .{ .ff = &page_fonts, .doc = v.di };
+    return frame_fonts[k].fonts();
+}
+
+/// The web faces frames loaded (or failed to): by document and URL, so a
+/// frame's relayout does not fetch them again; their bytes in the
+/// document heap until the frame's document goes
+/// (`releaseFrameResources`). At most `max_frame_faces` a frame, and the
+/// page's eight faces in all (`web.fonts.max_web`) shared with the page,
+/// whose own load first.
+const max_frame_faces = 4;
+const FrameFace = struct { di: u32, key: u64, bytes: []u8 = &.{}, sfnt: []u8 = &.{} };
+var frame_faces: [16]FrameFace = undefined;
+var n_frame_faces: usize = 0;
+
+/// Frame `di`'s sheets were read: the faces their `@font-face` rules
+/// declare, fetched as the frame (its slot: the host's record of it) and
+/// added as the frame's own.
+fn frameFaces(_: *anyopaque, di: u32, sheets: []const web.style.Sheet) void {
+    if (!scripts_up or !scripts.liveFrame(di)) return;
+    var mine: usize = 0;
+    for (frame_faces[0..n_frame_faces]) |f| mine += @intFromBool(f.di == di);
+    for (sheets) |sheet| for (sheet.font_faces) |ff| {
+        if (!ff.latin) continue;
+        if (mine >= max_frame_faces or n_frame_faces == frame_faces.len or page_fonts.n_web == web.fonts.max_web) return;
+        var ubuf: [8 << 10]u8 = undefined;
+        var ufba = std.heap.FixedBufferAllocator.init(&ubuf);
+        const ua = ufba.allocator();
+        const b = web.url.parse(ua, ff.base orelse scripts.docBase(di), null) catch continue;
+        const u = web.url.resolve(ua, ff.src, &b) catch continue;
+        const href = u.href(ua) catch continue;
+        var h = std.hash.Wyhash.init(di);
+        h.update(href);
+        h.update(ff.family);
+        h.update(std.mem.asBytes(&ff.weight));
+        h.update(&.{@intFromBool(ff.italic)});
+        const fkey = h.final();
+        var known = false;
+        for (frame_faces[0..n_frame_faces]) |f| known = known or (f.di == di and f.key == fkey);
+        if (known) continue;
+        const slot = &frame_faces[n_frame_faces];
+        slot.* = .{ .di = di, .key = fkey };
+        n_frame_faces += 1;
+        mine += 1;
+        force_req_doc = scripts.slotOf(di);
+        next_dest = .font;
+        const fetched = fetchResource(href, 4 << 20);
+        force_req_doc = null;
+        next_dest = .empty;
+        const bytes = fetched orelse {
+            logLine("webpage: a frame's font-face not loaded: ", ff.family);
+            continue;
+        };
+        slot.bytes = bytes;
+        var out_len: usize = bytes.len;
+        if (bytes.len >= 20 and (std.mem.eql(u8, bytes[0..4], "wOFF") or std.mem.eql(u8, bytes[0..4], "wOF2"))) out_len = @min(4 << 20, std.mem.readInt(u32, bytes[16..20], .big));
+        const out = arena().alloc(u8, @max(out_len, bytes.len)) catch continue;
+        slot.sfnt = out;
+        const sfnt = font.toSfnt(arena(), bytes, out) catch {
+            logLine("webpage: a frame's font-face unreadable: ", ff.family);
+            continue;
+        };
+        const face = font.Font.parse(sfnt) catch {
+            logLine("webpage: a frame's font-face unreadable: ", ff.family);
+            continue;
+        };
+        if (page_fonts.addWebFaceFor(di, ff.family, face, ff.weight, ff.italic)) {
+            var line: [200]u8 = undefined;
+            _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: font-face loaded in frame {d}: {s}", .{ di, ff.family[0..@min(ff.family.len, 60)] }) catch "webpage: a frame's font-face loaded");
+        }
+    };
+}
+
+/// What frames whose documents went held — their pictures, their
+/// backgrounds, their faces — given back.
+fn releaseFrameResources() void {
+    releaseFramePictures();
+    var i: usize = 0;
+    while (i < n_frame_faces) {
+        const f = frame_faces[i];
+        if (!(scripts_up and scripts.liveFrame(f.di))) {
+            page_fonts.forgetWebFacesOf(f.di);
+            if (f.sfnt.len > 0) arena().free(f.sfnt);
+            if (f.bytes.len > 0) arena().free(f.bytes);
+            frame_faces[i] = frame_faces[n_frame_faces - 1];
+            n_frame_faces -= 1;
+        } else i += 1;
+    }
 }
 
 fn frameLog(_: *anyopaque, text: []const u8) void {
@@ -4983,6 +5451,7 @@ fn frameSheet(_: *anyopaque, di: u32, abs: []const u8, a: std.mem.Allocator) ?[]
 /// The frames brought up to the page's layout: each laid out again when
 /// its document or its size changed, its box noted as damage.
 fn syncFrames() void {
+    releaseLazyFrames();
     if (!scripts_up or scripts.live_frames == 0) {
         if (frames.count() > 0) {
             frames.dropAll(false);
@@ -4999,8 +5468,92 @@ fn syncFrames() void {
         frame_stats.us += us;
         frame_stats.worst_us = @max(frame_stats.worst_us, us);
     }
+    // A frame navigated or removed: what its document held goes.
+    if (scripts.frames_torn != frames_torn_seen or s.made > 0) {
+        frames_torn_seen = scripts.frames_torn;
+        releaseFrameResources();
+    }
     takeFrameDamage();
+    // A frame laid out with pictures near its view not asked for yet (it
+    // came after the load's picture passes): an idle takes them.
+    if (s.laid_out > 0 and framesWantPictures()) event(.want_idle, 0, 0);
 }
+
+/// `loading=lazy` frames (`script.Page.lazy_frames`) whose element is
+/// near the view — a screen above to two below, the page's for its own
+/// frames, a frame's for its frames — are released to load at the next
+/// turn. Asked after each layout and each scroll of the page.
+fn releaseLazyFrames() void {
+    if (!scripts_up or scripts.lazy_frames.items.len == 0) return;
+    var released = false;
+    var i: usize = 0;
+    while (i < scripts.lazy_frames.items.len) {
+        const lf = scripts.lazy_frames.items[i];
+        if (lazyFrameNear(lf.doc, lf.id)) {
+            var line: [160]u8 = undefined;
+            _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: a lazy frame of document {d} came near the view: it loads", .{lf.doc}) catch "webpage: a lazy frame loads");
+            scripts.releaseLazyFrame(lf.doc, lf.id);
+            released = true;
+            continue;
+        }
+        i += 1;
+    }
+    if (released) scheduleWake();
+}
+
+fn lazyFrameNear(di: u32, id: dom.NodeId) bool {
+    if (di == 0) {
+        const l = page.layout orelse return false;
+        const bid = boxOfNode(l, id) orelse return false;
+        const b = l.get(bid);
+        const vhf: f64 = @floatFromInt(vh);
+        const y = b.y + (if (web.layout.inFixed(l, bid)) page.scroll_y else 0);
+        return y + b.h >= page.scroll_y - vhf and y <= page.scroll_y + 2 * vhf;
+    }
+    const v = frames.ofDoc(di) orelse return false;
+    const l = v.l orelse return false;
+    const bid = boxOfNode(l, id) orelse return false;
+    const b = l.get(bid);
+    frames.root_scroll = page.scroll_y;
+    const r = frames.rootRect(v) orelse return false;
+    const vhf: f64 = @floatFromInt(vh);
+    if (r[1] + r[3] < page.scroll_y - vhf or r[1] > page.scroll_y + 2 * vhf) return false;
+    return b.y + b.h >= v.scroll_y - v.h and b.y <= v.scroll_y + 2 * v.h;
+}
+
+/// Whether a frame near the page's view has a picture near its own view
+/// that no pass has taken yet.
+fn framesWantPictures() bool {
+    const vhf: f64 = @floatFromInt(vh);
+    frames.root_scroll = page.scroll_y;
+    for (&frames.list) |*v| {
+        if (!v.used) continue;
+        const l = v.l orelse continue;
+        const r = frames.rootRect(v) orelse continue;
+        if (r[1] + r[3] < page.scroll_y - vhf or r[1] > page.scroll_y + 3 * vhf) continue;
+        const doc = l.doc;
+        for (0..l.boxes.len) |bi| {
+            const b = l.boxes.get(bi);
+            if (b.kind == .text or b.y + b.h < v.scroll_y - v.h or b.y > v.scroll_y + 3 * v.h) continue;
+            if (b.style.background_image == .url and !knownBackground(v.di, b.style.background_image.url, b.style.background_base)) return true;
+            const node = b.node orelse continue;
+            if ((doc.isHtml(node, "img") or doc.isHtml(node, "object")) and pictureIn(v.di, node) == null) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether document `di` asked for this background before (by its
+/// slices, or what they resolve to: a frame's layout makes new ones).
+fn knownBackground(di: u32, url_text: []const u8, base_text: ?[]const u8) bool {
+    if (findBackgroundIn(di, url_text, base_text) != null) return true;
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    const href = backgroundHrefIn(fba.allocator(), di, url_text, base_text) orelse return true;
+    for (page.backgrounds[0..page.n_backgrounds]) |bg| if (bg.di == di and std.mem.eql(u8, bg.href, href)) return true;
+    return false;
+}
+var frames_torn_seen: u32 = 0;
 
 // ------------------------------------------------- frames: input
 //
@@ -5106,7 +5659,7 @@ fn frameLink(di: u32, start: dom.NodeId) ?FrameLink {
             var ubuf: [16 << 10]u8 = undefined;
             var fba = std.heap.FixedBufferAllocator.init(&ubuf);
             const ua = fba.allocator();
-            const base = web.url.parse(ua, scripts.docUrl(di), null) catch return null;
+            const base = web.url.parse(ua, scripts.docBase(di), null) catch return null;
             const u = web.url.resolve(ua, href, &base) catch return null;
             const abs = u.href(ua) catch return null;
             if (abs.len > frame_link_buf.len) return null;
@@ -5137,7 +5690,11 @@ fn frameRect(di: u32, id: dom.NodeId) ?[4]f64 {
     const l = v.l orelse return null;
     const r = nodeRectIn(l, id, v.scroll_y) orelse return null;
     const s = zoomScale();
-    return .{ r[0] / s, (r[1] - v.scroll_y) / s, r[2] / s, r[3] / s };
+    // Across, what scrolls moves with the frame's scroll; a fixed box
+    // stays.
+    const fixed = if (boxOfNode(l, id)) |bid| web.layout.inFixed(l, bid) else false;
+    const sx = if (fixed) 0 else v.scroll_x;
+    return .{ (r[0] - sx) / s, (r[1] - v.scroll_y) / s, r[2] / s, r[3] / s };
 }
 
 fn frameStyles(di: u32) ?*const web.style.Styles {
@@ -5252,6 +5809,12 @@ fn framePress(h: web.frameview.Hit, x: u64, _: u64) void {
     page.sel_to = null;
     if (had) paintAll();
     const doc = scripts.docAt(h.di);
+    // `:active` in the frame's document while the press lasts (restyled
+    // when its sheets care), as `:hover` is.
+    if (doc.active != h.node) {
+        doc.active = h.node;
+        if (frames.ofDoc(h.di)) |v| if (v.interactive) scripts.markFrameChanged(h.di);
+    }
     var target: ?dom.NodeId = h.node;
     while (target) |t| : (target = doc.flatParent(t)) if (isFocusable(doc, t)) break;
     focusFrame(h.di, target, false);
@@ -5268,6 +5831,14 @@ fn frameRelease(x: u64, y: u64) void {
     press_frame_node = null;
     field_drag = false;
     if (!scripts_up or !scripts.liveFrame(di)) return;
+    const pressed_doc = scripts.docAt(di);
+    if (pressed_doc.active != null) {
+        pressed_doc.active = null;
+        if (frames.ofDoc(di)) |v| if (v.interactive) {
+            scripts.markFrameChanged(di);
+            refreshFrames();
+        };
+    }
     const h = frameHit(x, y);
     const node = h.node orelse return;
     if (h.di != di or was == null or was.? != node) return;
@@ -5422,11 +5993,33 @@ fn frameSubmitOf(di: u32, f: dom.NodeId, submitter: ?dom.NodeId) void {
     const doc = scripts.docAt(di);
     const query = formQuery(doc, f, submitter);
     const post = std.ascii.eqlIgnoreCase(doc.getAttr(f, "method") orelse "get", "post");
-    const base = web.url.parse(arena(), scripts.docUrl(di), null) catch return;
+    const base = web.url.parse(arena(), scripts.docBase(di), null) catch return;
     var action = web.url.resolve(arena(), doc.getAttr(f, "action") orelse "", &base) catch return;
     var line: [400]u8 = undefined;
     if (post) {
-        _ = usys.warn(glog, "webpage: a frame's POST form is not submitted (a frame's navigation carries no body yet)");
+        // Form-urlencoded, as the page's own (no multipart here either):
+        // the frame navigated with the body, or the page for `_top`
+        // (the user's own submission, which a sandbox may refuse).
+        action.fragment = null;
+        const to = action.href(arena()) catch outOfMemory();
+        const tgt = doc.getAttr(f, "target") orelse "";
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: frame {d}'s form submits POST ({d} bytes) to {s}", .{ di, query.items.len, to[0..@min(to.len, 200)] }) catch "webpage: a frame's form posts");
+        if (tgt.len == 0 or std.ascii.eqlIgnoreCase(tgt, "_self")) {
+            scripts.navigateFramePost(di, to, query.items);
+            scheduleWake();
+        } else if (std.ascii.eqlIgnoreCase(tgt, "_parent") and scripts.parentOf(di) != 0) {
+            scripts.navigateFramePost(scripts.parentOf(di), to, query.items);
+            scheduleWake();
+        } else if (std.ascii.eqlIgnoreCase(tgt, "_top") or std.ascii.eqlIgnoreCase(tgt, "_parent")) {
+            const sb = scripts.sandboxOf(di);
+            if (sb.on and !sb.top_nav) {
+                _ = usys.warn(glog, "webpage: a sandboxed frame (no allow-top-navigation) may not post the page away");
+                return;
+            }
+            go(to, true, query.items);
+        } else {
+            _ = usys.warn(glog, "webpage: a frame's form to a new window is not posted: no page opens windows here");
+        }
         return;
     }
     action.query = query.items;
@@ -5450,12 +6043,19 @@ fn frameWheel(h: web.frameview.Hit, dy: f64, shown: bool) void {
             return;
         }
     }
+    // The scroll container under the pointer in the frame first, then the
+    // frame; what they cannot take goes to the containers around the
+    // frame's element in the frame above, and so on to the page's.
     var left = dy;
     var v_opt = frames.ofDoc(h.di);
+    var at: ?dom.NodeId = h.node;
+    var page_at: ?dom.NodeId = null;
     var guard: usize = 0;
     while (v_opt) |v| : (guard += 1) {
         if (guard > web.frameview.max_depth or left == 0) break;
-        left = frames.scrollBy(&scripts, v, left, zoomScale());
+        left = frames.wheel(&scripts, v, at, left, zoomScale());
+        at = v.node;
+        if (v.parent == 0) page_at = v.node;
         v_opt = if (v.parent == 0) null else frames.ofDoc(v.parent);
     }
     if (left != dy) {
@@ -5463,7 +6063,7 @@ fn frameWheel(h: web.frameview.Hit, dy: f64, shown: bool) void {
         paintFrameDamage();
         scheduleWake();
     }
-    if (left != 0) scrollBy(left);
+    if (left != 0) pageWheel(page_at, left);
 }
 
 fn takeFrameDamage() void {
@@ -5471,6 +6071,8 @@ fn takeFrameDamage() void {
     var n: usize = 0;
     if (!frames.takeDamage(&rs, &n)) frame_dmg_all = true;
     if (n == 0) return;
+    // A frame scrolled or laid out: its lazy frames may be near now.
+    releaseLazyFrames();
     // What a frame shows may be in a pinned layer's box: the layers are
     // painted again.
     paint_epoch +%= 1;
@@ -5829,13 +6431,18 @@ fn sayScrolling() void {
         h = (h ^ w[1]) *% 0x100000001b3;
         n += 1;
     }
-    // A frame that scrolls is a scroll container: a wheel over it is the
-    // page's to give the frame.
+    // A frame that scrolls, or holds a scroll container, is one: a wheel
+    // over it is the page's to give the frame. A frame fixed in the
+    // page's viewport is said at its place there (`fixed`), as a fixed
+    // container is.
+    frames.root_scroll = page.scroll_y;
     for (&frames.list) |*v| {
-        if (!v.used or v.maxScroll() <= 0) continue;
+        if (!v.used or (v.maxScroll() <= 0 and !v.scrollers)) continue;
         if ((n + 1) * 16 > data_len or n == 16) break;
         const r = frames.rootRect(v) orelse continue;
-        const w = wire.packScroller(.{ .x = @intFromFloat(@max(0, r[0])), .y = @intFromFloat(@max(0, r[1])), .w = @intFromFloat(@max(0, @min(65535, r[2]))), .h = @intFromFloat(@max(0, @min(4e9, r[3]))), .fixed = false });
+        const fixed = frames.pinned(v);
+        const y = if (fixed) r[1] - page.scroll_y else r[1];
+        const w = wire.packScroller(.{ .x = @intFromFloat(@max(0, r[0])), .y = @intFromFloat(@max(0, y)), .w = @intFromFloat(@max(0, @min(65535, r[2]))), .h = @intFromFloat(@max(0, @min(4e9, r[3]))), .fixed = fixed });
         std.mem.writeInt(u64, data[n * 16 ..][0..8], w[0], .little);
         std.mem.writeInt(u64, data[n * 16 + 8 ..][0..8], w[1], .little);
         h = (h ^ w[0]) *% 0x100000001b3;
@@ -5903,6 +6510,8 @@ fn scrollTo(y_in: f64) bool {
     const y = @floor(@min(max_y, @max(0, y_in)));
     if (y == page.scroll_y) return false;
     page.scroll_y = y;
+    frames.root_scroll = y;
+    releaseLazyFrames();
     observers_owed = true;
     return true;
 }
@@ -6764,6 +7373,13 @@ fn keyDefault(ch: u8, cp: u21) void {
     }
     // Focus in a frame that scrolls: the frame takes the scrolling keys
     // first, what it cannot take goes to the page.
+    if (focus_di != 0) if (frames.ofDoc(focus_di)) |v| if (v.maxScrollX() > 0 and (ch == kb.left or ch == kb.right)) {
+        // Across: the frame's viewport (the page has no scroll across).
+        _ = frames.scrollByX(&scripts, v, if (ch == kb.left) -40 else 40, zoomScale());
+        takeFrameDamage();
+        paintFrameDamage();
+        return;
+    };
     if (focus_di != 0) if (frames.ofDoc(focus_di)) |v| if (v.maxScroll() > 0) {
         const fh = v.h;
         const want: ?f64 = switch (ch) {
@@ -7255,6 +7871,10 @@ fn serve() noreturn {
             .load_task => {
                 const t0 = usys.nowMs();
                 _ = scripts.runLoadTask();
+                // A frame the task loaded (the page's frames load before
+                // its `load`): laid out and painted now, its pictures
+                // asked for (`syncFrames`), not at the next change.
+                if (scripts_up and scripts.takeFramesDirty()) refreshFrames();
                 const ms = usys.nowMs() - t0;
                 ld.t_load_tasks += ms;
                 if (ld.active) ld.spent.load_tasks += ms;

@@ -171,6 +171,10 @@ pub const Options = struct {
     /// Where the canvas's x = 0 is in the layout's x (a piece of a layer
     /// painted into a strip of an atlas).
     dx: f64 = 0,
+    /// The viewport's scroll across (a frame's: the page's viewport has
+    /// none): what scrolls moves left by it, a fixed subtree and a
+    /// background attached to the viewport do not.
+    scroll_x: f64 = 0,
     /// Where the paint's time goes, by kind (null: not timed).
     profile: ?*Profile = null,
     /// What paints an `<iframe>`'s document in its content box (the
@@ -463,12 +467,12 @@ pub fn paint(l: *const Layout, canvas: *const Canvas, scroll_y: f64) Error!void 
 /// paints it, over whatever the canvas holds: no canvas ground, nothing
 /// else of the page.
 pub fn paintPinned(l: *const Layout, canvas: *const Canvas, scroll_y: f64, opts: Options, id: BoxId) Error!void {
-    var p: Painter = .{ .l = l, .canvas = canvas.*, .scroll = scroll_y, .opts = opts, .dx = opts.dx };
+    var p: Painter = .{ .l = l, .canvas = canvas.*, .scroll = scroll_y, .opts = opts, .dx = opts.dx + opts.scroll_x, .sx = opts.scroll_x };
     try p.paintPositioned(id);
 }
 
 pub fn paintWith(l: *const Layout, canvas: *const Canvas, scroll_y: f64, opts: Options) Error!void {
-    var p: Painter = .{ .l = l, .canvas = canvas.*, .scroll = scroll_y, .opts = opts, .dx = opts.dx };
+    var p: Painter = .{ .l = l, .canvas = canvas.*, .scroll = scroll_y, .opts = opts, .dx = opts.dx + opts.scroll_x, .sx = opts.scroll_x };
     // The canvas background: the root element's, else the body's, as
     // CSS propagates it; else left as the caller filled it.
     // The canvas's background — inside the clip only: a band repaint that
@@ -643,6 +647,9 @@ const Painter = struct {
     /// What the canvas's x = 0 is in document x: a layer's painter
     /// targets a buffer that starts at the layer's left edge.
     dx: f64 = 0,
+    /// The viewport's scroll across in `dx` (`Options.scroll_x`; 0 inside
+    /// a fixed subtree, which does not move with it).
+    sx: f64 = 0,
     /// The layer box being painted into its own buffer (so its
     /// `paintBox` paints plainly, once).
     layer_root: ?BoxId = null,
@@ -695,6 +702,14 @@ const Painter = struct {
         const saved = p.scroll;
         p.scroll = -p.opts.view_top;
         defer p.scroll = saved;
+        const saved_dx = p.dx;
+        const saved_sx = p.sx;
+        p.dx -= p.sx;
+        p.sx = 0;
+        defer {
+            p.dx = saved_dx;
+            p.sx = saved_sx;
+        }
         if (p.opts.view_top == 0) return p.paintBox(id);
         // In a tile, a fixed box shows in the viewport's rows only: one
         // parked above it (a header slid out of view) must not appear in
@@ -715,7 +730,7 @@ const Painter = struct {
     const Area = struct { x: f64, y: f64, w: f64, h: f64 };
 
     fn backgroundArea(p: *const Painter, b: *const Box) Area {
-        if (b.style.background_attachment == .fixed) return .{ .x = 0, .y = p.scroll + p.opts.view_top, .w = p.l.viewport_w, .h = p.l.viewport_h };
+        if (b.style.background_attachment == .fixed) return .{ .x = p.sx, .y = p.scroll + p.opts.view_top, .w = p.l.viewport_w, .h = p.l.viewport_h };
         return .{ .x = b.x + b.border[3], .y = b.y + b.border[0], .w = b.w - b.border[1] - b.border[3], .h = b.h - b.border[0] - b.border[2] };
     }
 

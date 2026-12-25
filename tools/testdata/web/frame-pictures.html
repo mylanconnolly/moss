@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<html><head><title>frame pictures</title>
+<style>body { margin: 0; background: #fff; } iframe { border: 0; position: absolute; left: 40px; top: 40px; width: 300px; height: 200px; }</style>
+</head><body>
+<!-- moss's own reference fixture (2026-12-21): a frame whose picture and
+     background are its own (fetched for the frame, kept by its document,
+     painted in it), beside a picture of the page's. Rendered by
+     `WEBSHOT_SCRIPTS=1 webshot file://…/frame-pictures.html out.ppm 400 300`:
+     the orange 64x48 at (60, 60), the blue 64x48 at (60, 140), the page's
+     blue picture at (0, 260). Before 2026-12-21 the frame's two were empty. -->
+<iframe srcdoc="<body style='margin:0;background:#eee'><img src='../../../boot/web/img/solid.png' style='position:absolute;left:20px;top:20px;width:64px;height:48px'><div style='position:absolute;left:20px;top:100px;width:64px;height:48px;background:url(../../../boot/web/img/blue.gif)'></div>"></iframe>
+<img src="../../../boot/web/img/blue.gif" style="position:absolute;left:0;top:260px;width:32px;height:32px">
+</body></html>

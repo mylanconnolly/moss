@@ -3668,7 +3668,7 @@ not fix, each verified by reading:
   translation, `clip-path` (~~a container's horizontal scroll~~: the
   layout keeps `scroll_left` since 2026-12-18). A frame's window has the
   prelude's stand-ins, measured since 2026-12-20 against the frame's own
-  viewport (threshold 0 only, no `rootMargin`, no implicit root across
+  viewport (thresholds since 2026-12-21; no `rootMargin`, no implicit root across
   frames: a frame's target is not clipped by the page's viewport; the
   page's observers do not see into frames). An observer holds
   its targets strongly until `unobserve`/`disconnect` (a browser keeps
@@ -3695,23 +3695,34 @@ not fix, each verified by reading:
   their own viewport, painted clipped into the page's picture, damage
   their box, hit-tested and handed clicks, keys, focus, Tab and the
   wheel; DESIGN "Frames laid out, painted and handed input"). Left of
-  that round: (a1) a frame's pictures — its `img`, `object` and
-  background pictures are not fetched (the picture store is the page
-  document's, keyed by its nodes; a frame's picture must be fetched as
-  the frame), so they are boxes of their attribute size, empty; (a2) a
-  scroll container inside a frame does not scroll (its `scrollTop` is
-  0), a frame scrolls vertically only, and a fixed iframe is sent to
-  the window as a scroller at its document place; (a3) the hit test
-  ignores the element's transform (a rotated frame is hit as its box),
-  and a frame is painted at whole device pixels; (a4) no text
-  selection, find, `:active` or drag in a frame, and no cursor shapes
-  anywhere (the page sends none); (a5) a frame is laid out whole at
-  each change of its document (not the page's incremental restyle and
-  layout), and its change repaints the pinned layers (the paint epoch);
-  (a6) a frame's POST form is not sent (its navigation carries no
-  body); a popup is never opened; (a7) `webshot` lays frames out at its
-  end only (its geometry hooks do not answer for a frame); (a8) frames
-  nest four views deep on the screen and load eight documents deep;
+  that round: (a1) ~~a frame's pictures are not fetched~~ (2026-12-21:
+  fetched as the frame, kept by document and node, painted, `load`,
+  `error`, `decode()`, `complete`, its web fonts its own; DESIGN
+  "Frames' pictures, scrolls, posts and lazy loads"). Left of it: no
+  `srcset`/`<picture>` source choice (the page has none either: `src`
+  only), SVG `<image>` and favicons not fetched for frames or page; a
+  `load` fires again for a picture of a frame shown again after its
+  document was dropped and reloaded; (a2) ~~scroll containers in a
+  frame, a frame scrolling across, a fixed iframe at its document
+  place~~ (2026-12-21, same section). Left: the window's wheel has no
+  horizontal axis (page or frame: a frame scrolls across by script and
+  keys only); `scrollend` in a frame's containers is not fired; (a3)
+  the hit test ignores the element's transform (a rotated frame is hit
+  as its box, as a transformed box of the page is), and a frame is
+  painted at whole device pixels; (a4) no text selection, copy, find or
+  drag in a frame (`:active` in a frame since 2026-12-21), and no cursor
+  shapes anywhere (the page sends none); (a5) a frame is laid out whole
+  at each change of its document (not the page's incremental restyle
+  and layout), and its change repaints every pinned layer (the paint
+  epoch), not only those it crosses; (a6) ~~a frame's POST form is not
+  sent~~ (2026-12-21: form-urlencoded, as the page's; multipart is the
+  page's gap too; the POST's Fetch Metadata is judged against the
+  frame's parent, the document the host records it under, not the
+  frame that submitted); a popup is never opened; (a7) `webshot` lays
+  frames out at its end only (its geometry hooks do not answer for a
+  frame; it fetches a frame's pictures whole, without the store); (a8)
+  frames nest four views deep on the screen and load eight documents
+  deep;
   (b) a relayed page's (stage 12) frames are its top document's
   at the window's broker, as before: no frame records there; (c) a
   frame's `storage` events, `BroadcastChannel` (a stub), an
@@ -3719,7 +3730,9 @@ not fix, each verified by reading:
   ~~`allow-forms`/`allow-popups` kept but nothing in a frame submits or
   opens~~ (`allow-forms` enforced since 2026-12-20, frames submit;
   `allow-popups` has nothing to allow); Permissions Policy (`allow`)
-  ignored; `loading="lazy"` frames load at once; (e) the page's own `document.referrer` is empty (the
+  ignored; ~~`loading="lazy"` frames load at once~~ (2026-12-21: they
+  wait to be within a screen above to two below their document's view;
+  a script touching `contentWindow` loads one at once); (e) the page's own `document.referrer` is empty (the
   window does not tell the page what referred it); (f) `document.domain`
   setting is accepted and changes nothing (origin-keyed); (g) a canvas
   draws nothing (`getContext` is null, `toDataURL` "data:,"); (h) a

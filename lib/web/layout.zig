@@ -7870,6 +7870,13 @@ pub fn inFixed(l: *const Layout, id: BoxId) bool {
 /// viewport's plus the scroll); a fixed subtree is tested against the
 /// viewport's.
 pub fn hitTest(l: *const Layout, x: f64, y: f64, scroll_y: f64) ?NodeId {
+    return hitTestScrolled(l, x, y, 0, scroll_y);
+}
+
+/// `hitTest` for a viewport scrolled across too (a frame's: its
+/// `scroll_x`): `x` is the viewport's plus `scroll_x`, and a fixed subtree
+/// is tested against the viewport's on both axes.
+pub fn hitTestScrolled(l: *const Layout, x: f64, y: f64, scroll_x: f64, scroll_y: f64) ?NodeId {
     var best: ?BoxId = null;
     var best_depth: usize = 0;
     // Inline content is where its fragments landed: one pass over them
@@ -7881,11 +7888,11 @@ pub fn hitTest(l: *const Layout, x: f64, y: f64, scroll_y: f64) ?NodeId {
         i += run.len;
         for (run) |*f| {
             if (f.dead) continue;
-            const xx = x - flowOffsetX(l, f.box);
+            const xx = x - (if (scroll_x != 0 and inFixed(l, f.box)) scroll_x else 0) - flowOffsetX(l, f.box);
             if (!(xx >= f.x and xx < f.x + f.w)) continue;
             const yy = (if (inFixed(l, f.box)) y - scroll_y else y) - flowOffset(l, f.box, scroll_y);
             if (!(yy >= f.y and yy < f.y + f.h)) continue;
-            if (!hittable(l, f.box, x, y, scroll_y)) continue;
+            if (!hittable(l, f.box, x, y, scroll_x, scroll_y)) continue;
             const depth = boxDepth(l, f.box);
             if (best == null or depth >= best_depth) {
                 best = f.box;
@@ -7901,14 +7908,14 @@ pub fn hitTest(l: *const Layout, x: f64, y: f64, scroll_y: f64) ?NodeId {
         for (run, 0..) |*b, k| {
             if (b.kind == .root or b.kind == .text or b.kind == .inline_box) continue;
             const id: BoxId = @intCast(base + k);
-            const xx = x - flowOffsetX(l, id);
+            const xx = x - (if (scroll_x != 0 and inFixed(l, id)) scroll_x else 0) - flowOffsetX(l, id);
             if (!(b.laid_out and xx >= b.x and xx < b.x + b.w)) continue;
             const yy = (if (inFixed(l, id)) y - scroll_y else y) - flowOffset(l, id, scroll_y);
             if (!(yy >= b.y and yy < b.y + b.h)) continue;
             // A box broken across columns is where its fragments are, not
             // the gaps of the union around them.
             if (b.col_split and !inColumnPieces(l, id, xx, yy)) continue;
-            if (!hittable(l, id, x, y, scroll_y)) continue;
+            if (!hittable(l, id, x, y, scroll_x, scroll_y)) continue;
             const depth = boxDepth(l, id);
             if (best == null or depth >= best_depth) {
                 best = id;
@@ -7932,7 +7939,7 @@ pub fn hitTest(l: *const Layout, x: f64, y: f64, scroll_y: f64) ?NodeId {
 /// clipped part is not there to hit). An absolutely positioned box
 /// escapes the clips between it and its containing block, a fixed one
 /// every clip; the painter clips the same way.
-fn hittable(l: *const Layout, id: BoxId, x: f64, y: f64, scroll_y: f64) bool {
+fn hittable(l: *const Layout, id: BoxId, x: f64, y: f64, scroll_x: f64, scroll_y: f64) bool {
     const b0 = l.get(id);
     if (b0.style.visibility != .visible) return false;
     // Above an absolute box, only a positioned ancestor clips it, and
@@ -7951,7 +7958,7 @@ fn hittable(l: *const Layout, id: BoxId, x: f64, y: f64, scroll_y: f64) bool {
             const clip_x = axes[0];
             const clip_y = axes[1];
             const yy = (if (inFixed(l, c)) y - scroll_y else y) - flowOffset(l, c, scroll_y);
-            const xx = x - flowOffsetX(l, c);
+            const xx = x - (if (scroll_x != 0 and inFixed(l, c)) scroll_x else 0) - flowOffsetX(l, c);
             const x0 = a.x + a.border[3];
             const y0 = a.y + a.border[0];
             if (clip_x and !(xx >= x0 and xx < x0 + a.w - a.border[1] - a.border[3])) return false;
